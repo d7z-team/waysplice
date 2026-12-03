@@ -1,6 +1,6 @@
 # 运行节点
 
-从 Admin 导出的 ZIP 解压后即可作为节点部署目录。通过 CSR 签发时，把原节点私钥放到 `pki/node.key`。手动部署需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式从两条链上各证书签入的地址取得 CRL，冷启动和内网不可用时使用外部 HTTPS 入口。先校验，再启动。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
+通过 CLI 签发后，部署目录需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式从两条链上各证书签入的地址取得 CRL，冷启动和内网不可用时使用外部 HTTPS 入口。先校验，再启动。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
 
 ```sh
 waysplice serve -check -c node.yml
@@ -60,7 +60,7 @@ sudo curl --unix-socket "$sock" -X PUT --json '{"enabled":true}' http://localhos
 | Arch Linux | `sudo pacman -U ./waysplice-1.2.3-1-x86_64.pkg.tar.zst` |
 | Alpine | `sudo apk add --allow-untrusted ./waysplice_1.2.3-r1_x86_64.apk` |
 
-软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果用导出的 `node.yml` 替换默认文件，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[部署包交付](admin.md#签发与交付)
+软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
 ```sh
 sudo waysplice serve -check -c /etc/waysplice/node.yml
@@ -184,7 +184,7 @@ routes:
 
 IPv6 规则省略了 `via`，按签名通告自动选择可用的最长匹配。自动选择要求本机接受范围覆盖网关通告的整个前缀。例如接受 `172.30.0.0/16` 可以使用网关通告的 `172.30.0.0/24`。仅接受 `/24` 时，网关仅通告上级 `/16` 无法匹配。宿主只安装明确导入的目的网段。网关开启 Linux IP 转发并放行相应流量，LAN 配置经网关到成员网段的回程路由或按部署配置 SNAT。
 
-配置默认出口时，先确认签发链允许相应地址族的默认前缀，再把它明确授权给出口节点。新建集群 CA 默认允许委派双栈默认前缀，站点 CA 可以缩小范围。出口节点在 `routes.advertise` 中宣告它，客户端在 `routes.accept` 中导入它，节点通过签名通告发现网关。仅接收路由的客户端沿用自己的普通成员授权。IPv4 用 `0.0.0.0/0`，IPv6 用 `::/0`；只导入其中一个时，Linux TUN 同样需要独立路由表。下面是双栈全隧道客户端的配置片段。
+配置默认出口时，先确认签发链允许相应地址族的默认前缀，再把它明确授权给出口节点。在集群和站点 CA 上显式委派所需的默认前缀。出口节点在 `routes.advertise` 中宣告它，客户端在 `routes.accept` 中导入它，节点通过签名通告发现网关。仅接收路由的客户端沿用自己的普通成员授权。IPv4 用 `0.0.0.0/0`，IPv6 用 `::/0`；只导入其中一个时，Linux TUN 同样需要独立路由表。下面是双栈全隧道客户端的配置片段。
 
 ```yaml
 interface:
@@ -226,13 +226,15 @@ reload applied=["credentials"] unchanged=["path_policy" "trust" "trust.policy"] 
 | 状态 | 处理 |
 | --- | --- |
 | `scheduled` | 已排定下一次检查，`pending` 表示请求正在执行。 |
-| `retrying` | 检查签发服务连通性和可用性；签名器锁定时在签发端解锁。 |
-| `needs_review` | 核对该角色的服务地址、许可、批准截止和签发链期限。证书已过期时，由管理员按对应流程[重新签发](admin.md#调整配置和权限)。 |
+| `retrying` | 检查签发服务连通性和可用性。 |
+| `needs_review` | 核对服务地址、撤权记录与签发链期限。证书已过期或链无法延长时，人工[重新签发](pki.md#签发证书)。 |
+| `pending_confirmation` | 新凭据已安装，正在提交确认；旧凭据尚未进入退役宽限期。 |
+| `confirmation_failed` | 新凭据继续使用，确认独立重试；启动时会补确认。 |
 | `install_failed` | 签发服务已返回响应。本机保留当前凭据并记录具体错误。核对文件是否被替换、目录写权限、签发链和另一张叶的有效性。手动安装核验通过的凭据后重载；若进程因凭据过期无法启动，先替换部署文件再启动。 |
 
 ## 证书吊销
 
-要在本机隔离一张已签发的节点证书或集群授权，将该证书的单张 PEM 文件加入配置。例如，从待吊销的 Alice 部署包提取第一张证书（授权叶），保存到验证节点的配置目录。以下命令中的路径指向已解压的 Alice 部署包。
+要在本机隔离一张已签发的节点证书或集群授权，将该证书的单张 PEM 文件加入配置。例如，从待吊销的 Alice 部署目录提取第一张证书（授权叶），保存到验证节点的配置目录。以下命令中的路径指向已解压的 Alice 部署目录。
 
 ```sh
 mkdir -p incidents
@@ -251,4 +253,4 @@ trust:
 
 进程启动时，从证书分发点取得自身身份链和授权链的 CRL。默认强制模式下，分发不可达时本机保持未就绪，管理接口可用于排查。遇到新对端或签名介绍时，按其实际证书链验证，新站点自动使用证书上的地址。新鲜且签名仍有效的响应可用于多次配对。需要重新验证而分发失败时，拒绝依赖该状态的配对。
 
-节点约每五分钟复核活动凭据，并受证书和名单期限约束。发现有效撤销后复核会话及介绍。本机名单恢复后自动恢复就绪。重启会重新取证。用 `waysplice status` 查看每个签发者的入口 URL、`state`、`number`、`next_update` 和 `last_error`。立即复核可发送 SIGHUP 或调用 `POST /reload`。[缓存与模式](serve-config.md#吊销) · [发布名单](admin.md#让验证节点收到新名单)
+节点约每五分钟复核活动凭据，并受证书和名单期限约束。发现有效撤销后复核会话及介绍。本机名单恢复后自动恢复就绪。重启会重新取证。用 `waysplice status` 查看每个签发者的入口 URL、`state`、`number`、`next_update` 和 `last_error`。立即复核可发送 SIGHUP 或调用 `POST /reload`。[缓存与模式](serve-config.md#吊销) · [发布名单](pki.md#续约与撤权)

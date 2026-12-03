@@ -147,12 +147,16 @@ func post(ctx context.Context, client *http.Client, url string, payload []byte) 
 	return data, err
 }
 
-// Renew completes a fresh challenge and proof at each attempted entrypoint.
-func Renew(ctx context.Context, client *http.Client, bases []string, binding Binding, identity tls.Certificate) ([]byte, string, error) {
+// Exchange completes a fresh challenge and proof at each attempted entrypoint.
+func Exchange(ctx context.Context, client *http.Client, bases []string, binding Binding, identity tls.Certificate, target [][]byte) ([]byte, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	node := identity.Certificate[0]
 	binding.Node = Digest(node)
+	if len(target) == 0 {
+		return nil, "", errors.New("missing target chain")
+	}
+	binding.Target = Digest(target[0])
 	var lastErr error
 	var selected string
 	for i, base := range bases {
@@ -169,10 +173,10 @@ func Renew(ctx context.Context, client *http.Client, bases []string, binding Bin
 			csr, err = binding.Sign(identity.PrivateKey.(crypto.Signer))
 		}
 		if err == nil {
-			payload, err = json.Marshal(Request{Node: node, CSR: csr})
+			payload, err = json.Marshal(Request{Node: identity.Certificate, Target: target, CSR: csr})
 		}
 		if err == nil {
-			data, err = post(attempt, client, base+"/v1/renew/"+binding.Role, payload)
+			data, err = post(attempt, client, base+"/v1/"+binding.Action+"/"+binding.Role, payload)
 		}
 		stop()
 		if err == nil {

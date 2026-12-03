@@ -4,11 +4,11 @@
 | --- | --- |
 | 节点部署文件 `node.yml` | `service.Start` 负责加载凭据、静态入口、网络接口、续约与吊销检查。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
-| CA 签发工作目录 | 通过 `pki/authority` 在宿主中提供节点续约和签名吊销清单。[嵌入证书服务](#嵌入证书服务) |
+| 单 CA 证书服务 | 通过 `pki/issuer` 在宿主中提供节点续约和签名吊销清单。[嵌入证书服务](#嵌入证书服务) |
 
 ## 从部署文件运行
 
-Go 应用可以直接加载 Admin 导出或手写的 `node.yml`。`service.Start` 与命令 `waysplice serve` 使用相同的凭据、发现、路由、转发及签名 CRL 规则。传入控制实例生命周期的 context。本机接口和监听就绪后调用返回，已配置的物理入口在后台连接。离线校验可单独调用 `service.Check(ctx, path, opts)`。运行 `go run ./examples/service` 可启动一个临时节点并查询，带 `-c /path/to/node.yml` 可使用自己的部署。[完整示例](../examples/service/main.go) · [部署配置](serve-config.md)
+Go 应用直接加载 `node.yml`。`service.Start` 与命令 `waysplice serve` 使用相同的凭据、发现、路由、转发及签名 CRL 规则。传入控制实例生命周期的 context。本机接口和监听就绪后调用返回，已配置的物理入口在后台连接。离线校验可单独调用 `service.Check(ctx, path, opts)`。运行 `go run ./examples/service` 可启动一个临时节点并查询，带 `-c /path/to/node.yml` 可使用自己的部署。[完整示例](../examples/service/main.go) · [部署配置](serve-config.md)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -27,7 +27,7 @@ for _, f := range status.Forwards {
 return svc.Wait()
 ```
 
-`Wait` 等待后台任务和设备释放，返回父 context 的取消原因或运行故障。宿主主动调用 `Close` 会等待相同的清理过程，同一实例可重复关闭。`Reload` 应用路径策略、本机凭据和手动吊销名单的更新，并报告需要重启的设置。Unix 命令将 SIGHUP 转交给这个方法。[重载范围](serve.md#在线重载)
+`Wait` 等待后台任务和设备释放，返回父 context 的取消原因或运行故障。宿主主动调用 `Close` 会等待相同的清理过程，同一实例可重复关闭。`Reload` 应用路径策略、本机凭据和本地拒绝规则的更新，并报告需要重启的设置。Unix 命令将 SIGHUP 转交给这个方法。[重载范围](serve.md#在线重载)
 
 节点从已验证证书路径取得 CRL 分发点，首次在线校验后可通过 `Service.Status` 查询各签发者的状态与名单编号。[模式与缓存](serve-config.md#吊销)
 
@@ -43,9 +43,11 @@ Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥�
 
 ## 嵌入证书服务
 
-在签发端导入 `gopkg.d7z.net/waysplice/pki/authority`。调用 `authority.Open(dir)` 独占签发工作目录，按需用 `ws.Unlock(id, password)` 解锁签发密钥。将 `ws.CertificateHandler()` 挂载到节点可达的集群 HTTP 或外部 HTTPS 入口。HTTP 必须由集群套接字承载，或经 TCP 映射终止在同机回环监听。采用路径前缀时，用 `http.StripPrefix` 或反代在转发时去掉前缀，签发前设置带前缀的对外地址，续约角色使用相应的基址列表。
+使用 `issuer.Options{Authority: pki.Issuer{Chain: chain, Signer: key}}` 绑定一条从直属 CA 到可信普通根的完整链。首次用 `issuer.Initialize(ctx, ...)` 明确选择全新 CA 或既有完整 CRL 基线；以后通过 `issuer.Open(ctx, ...)` 打开原目录。私钥由调用方保管，`issuer.ParseKey` 支持带口令的 PKCS#8。
 
-`ws.ManagementHandler(token, issuerAddress)` 验证 Bearer 凭据后提供签发、撤权和解锁。用 `crypto/rand` 生成 32 字节令牌，通过私有渠道交付其十六进制文本。第二个参数是节点证书服务的监听地址，未挂载时传空字符串。两个处理器共享工作目录及本进程中已解锁的签名器。获取 `CertificateHandler()` 时开始名单维护。关闭时先停止 HTTP 服务，等待在途请求结束，再调用 `ws.Close()`。[可运行的 HTTPS 示例](../examples/authority/main.go) · [命令行部署](admin.md#证书服务) · [证书服务协议](mesh.md#证书服务协议)
+`Store.Issue` 接受 CSR、独立核对的 SPKI 指纹和权限；授权签发还需同钥身份链。`Store.Revoke` 覆盖直属序列号及已记录后继，`Store.Status(ctx)` 返回提交回执，独立查询可用 `issuer.ReadStatus(ctx, dir, chain)`，只需公开 CA 链。锁等待遵循调用方 context；事务开始后完成可恢复提交。每次操作持短文件锁，CLI 与宿主进程可共用本地状态目录。
+
+挂载 `Store.Handler()`，用 HTTP Server 设置请求超时；在受控 context 下运行 `Store.Maintain(ctx)`。集群 HTTP 经集群监听或同机端口映射访问，外网通过正常验证的 HTTPS。反代有前缀时，在转发时去掉前缀。关闭时取消维护、停止 HTTP 服务并等待在途请求，最后调用 `Store.Close()`。[可运行示例](../examples/authority/main.go) · [CLI 部署](pki.md#证书服务) · [协议](mesh.md#证书服务协议)
 
 ## 从节点 API 接入
 
@@ -421,7 +423,7 @@ defer resp.Body.Close()
 
 ## gVisor 的 IPv4 网关构建
 
-本项目使用 gVisor 的 `go` 分支。当前固定版本 `83df8eae069e` 在 IPv4 单播转发复制报文后，仍从先前取得的原包头读取 TTL。使用该版本构建 IPv4 转发网关时，可应用仓库补丁，在复制前保存 TTL。在宿主应用的模块根目录执行以下命令，将 `/path/to/gvisor-ipv4-ttl.patch` 换成补丁的实际路径。[上游转发实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835) · [IPv4 转发补丁](../patches/gvisor-ipv4-ttl.patch)
+本项目使用 gVisor 的 `go` 分支。当前固定版本 `83df8eae069e` 在 IPv4 单播转发复制报文后，仍从先前借用的原包头读取 TTL。复制会使这份视图失效，缓冲池复用时可读到错误值；普通转发测试可能未触发复用。使用该版本构建 IPv4 转发网关时，应用仓库补丁，在复制后重新获取包头再读取 TTL，保留过滤规则对 TTL 的修改。在宿主应用的模块根目录执行以下命令，将 `/path/to/gvisor-ipv4-ttl.patch` 换成补丁的实际路径。[上游转发实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835) · [IPv4 转发补丁](../patches/gvisor-ipv4-ttl.patch)
 
 ```sh
 go mod vendor

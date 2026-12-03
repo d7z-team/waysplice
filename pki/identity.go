@@ -52,8 +52,7 @@ var meshOID = asn1.ObjectIdentifier{1, 2, 840, 113556, 1, 8000, 2554, 0x6823, 0x
 // A CA without the extension inherits its ancestors' restrictions.
 type Scope struct {
 	Network string
-	// IssueCA defaults a nil list to the parent ceiling (both default routes on a cluster CA).
-	// An explicit empty list delegates nothing. Grants default to no routes.
+	// An empty list delegates no routes.
 	RoutedPrefixes []netip.Prefix
 	// Cluster marks the CA whose IP name constraints define the two member prefixes.
 	Cluster bool

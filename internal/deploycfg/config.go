@@ -1,4 +1,4 @@
-// Package deploycfg defines the deployment settings used by the signing workspace and the node service.
+// Package deploycfg defines the deployment settings used by the node service.
 package deploycfg
 
 import (
@@ -23,7 +23,7 @@ type PKI struct {
 	Renew  map[string][]string `yaml:",omitempty"`
 }
 
-// File contains the settings emitted by the signing workspace.
+// File contains the node deployment settings.
 type File struct {
 	PKI        PKI `yaml:",omitempty"`
 	Deployment `yaml:",inline"`

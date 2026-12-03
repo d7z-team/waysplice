@@ -18,16 +18,17 @@ import (
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
-var errNoExtension = errors.New("issuer returned the current certificate; check the renewal approval and CA expiry")
+var errNoExtension = errors.New("issuer returned the current certificate")
 
 var errRestoreCredentials = errors.New("could not restore active credentials after a failed file replacement")
 
 type renewalJob struct {
 	localapi.RenewalStatus
-	bases  []string
-	path   string
-	domain []byte
-	leaf   *x509.Certificate
+	bases   []string
+	path    string
+	domain  []byte
+	leaf    *x509.Certificate
+	confirm bool
 }
 
 func (j *renewalJob) schedule(set waysplice.LocalCertificates) {
@@ -41,6 +42,13 @@ func (j *renewalJob) schedule(set waysplice.LocalCertificates) {
 	j.NextAttempt = pkihttp.WindowStart(j.leaf).Add(lifetime / 32 / 256 * time.Duration(pkihttp.Digest(raw)[0]))
 	j.LastError = ""
 	j.State = "scheduled"
+}
+
+func (j *renewalJob) awaitConfirmation(set waysplice.LocalCertificates) {
+	j.schedule(set)
+	j.confirm = true
+	j.State = "pending_confirmation"
+	j.NextAttempt = time.Now()
 }
 
 // install runs on the monitor along with manual reloads and revocation changes.
@@ -65,18 +73,13 @@ func (j *renewalJob) install(ctx context.Context, node *waysplice.Node, active *
 	if bytes.Equal(leaf.Raw, j.leaf.Raw) {
 		return errNoExtension
 	}
+	if !reflect.DeepEqual(leaf.Extensions, j.leaf.Extensions) {
+		return errors.New("renewal changed certificate extensions")
+	}
 	if !leaf.NotAfter.After(j.leaf.NotAfter) {
 		return errors.New("renewed certificate does not extend validity")
 	}
 	if j.Role == pkihttp.Grant {
-		oldID, err := pki.ReadIdentity(j.leaf)
-		if err != nil {
-			return err
-		}
-		id, err := pki.ReadIdentity(leaf)
-		if err != nil || !reflect.DeepEqual(oldID, id) {
-			return errors.New("renewed grant changed membership or permissions")
-		}
 		next.Grant = slices.Clone(active.Grant)
 		next.Grant[0] = leaf.Raw
 	} else {
@@ -102,8 +105,12 @@ func (j *renewalJob) install(ctx context.Context, node *waysplice.Node, active *
 		_ = os.Remove(name)
 		return err
 	}
-	if err = os.Rename(name, j.path); err != nil {
+	replaced, err := atomicfile.Replace(name, j.path)
+	if err != nil {
 		_ = os.Remove(name)
+		if replaced {
+			return errors.Join(errRestoreCredentials, err)
+		}
 		if rollback := node.ReloadCertificates(ctx, *active); rollback != nil {
 			return errors.Join(errRestoreCredentials, err, rollback)
 		}
@@ -113,39 +120,41 @@ func (j *renewalJob) install(ctx context.Context, node *waysplice.Node, active *
 	return nil
 }
 
-func (j *renewalJob) finish(ctx context.Context, c *config, node *waysplice.Node, requested waysplice.LocalCertificates, data []byte, err error) error {
+func (j *renewalJob) finishRenewal(ctx context.Context, c *config, node *waysplice.Node, requested waysplice.LocalCertificates, data []byte, err error) error {
 	active := &c.opts.Auth.Certificates
 	if !sameCertificateChains(*active, requested) {
-		j.schedule(*active)
+		j.awaitConfirmation(*active)
 		return nil
 	}
 	state := "retrying"
 	if err == nil {
 		err = j.install(ctx, node, active, data)
 		state = "install_failed"
-		if errors.Is(err, errNoExtension) {
-			state = "needs_review"
-		}
 	} else {
 		var response *pkihttp.ResponseError
-		if !time.Now().Before(j.leaf.NotAfter) || errors.As(err, &response) && (response.Code == http.StatusForbidden || response.Code == http.StatusUnauthorized || response.Code == http.StatusNotFound) {
+		if !time.Now().Before(j.leaf.NotAfter) || errors.As(err, &response) && (response.Code == http.StatusForbidden || response.Code == http.StatusUnauthorized || response.Code == http.StatusNotFound || response.Code == http.StatusConflict) {
 			state = "needs_review"
 		}
 	}
-	j.schedule(*active)
-	if err != nil {
-		j.State = state
-		delay := min(time.Hour, max(5*time.Second, time.Until(j.leaf.NotAfter)/8))
-		if time.Now().After(j.leaf.NotAfter) {
-			delay = time.Hour
-		}
-		if retry := time.Now().Add(delay); retry.After(j.NextAttempt) {
-			j.NextAttempt = retry
-		}
-		j.LastError = err.Error()
-		c.logger.Printf("%s renewal failed: %v", j.Role, err)
-	} else {
+	if err == nil {
+		j.awaitConfirmation(*active)
 		c.logger.Printf("renewed %s until %s", j.Role, j.leaf.NotAfter)
+		return nil
 	}
+	j.schedule(*active)
+	if errors.Is(err, errNoExtension) {
+		j.NextAttempt = time.Now().Add(time.Hour)
+		return nil
+	}
+	j.State = state
+	delay := min(time.Hour, max(5*time.Second, time.Until(j.leaf.NotAfter)/8))
+	if time.Now().After(j.leaf.NotAfter) {
+		delay = time.Hour
+	}
+	if retry := time.Now().Add(delay); retry.After(j.NextAttempt) {
+		j.NextAttempt = retry
+	}
+	j.LastError = err.Error()
+	c.logger.Printf("%s renewal failed: %v", j.Role, err)
 	return err
 }

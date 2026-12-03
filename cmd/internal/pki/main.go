@@ -1,8 +1,9 @@
-// Package pki manages keys, certificate requests and X.509 certificates offline.
+// Package pki provides certificate issuance and renewal service commands.
 package pki
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/sha256"
 	"crypto/x509"
@@ -14,10 +15,14 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/atomicfile"
+	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/issuer"
 )
 
 func input(path string, in io.Reader) ([]byte, error) {
@@ -46,19 +51,29 @@ func save(path string, b []byte, out io.Writer) error {
 		return err
 	}
 	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
 	err = errors.Join(err, f.Close())
 	if err != nil {
 		return errors.Join(err, os.Remove(path))
 	}
-	return err
+	return atomicfile.SyncDir(filepath.Dir(path))
 }
 
-func readKey(path string) (crypto.Signer, error) {
+func readKey(path, passwordFile string) (crypto.Signer, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return pki.ParseKeyPEM(b)
+	var password []byte
+	if passwordFile != "" {
+		password, err = os.ReadFile(passwordFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return issuer.ParseKey(b, strings.TrimRight(string(password), "\r\n"))
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {
@@ -69,9 +84,9 @@ func readChain(path string) ([]*x509.Certificate, error) {
 	return pki.ParseCertificatesPEM(b)
 }
 
-// Run executes an offline PKI command.
-func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
-	const usage = "usage: waysplice pki {keygen|root|request|issue|inspect|verify} [flags]"
+// Run executes a PKI command and observes ctx during service operation.
+func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.Writer) error {
+	const usage = "usage: waysplice pki {keygen|root|request|issue|init|serve|revoke|crl|status|inspect|verify} [flags]"
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -80,16 +95,26 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		return err
 	}
 	op := args[0]
+	if op == "init" || op == "serve" || op == "revoke" || op == "crl" || op == "status" {
+		return runIssuer(ctx, args, out, diagnostics)
+	}
 	fs := flag.NewFlagSet("waysplice pki "+op, flag.ContinueOnError)
 	fs.SetOutput(diagnostics)
 	var key, caFile, caKey, src, dst, alg, name, role, approved, rootFile, pin string
 	var crlURLs []string
+	var stateDir, passwordFile, identityFile, replaceFile string
 	var peer pki.PeerID
 	var v4, v6 netip.Addr
 	var scope pki.Scope
 	var profile pki.CAProfile
 	var days int
 	var fingerprint bool
+	if op == "keygen" || op == "root" || op == "request" || op == "issue" {
+		fs.StringVar(&passwordFile, "password-file", "", "PKCS#8 key password file")
+	}
+	if op == "root" || op == "issue" {
+		fs.StringVar(&stateDir, "state", "", "CA state directory (default: .waysplice/issuers/CA-fingerprint)")
+	}
 	if op == "issue" || op == "inspect" || op == "verify" {
 		fs.StringVar(&src, "in", "-", "input path or stdin")
 	}
@@ -106,6 +131,8 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		fs.StringVar(&name, "name", "", "subject common name")
 	case "issue":
 		fs.StringVar(&role, "role", "node", "node, grant or ca")
+		fs.StringVar(&identityFile, "identity", "", "same-key identity chain required for grant issuance")
+		fs.StringVar(&replaceFile, "replace", "", "same-key direct leaf to replace after installation confirmation")
 		fs.StringVar(&caFile, "ca", "", "issuing CA PEM chain")
 		fs.Func("crl-url", "issuer CRL URI; repeat for multiple entrypoints", func(point string) error {
 			if !pki.ValidCRLURL(point) {
@@ -120,7 +147,7 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		fs.Func("anycast-ips", "exact service addresses for a leaf", listFlag(&scope.AnycastIPs, netip.ParseAddr))
 		fs.StringVar(&scope.Network, "network", "", "network name for a new cluster CA")
 		fs.BoolVar(&scope.Cluster, "cluster", false, "define the cluster address plan on this CA")
-		fs.Func("routes", "downstream CIDRs (cluster default: both /0; site: inherit; grant: none); pass an empty list to delegate none", listFlag(&scope.RoutedPrefixes, netip.ParsePrefix))
+		fs.Func("routes", "explicit downstream CIDRs; default: none", listFlag(&scope.RoutedPrefixes, netip.ParsePrefix))
 		fs.Func("anycast-pools", "delegated service prefixes for a CA", listFlag(&scope.AnycastPools, netip.ParsePrefix))
 		fs.Func("permit-ips", "cluster: one IPv4 and one IPv6 member prefix; subordinate issuer: delegated ranges for both families", listFlag(&profile.PermittedIPs, netip.ParsePrefix))
 		fs.TextVar(&v4, "ipv4", netip.Addr{}, "overlay IPv4 address")
@@ -137,7 +164,11 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	}
 	if op == "root" || op == "issue" {
 		fs.IntVar(&days, "days", 30, "validity in days")
-		fs.IntVar(&profile.MaxPathLen, "path-len", 0, "allowed intermediate CA depth")
+		defaultDepth := 0
+		if op == "root" {
+			defaultDepth = 2
+		}
+		fs.IntVar(&profile.MaxPathLen, "path-len", defaultDepth, "allowed intermediate CA depth")
 		fs.Func("signature-algorithm", "CA certificate signature (e.g. SHA256-RSAPSS); default chosen by crypto/x509 for the issuer key", func(name string) error {
 			for _, alg := range []x509.SignatureAlgorithm{
 				x509.SHA256WithRSA, x509.SHA384WithRSA, x509.SHA512WithRSA,
@@ -162,8 +193,16 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 	if fs.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
 	}
-	if op == "issue" && role != "ca" && profile.SignatureAlgorithm != 0 {
-		return errors.New("-signature-algorithm requires -role ca")
+	if op == "issue" && scope.Cluster {
+		explicit := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "path-len" {
+				explicit = true
+			}
+		})
+		if !explicit {
+			profile.MaxPathLen = 1
+		}
 	}
 	now := time.Now().UTC().Truncate(time.Second)
 	var data []byte
@@ -180,10 +219,16 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		if e != nil {
 			return e
 		}
-		data, err = x509.MarshalPKCS8PrivateKey(k)
-		label = "PRIVATE KEY"
+		var password []byte
+		if passwordFile != "" {
+			password, err = os.ReadFile(passwordFile)
+			if err != nil {
+				return err
+			}
+		}
+		data, err = issuer.EncodeKey(k, strings.TrimRight(string(password), "\r\n"))
 	case "root":
-		k, e := readKey(key)
+		k, e := readKey(key, passwordFile)
 		if e != nil {
 			return e
 		}
@@ -191,9 +236,25 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		if e != nil {
 			return e
 		}
+		if stateDir == "" {
+			stateDir = defaultState(c)
+		}
+		opts := issuer.Options{Authority: pki.Issuer{Chain: []*x509.Certificate{c}, Signer: k}}
+		if err = issuer.Initialize(ctx, stateDir, opts, true, nil); err != nil {
+			return err
+		}
+		store, e := issuer.Open(ctx, stateDir, opts)
+		if e != nil {
+			return e
+		}
+		_, err = store.CRL(ctx, false)
+		store.Close()
+		if err != nil {
+			return err
+		}
 		data, label = c.Raw, "CERTIFICATE"
 	case "request":
-		k, e := readKey(key)
+		k, e := readKey(key, passwordFile)
 		if e != nil {
 			return e
 		}
@@ -228,23 +289,59 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 		if scope.Network != "" || len(scope.RoutedPrefixes)+len(scope.AnycastPools)+len(scope.AnycastIPs) != 0 {
 			profile.Scope = &scope
 		}
-		k, e := readKey(caKey)
+		k, e := readKey(caKey, passwordFile)
 		if e != nil {
 			return e
 		}
 		ca := pki.Issuer{Chain: chain, Signer: k, CRLURLs: crlURLs}
-		if profile.NotAfter.After(chain[0].NotAfter) {
-			profile.NotAfter = chain[0].NotAfter
-		}
 		b, e := input(src, in)
 		if e != nil {
 			return e
 		}
-		c, err := issueCertificate(ca, b, profile, pki.Addresses{IPv4: v4, IPv6: v6}, approved, role)
-		if err != nil {
-			return err
+		request := b
+		if bytes.HasPrefix(bytes.TrimSpace(request), []byte("-----BEGIN")) {
+			block, rest := pem.Decode(request)
+			if block == nil || block.Type != "CERTIFICATE REQUEST" || len(bytes.TrimSpace(rest)) != 0 {
+				return errors.New("expected one CERTIFICATE REQUEST")
+			}
+			request = block.Bytes
 		}
-		data, label = c.Raw, "CERTIFICATE"
+		csr, e := x509.ParseCertificateRequest(request)
+		if e != nil {
+			return e
+		}
+		var approvedKey pki.PeerID
+		if e = approvedKey.UnmarshalText([]byte(approved)); e != nil {
+			return errors.New("-approved-key requires a hex-encoded SHA-256 SPKI fingerprint")
+		}
+		issueRole := role
+		if role == "node" {
+			issueRole = pkihttp.Identity
+		}
+		req := issuer.IssueRequest{CSR: csr, Approved: approvedKey, Role: issueRole, Profile: profile, Addresses: pki.Addresses{IPv4: v4, IPv6: v6}}
+		if identityFile != "" {
+			req.Identity, e = readChain(identityFile)
+			if e != nil {
+				return e
+			}
+		}
+		if replaceFile != "" {
+			old, e := readChain(replaceFile)
+			if e != nil {
+				return e
+			}
+			req.Replace = old[0]
+		}
+		if stateDir == "" {
+			stateDir = defaultState(chain[0])
+		}
+		store, e := issuer.Open(ctx, stateDir, issuer.Options{Authority: ca})
+		if e != nil {
+			return e
+		}
+		defer store.Close()
+		data, err = store.Issue(ctx, req)
+
 	case "verify":
 		cs, e := readChain(rootFile)
 		if e != nil {
@@ -277,7 +374,7 @@ func Run(args []string, in io.Reader, out, diagnostics io.Writer) error {
 			if err != nil {
 				return err
 			}
-			if len(pins) != 1 || pins[0].CheckSignatureFrom(cs[0]) != nil {
+			if pins[0].CheckSignatureFrom(cs[0]) != nil {
 				return errors.New("root-issued cluster CA required")
 			}
 			cluster, err := pki.ReadClusterCA(pins[0])
@@ -323,43 +420,6 @@ func listFlag[T any](dst *[]T, parse func(string) (T, error)) func(string) error
 		}
 		*dst = values
 		return nil
-	}
-}
-
-func issueCertificate(ca pki.Issuer, request []byte, profile pki.CAProfile, addr pki.Addresses, approved, role string) (*x509.Certificate, error) {
-	if bytes.HasPrefix(bytes.TrimSpace(request), []byte("-----BEGIN ")) {
-		block, rest := pem.Decode(request)
-		if block == nil || block.Type != "CERTIFICATE REQUEST" || len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("expected one CERTIFICATE REQUEST")
-		}
-		request = block.Bytes
-	}
-	csr, err := x509.ParseCertificateRequest(request)
-	if err != nil {
-		return nil, err
-	}
-	var approvedKeyHash pki.PeerID
-	if err := approvedKeyHash.UnmarshalText([]byte(approved)); err != nil {
-		return nil, errors.New("-approved-key requires a hex-encoded SHA-256 SPKI fingerprint")
-	}
-	switch role {
-	case "ca":
-		return ca.IssueCA(csr, profile, approvedKeyHash)
-	case "node":
-		if profile.Scope != nil || len(profile.PermittedIPs) > 0 || addr.IPv4.IsValid() || addr.IPv6.IsValid() {
-			return nil, errors.New("node certificate takes no network settings")
-		}
-		return ca.IssueNode(csr, approvedKeyHash, profile.NotBefore, profile.NotAfter)
-	case "grant":
-		if len(profile.PermittedIPs) > 0 {
-			return nil, errors.New("-permit-ips requires a CA")
-		}
-		return ca.IssueGrant(csr, pki.Enrollment{
-			Name: profile.Subject.CommonName, IPv4: addr.IPv4, IPv6: addr.IPv6, Scope: *profile.Scope,
-			NotBefore: profile.NotBefore, NotAfter: profile.NotAfter, PublicKeyHash: approvedKeyHash,
-		})
-	default:
-		return nil, errors.New("unknown certificate role")
 	}
 }
 
@@ -426,4 +486,8 @@ func inspect(b []byte, fingerprint bool) ([]byte, error) {
 		return fmt.Appendf(nil, "%x\n", sha256.Sum256(spki)), nil
 	}
 	return fmt.Appendf(nil, "%s SPKI-SHA256=%x\n", detail, sha256.Sum256(spki)), nil
+}
+
+func defaultState(c *x509.Certificate) string {
+	return filepath.Join(".waysplice", "issuers", pkihttp.Fingerprint(c.Raw))
 }

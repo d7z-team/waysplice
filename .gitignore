@@ -7,8 +7,4 @@
 **.pem
 **.pub
 
-/internal/admin/web/node_modules/
-/internal/admin/web/dist/*
-!/internal/admin/web/dist/.gitkeep
-/internal/admin/web/test-results/
-/internal/admin/web/playwright-report/
+/.waysplice/

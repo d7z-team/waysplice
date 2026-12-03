@@ -25,7 +25,7 @@ func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPoli
 		{RenewalStatus: localapi.RenewalStatus{Role: pkihttp.Grant}, bases: c.PKI.Renew[pkihttp.Grant], path: c.PKI.Grant, domain: auth.ClusterCA.Raw},
 	} {
 		if len(j.bases) > 0 {
-			j.schedule(auth.Certificates)
+			j.awaitConfirmation(auth.Certificates)
 			jobs = append(jobs, j)
 		}
 	}
@@ -34,6 +34,7 @@ func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPoli
 		data      []byte
 		url       string
 		err       error
+		confirm   bool
 	}
 	renewed := make(chan renewalResult)
 	var next *renewalJob
@@ -52,23 +53,43 @@ func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPoli
 			wake = nil
 			next.Pending = true
 			next.NextAttempt = time.Time{}
-			job, set := next, auth.Certificates
+			job, set, confirming := next, auth.Certificates, next.confirm
 			wg.Go(func() {
-				target := set.Node.Certificate[0]
+				targetChain := set.Node.Certificate
 				if job.Role == pkihttp.Grant {
-					target = set.Grant[0]
+					targetChain = set.Grant
 				}
-				binding := pkihttp.Binding{Role: job.Role, Authority: pkihttp.Digest(job.domain), Target: pkihttp.Digest(target)}
-				data, url, err := pkihttp.Renew(ctx, client, job.bases, binding, set.Node)
+				action := "renew"
+				if confirming {
+					action = "confirm"
+				}
+				issuer := auth.RootCA.Raw
+				if len(targetChain) > 1 {
+					issuer = targetChain[1]
+				}
+				binding := pkihttp.Binding{Action: action, Role: job.Role, Issuer: pkihttp.Digest(issuer), Authority: pkihttp.Digest(job.domain)}
+				data, url, err := pkihttp.Exchange(ctx, client, job.bases, binding, set.Node, targetChain)
 				select {
-				case renewed <- renewalResult{set, data, url, err}:
+				case renewed <- renewalResult{set, data, url, err, confirming}:
 				case <-ctx.Done():
 				}
 			})
 		case res := <-renewed:
 			next.Pending = false
 			next.URL = res.url
-			if err := next.finish(ctx, c, node, res.requested, res.data, res.err); errors.Is(err, errRestoreCredentials) {
+			if res.confirm {
+				if sameCertificateChains(auth.Certificates, res.requested) {
+					next.schedule(auth.Certificates)
+					next.confirm = res.err != nil
+					if res.err != nil {
+						next.State = "confirmation_failed"
+						next.LastError = res.err.Error()
+						next.NextAttempt = time.Now().Add(time.Minute)
+					}
+				} else {
+					next.awaitConfirmation(auth.Certificates)
+				}
+			} else if err := next.finishRenewal(ctx, c, node, res.requested, res.data, res.err); errors.Is(err, errRestoreCredentials) {
 				return err
 			}
 			next = nil
@@ -81,7 +102,7 @@ func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPoli
 				c.logger.Printf("reload applied=%q unchanged=%q failed=%q restart_required=%q ready=%t", report.Applied, report.Unchanged, report.Failed, report.Restart, node.ControlStatus().Ready)
 				for _, j := range jobs {
 					if !j.Pending {
-						j.schedule(auth.Certificates)
+						j.awaitConfirmation(auth.Certificates)
 					}
 				}
 				if wake != nil {

@@ -160,23 +160,23 @@ func TestRenewalEndpointDenialAndRetry(t *testing.T) {
 		}
 		var request Request
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-		_, binding, err := request.Verify(Identity)
+		_, binding, err := request.Verify("renew", Identity)
 		require.NoError(t, err)
 		require.Equal(t, "second", binding.Challenge)
 		_, _ = w.Write(certificate)
 	}))
 	defer mirror.Close()
 	bases := []string{first.URL, mirror.URL}
-	binding := Binding{Role: Identity, Authority: Digest(issuer.Chain[0].Raw), Target: Digest(identity.Certificate[0])}
+	binding := Binding{Action: "renew", Issuer: Digest(issuer.Chain[0].Raw), Role: Identity, Authority: Digest(issuer.Chain[0].Raw), Target: Digest(identity.Certificate[0])}
 	code.Store(http.StatusForbidden)
-	_, selected, err := Renew(t.Context(), first.Client(), bases, binding, identity)
+	_, selected, err := Exchange(t.Context(), first.Client(), bases, binding, identity, identity.Certificate)
 	var denial *ResponseError
 	require.ErrorAs(t, err, &denial)
 	require.Equal(t, http.StatusForbidden, denial.Code)
 	require.Equal(t, first.URL, selected)
 	require.Zero(t, mirrorRequests.Load(), "explicit denial must not be bypassed")
 	code.Store(http.StatusServiceUnavailable)
-	response, selected, err := Renew(t.Context(), first.Client(), bases, binding, identity)
+	response, selected, err := Exchange(t.Context(), first.Client(), bases, binding, identity, identity.Certificate)
 	require.NoError(t, err)
 	require.Equal(t, mirror.URL, selected)
 	require.Equal(t, certificate, response)

@@ -1,109 +1,97 @@
 # Waysplice
 
-Waysplice is a Go library for connecting applications over a private IPv4/IPv6 network. Each node runs inside your process and has one certified address in each family. Peers communicate over QUIC or TLS 1.3 over TCP. They can use UDP hole punching to connect directly across NATs or reach each other through authorized relays.
+Waysplice is a Go library for private IPv4/IPv6 networking inside applications. Nodes authenticate with X.509 identities and separate cluster grants, discover peers, and carry IP packets over QUIC or TLS 1.3 over TCP. UDP hole punching and authorized relays connect peers across NATs.
 
-Handle IP packets in Go, open TCP and UDP sockets with the user-space stack, or attach a Linux host through a TUN device. The standalone `waysplice serve` command runs the same library from a YAML deployment. Use `waysplice admin` on a signing workstation to issue credentials and export that deployment.
+Use the library with raw IP packets, a gVisor user-space stack, or a Linux TUN device. The `waysplice` command runs nodes from YAML and provides certificate issuance, renewal, and revocation tools.
 
 ## Installation
 
 Requires Go 1.27.3 or later.
 
+For a Go application:
+
 ```sh
 go get gopkg.d7z.net/waysplice
 ```
 
-Try two nodes on loopback with the self-contained Go example:
+Install the command:
+
+```sh
+go install gopkg.d7z.net/waysplice/cmd/waysplice@latest
+waysplice --help
+```
+
+Or build from the repository root:
+
+```sh
+make build
+./build/waysplice --help
+```
+
+Linux packages are available for amd64 and arm64 in APK, DEB, RPM, and Arch Linux formats. [Installation and service setup](docs/serve.md#安装-linux-服务)
+
+## Quick start
+
+Run two authenticated nodes on loopback with ephemeral credentials:
 
 ```sh
 go run gopkg.d7z.net/waysplice/examples/quickstart@latest
 ```
 
-To run a standalone node, build the command from the repository root and point it at your deployment. The walkthrough shows how to issue credentials and connect two nodes. [Two-process walkthrough](docs/quickstart.md) · [Deployment guide](docs/serve.md)
+For application code, start with the [runnable Go example](examples/quickstart/main.go) and [integration guide](docs/integration.md). For standalone nodes, follow the [two-process walkthrough](docs/quickstart.md) to issue credentials, prepare YAML, and forward an HTTP request through the mesh.
 
-```sh
-go build -o waysplice ./cmd/waysplice
-./waysplice serve -c path/to/node.yml
-```
+A certificate service uses one initialized CA state directory and its signing key. The [PKI guide](docs/pki.md) covers initialization for a new CA or an existing CRL history, issuing credentials, and exposing renewal and CRL endpoints.
 
-Linux builds also provide Alpine, Debian, RPM, and Arch Linux packages for amd64 and arm64. Each package includes the default node configuration and the distribution's service file. [Linux installation](docs/serve.md#安装-linux-服务)
+## Packages
 
-To issue certificates and prepare deployments in the browser, build the panel with Node.js 22.22+ (22.x) or 24.11+ and npm. The command prints a loopback URL and a token file path. Open the URL on your signing workstation and enter the token from that file. [Administration guide](docs/admin.md)
+| Package | Purpose |
+| --- | --- |
+| `waysplice` | Node lifecycle, authentication, discovery, routing, and IP delivery |
+| `waysplicegvisor` | User-space TCP/UDP sockets and mesh NIC integration |
+| `waysplicetun` | Linux TUN interfaces and host routes |
+| `portshare`, `meshwire` | Sharing TCP/UDP listeners with host services |
+| `portmap` | TCP/UDP forwarding between host and mesh sockets |
+| `service`, `service/localapi` | YAML deployments and local node management |
+| `pki`, `pki/issuer` | Certificate primitives and a file-backed, single-CA signing service |
 
-```sh
-make build
-./build/waysplice admin
-```
-
-## Usage
-
-The receiver below connects to a member by its mesh IP and logs incoming packets. For this example, supply local credentials and transport, and include the remote member's physical endpoint in the topology. A UDP socket enables QUIC. To discover the member through an entry peer instead, connect to that peer before calling `ConnectPeer`. [Loading credentials and configuring a node](docs/integration.md)
-
-```go
-package meshapp
-
-import (
-	"context"
-	"log"
-	"net/netip"
-
-	"gopkg.d7z.net/waysplice"
-)
-
-func Receive(ctx context.Context, opts waysplice.Options, peer netip.Addr) error {
-	node, err := waysplice.New(ctx, opts)
-	if err != nil {
-		return err
-	}
-	defer node.Close()
-
-	_, err = node.OpenIPPort(waysplice.IPPortOptions{
-		Deliver: func(from waysplice.PeerID, packet []byte) {
-			log.Printf("received %d bytes from %s", len(packet), from)
-		},
-	})
-	if err != nil {
-		return err
-	}
-	if err := node.Start(); err != nil {
-		return err
-	}
-	if err := node.ConnectPeer(ctx, peer); err != nil {
-		return err
-	}
-	<-ctx.Done()
-	return ctx.Err()
-}
-```
-
-To send packets as well, keep the port returned by `OpenIPPort` and call `port.WriteIP(waysplice.PeerID{}, packet)`. For an unknown primary address, the node queues the first packet while it queries authenticated neighbors. [Two-node send and receive example](examples/quickstart/main.go)
-
-For a deployment file, call `service.Start(ctx, path, service.Options{})` to run the same node as `waysplice serve` inside your process. Call `Status` to inspect the node and its bound forwarding ports, `Reload` to apply changes to path policy, credentials, and manual revocations, and `Close` to release the node. External VPN devices can provide a packet interface through `Options.OpenInterface`. On Linux, enable the management socket to query the service from another process using `service/localapi` or `waysplice status`. [Embedded service example](examples/service/main.go) · [Integration guide](docs/integration.md)
+Linux TUN and the local management socket require Linux. The embedded service also supports host-provided VPN interfaces; Android/iOS integration is described in the [host interface guide](docs/integration.md#接入宿主-vpn-接口).
 
 ## Examples
 
-From the repository root, run an example with a command such as `go run ./examples/relay`.
+From the repository root, run `go run ./examples/<name>`.
 
-- Discover the gateway for a downstream IP or connect two peers through a relay. [Discovery](examples/discovery) · [Relay](examples/relay)
-- Attach a gVisor stack, route a subnet through a gateway, or drain an anycast service while existing TCP connections finish. [Gateway](examples/gateway) · [Addressing](examples/addressing) · [Anycast](examples/anycast)
-- Forward a host UDP socket to a mesh service or use a Linux TUN device for host applications. [User-space forwarding](examples/netstack) · [Linux TUN](examples/tun)
-- Serve HTTPS, HTTP/3, and mesh traffic on the same port. [Port sharing](examples/portshare)
-- Mount the signing workspace over HTTPS and request a renewal challenge. [Certificate service](examples/authority) · [Deployment and reverse proxy](docs/admin.md#证书服务)
-- Issue a node identity through an intermediate CA, verify a grant, or run two peers using PEM files. [PKI](examples/pki) · [Two-process walkthrough](docs/quickstart.md)
+| Scenario | Examples |
+| --- | --- |
+| Peer discovery and relaying | [discovery](examples/discovery), [relay](examples/relay) |
+| Subnet gateways and service addresses | [gateway](examples/gateway), [addressing](examples/addressing), [anycast](examples/anycast) |
+| Host sockets and interfaces | [netstack](examples/netstack), [tun](examples/tun) |
+| Shared HTTPS and mesh listeners | [portshare](examples/portshare) |
+| Embedded deployments | [service](examples/service) |
+| Certificate issuance and services | [pki](examples/pki), [authority](examples/authority) |
 
 ## Documentation
 
-Run `go doc gopkg.d7z.net/waysplice` for the Go API. The project guides are in Chinese.
+Run `go doc gopkg.d7z.net/waysplice` for the Go API. Project guides are in Chinese.
 
-- Run a node: [Quickstart](docs/quickstart.md) · [Deployment](docs/serve.md) · [YAML reference](docs/serve-config.md)
-- Embed a node: [Go integration guide](docs/integration.md) · [Go quickstart](examples/quickstart)
-- [Addressing and routing](docs/addressing.md) · [Sharing a listener](docs/portshare.md)
-- Issue credentials and prepare deployment bundles. [Signing workspace](docs/admin.md) · [Offline PKI](docs/pki.md)
+- [Go integration](docs/integration.md)
+- [Node deployment](docs/serve.md) and [YAML reference](docs/serve-config.md)
+- [Certificate issuance, renewal, and revocation](docs/pki.md)
+- [Addressing and routing](docs/addressing.md)
+- [Sharing listeners](docs/portshare.md)
 - [Mesh protocol and trust model](docs/mesh.md)
 
-Development checks and commands for replaying network faults are in the project guides. [Repository conventions](AGENTS.md) · [Testing guide](docs/testing.md)
+## Development
+
+```sh
+make fmt
+make lint
+make check
+make race
+make chaos
+```
+
+The root module uses the released yamux version pinned in `go.mod`; `yamux/` is tested as a separate module. See the [repository conventions](AGENTS.md) and [test and fault replay guide](docs/testing.md).
 
 ## License
 
-Waysplice originated from Slack's Nebula project and is distributed under the MIT license. [Upstream Nebula](https://github.com/slackhq/nebula) · [MIT license](LICENSE)
-
-The bundled yamux module is a fork of HashiCorp's yamux and uses the Mozilla Public License 2.0. [yamux license](yamux/LICENSE)
+Waysplice originated from [Slack's Nebula](https://github.com/slackhq/nebula) and is distributed under the [MIT license](LICENSE). The yamux fork uses the [Mozilla Public License 2.0](yamux/LICENSE).

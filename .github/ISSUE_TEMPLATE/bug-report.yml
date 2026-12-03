@@ -1,5 +1,5 @@
 name: 缺陷报告
-description: 报告 Go 库、节点服务、签发工具或管理面板的问题
+description: 报告 Go 库、节点服务、证书工具的问题
 title: "bug: "
 body:
   - type: textarea
@@ -13,14 +13,14 @@ body:
     id: reproducer
     attributes:
       label: 复现方法
-      description: 库问题请给出最小 Go 示例；命令或面板问题请给出相关命令、配置片段或操作步骤。请用占位符替换私钥和口令。
+      description: 库问题请给出最小 Go 示例；命令问题请给出相关命令、配置片段或操作步骤。请用占位符替换私钥和口令。
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: 运行环境
-      description: 提供版本或提交号及操作系统。库问题请附 Go 版本，面板问题请附浏览器版本。
+      description: 提供版本或提交号及操作系统。库问题请附 Go 版本。
     validations:
       required: true
   - type: textarea

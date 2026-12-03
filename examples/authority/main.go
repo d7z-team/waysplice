@@ -1,69 +1,110 @@
-// Command authority mounts a node-facing signing workspace in an HTTPS application.
+// Command authority records an issuance and mounts its renewal and CRL service over HTTPS.
 package main
 
 import (
-	"crypto/rand"
-	"encoding/json"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
 	"fmt"
-	"log"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"time"
 
-	"gopkg.d7z.net/waysplice/pki/authority"
+	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/issuer"
 )
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
 }
 
-func run() (result error) {
-	dir, err := os.MkdirTemp("", "waysplice-authority-*")
+func run() (err error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	key, err := pki.GenerateKey("ed25519")
 	if err != nil {
 		return err
 	}
-	defer func() { result = errors.Join(result, os.RemoveAll(dir)) }()
-	workspace, err := authority.Open(dir)
+	now := time.Now().UTC().Truncate(time.Second)
+	root, err := pki.CreateRoot(key, pki.CAProfile{Subject: pkix.Name{CommonName: "example-root"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), MaxPathLen: 2})
 	if err != nil {
 		return err
 	}
-	defer func() { result = errors.Join(result, workspace.Close()) }()
-	mux := http.NewServeMux()
-	mux.Handle("/issuer/", http.StripPrefix("/issuer", workspace.CertificateHandler()))
-	server := httptest.NewTLSServer(mux)
+	dir, err := os.MkdirTemp("", "waysplice-issuer-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	opts := issuer.Options{Authority: pki.Issuer{Chain: []*x509.Certificate{root}, Signer: key}}
+	if err = issuer.Initialize(ctx, dir, opts, true, nil); err != nil {
+		return err
+	}
+	store, err := issuer.Open(ctx, dir, opts)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	if _, err = store.CRL(ctx, false); err != nil {
+		return err
+	}
+	nodeKey, err := pki.GenerateKey("ed25519")
+	if err != nil {
+		return err
+	}
+	csr, err := pki.CreateCSR(nodeKey, pkix.Name{})
+	if err != nil {
+		return err
+	}
+	if _, err = store.Issue(ctx, issuer.IssueRequest{CSR: csr, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo), Role: "identity", Profile: pki.CAProfile{NotBefore: now, NotAfter: now.Add(time.Hour)}}); err != nil {
+		return err
+	}
+	server := httptest.NewTLSServer(store.Handler())
 	defer server.Close()
-	var token [32]byte
-	_, _ = rand.Read(token[:])
-	admin := httptest.NewTLSServer(workspace.ManagementHandler(token, server.URL+"/issuer"))
-	defer admin.Close()
-	req, err := http.NewRequest(http.MethodGet, admin.URL+"/api/workspace", nil)
+	maintained := make(chan error, 1)
+	go func() { maintained <- store.Maintain(ctx) }()
+	defer func() {
+		cancel()
+		server.Close()
+		if workerErr := <-maintained; workerErr != nil && !errors.Is(workerErr, context.Canceled) {
+			err = errors.Join(err, workerErr)
+		}
+	}()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/v1/crls/"+fmt.Sprintf("%x", sha256.Sum256(root.Raw)), nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", token))
-	res, err := admin.Client().Do(req)
+	response, err := server.Client().Do(request)
 	if err != nil {
 		return err
 	}
-	res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return fmt.Errorf("management: %s", res.Status)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("CRL: HTTP %d", response.StatusCode)
 	}
-	resp, err := server.Client().Post(server.URL+"/issuer/v1/challenge", "application/json", nil)
+	data, err := io.ReadAll(io.LimitReader(response.Body, pki.MaxCRLBytes+1))
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("challenge: %s", resp.Status)
-	}
-	var challenge string
-	if err = json.NewDecoder(resp.Body).Decode(&challenge); err != nil {
+	if _, err = pki.ParseFullCRL(data, root); err != nil {
 		return err
 	}
-	fmt.Printf("received a %d-character renewal challenge over HTTPS\n", len(challenge))
+	records, err := store.Status(ctx)
+	if err != nil {
+		return err
+	}
+	shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	cancel()
+	if err = server.Config.Shutdown(shutdown); err != nil {
+		return err
+	}
+	fmt.Printf("Recorded %d operations; verified the HTTPS CRL and stopped maintenance\n", len(records))
 	return nil
 }

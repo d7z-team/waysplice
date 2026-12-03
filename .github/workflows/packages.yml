@@ -15,9 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27.4'
@@ -38,7 +35,6 @@ jobs:
           source_dir="waysplice-$version"
           archive="${source_dir}-source.tar.gz"
           git archive --prefix="$source_dir/" HEAD | tar -xf - -C "$staging"
-          cp -a internal/admin/web/dist/. "$staging/$source_dir/internal/admin/web/dist/"
           (cd "$staging/$source_dir" && go mod vendor)
           tar -czf "build/packages/$archive" -C "$staging" "$source_dir"
 
@@ -46,7 +42,6 @@ jobs:
           tar -xzf "build/packages/$archive" -C "$staging/check"
           (
             cd "$staging/check/$source_dir"
-            test -s internal/admin/web/dist/index.html
             CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOMODCACHE="$staging/modcache" \
               go build -mod=vendor -trimpath -o "$staging/waysplice" ./cmd/waysplice
           )

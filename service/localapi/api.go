@@ -60,7 +60,7 @@ type Revocations struct {
 // RenewalStatus describes one configured leaf renewal.
 type RenewalStatus struct {
 	URL string `json:"url,omitempty"`
-	// State is scheduled, retrying, needs_review, or install_failed after the last attempt.
+	// State is scheduled, retrying, needs_review, install_failed, pending_confirmation, or confirmation_failed.
 	State       string    `json:"state"`
 	Role        string    `json:"role"`
 	Pending     bool      `json:"pending"`

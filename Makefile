@@ -3,7 +3,7 @@ NFPM_PACKAGE ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 VERSION ?= 0.0.0
 RELEASE ?= 1
 
-.PHONY: check fmt lint test race chaos vet tidy web build package
+.PHONY: check fmt lint test race chaos vet tidy build package
 
 check: vet test
 
@@ -24,7 +24,7 @@ race:
 	cd yamux && go test -race ./...
 
 chaos:
-	go test -race -count=1 -timeout=5m -run '^TestChaos' . ./internal/pkihttp ./pki/authority
+	go test -race -count=1 -timeout=5m -run '^TestChaos' . ./internal/pkihttp ./pki/issuer ./service
 	go test -race -count=1 -timeout=5m -run '^TestChaos' ./e2e -args -extended
 	go test -race -count=1 -timeout=5m ./e2e -args -extended -portshare
 	@set -eu; \
@@ -43,15 +43,12 @@ tidy:
 	go mod tidy
 	cd yamux && go mod tidy
 
-web:
-	cd internal/admin/web && npm ci && npm run build
-
-build: web
+build:
 	go build -o build/waysplice ./cmd/waysplice
 
 package: export PKG_VERSION = $(VERSION)
 package: export PKG_RELEASE = $(RELEASE)
-package: web
+package:
 	mkdir -p build
 	@set -eu; \
 	stage=$$(mktemp -d build/.packages.XXXXXXXX); \

@@ -36,7 +36,7 @@ func Write(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
+	if _, err := Replace(name, path); err != nil {
 		_ = os.Remove(name)
 		return err
 	}

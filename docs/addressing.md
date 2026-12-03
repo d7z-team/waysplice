@@ -9,9 +9,9 @@ go run ./examples/addressing
 ## 签发和分配
 
 1. 在集群 CA 的 `CAProfile.PermittedIPs` 设置一个 IPv4 和一个 IPv6 成员网段，例如 `10.13.0.0/24` 和 `fd13::/64`。这些 CIDR 写入标准 X.509 IP Name Constraints，共同定义一条逻辑链路。站点 CA 在上级委派的双栈范围内签发地址。
-2. 在 `Scope.RoutedPrefixes` 设置可下放的业务路由，在 `Scope.AnycastPools` 预留服务池。服务池可在成员网段内，也可独立分配。站点签发的有效范围见 [PKI 签发范围](pki.md#签发范围)。
+2. 在 `Scope.RoutedPrefixes` 设置可下放的业务路由，在 `Scope.AnycastPools` 预留服务池。服务池可在成员网段内，也可独立分配。站点签发的有效范围见 [PKI 签发范围](pki.md#签发证书)。
 3. 在拓扑条目中分别填入公钥指纹 `Member.ID` 和授权中的两个独占主地址。叶证书用 `Scope.AnycastIPs` 授权精确 VIP，用 `Scope.RoutedPrefixes` 授权下游前缀。
-4. 将信任根和固定的集群 CA 填入 `Options.Auth.RootCA` 和 `Options.Auth.ClusterCA`。启动前可用 `pki.ReadClusterCA(cert)` 和 `topology.Validate(cluster, localID)` 预检地址规划，运行中用 `node.Cluster()` 读取同一规划。[CA 签发参数与证书字段](pki.md#签发范围)
+4. 将信任根和固定的集群 CA 填入 `Options.Auth.RootCA` 和 `Options.Auth.ClusterCA`。启动前可用 `pki.ReadClusterCA(cert)` 和 `topology.Validate(cluster, localID)` 预检地址规划，运行中用 `node.Cluster()` 读取同一规划。[CA 签发参数与证书字段](pki.md#签发证书)
 
 `cluster.MemberPrefixes()` 返回两个成员网段。`cluster.Contains(ip)` 判断地址是否落在成员网段或任播池，包含其中的保留地址。分配主地址或 VIP 时分别用 `ValidPrimary` 或 `ValidAnycast`。用 `cluster.MemberAddresses(within)` 在集群前缀或其子网内枚举候选地址。经站点 CA 签发时，宿主还要按该签发链的 IP 名称约束选择主地址。用 `ValidateMember` 检查所选地址对符合集群规划后，在宿主分配台账中一次预留两个地址。
 

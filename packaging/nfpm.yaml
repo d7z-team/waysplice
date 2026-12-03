@@ -43,7 +43,3 @@ contents:
     dst: /usr/share/licenses/waysplice/LICENSE
   - src: yamux/LICENSE
     dst: /usr/share/licenses/waysplice/yamux/LICENSE
-  - src: internal/admin/web/dist/licenses.txt
-    dst: /usr/share/licenses/waysplice/licenses.txt
-  - src: internal/admin/web/dist/monaco-notices.txt
-    dst: /usr/share/licenses/waysplice/monaco-notices.txt

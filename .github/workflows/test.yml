@@ -32,24 +32,6 @@ jobs:
             go run "./$example"
           done
 
-  web:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.27'
-      - run: make build
-      - run: npm run format:check
-        working-directory: internal/admin/web
-      - run: npx playwright install --with-deps chromium
-        working-directory: internal/admin/web
-      - run: npm test
-        working-directory: internal/admin/web
-
   static:
     runs-on: ubuntu-latest
     steps:

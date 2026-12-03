@@ -35,7 +35,7 @@ func TestIssuanceBoundaries(t *testing.T) {
 	signed, present, err := CertificateScope(root)
 	require.NoError(t, err)
 	require.True(t, present)
-	require.ElementsMatch(t, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}, signed.RoutedPrefixes)
+	require.Empty(t, signed.RoutedPrefixes)
 	issuer := Issuer{Chain: []*x509.Certificate{root}, Signer: key}
 	interKey, err := GenerateKey("ed25519")
 	require.NoError(t, err)
@@ -217,7 +217,7 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 	profile.MaxPathLen = 0
 	approved := sha256.Sum256(req.RawSubjectPublicKeyInfo)
 	for _, tc := range []struct{ routes, want []netip.Prefix }{
-		{nil, scope.RoutedPrefixes},
+		{scope.RoutedPrefixes, scope.RoutedPrefixes},
 		{[]netip.Prefix{}, nil},
 	} {
 		site := profile

@@ -1,4 +1,4 @@
-// Command waysplice runs mesh nodes and manages offline credentials.
+// Command waysplice runs mesh nodes and certificate services.
 package main
 
 import (
@@ -11,7 +11,6 @@ import (
 	"runtime/debug"
 	"syscall"
 
-	"gopkg.d7z.net/waysplice/cmd/internal/admin"
 	pkicmd "gopkg.d7z.net/waysplice/cmd/internal/pki"
 	"gopkg.d7z.net/waysplice/cmd/internal/serve"
 	"gopkg.d7z.net/waysplice/cmd/internal/status"
@@ -20,7 +19,7 @@ import (
 var buildVersion string
 
 func main() {
-	const usage = "usage: waysplice {serve|status|admin|pki|version} [flags]"
+	const usage = "usage: waysplice {serve|status|pki|version} [flags]"
 	if len(os.Args) == 1 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(1)
@@ -54,14 +53,12 @@ func main() {
 	case "status":
 		err = status.Run(context.Background(), args, os.Stdout, os.Stderr)
 	case "pki":
-		err = pkicmd.Run(args, os.Stdin, os.Stdout, os.Stderr)
-	case "serve", "admin":
-		run := serve.Run
-		if command == "admin" {
-			run = admin.Run
-		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		err = run(ctx, args, os.Stderr)
+		err = pkicmd.Run(ctx, args, os.Stdin, os.Stdout, os.Stderr)
+		stop()
+	case "serve":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err = serve.Run(ctx, args, os.Stderr)
 		stop()
 	default:
 		err = fmt.Errorf("unknown command %q\n%s", command, usage)

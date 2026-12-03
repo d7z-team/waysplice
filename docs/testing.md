@@ -10,53 +10,23 @@
 
 quic-go 的 `failed to sufficiently increase receive buffer size` 表示物理套接字缓冲区小于期望值。Linux 可用 `sysctl net.core.rmem_max net.core.wmem_max` 查看上限。gVisor 等虚拟套接字也可能产生 `connection doesn't allow setting of receive buffer size`。测试失败的具体断言位于 `--- FAIL` 下方。[quic-go 缓冲区说明](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)
 
-## 本机管理与面板
+## 证书服务与本机管理
 
-修改签发、授权替换、撤权或部署包，从 `pki/authority` 的管理处理器和配套测试开始。修改部署字段时，同时核对共享的配置模型、Admin 导出与节点加载。面板监听和静态资源入口在 `internal/admin`，Vue 源码在 `internal/admin/web`。节点状态和重载在 `service`，本机 HTTP 客户端在 `service/localapi`。[管理处理器](../pki/authority/http.go) · [配置模型](../internal/deploycfg/config.go) · [节点加载](../service/config.go)
+签发与 CRL 事务在 `pki/issuer`，HTTP 证明与缓存位于 `internal/pkihttp`，节点安装与确认位于 `service`。节点本机接口使用 `service/localapi`。[签发引擎](../pki/issuer) · [部署配置](../internal/deploycfg/config.go)
 
 ```sh
-go test -race ./pki/authority ./internal/admin ./service/... ./cmd/waysplice
+go test -race ./pki/issuer ./internal/pkihttp ./service/... ./cmd/waysplice
 ```
 
 | 场景 | 验收行为 |
 | --- | --- |
-| 准入、缓存与重载 | 使用 HTTPS 验证新鲜期、条件请求、签名期限，以及下载中断或吊销索引满载后的恢复。三节点混沌场景在通信中拒绝用途错误的 CA 换证，确认保留原凭据并可恢复正常续签，随后复核撤销身份中间 CA，检查健康路径和签名介绍。[HTTP 缓存](../internal/pkihttp/revocation_test.go) · [撤权测试](../revocation_integration_test.go) · [重载](../service/reload_test.go) |
-| 证书签发与撤权 | 核对多集群授权、换址时的部署规则冲突和重复确认回执。外部名单齐备后完成交接，归档保留当时的有效入口。[工作目录](../pki/authority/admin_test.go) · [多集群](../pki/authority/clusters_test.go) · [生命周期](../pki/authority/lifecycle_test.go) |
-| 在线续约 | 多入口从普通中间 CA 签发的身份启动。HTTPS 反代丢失已签身份响应时，客户端切换入口取回同一身份，并继续更新授权。重启核对两张叶的期限，并确认跨越续签的撤权预览覆盖新旧序列号。[端到端用例](../pki/authority/renewal_test.go) |
-| CA 私钥解锁 | 核对 OpenSSL 双向读写。签名器锁定时，管理 API 返回 423 和待解锁的签发者。解锁后重试原请求，核对失败事务已回滚，并验证并发确认只更新一次 CRL。[密钥与事务测试](../pki/authority/signing_key_test.go) |
-| 本机管理 | 核对 Unix 套接字权限和异常退出后的恢复。双进程测试查询节点状态，部署验收通过同一管理接口验证热重载和中继排空。[监听测试](../service/internal/localsocket/socket_linux_test.go) · [命令](../cmd/waysplice/main_test.go) · [部署验收](../pki/authority/admin_test.go) |
-| 集群证书服务 | 验证冷启动通过 HTTPS 准入，已有认证路径后使用 HTTP，内网和 CRL 复核失败后通过外部恢复，再回到内网。HTTP 隔离检查宿主拨号器、重定向及请求取消后的拨号清理，并在网关拥有默认路由授权时检查集群边界及已有路径限制。[真实集群恢复](../e2e/certificate_services_test.go) · [传输隔离](../internal/pkihttp/client_test.go) |
-| 浏览器 | 在同一页面重启面板并重新登录，延迟送达旧请求的 401 后继续签发。验证 CA 委派、续签、撤权、重新入群、CRL 查询和文件往返，以及窄屏下的证书预览、部署编辑和导出。[浏览器验收](../internal/admin/web/tests/admin.spec.ts) |
+| 文件事务 | 意图、签名结果和提交边界中断恢复；CRL 编号预留；多个写者与撤权竞争、锁等待取消和无私钥历史读取。[事务测试](../pki/issuer/issuer_test.go) |
+| 换证 | 同钥同权限、丢响应取回、安装失败、未确认不退役、新凭据安装后确认失败、完整服务停启后补确认、撤权覆盖后继。[签发测试](../pki/issuer/issuer_test.go) · [真实节点](../service/renewal_integration_test.go) |
+| 委派与缓存 | 身份中间 CA、站点 CA、跨根和范围校验、标准新鲜期与条件请求、CLI 发布后更新 ETag。[委派证明](../pki/issuer/issuer_test.go) · [HTTP 缓存](../internal/pkihttp/revocation_test.go) |
+| 集群证书服务 | 首次 HTTPS 准入、已认证路径上的 HTTP、集群不可用后的外部恢复、请求取消与拨号清理。[端到端恢复](../e2e/certificate_services_test.go) · [传输隔离](../internal/pkihttp/client_test.go) |
+| 本机管理 | Unix 套接字权限、异常退出与重载。[监听测试](../service/internal/localsocket/socket_linux_test.go) · [双进程](../cmd/waysplice/main_test.go) |
 
-### 前端开发与构建
-
-前端使用 Node.js 22.22+（22.x）或 24.11+，CI 使用 Node.js 24。生产资源由 Vite 写入 `internal/admin/web/dist`，Git 只保留该目录的占位文件。`make build` 安装锁定依赖、运行严格类型检查并打包，最后生成内嵌面板的 `build/waysplice`。只构建 Go 库、节点命令或运行 Go 测试可直接使用 Go 工具链。
-
-本地开发时，从仓库根目录启动一个使用临时签发目录的后端。需要保留测试数据时，后续启动沿用同一个 `--dir`。
-
-```sh
-devdir=$(mktemp -d)
-go run ./cmd/waysplice admin --dir "$devdir" --listen 127.0.0.1:8380
-```
-
-在第二个终端从仓库根目录启动 Vite，再打开 `http://127.0.0.1:5173`。输入后端工作目录的 `admin.token`，Vite 将同源的 `/api/` 请求转给上述 Admin。
-
-```sh
-cd internal/admin/web
-npm ci
-npm run dev
-```
-
-在 `internal/admin/web/` 中运行 `npm run format` 格式化源码、测试和配置，`npm run format:check` 只检查格式，`npm run check` 检查 TypeScript 和 Vue 模板。从仓库根目录运行以下命令，浏览器测试会用临时工作目录启动真实的 Admin 进程。
-
-```sh
-make build
-cd internal/admin/web
-npx playwright install chromium
-npm test
-```
-
-可用 `CHROME_BIN` 指定已有 Chromium 可执行文件，或用 `WAYSPLICE_BIN` 指定要验收的已打包命令。[Playwright 验收用例](../internal/admin/web/tests/admin.spec.ts)
+`make build` 直接构建 Go 命令，`make package` 生成 Linux 软件包。
 
 ## 嵌入式服务
 
@@ -95,7 +65,7 @@ sudo bash e2e/linux/tun.sh /tmp/waysplice
 
 ## 重放故障
 
-从根目录运行与 CI 相同的混沌测试。根包、CRL 客户端与签发工作区的故障用例、独占端口的固定场景和共享端口的扩展场景使用竞态检测，随后重放种子 1 至 10。[测试入口](../Makefile) · [混沌作业](../.github/workflows/test.yml)
+从根目录运行与 CI 相同的混沌测试。根包、CRL 客户端、签发引擎与节点换证的故障用例、独占端口的固定场景和共享端口的扩展场景使用竞态检测，随后重放种子 1 至 10。[测试入口](../Makefile) · [混沌作业](../.github/workflows/test.yml)
 
 ```sh
 make chaos
