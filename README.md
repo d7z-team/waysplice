@@ -38,7 +38,7 @@ Run two authenticated nodes on loopback with ephemeral credentials:
 go run gopkg.d7z.net/waysplice/examples/quickstart@latest
 ```
 
-For application code, start with the [runnable Go example](examples/quickstart/main.go) and [integration guide](docs/integration.md). For standalone nodes, follow the [two-process walkthrough](docs/quickstart.md) to issue credentials, prepare YAML, and forward an HTTP request through the mesh.
+For application code, start with the [runnable Go example](examples/quickstart/main.go) and [integration guide](docs/integration.md). For standalone nodes, follow the [CLI walkthrough](docs/quickstart.md) to issue credentials, prepare YAML, and forward an HTTP request through the mesh.
 
 A certificate service uses one initialized CA state directory and its signing key. The [PKI guide](docs/pki.md) covers initialization for a new CA or an existing CRL history, issuing credentials, and exposing renewal and CRL endpoints.
 
@@ -73,12 +73,12 @@ From the repository root, run `go run ./examples/<name>`.
 
 Run `go doc gopkg.d7z.net/waysplice` for the Go API. Project guides are in Chinese.
 
+- [CLI command reference](docs/cli.md) and [two-node walkthrough](docs/quickstart.md)
 - [Go integration](docs/integration.md)
 - [Node deployment](docs/serve.md) and [YAML reference](docs/serve-config.md)
 - [Certificate issuance, renewal, and revocation](docs/pki.md)
 - [Addressing and routing](docs/addressing.md)
 - [Sharing listeners](docs/portshare.md)
-- [Mesh protocol and trust model](docs/mesh.md)
 
 ## Development
 
@@ -90,7 +90,7 @@ make race
 make chaos
 ```
 
-The root module uses the released yamux version pinned in `go.mod`; `yamux/` is tested as a separate module. See the [repository conventions](AGENTS.md) and [test and fault replay guide](docs/testing.md).
+The root module uses the released yamux version pinned in `go.mod`; `yamux/` is tested as a separate module. See the [repository conventions](AGENTS.md), [architecture](docs/develop/architecture.md), [mesh protocol](docs/develop/mesh.md), and [test and fault replay guide](docs/develop/testing.md).
 
 ## License
 

@@ -43,7 +43,7 @@ type Trust struct {
 	DenyCertificates []string           `yaml:"deny_certificates,omitempty"`
 }
 
-// Deployment contains settings generated for a mesh member.
+// Deployment contains runtime settings for a mesh member.
 type Deployment struct {
 	MaxCircuits         int          `yaml:"max_circuits,omitempty"`
 	CircuitsPerNeighbor int          `yaml:"circuits_per_neighbor,omitempty"`
@@ -64,11 +64,8 @@ type Deployment struct {
 		MTU        uint32 `yaml:"mtu,omitempty"`
 		RouteTable uint32 `yaml:"route_table,omitempty"`
 	} `yaml:",omitempty"`
-	Forwards struct {
-		MeshToHost []Forward `yaml:"mesh_to_host,omitempty"`
-		HostToMesh []Forward `yaml:"host_to_mesh,omitempty"`
-	} `yaml:"forwards,omitempty"`
-	Routes struct {
+	Forwards []Forward `yaml:"forwards,omitempty"`
+	Routes   struct {
 		Advertise []netip.Prefix           `yaml:",omitempty"`
 		Accept    waysplice.ImportedRoutes `yaml:",omitempty"`
 	} `yaml:"routes,omitempty"`
@@ -76,27 +73,7 @@ type Deployment struct {
 
 const DefaultMode = "netstack"
 
-// Validate checks the deployment against the member's grant and cluster before export.
-func (c Deployment) Validate(cluster pki.Cluster, id pki.Identity) error {
-	topology, err := c.Topology(id)
-	if err != nil {
-		return err
-	}
-	if err := topology.Validate(cluster, id.ID); err != nil {
-		return err
-	}
-	policy, err := c.PathPolicy.Parse()
-	if err != nil {
-		return fmt.Errorf("path_policy: %w", err)
-	}
-	if err := policy.Validate(cluster, id.Addresses); err != nil {
-		return fmt.Errorf("path_policy: %w", err)
-	}
-	_, err = c.Bindings(id)
-	return err
-}
-
-// PathPolicy is the YAML and management representation of a node's path policy.
+// PathPolicy defines the service's YAML path rules.
 type PathPolicy struct {
 	Default string            `yaml:",omitempty"`
 	Peers   map[string]string `yaml:",omitempty"`
@@ -210,58 +187,59 @@ func StaticEndpoints(entries []string, cluster pki.Cluster) ([]waysplice.Endpoin
 }
 
 // Forward maps a TCP or UDP listener to a service on the other network.
-type Forward struct{ Protocol, Listen, Target string }
+type Forward struct{ Direction, Protocol, Listen, Target string }
 
 type Binding struct {
-	Mesh           bool
+	ListenOnMesh   bool
 	Protocol       string
 	Listen, Target netip.AddrPort
 }
 
 func (c Deployment) Bindings(id pki.Identity) ([]Binding, error) {
 	var bindings []Binding
-	for _, group := range []struct {
-		mesh  bool
-		rules []Forward
-		name  string
-	}{{true, c.Forwards.MeshToHost, "mesh_to_host"}, {false, c.Forwards.HostToMesh, "host_to_mesh"}} {
-		for i, r := range group.rules {
-			where := fmt.Sprintf("forwards.%s[%d]", group.name, i)
-			if c.Interface.Mode != "netstack" {
-				return nil, fmt.Errorf("%s requires netstack", where)
+	for i, r := range c.Forwards {
+		where := fmt.Sprintf("forwards[%d]", i)
+		mesh := r.Direction == "mesh_to_host"
+		if !mesh && r.Direction != "host_to_mesh" {
+			return nil, fmt.Errorf("%s.direction: expected mesh_to_host or host_to_mesh", where)
+		}
+		if c.Interface.Mode != "netstack" {
+			return nil, fmt.Errorf("%s requires netstack", where)
+		}
+		if r.Protocol != "udp" && r.Protocol != "tcp" {
+			return nil, fmt.Errorf("%s.protocol: expected tcp or udp", where)
+		}
+		var addrs []netip.AddrPort
+		if mesh && strings.HasPrefix(r.Listen, ":") {
+			p, err := strconv.ParseUint(r.Listen[1:], 10, 16)
+			if err != nil || p == 0 {
+				return nil, fmt.Errorf("%s.listen: expected a port in 1..65535", where)
 			}
-			if r.Protocol != "udp" && r.Protocol != "tcp" {
-				return nil, fmt.Errorf("%s.protocol: expected tcp or udp", where)
+			for _, a := range []netip.Addr{id.IPv4, id.IPv6} {
+				addrs = append(addrs, netip.AddrPortFrom(a, uint16(p)))
 			}
-			target, err := netip.ParseAddrPort(r.Target)
-			if err != nil || target.Port() == 0 || target.Addr().IsUnspecified() || target.Addr().IsMulticast() || target.Addr().Is4In6() || !group.mesh && target.Addr().Zone() != "" {
-				return nil, fmt.Errorf("%s.target: invalid service %q", where, r.Target)
+		} else {
+			ap, err := netip.ParseAddrPort(r.Listen)
+			if err != nil || ap.Addr().Is4In6() || ap.Addr().IsMulticast() {
+				return nil, fmt.Errorf("%s.listen: invalid bind address %q", where, r.Listen)
 			}
-			var addrs []netip.AddrPort
-			if group.mesh && strings.HasPrefix(r.Listen, ":") {
-				p, err := strconv.ParseUint(r.Listen[1:], 10, 16)
-				if err != nil || p == 0 {
-					return nil, fmt.Errorf("%s.listen: expected a port in 1..65535", where)
-				}
-				for _, a := range []netip.Addr{id.IPv4, id.IPv6} {
-					addrs = append(addrs, netip.AddrPortFrom(a, uint16(p)))
-				}
-			} else {
-				ap, err := netip.ParseAddrPort(r.Listen)
-				if err != nil || ap.Addr().Is4In6() || ap.Addr().IsMulticast() || group.mesh && ap.Addr() != id.IPv4 && ap.Addr() != id.IPv6 && !slices.Contains(c.AnycastIPs, ap.Addr()) {
-					return nil, fmt.Errorf("%s.listen: invalid bind address %q", where, r.Listen)
-				}
-				addrs = append(addrs, ap)
+			if mesh && ap.Addr() != id.IPv4 && ap.Addr() != id.IPv6 && !slices.Contains(c.AnycastIPs, ap.Addr()) {
+				return nil, fmt.Errorf("%s.listen: invalid bind address %q", where, r.Listen)
 			}
-			for _, ap := range addrs {
-				if ap.Port() != 0 && slices.ContainsFunc(bindings, func(b Binding) bool {
-					return b.Mesh == group.mesh && b.Protocol == r.Protocol && b.Listen.Port() == ap.Port() && b.Listen.Addr().Is4() == ap.Addr().Is4() &&
-						(b.Listen == ap || b.Listen.Addr().IsUnspecified() || ap.Addr().IsUnspecified())
-				}) {
-					return nil, fmt.Errorf("%s.listen: duplicate %s", where, ap)
-				}
-				bindings = append(bindings, Binding{group.mesh, r.Protocol, ap, target})
+			addrs = append(addrs, ap)
+		}
+		target, err := netip.ParseAddrPort(r.Target)
+		if err != nil || target.Port() == 0 || target.Addr().IsUnspecified() || target.Addr().IsMulticast() || target.Addr().Is4In6() || !mesh && target.Addr().Zone() != "" {
+			return nil, fmt.Errorf("%s.target: invalid service %q", where, r.Target)
+		}
+		for _, ap := range addrs {
+			if ap.Port() != 0 && slices.ContainsFunc(bindings, func(b Binding) bool {
+				return b.ListenOnMesh == mesh && b.Protocol == r.Protocol && b.Listen.Port() == ap.Port() && b.Listen.Addr().Is4() == ap.Addr().Is4() &&
+					(b.Listen == ap || b.Listen.Addr().IsUnspecified() || ap.Addr().IsUnspecified())
+			}) {
+				return nil, fmt.Errorf("%s.listen: duplicate %s", where, ap)
 			}
+			bindings = append(bindings, Binding{mesh, r.Protocol, ap, target})
 		}
 	}
 	return bindings, nil

@@ -61,19 +61,31 @@ func save(path string, b []byte, out io.Writer) error {
 	return atomicfile.SyncDir(filepath.Dir(path))
 }
 
+func readPassword(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	password := strings.TrimRight(string(b), "\r\n")
+	if password == "" {
+		return "", errors.New("password file must not be empty")
+	}
+	return password, nil
+}
+
 func readKey(path, passwordFile string) (crypto.Signer, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var password []byte
-	if passwordFile != "" {
-		password, err = os.ReadFile(passwordFile)
-		if err != nil {
-			return nil, err
-		}
+	password, err := readPassword(passwordFile)
+	if err != nil {
+		return nil, err
 	}
-	return issuer.ParseKey(b, strings.TrimRight(string(password), "\r\n"))
+	return issuer.ParseKey(b, password)
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {
@@ -86,12 +98,11 @@ func readChain(path string) ([]*x509.Certificate, error) {
 
 // Run executes a PKI command and observes ctx during service operation.
 func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.Writer) error {
-	const usage = "usage: waysplice pki {keygen|root|request|issue|init|serve|revoke|crl|status|inspect|verify} [flags]"
 	if len(args) == 0 {
-		return errors.New(usage)
+		return errors.New("usage: waysplice pki <command> [flags]; run with --help for commands")
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
-		_, err := fmt.Fprintln(out, usage)
+		_, err := fmt.Fprintln(out, help)
 		return err
 	}
 	op := args[0]
@@ -100,6 +111,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	}
 	fs := flag.NewFlagSet("waysplice pki "+op, flag.ContinueOnError)
 	fs.SetOutput(diagnostics)
+	setUsage(fs, op)
 	var key, caFile, caKey, src, dst, alg, name, role, approved, rootFile, pin string
 	var crlURLs []string
 	var stateDir, passwordFile, identityFile, replaceFile string
@@ -110,7 +122,7 @@ func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 	var days int
 	var fingerprint bool
 	if op == "keygen" || op == "root" || op == "request" || op == "issue" {
-		fs.StringVar(&passwordFile, "password-file", "", "PKCS#8 key password file")
+		fs.StringVar(&passwordFile, "password-file", "", "non-empty PKCS#8 key password file")
 	}
 	if op == "root" || op == "issue" {
 		fs.StringVar(&stateDir, "state", "", "CA state directory (default: .waysplice/issuers/CA-fingerprint)")
@@ -215,18 +227,15 @@ func Run(ctx context.Context, args []string, in io.Reader, out, diagnostics io.W
 		if dst == "-" {
 			return errors.New("specify -out for private key")
 		}
+		password, e := readPassword(passwordFile)
+		if e != nil {
+			return e
+		}
 		k, e := pki.GenerateKey(alg)
 		if e != nil {
 			return e
 		}
-		var password []byte
-		if passwordFile != "" {
-			password, err = os.ReadFile(passwordFile)
-			if err != nil {
-				return err
-			}
-		}
-		data, err = issuer.EncodeKey(k, strings.TrimRight(string(password), "\r\n"))
+		data, err = issuer.EncodeKey(k, password)
 	case "root":
 		k, e := readKey(key, passwordFile)
 		if e != nil {

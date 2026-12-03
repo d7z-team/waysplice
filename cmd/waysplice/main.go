@@ -19,7 +19,22 @@ import (
 var buildVersion string
 
 func main() {
-	const usage = "usage: waysplice {serve|status|pki|version} [flags]"
+	const usage = `Usage: waysplice <command> [flags]
+
+Commands:
+  serve    Run a mesh node from YAML
+  status   Query a running node over its local management socket
+  pki      Issue certificates and run renewal and CRL services
+  version  Print version and build information
+
+Examples:
+  waysplice serve --check -c node.yml
+  waysplice serve -c node.yml
+  waysplice status --json
+  waysplice pki --help
+
+Run waysplice <command> --help for command usage.
+See docs/cli.md for the complete command reference.`
 	if len(os.Args) == 1 {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(1)
@@ -30,6 +45,10 @@ func main() {
 	case "--help", "-h":
 		fmt.Println(usage)
 	case "version":
+		if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+			fmt.Println("Usage: waysplice version\nPrint version and build information.\nExample: waysplice version")
+			break
+		}
 		if len(args) != 0 {
 			err = errors.New("usage: waysplice version")
 			break

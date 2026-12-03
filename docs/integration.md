@@ -37,7 +37,7 @@ return svc.Wait()
 
 在部署文件中设置 `interface.mode: external`，通过 `service.Options.OpenInterface` 接入平台创建的设备。回调取得已验证的双栈主地址（前缀保留主机位）、已启用的任播地址、应安装的路由以及 MTU。宿主按这些值配置系统 VPN 后返回 `io.ReadWriteCloser`。每次读写对应一个完整的 IPv4 或 IPv6 包，首字节为 IP 头。设备须支持并发写和关闭，`Close` 必须能唤醒阻塞的读写。回调成功后由服务关闭设备，回调失败时由宿主清理尚未交付的资源。
 
-Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥接为整包读写。平台负责 VPN 授权、路由安装及物理网络选择。全隧道部署通过 `SocketControl` 在绑定或连接前将物理 UDP、TCP 和宿主侧续约、CRL（含 DNS）套接字排除在隧道外。使用该回调时，YAML 的 `transport.socket_mark` 留空。[接口契约](../service/service.go) · [双向收发与设备重启测试](../service/external_test.go)
+Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥接为整包读写。平台负责 VPN 授权、路由安装及物理网络选择。全隧道部署通过 `SocketControl` 在绑定或连接前将物理 UDP、TCP 和宿主侧续约、CRL（含 DNS）套接字排除在隧道外。使用该回调时，YAML 的 `transport.socket_mark` 留空。[接口契约](../service/service.go)
 
 需要通过宿主 VPN 访问集群 HTTP 证书服务时，提供 `service.Options.DialMeshTCP`。该回调必须遵守 context，只经 VPN 拨号，失败时返回错误；物理网络的选择仍由 `SocketControl` 负责。省略时使用外部 HTTPS 入口。原生 TUN 和 netstack 模式自动提供集群拨号能力。
 
@@ -45,9 +45,9 @@ Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥�
 
 使用 `issuer.Options{Authority: pki.Issuer{Chain: chain, Signer: key}}` 绑定一条从直属 CA 到可信普通根的完整链。首次用 `issuer.Initialize(ctx, ...)` 明确选择全新 CA 或既有完整 CRL 基线；以后通过 `issuer.Open(ctx, ...)` 打开原目录。私钥由调用方保管，`issuer.ParseKey` 支持带口令的 PKCS#8。
 
-`Store.Issue` 接受 CSR、独立核对的 SPKI 指纹和权限；授权签发还需同钥身份链。`Store.Revoke` 覆盖直属序列号及已记录后继，`Store.Status(ctx)` 返回提交回执，独立查询可用 `issuer.ReadStatus(ctx, dir, chain)`，只需公开 CA 链。锁等待遵循调用方 context；事务开始后完成可恢复提交。每次操作持短文件锁，CLI 与宿主进程可共用本地状态目录。
+`Store.Issue` 接受 CSR、独立核对的 SPKI 指纹和权限；授权签发还需同钥身份链。`Store.Revoke` 覆盖直属序列号及已记录后继，`Store.Status(ctx)` 返回提交回执，独立查询可用 `issuer.ReadStatus(ctx, dir, chain)`，只需公开 CA 链。等待遵循调用方 context；操作开始后可能在取消后完成提交。CLI 与宿主进程可共用本地状态目录，重试前可用状态查询核对结果。
 
-挂载 `Store.Handler()`，用 HTTP Server 设置请求超时；在受控 context 下运行 `Store.Maintain(ctx)`。集群 HTTP 经集群监听或同机端口映射访问，外网通过正常验证的 HTTPS。反代有前缀时，在转发时去掉前缀。关闭时取消维护、停止 HTTP 服务并等待在途请求，最后调用 `Store.Close()`。[可运行示例](../examples/authority/main.go) · [CLI 部署](pki.md#证书服务) · [协议](mesh.md#证书服务协议)
+挂载 `Store.Handler()`，用 HTTP Server 设置请求超时；在受控 context 下运行 `Store.Maintain(ctx)`。集群 HTTP 经集群监听或同机端口映射访问，外网通过正常验证的 HTTPS。反代有前缀时，在转发时去掉前缀。关闭时取消维护、停止 HTTP 服务并等待在途请求，最后调用 `Store.Close()`。[可运行示例](../examples/authority/main.go) · [CLI 部署](pki.md#证书服务) · [协议](pki.md#证书服务-http-api)
 
 ## 从节点 API 接入
 
@@ -117,7 +117,7 @@ func serve(serviceCtx context.Context, opts waysplice.Options, ep waysplice.Endp
 
 复核期间，新会话登记和新握手授权写入会返回可重试的 `ErrPolicyUpdating`，既有路径继续承载流量。拓扑更新、换证和复核串行执行，宿主应在证书检查回调外发起这三种操作。回调可以查询节点状态，并应响应 context 取消。
 
-`Revalidate` 和 `ApplyTopology` 在提交前遇到上下文取消时返回错误，宿主可重新发起调用。提交后，即使上下文取消，也会等到提交时已登记的握手授权帧写完或写入失败，再返回成功。各节点分别生效，已交给传输层的字节仍可能稍后到达。[握手与撤权边界](mesh.md#证书生命周期与宿主授权)
+`Revalidate` 和 `ApplyTopology` 在提交前遇到上下文取消时返回错误，宿主可重新发起调用。提交完成后返回成功，此时取消不会回滚已经生效的策略。各节点分别生效，已交给传输层的字节仍可能稍后到达。
 
 `New` 和 `ApplyTopology` 各自保存一份私有拓扑。如果宿主也要为不同节点准备可独立修改的视图，为每份视图创建自己的 `Members` 切片，用 `member.Clone()` 复制要放入的成员。这样可以在一份视图中修改邻接、端点或下游前缀，其他视图继续使用各自的值。[多节点示例](../examples/demo/nodes.go)
 
@@ -134,7 +134,7 @@ opts.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool
 }
 ```
 
-若还接受可信邻居报告的 NAT 映射，可额外允许 `c.Source == waysplice.EndpointFromObservation && c.Observer == trustedPeer`。所有收到签名介绍的成员都能读取其中的端点。`AllowAdvertiseEndpoint` 和 `AllowOutboundEndpoint` 都可能被并发调用，回调应及时返回。[端点过滤示例](../examples/discovery/main.go) · [端点来源和顺序](mesh.md#发现选路与中继)
+若还接受可信邻居报告的 NAT 映射，可额外允许 `c.Source == waysplice.EndpointFromObservation && c.Observer == trustedPeer`。所有收到签名介绍的成员都能读取其中的端点。`AllowAdvertiseEndpoint` 和 `AllowOutboundEndpoint` 都可能被并发调用，回调应及时返回。[端点过滤示例](../examples/discovery/main.go)
 
 ## 热加载与宿主授权
 
@@ -244,7 +244,7 @@ for _, m := range matches {
 
 `IPMatch.Addresses` 给出签名授权中的两个主地址。显式拓扑下，宿主可据此核准网关、通过 `ApplyTopology` 安装路由权限，然后用 `ConnectPeerID(ctx, peer)` 建链。自动拓扑下，发送下游包时传入 `port.WriteIP(waysplice.PeerID{}, packet)`，节点会应用本机的导入规则、固定网关与流绑定。[网关实例](../examples/gateway/main.go) · [组地址与任播交付](addressing.md)
 
-两个成员共用外层 NAT，而其中一个成员还在内层网关之后时，中间网段上的成员可能无法经公网地址回连。如果宿主知道内层网关面向中间网段的映射，例如 UDP `100.64.0.2:45001`，可以将它加入内层成员的 `Options.Transport.AdvertiseEndpoints`。采用默认通告策略时，中间网段的成员便可从签名介绍取得该地址并尝试直连。[NAT 场景重放](testing.md#运行测试) · [发现与选路机制](mesh.md#发现选路与中继)
+两个成员共用外层 NAT，而其中一个成员还在内层网关之后时，中间网段上的成员可能无法经公网地址回连。如果宿主知道内层网关面向中间网段的映射，例如 UDP `100.64.0.2:45001`，可以将它加入内层成员的 `Options.Transport.AdvertiseEndpoints`。采用默认通告策略时，中间网段的成员便可从签名介绍取得该地址并尝试直连。
 
 ## 排查重复地址与实例
 
@@ -271,7 +271,7 @@ for _, m := range matches {
 
 `Options.PathPolicy` 在启动前配置默认连接方式和集群主地址例外。`ApplyPathPolicy` 支持运行中替换整组规则。任一主地址的规则适用于已验证的整个双栈成员。两条地址规则并存时取允许方式的交集。
 
-`SetPeerPathPolicy(peerID, mode)` 以公钥身份附加限制，也可在发现前预设。`Auto` 清除附加限制，`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 同时阻止建链和接收该成员的签名介绍。用 `PeerPathPolicy` 或 `PeerPathPolicyByIP` 查询配置和叠加拓扑后的生效模式。[邻接与中继许可](mesh.md#发现选路与中继)
+`SetPeerPathPolicy(peerID, mode)` 以公钥身份附加限制，也可在发现前预设。`Auto` 清除附加限制，`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 同时阻止建链和接收该成员的签名介绍。用 `PeerPathPolicy` 或 `PeerPathPolicyByIP` 查询配置和叠加拓扑后的生效模式。
 
 ```go
 if err := node.ApplyPathPolicy(waysplice.PathPolicy{
@@ -300,7 +300,7 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 | 参数 | 默认值 | 作用范围 |
 | --- | --- | --- |
-| `MaxInboundHandshakes` | 256 | 所有地址族共用的入站直连建链名额。TCP 在 TLS 握手前占用，QUIC 在 TLS 握手后占用，两者均在会话注册或建链失败时释放。[共享端口容量](portshare.md#容量和部署边界) |
+| `MaxInboundHandshakes` | 256 | 所有地址族共用的入站直连建链上限。[共享端口容量](portshare.md#部署边界) |
 | `MaxCircuits` | 512 | 本机发起、终止和转发的电路合计占用，含正在建立的电路。用 `ControlStatus().Circuits` 读取当前占用。 |
 | `MaintenanceInterval` | 2 秒 | 重试拓扑中的离线邻居，清理过期路径和发现记录。 |
 | `Probe.Interval` | 继承 `MaintenanceInterval` | 本机对每条已建路径发起探活的目标间隔。 |
@@ -311,7 +311,7 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 ### 中继额度、权重与排空
 
-骨干承载的并发电路数取决于通信的成员对数。例如 208 个接入节点各连接 4 个服务，每对保持一条电路，经过同一骨干就占 832 个名额。以下示例为骨干设置 1024 个名额。[容量验收](testing.md#中继容量验收)
+骨干承载的并发电路数取决于通信的成员对数。例如 208 个接入节点各连接 4 个服务，每对保持一条电路，经过同一骨干就占 832 个名额。以下示例为骨干设置 1024 个名额。
 
 ```go
 opts.MaxCircuits = 1024
@@ -326,7 +326,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 每个入站电路从开始建链起占用直接邻居的额度，包括在本机终止的电路。示例将普通邻居限制在 16 条，指定骨干的零值覆盖允许它使用本机总容量。本机始发电路只计入总量。`RelayStatus().InboundCircuits` 给出各邻居的当前占用，`RejectedCapacity`、`RejectedPeerLimit`、`RejectedDraining` 分别累计本机因总量、邻居额度和排空而拒绝的次数。
 
-回程流量经同一骨干汇聚时，本机只能看到一个入向邻居。示例为它设置 8 倍字节权重，其他邻居默认为 1。本机拓扑条目的 `BytesPerSecond` 限制 IP 包与中继流共用的字节速率（字节/秒）。零值允许使用全部可用带宽，中继仍按邻居调度并限制每对邻居的并发写入。[调度与计量](mesh.md#数据交付与整形)
+回程流量经同一骨干汇聚时，本机只能看到一个入向邻居。示例为它设置 8 倍字节权重，其他邻居默认为 1。本机拓扑条目的 `BytesPerSecond` 限制 IP 包与中继流共用的字节速率（字节/秒）。零值允许使用全部可用带宽；权重按直接认证的邻居分配，同一骨干后的成员共享该骨干的份额。
 
 计划维护时调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。排空期间停止接纳新中转电路，既有电路仍可承载新操作，以本机为终点的连接仍可建立。宿主决定等待期限，通过 `SetTransitDraining(false)` 恢复接纳。立即撤回转发授权可用 `ApplyTopology` 撤销 `Transit`。[可运行示例](../examples/relay/main.go)
 
@@ -338,11 +338,11 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 2. 各跳宿主在自己的拓扑中批准电路的双向 `Links`，并为 R1、H、R2 设置 `Transit`。将 H 标为 `Restricted`，它的 `Links` 只列 R1、R2。在 H 的本地视图填入这两个邻居的可达物理端点。接收入站的邻居也必须允许 H 的连接。如果邻居本身受限，需要在它的私有视图批准 H 的物理来源。
 3. H 启动后会维护这两个邻居，也可调用 `ConnectPeerID` 等待邻接就绪。其他成员可以复用 H 主动建立的双向会话。期望 A 到 B 始终使用中继时，在 A、B 对彼此的集群主地址设置 `RelayOnly`。撤回 H 的 `Transit` 会拆除经 H 的电路，获准以 H 为终点的连接仍可建立。
 
-H 收到会合请求时只回复签名介绍。H 主动拨号、打洞和探测备线时，`Restricted` 与双向 `Links` 将直连范围限定到获准邻居。直接邻居能从套接字看到 H 的物理地址，此前已分发的签名记录也可能缓存至到期。[三节点示例](../examples/relay/main.go) · [五节点故障重放](testing.md#重放故障)
+H 收到会合请求时只回复签名介绍。H 主动拨号、打洞和探测备线时，`Restricted` 与双向 `Links` 将直连范围限定到获准邻居。直接邻居能从套接字看到 H 的物理地址，此前已分发的签名记录也可能缓存至到期。[三节点示例](../examples/relay/main.go)
 
 ## IP 收发与网关
 
-每个节点可附加一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和经过认证的端到端发送方 ID 交给 `receive(from, packet)`。端口回调可并发，在节点和端口锁外运行。在回调外关闭节点。`WriteIP(waysplice.PeerID{}, packet)` 能解析主地址和组地址；自动模式也可凭目的 IP 访问远端 VIP 或已导入的下游网段。宿主可传入选定成员的 ID，或用 `ResolveNextHop` 为当前包选择实例或网关。[下一跳与回程](addressing.md#下一跳与回程)
+每个节点可附加一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和经过认证的端到端发送方 ID 交给 `receive(from, packet)`。端口回调可并发。在回调外关闭节点。`WriteIP(waysplice.PeerID{}, packet)` 能解析主地址和组地址；自动模式也可凭目的 IP 访问远端 VIP 或已导入的下游网段。宿主可传入选定成员的 ID，或用 `ResolveNextHop` 为当前包选择实例或网关。[下一跳与回程](addressing.md#下一跳与回程)
 
 ```go
 gateway, ok := node.LookupPeer(gatewayPrimary)
@@ -372,7 +372,7 @@ return err
 
 网关示例在外层使用 TLS/TCP。客户端用 `RefreshIP` 发现网关、用 `ApplyTopology` 批准下游前缀，在 gVisor 中为站点前缀和默认出口安装路由。两个下游的 IPv4 和 IPv6 UDP 回显可核对实际出口。[双栈网关源码](../examples/gateway/main.go)
 
-通过 `waysplicegvisor.NewEndpoint` 独占节点 IP 端口，再用 `CreateNIC` 加入用户态网络栈。注册失败调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。`Options.MaxIPSize` 默认 65535 字节，可设为 1280～65535。双栈 NIC 的默认 MTU 取 1300 字节与该上限的较小值。用 `node.RecommendedMTU(gateway, destination.Is6(), int(ep.MTU()))` 按路径估算路由 MTU。建链前取节点和 NIC 上限的较小值，建链后再考虑对端收包上限和 QUIC 数据报预算。[适配器](../waysplicegvisor/endpoint.go) · [路径 MTU](mesh.md#路由-mtu)
+通过 `waysplicegvisor.NewEndpoint` 独占节点 IP 端口，再用 `CreateNIC` 加入用户态网络栈。注册失败调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。`Options.MaxIPSize` 默认 65535 字节，可设为 1280～65535。双栈 NIC 的默认 MTU 取 1300 字节与该上限的较小值。用 `node.RecommendedMTU(gateway, destination.Is6(), int(ep.MTU()))` 按路径估算路由 MTU。建链前取节点和 NIC 上限的较小值，建链后再考虑对端收包上限和 QUIC 数据报预算。[适配器](../waysplicegvisor/endpoint.go)
 
 访问下游失败时，沿报文方向检查以下设置。
 
@@ -423,7 +423,7 @@ defer resp.Body.Close()
 
 ## gVisor 的 IPv4 网关构建
 
-本项目使用 gVisor 的 `go` 分支。当前固定版本 `83df8eae069e` 在 IPv4 单播转发复制报文后，仍从先前借用的原包头读取 TTL。复制会使这份视图失效，缓冲池复用时可读到错误值；普通转发测试可能未触发复用。使用该版本构建 IPv4 转发网关时，应用仓库补丁，在复制后重新获取包头再读取 TTL，保留过滤规则对 TTL 的修改。在宿主应用的模块根目录执行以下命令，将 `/path/to/gvisor-ipv4-ttl.patch` 换成补丁的实际路径。[上游转发实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835) · [IPv4 转发补丁](../patches/gvisor-ipv4-ttl.patch)
+构建使用固定 gVisor 版本 `83df8eae069e` 的 IPv4 转发网关时，先应用[网关补丁](../patches/gvisor-ipv4-ttl.patch)。在宿主应用的模块根目录执行，将补丁路径替换为实际路径。
 
 ```sh
 go mod vendor

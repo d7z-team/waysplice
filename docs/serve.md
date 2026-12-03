@@ -1,5 +1,7 @@
 # 运行节点
 
+[CLI 完整参考](cli.md#serve) · [状态命令参数](cli.md#status)
+
 通过 CLI 签发后，部署目录需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式从两条链上各证书签入的地址取得 CRL，冷启动和内网不可用时使用外部 HTTPS 入口。先校验，再启动。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
 
 ```sh
@@ -100,17 +102,17 @@ A 和 B 可以各自只连接 H。访问一个未知的成员主地址会触发�
 
 ```yaml
 forwards:
-  mesh_to_host:
-    - protocol: tcp
-      listen: ":8443"
-      target: "127.0.0.1:443"
-  host_to_mesh:
-    - protocol: udp
-      listen: "127.0.0.1:5300"
-      target: "[fd13::2]:53"
+  - direction: mesh_to_host
+    protocol: tcp
+    listen: ":8443"
+    target: "127.0.0.1:443"
+  - direction: host_to_mesh
+    protocol: udp
+    listen: "127.0.0.1:5300"
+    target: "[fd13::2]:53"
 ```
 
-每个已绑定的监听在 `waysplice status --json` 的 `forwards` 中占一项。`direction`、`protocol`、`listen`、`target` 分别给出方向、协议、实际监听地址和转发目标。监听配置为 `127.0.0.1:0` 时，`listen` 包含已分配的端口。
+每个已绑定的监听在 `waysplice status --json` 的 `forwards` 中占一项。`direction`、`protocol`、`listen`、`target` 分别给出配置的方向、协议、实际监听地址和转发目标。监听配置为 `127.0.0.1:0` 时，`listen` 包含已分配的端口。
 
 第一条让集群成员通过本节点的 8443 访问宿主服务。第二条让本机应用通过 UDP 5300 访问远端集群服务。目标看到转发端的源地址。TCP 保留半关闭，允许服务在请求方结束写入后继续响应。UDP 按客户端地址和端口维护独立套接字，每个监听默认容纳 1024 个会话，双向空闲两分钟后释放。取消转发会关闭活动套接字并唤醒阻塞的收发。仅需发现、传输或中继的节点可设置 `interface.mode` 为 `none`。
 
@@ -122,26 +124,28 @@ forwards:
 anycast_ips:
   - 10.13.0.200
 forwards:
-  mesh_to_host:
-    - protocol: udp
-      listen: "10.13.0.200:53"
-      target: "127.0.0.1:5353"
-    - protocol: tcp
-      listen: "10.13.0.200:53"
-      target: "127.0.0.1:5353"
+  - direction: mesh_to_host
+    protocol: udp
+    listen: "10.13.0.200:53"
+    target: "127.0.0.1:5353"
+  - direction: mesh_to_host
+    protocol: tcp
+    listen: "10.13.0.200:53"
+    target: "127.0.0.1:5353"
 ```
 
 部署后，已入网的 TUN 客户端可以用 `dig @10.13.0.200 example.org` 查询。使用 netstack 的客户端可在本机开放回环端口：
 
 ```yaml
 forwards:
-  host_to_mesh:
-    - protocol: udp
-      listen: "127.0.0.1:1053"
-      target: "10.13.0.200:53"
-    - protocol: tcp
-      listen: "127.0.0.1:1053"
-      target: "10.13.0.200:53"
+  - direction: host_to_mesh
+    protocol: udp
+    listen: "127.0.0.1:1053"
+    target: "10.13.0.200:53"
+  - direction: host_to_mesh
+    protocol: tcp
+    listen: "127.0.0.1:1053"
+    target: "10.13.0.200:53"
 ```
 
 ```sh

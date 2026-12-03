@@ -21,7 +21,7 @@ type boundForward struct {
 func openForward(ctx context.Context, b deploycfg.Binding, n *waysplicegvisor.Network) (boundForward, error) {
 	dialContext := n.DialContext
 	direction := "host_to_mesh"
-	if b.Mesh {
+	if b.ListenOnMesh {
 		dialContext = (&net.Dialer{}).DialContext
 		direction = "mesh_to_host"
 	}
@@ -36,7 +36,7 @@ func openForward(ctx context.Context, b deploycfg.Binding, n *waysplicegvisor.Ne
 	var err error
 	if b.Protocol == "tcp" {
 		var l net.Listener
-		if b.Mesh {
+		if b.ListenOnMesh {
 			l, err = n.ListenTCP(b.Listen)
 		} else {
 			l, err = lc.Listen(ctx, family, b.Listen.String())
@@ -49,7 +49,7 @@ func openForward(ctx context.Context, b deploycfg.Binding, n *waysplicegvisor.Ne
 		addr = l.Addr().(*net.TCPAddr).AddrPort()
 	} else {
 		var pc net.PacketConn
-		if b.Mesh {
+		if b.ListenOnMesh {
 			pc, err = n.ListenUDP(b.Listen)
 		} else {
 			pc, err = lc.ListenPacket(ctx, family, b.Listen.String())

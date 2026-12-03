@@ -121,18 +121,46 @@ func TestPKICommands(t *testing.T) {
 }
 
 func TestHelp(t *testing.T) {
-	for _, tc := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"-h"}, "keygen|root|request|issue|init|serve|revoke|crl|status|inspect|verify"},
-		{[]string{"issue", "-h"}, "-approved-key"},
-		{[]string{"verify", "-h"}, "node or grant"},
+	for _, tc := range []struct{ command, flag string }{
+		{"keygen", "-algorithm"},
+		{"root", "-path-len"},
+		{"request", "-key"},
+		{"issue", "-approved-key"},
+		{"init", "-first"},
+		{"serve", "-retire-delay"},
+		{"revoke", "-serial"},
+		{"crl", "-refresh"},
+		{"status", "-ca"},
+		{"inspect", "-fingerprint"},
+		{"verify", "-peer"},
 	} {
-		var b bytes.Buffer
-		require.NoError(t, Run(t.Context(), tc.args, nil, &b, &b))
-		require.Contains(t, b.String(), tc.want)
+		t.Run(tc.command, func(t *testing.T) {
+			var b bytes.Buffer
+			require.NoError(t, Run(t.Context(), []string{tc.command, "--help"}, nil, &b, &b))
+			require.Contains(t, b.String(), "Usage: waysplice pki "+tc.command)
+			require.Contains(t, b.String(), tc.flag)
+			require.Contains(t, b.String(), "Example:")
+		})
 	}
+	var b bytes.Buffer
+	require.NoError(t, Run(t.Context(), []string{"--help"}, nil, &b, &b))
+	for command := range commandHelp {
+		require.Contains(t, b.String(), command)
+	}
+}
+
+func TestKeyPasswordFile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, content := range []string{"", "\r\n"} {
+		require.NoError(t, os.WriteFile("password", []byte(content), 0o600))
+		err := Run(t.Context(), []string{"keygen", "--password-file", "password", "--out", "node.key"}, nil, io.Discard, io.Discard)
+		require.ErrorContains(t, err, "password file must not be empty")
+		_, err = os.Stat("node.key")
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
+	require.NoError(t, Run(t.Context(), []string{"keygen", "--out", "node.key"}, nil, io.Discard, io.Discard))
+	_, err := readKey("node.key", "password")
+	require.ErrorContains(t, err, "password file must not be empty")
 }
 
 func TestIssuerCommandLifecycle(t *testing.T) {

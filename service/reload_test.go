@@ -3,14 +3,19 @@ package service
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service/localapi"
+	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
 	"github.com/stretchr/testify/require"
 )
@@ -107,4 +112,79 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 	report = c.reload(t.Context(), node, r)
 	require.Contains(t, report.Unchanged, "trust.policy")
 	require.True(t, node.ControlStatus().Ready)
+}
+
+func TestChaosForwardReload(t *testing.T) {
+	opts, err := demo.NodeOptions(demo.NewHost(1), demo.NewHost(2))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+	path := filepath.Join(dir, "node.yml")
+	physical, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	opts[1].Transport.TCP4 = physical
+	peer, err := waysplice.New(t.Context(), opts[1])
+	require.NoError(t, err)
+	defer peer.Close()
+	network, err := waysplicegvisor.NewNetwork(peer, waysplicegvisor.Options{}, waysplice.RouteTable{})
+	require.NoError(t, err)
+	defer network.Close()
+	listener, err := network.ListenTCP(netip.MustParseAddrPort("[fd13::2]:80"))
+	require.NoError(t, err)
+	require.NoError(t, peer.Start())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err == nil {
+			defer conn.Close()
+			_, _ = io.Copy(conn, conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = listener.Close()
+		<-done
+	})
+	original := fmt.Sprintf("revocation: {required: false}\ntransport: {listen: {}}\nstatic_peers: ['tcp://%s']\nforwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::2]:80'}]\n", physical.Addr())
+	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
+	svc, err := Start(t.Context(), path, Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, svc.Close()) }()
+	before, err := svc.Status(t.Context(), netip.Addr{})
+	require.NoError(t, err)
+	require.Len(t, before.Forwards, 1)
+	require.NotZero(t, before.Forwards[0].Listen.Port())
+	conn, err := net.DialTimeout("tcp", before.Forwards[0].Listen.String(), time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	for _, content := range []string{
+		"forwards: [",
+		strings.Replace(original, "target: '[fd13::2]:80'", "target: '[fd13::2]:81'", 1),
+		original,
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		report, err := svc.Reload(t.Context())
+		require.NoError(t, err)
+		switch content {
+		case "forwards: [":
+			require.NotEmpty(t, report.Failed)
+		case original:
+			require.Empty(t, report.Restart)
+			require.Empty(t, report.Failed)
+		default:
+			require.Equal(t, []string{"forwards"}, report.Restart)
+			require.Empty(t, report.Failed)
+		}
+		after, err := svc.Status(t.Context(), netip.Addr{})
+		require.NoError(t, err)
+		require.True(t, after.Node.Ready)
+		require.Equal(t, before.Forwards, after.Forwards)
+		_, err = conn.Write([]byte("echo"))
+		require.NoError(t, err)
+		var reply [4]byte
+		_, err = io.ReadFull(conn, reply[:])
+		require.NoError(t, err)
+		require.Equal(t, "echo", string(reply[:]))
+	}
 }

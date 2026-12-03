@@ -105,6 +105,15 @@ func format(s localapi.Snapshot) string {
 func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
 	f := flag.NewFlagSet("waysplice status", flag.ContinueOnError)
 	f.SetOutput(diagnostics)
+	f.Usage = func() {
+		_, _ = fmt.Fprintln(f.Output(), `Query a running node over its Linux management socket.
+Usage: waysplice status [flags]
+Enable management in node.yml or start serve with --socket; use the same service user.
+This command queries a live node, not CA history (waysplice pki status).
+Example: waysplice status --ip 10.13.0.8 --json`)
+		_, _ = fmt.Fprintln(f.Output(), "\nFlags:")
+		f.PrintDefaults()
+	}
 	socket := f.String("socket", localapi.DefaultSocket(), "local management socket")
 	ip := f.String("ip", "", "inspect a destination IP")
 	asJSON := f.Bool("json", false, "print JSON")

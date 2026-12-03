@@ -23,6 +23,7 @@ func runIssuer(ctx context.Context, args []string, out, diagnostics io.Writer) e
 	op := args[0]
 	f := flag.NewFlagSet("waysplice pki "+op, flag.ContinueOnError)
 	f.SetOutput(diagnostics)
+	setUsage(f, op)
 	var caFile, keyFile, passwordFile, stateDir, baseline, listen, certFile, serialText string
 	var first, refresh bool
 	var delay time.Duration
@@ -31,7 +32,7 @@ func runIssuer(ctx context.Context, args []string, out, diagnostics io.Writer) e
 	f.StringVar(&caFile, "ca", "", "complete CA PEM chain, issuer first and trusted root last")
 	if op != "status" {
 		f.StringVar(&keyFile, "key", "", "CA PKCS#8 private key")
-		f.StringVar(&passwordFile, "password-file", "", "CA key password file")
+		f.StringVar(&passwordFile, "password-file", "", "non-empty CA key password file")
 	}
 	f.StringVar(&stateDir, "state", "", "CA state directory (default: .waysplice/issuers/CA-fingerprint)")
 	switch op {

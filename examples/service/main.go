@@ -46,10 +46,10 @@ transport:
     udp:
       - 127.0.0.1:0
 forwards:
-  host_to_mesh:
-    - protocol: tcp
-      listen: 127.0.0.1:0
-      target: 10.13.0.2:8080
+  - direction: host_to_mesh
+    protocol: tcp
+    listen: 127.0.0.1:0
+    target: 10.13.0.2:8080
 `
 		if err := os.WriteFile(path, []byte(deployment), 0o600); err != nil {
 			return err

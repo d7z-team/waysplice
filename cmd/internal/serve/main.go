@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -16,6 +17,15 @@ import (
 func Run(ctx context.Context, args []string, diagnostics io.Writer) error {
 	f := flag.NewFlagSet("waysplice serve", flag.ContinueOnError)
 	f.SetOutput(diagnostics)
+	f.Usage = func() {
+		_, _ = fmt.Fprintln(f.Output(), `Run a mesh node from YAML until SIGINT or SIGTERM.
+Usage: waysplice serve [flags]
+--check validates offline without opening listeners or downloading CRLs.
+On Unix, SIGHUP reloads credentials, path policy and local denial rules.
+Example: waysplice serve --check -c node.yml`)
+		_, _ = fmt.Fprintln(f.Output(), "\nFlags:")
+		f.PrintDefaults()
+	}
 	path := f.String("c", "node.yml", "path to node YAML configuration")
 	socket := f.String("socket", "", "enable management at an absolute Unix socket path")
 	check := f.Bool("check", false, "validate credentials and configuration and exit")

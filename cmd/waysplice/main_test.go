@@ -83,8 +83,8 @@ func TestServeProcesses(t *testing.T) {
 	require.NoError(t, err)
 	var tcpAddr, udpAddr string
 	for i, forward := range []string{
-		"  host_to_mesh:\n    - {protocol: udp, listen: '127.0.0.1:0', target: '[fd13::2]:8053'}\n    - {protocol: tcp, listen: '127.0.0.1:0', target: '10.13.0.200:8443'}",
-		fmt.Sprintf("  mesh_to_host:\n    - {protocol: udp, listen: ':8053', target: '%s'}\n    - {protocol: tcp, listen: '10.13.0.200:8443', target: '%s'}", udp.LocalAddr(), tcp.Addr()),
+		"  - {direction: host_to_mesh, protocol: udp, listen: '127.0.0.1:0', target: '[fd13::2]:8053'}\n  - {direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '10.13.0.200:8443'}",
+		fmt.Sprintf("  - {direction: mesh_to_host, protocol: udp, listen: ':8053', target: '%s'}\n  - {direction: mesh_to_host, protocol: tcp, listen: '10.13.0.200:8443', target: '%s'}", udp.LocalAddr(), tcp.Addr()),
 	} {
 		dir := t.TempDir()
 		require.NoError(t, demo.WriteCredentials(dir, opts[i].Auth))
@@ -226,13 +226,13 @@ func TestServeCheckConfiguration(t *testing.T) {
 
 	for _, tc := range []struct{ body, want string }{
 		{"static_peers: [tcp://127.0.0.1:0]", "static_peers"},
-		{"forwards: {host_to_mesh: [{protocol: udp, listen: '127.0.0.1:5300', target: '[fd13::2%eth0]:53'}]}", "invalid service"},
+		{"forwards: [{direction: host_to_mesh, protocol: udp, listen: '127.0.0.1:5300', target: '[fd13::2%eth0]:53'}]", "forwards[0].target: invalid service"},
 		{"interface: {mode: kernel}", "unknown mode"},
 		{"pki: {renew: {identity: [http://invalid.test]}}", "pki.renew"},
 		{"transport: {lstn: {}}", "field lstn"},
 		{"static_peers: []\n---\n{}", "single YAML document"},
 		{"routes: {advertise: [192.0.2.0/24]}", "outside local grant"},
-		{"forwards: {host_to_mesh: [{protocol: tcp, listen: '0.0.0.0:8800', target: '10.13.0.2:80'}, {protocol: tcp, listen: '127.0.0.1:8800', target: '10.13.0.2:81'}]}", "duplicate"},
+		{"forwards: [{direction: host_to_mesh, protocol: tcp, listen: '0.0.0.0:8800', target: '10.13.0.2:80'}, {direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:8800', target: '10.13.0.2:81'}]", "forwards[1].listen: duplicate"},
 	} {
 		require.NoError(t, os.WriteFile(path, []byte(tc.body), 0o600))
 		err := serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard)
@@ -243,4 +243,22 @@ func TestServeCheckConfiguration(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pki", "root.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: foreign.Chain[0].Raw}), 0o600))
 	require.NoError(t, os.WriteFile(path, minimal, 0o600))
 	require.ErrorContains(t, serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard), "cluster CA signature")
+}
+
+func TestCommandHelp(t *testing.T) {
+	t.Chdir(t.TempDir())
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	for _, command := range []string{"", "serve", "status", "pki", "version"} {
+		t.Run(command, func(t *testing.T) {
+			args := []string{"--"}
+			if command != "" {
+				args = append(args, command)
+			}
+			args = append(args, "--help")
+			out, err := exec.CommandContext(t.Context(), exe, args...).CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			require.Contains(t, string(out), "Usage: waysplice")
+		})
+	}
 }

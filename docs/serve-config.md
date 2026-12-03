@@ -1,6 +1,6 @@
 # waysplice serve 配置参考
 
-`waysplice serve -c node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve -check -c node.yml` 离线校验证书、配置、路由和证书中的吊销分发点。实际启动时才绑定监听、接入网卡和下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务)
+`waysplice serve -c node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve -check -c node.yml` 离线校验证书、配置、路由和证书中的吊销分发点。实际启动时才绑定监听、接入网卡和下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
 
 ## 节点配置
 
@@ -33,7 +33,34 @@
 | `interface.mtu` | `1300` | 网卡 MTU，以字节计，最小 1280，最大为节点收包上限。适用于 tun、netstack 和 external |
 | `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 Linux TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
 | `routes.accept` | 空列表 | 每项填写集群许可内的目的 `prefix`，可选的 `via` 为其他节点的 IPv4 或 IPv6 集群主地址。相同前缀只填一次，重叠时按最长本地前缀。省略网关则自动选路，指定网关则仅使用它对该目的有效的签名通告。三个 IP 接口模式共用此策略。IPv4 和 IPv6 默认出口分别配置。变更前缀或网关需重启，仅调整顺序无需重启。 |
-| `forwards.mesh_to_host`、`forwards.host_to_mesh` | 空列表 | 仅限 netstack。每项必填 `protocol`（tcp/udp）、`listen`、`target`。宿主监听和目标用明确 IP:端口；集群监听可选单个主地址或已启用的 VIP。`:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 监听可填端口 0 自动分配，实际端口见 `waysplice status`。目标端口须非零。IPv6 端口地址形如 `"[fd13::2]:53"` |
+| `forwards` | 空列表 | netstack 端口转发列表，见下节。 |
+
+## 端口转发
+
+```yaml
+forwards:
+  - direction: mesh_to_host
+    protocol: tcp
+    listen: ':8080'
+    target: '127.0.0.1:18080'
+  - direction: host_to_mesh
+    protocol: udp
+    listen: '127.0.0.1:5353'
+    target: '[fd13::2]:53'
+```
+
+每项必填以下四个字段。`forwards: []` 或省略表示没有转发，列表按声明顺序启动。
+
+| 字段 | 约束 |
+| --- | --- |
+| `direction` | 必须显式选择：`mesh_to_host` 在集群监听、向宿主拨号；`host_to_mesh` 在宿主监听、向集群拨号。 |
+| `protocol` | `tcp` 或 `udp`。 |
+| `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
+| `target` | 明确单播 IP 和非零端口，IPv6 形如 `[fd13::2]:53`。 |
+
+宿主和集群使用独立的套接字空间，`direction` 决定监听与拨号所在的网络。集群监听只允许本机主地址或已启用的 VIP；宿主监听由系统检查地址是否可绑定。
+
+实际绑定地址见 `waysplice status`。同一网络侧、协议、地址族的重叠监听会被拒绝，错误标出 `forwards[索引].字段`。转发仅限 `interface.mode: netstack`，修改需重启。
 
 TCP 和 UDP 转发拨号均以 15 秒为上限。每个 TCP 监听器最多同时占用 128 条连接，包含正在拨号的连接，双向空闲 5 分钟后释放。
 
@@ -84,6 +111,6 @@ pki:
 | `trust.deny_peers` | 空列表 | 按 PeerID 拒绝公钥及其同钥续签。 |
 | `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
-HTTP 入口仅在集群就绪且已有目标认证路径时使用。netstack 复用已有 gVisor 栈，Linux TUN 拨号绑定设备，宿主 VPN 可通过 `service.Options.DialMeshTCP` 提供受约束的拨号器。
+HTTP 入口仅在集群就绪且已有目标认证路径时使用；宿主 VPN 的集群拨号接入见[Go 指南](integration.md#热加载与宿主授权)。
 
-名单仅在进程内按 HTTP 缓存规则复用。`max-age` 或 `Expires` 决定新鲜期，扣除响应年龄，且使用期限以签名的 `nextUpdate` 为上限。缓存按 URL 隔离，编号及已知撤权按签发者统一维护。缓存需要复核时，请求指示代理向源站验证。签名仍有效且有 ETag 或 Last-Modified 时使用条件请求，304 可更新 HTTP 缓存期限。签名已到期时重新获取完整名单。`no-store` 使后续准入重新获取名单。吊销索引容量不足时，两种模式均拒绝依赖该签发者的准入，直到能够接纳有效名单。手动规则可热重载。[状态与复核](serve.md#证书吊销) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111)
+名单仅在进程内按 HTTP 缓存规则复用。`max-age` 或 `Expires` 决定新鲜期，扣除响应年龄，且使用期限以签名的 `nextUpdate` 为上限。缓存需要复核时向源站验证，切换入口也不能回滚编号或遗忘已知撤权。签名仍有效且有 ETag 或 Last-Modified 时使用条件请求，304 可更新 HTTP 缓存期限。签名已到期时重新获取完整名单。`no-store` 使后续准入重新获取名单。名单超过验证容量时拒绝依赖该签发者的准入，需处理容量或轮换 CA。手动规则可热重载。[状态与复核](serve.md#证书吊销) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111)
