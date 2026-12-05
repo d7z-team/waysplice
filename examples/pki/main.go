@@ -58,7 +58,7 @@ func run() error {
 		return err
 	}
 	// The issuer approves the known public key independently of the submitted CSR.
-	enrollment, err := demo.Enrollment(key.Public(), netip.MustParseAddr("10.13.0.1"), netip.MustParseAddr("fd13::1"), nil)
+	enrollment, err := demo.GrantProfile(key.Public(), netip.MustParseAddr("10.13.0.1"), netip.MustParseAddr("fd13::1"), nil)
 	if err != nil {
 		return err
 	}

@@ -12,20 +12,20 @@ quic-go 的 `failed to sufficiently increase receive buffer size` 表示物理�
 
 ## 证书服务与本机管理
 
-签发与 CRL 事务在 `pki/issuer`，HTTP 证明与缓存位于 `internal/pkihttp`，节点安装与确认位于 `service`。节点本机接口使用 `service/localapi`。[签发引擎](../../pki/issuer) · [部署配置](../../internal/deploycfg/config.go)
+签发与 CRL 事务在 `pki/issuer`，共享证明位于 `pki/renewal`、HTTP 层在 `pki/issuerhttp`，使用方证据在 `internal/pkihttp`，节点候选与激活在 `service`。节点本机接口使用 `service/localapi`。[签发引擎](../../pki/issuer) · [部署配置](../../internal/deploycfg/config.go)
 
 ```sh
-go test -race ./pki/issuer ./internal/pkihttp ./service/... ./cmd/waysplice
+go test -race ./pki/... ./internal/pkihttp ./service/... ./cmd/waysplice
 ```
 
 | 场景 | 验收行为 |
 | --- | --- |
-| 文件事务 | 意图、签名结果和提交边界中断恢复；CRL 编号预留；多个写者与撤权竞争、锁等待取消和无私钥历史读取。[事务测试](../../pki/issuer/issuer_test.go) |
-| 换证 | 同钥同权限、丢响应取回、安装失败、未确认不退役、新凭据安装后确认失败、完整服务停启后补确认、撤权覆盖后继。[签发测试](../../pki/issuer/issuer_test.go) · [真实节点](../../service/renewal_integration_test.go) |
-| 委派与缓存 | 身份中间 CA、站点 CA、跨根和范围校验、标准新鲜期与条件请求、CLI 发布后更新 ETag。[委派证明](../../pki/issuer/issuer_test.go) · [HTTP 缓存](../../internal/pkihttp/revocation_test.go) |
+| 文件事务 | 意图、签名结果和提交边界中断恢复；CRL 编号预留；多个写者与撤权竞争、锁等待取消、导出数据隔离和无私钥历史读取。[事务测试](../../pki/issuer/issuer_test.go) |
+| 换证 | 同钥同权限、丢响应恢复、自然重叠、独立角色故障、中间 CA 重载后的续约、候选持久化与重启、显式后继及公钥撤权。[签发测试](../../pki/issuer/issuer_test.go) · [真实节点](../../service/renewal_integration_test.go) |
+| 委派与缓存 | 身份中间 CA、站点 CA、跨根和范围校验、标准新鲜期与条件请求、CLI 发布后更新 ETag。[委派证明](../../pki/issuer/issuer_test.go) · [HTTP 缓存](../../internal/pkihttp/revocation_test.go) · [证据淘汰与写盘故障](../../internal/pkihttp/evidence_test.go) |
 | 集群证书服务 | 首次 HTTPS 准入、已认证路径上的 HTTP、集群不可用后的外部恢复、请求取消与拨号清理。[端到端恢复](../../e2e/certificate_services_test.go) · [传输隔离](../../internal/pkihttp/client_test.go) |
 | 端口转发 | 显式方向选择集群或宿主监听、双栈与 VIP 绑定、端口 0 和重叠监听校验；`TestChaosForwardReload` 在配置损坏、待重启变化与恢复期间核对同一 TCP 连接的回执和监听地址。[配置校验](../../internal/deploycfg/config_test.go) · [重载故障](../../service/reload_test.go) |
-| 本机管理 | Unix 套接字权限、异常退出与重载。[监听测试](../../service/internal/localsocket/socket_linux_test.go) · [双进程](../../cmd/waysplice/main_test.go) |
+| 本机管理 | 离线检查保持部署目录不变、Unix 套接字权限、异常退出及本地 CRL 重载。[监听测试](../../service/internal/localsocket/socket_linux_test.go) · [双进程](../../cmd/waysplice/main_test.go) |
 
 `make build` 直接构建 Go 命令，`make package` 生成 Linux 软件包。
 
@@ -41,6 +41,8 @@ go test -race ./pki/issuer ./internal/pkihttp ./service/... ./cmd/waysplice
 go build -o /tmp/waysplice ./cmd/waysplice
 sudo bash e2e/linux/tun.sh /tmp/waysplice
 ```
+
+容器中的 root 仍可能受设备策略限制；无法提供 TUN 或网络命名空间时，可在 QEMU 等完整 Linux 虚拟机内运行同一脚本，无需模拟 TUN 接口。
 
 ## 按问题选择测试
 

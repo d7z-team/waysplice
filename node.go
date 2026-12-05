@@ -95,6 +95,12 @@ type AuthOptions struct {
 	DialMeshTCP func(context.Context, netip.AddrPort) (net.Conn, error)
 	// AllowUnknownRevocation permits a verified certificate when its CRL is unavailable.
 	AllowUnknownRevocation bool
+	// CRLs supplies explicitly provisioned signed revocation lists.
+	CRLs [][]byte
+	// CRLCacheDir persists accepted versions and known withdrawals. Empty disables disk caching.
+	CRLCacheDir string
+	// ServiceRoots overrides system HTTPS trust for certificate services.
+	ServiceRoots *x509.CertPool
 	// TrustedEntrypoints identifies approved first contacts in this cluster by public key.
 	TrustedEntrypoints []PeerID
 	// TrustedEndpoints permits disclosure of the local grant on explicit outbound
@@ -307,6 +313,7 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 // New creates a node with the supplied credentials and topology. On success,
 // the node owns the supplied sockets and listeners. Close releases them even before Start.
 // With no sockets or listeners the node can still dial outbound TCP.
+// Structurally valid expired credentials allow recovery; ControlStatus().Ready reports authorization.
 // Canceling parent shuts down a started node.
 func New(parent context.Context, o Options) (*Node, error) {
 	if parent == nil {
@@ -395,11 +402,11 @@ func New(parent context.Context, o Options) (*Node, error) {
 	for n.instance == (InstanceID{}) {
 		rand.Read(n.instance[:])
 	}
-	c.until, err = n.credentialDeadline(ctx, view, c)
-	if err != nil {
+	if err := n.validateCredentialStructure(view, c); err != nil {
 		cancel()
 		return nil, err
 	}
+	c.until, _ = n.credentialDeadline(ctx, view, c)
 	if err := n.checkLocalIntroductionBudget(view, c); err != nil {
 		cancel()
 		return nil, err
@@ -408,9 +415,8 @@ func New(parent context.Context, o Options) (*Node, error) {
 		cancel()
 		return nil, err
 	}
-	if !time.Now().Before(c.until) {
-		cancel()
-		return nil, ErrPathPolicy
+	if !o.Auth.AllowUnknownRevocation || len(o.Auth.CRLs) > 0 {
+		c.until = time.Time{}
 	}
 	for _, chain := range [][]*x509.Certificate{c.nodeChain, c.grantChain} {
 		for _, cert := range chain {
@@ -419,7 +425,11 @@ func New(parent context.Context, o Options) (*Node, error) {
 			}
 		}
 	}
-	n.crls = pkihttp.NewVerifier(pkihttp.NewClient(pkihttp.ClientOptions{HostDial: o.Transport.DialTCP, MeshDial: n.DialCertificateTCP, RootCA: o.Auth.RootCA}))
+	n.crls = pkihttp.NewVerifier(pkihttp.NewClient(pkihttp.ClientOptions{HostDial: o.Transport.DialTCP, MeshDial: n.DialCertificateTCP, Roots: o.Auth.ServiceRoots}))
+	if err := n.crls.Configure(o.Auth.CRLs, o.Auth.CRLCacheDir); err != nil {
+		cancel()
+		return nil, err
+	}
 	n.cred.Store(c)
 	n.policy.Store(view)
 	n.shaper.setRate(n.ctx, view.members[n.id].BytesPerSecond)

@@ -22,6 +22,7 @@ import (
 	"gopkg.d7z.net/waysplice/internal/deploycfg"
 	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -125,6 +126,18 @@ func readYAML(path string, dst any) error {
 	return nil
 }
 
+func (c *settings) readCRLFiles() ([][]byte, error) {
+	var lists [][]byte
+	for _, path := range c.Revocation.Files {
+		data, err := os.ReadFile(c.resolve(path))
+		if err != nil {
+			return nil, err
+		}
+		lists = append(lists, data)
+	}
+	return lists, nil
+}
+
 func readSettings(path string) (*settings, error) {
 	c := settings{path: path}
 	if err := readYAML(path, &c); err != nil {
@@ -141,11 +154,8 @@ func readSettings(path string) (*settings, error) {
 
 	for role, bases := range c.PKI.Renew {
 		urls, err := pkihttp.NormalizeServiceURLs(bases)
-		if (role != pkihttp.Identity && role != pkihttp.Grant) || len(urls) == 0 || err != nil {
+		if (role != renewal.Identity && role != renewal.Grant) || len(urls) == 0 || err != nil {
 			return nil, fmt.Errorf("pki.renew: invalid role or certificate services for %q", role)
-		}
-		if c.Revocation.IsRequired() && !pkihttp.HasHTTPS(urls) {
-			return nil, fmt.Errorf("pki.renew: %s requires an HTTPS recovery service", role)
 		}
 		c.PKI.Renew[role] = urls
 	}
@@ -181,6 +191,20 @@ func loadConfig(path string, opts Options) (*config, error) {
 	auth.ClusterCA = chain[len(chain)-1]
 	if err := auth.ClusterCA.CheckSignatureFrom(auth.RootCA); err != nil {
 		return nil, fmt.Errorf("cluster CA signature: %w", err)
+	}
+	if auth.CRLs, err = c.readCRLFiles(); err != nil {
+		return nil, err
+	}
+	auth.CRLCacheDir = c.resolve(cmp.Or(c.Revocation.CacheDir, ".waysplice/crls"))
+	if c.PKI.ServiceRoots != "" {
+		data, e := os.ReadFile(c.resolve(c.PKI.ServiceRoots))
+		if e != nil {
+			return nil, e
+		}
+		auth.ServiceRoots = x509.NewCertPool()
+		if !auth.ServiceRoots.AppendCertsFromPEM(data) {
+			return nil, errors.New("pki.service_roots: no certificates")
+		}
 	}
 	auth.Certificates = set
 	c.cluster, err = pki.ReadClusterCA(auth.ClusterCA)

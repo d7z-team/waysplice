@@ -8,7 +8,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
 	"io"
 	"log"
 	"net"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 
 	"github.com/stretchr/testify/require"
 )
@@ -107,7 +107,9 @@ func TestCertificateHTTPSVerification(t *testing.T) {
 		server.Config.ErrorLog = log.New(io.Discard, "", 0)
 		server.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 		server.StartTLS()
-		client := NewClient(ClientOptions{RootCA: root})
+		roots := x509.NewCertPool()
+		roots.AddCert(root)
+		client := NewClient(ClientOptions{Roots: roots})
 		response, err := client.Get(server.URL)
 		if ipSAN {
 			require.NoError(t, err)
@@ -141,46 +143,35 @@ func testRenewalIdentity(t *testing.T) (pki.Issuer, tls.Certificate) {
 
 func TestRenewalEndpointDenialAndRetry(t *testing.T) {
 	issuer, identity := testRenewalIdentity(t)
-	var code atomic.Int32
-	var mirrorRequests atomic.Int32
-	first := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/challenge" {
-			_, _ = io.WriteString(w, `"first"`)
-			return
-		}
-		w.WriteHeader(int(code.Load()))
-	}))
+	var code, mirrorRequests atomic.Int32
+	first := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(int(code.Load())) }))
 	defer first.Close()
-	certificate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: identity.Certificate[0]})
 	mirror := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mirrorRequests.Add(1)
-		if r.URL.Path == "/v1/challenge" {
-			_, _ = io.WriteString(w, `"second"`)
-			return
-		}
-		var request Request
+		require.Equal(t, "/v1/renew", r.URL.Path)
+		var request renewal.Request
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-		_, binding, err := request.Verify("renew", Identity)
+		issuerID, target, _, err := request.Verify()
 		require.NoError(t, err)
-		require.Equal(t, "second", binding.Challenge)
-		_, _ = w.Write(certificate)
+		require.Equal(t, renewal.Fingerprint(issuer.Chain[0].Raw), issuerID)
+		require.Equal(t, renewal.Fingerprint(identity.Certificate[0]), target)
+		require.NoError(t, json.NewEncoder(w).Encode(renewal.Response{Chain: identity.Certificate, RenewAfter: renewal.WindowStart(identity.Leaf)}))
 	}))
 	defer mirror.Close()
 	bases := []string{first.URL, mirror.URL}
-	binding := Binding{Action: "renew", Issuer: Digest(issuer.Chain[0].Raw), Role: Identity, Authority: Digest(issuer.Chain[0].Raw), Target: Digest(identity.Certificate[0])}
 	code.Store(http.StatusForbidden)
-	_, selected, err := Exchange(t.Context(), first.Client(), bases, binding, identity, identity.Certificate)
+	_, selected, err := Renew(t.Context(), first.Client(), bases, identity.PrivateKey.(crypto.Signer), issuer.Chain[0].Raw, identity.Certificate[0])
 	var denial *ResponseError
 	require.ErrorAs(t, err, &denial)
 	require.Equal(t, http.StatusForbidden, denial.Code)
 	require.Equal(t, first.URL, selected)
-	require.Zero(t, mirrorRequests.Load(), "explicit denial must not be bypassed")
+	require.Zero(t, mirrorRequests.Load())
 	code.Store(http.StatusServiceUnavailable)
-	response, selected, err := Exchange(t.Context(), first.Client(), bases, binding, identity, identity.Certificate)
+	response, selected, err := Renew(t.Context(), first.Client(), bases, identity.PrivateKey.(crypto.Signer), issuer.Chain[0].Raw, identity.Certificate[0])
 	require.NoError(t, err)
 	require.Equal(t, mirror.URL, selected)
-	require.Equal(t, certificate, response)
-	require.EqualValues(t, 2, mirrorRequests.Load())
+	require.Equal(t, identity.Certificate, response.Chain)
+	require.EqualValues(t, 1, mirrorRequests.Load())
 }
 
 func TestCertificateDialCancellation(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/pki/issuer"
+	"gopkg.d7z.net/waysplice/pki/issuerhttp"
 )
 
 func main() {
@@ -43,14 +44,13 @@ func run() (err error) {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	opts := issuer.Options{Authority: pki.Issuer{Chain: []*x509.Certificate{root}, Signer: key}}
-	if err = issuer.Initialize(ctx, dir, opts, true, nil); err != nil {
+	if err = issuer.Initialize(ctx, dir, opts, issuer.Inventory{}); err != nil {
 		return err
 	}
 	store, err := issuer.Open(ctx, dir, opts)
 	if err != nil {
 		return err
 	}
-	defer store.Close()
 	if _, err = store.CRL(ctx, false); err != nil {
 		return err
 	}
@@ -62,10 +62,10 @@ func run() (err error) {
 	if err != nil {
 		return err
 	}
-	if _, err = store.Issue(ctx, issuer.IssueRequest{CSR: csr, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo), Role: "identity", Profile: pki.CAProfile{NotBefore: now, NotAfter: now.Add(time.Hour)}}); err != nil {
+	if _, err = store.IssueNode(ctx, csr, sha256.Sum256(csr.RawSubjectPublicKeyInfo), pki.NodeProfile{NotBefore: now, NotAfter: now.Add(time.Hour)}); err != nil {
 		return err
 	}
-	server := httptest.NewTLSServer(store.Handler())
+	server := httptest.NewTLSServer(issuerhttp.Handler(store))
 	defer server.Close()
 	maintained := make(chan error, 1)
 	go func() { maintained <- store.Maintain(ctx) }()
@@ -76,7 +76,7 @@ func run() (err error) {
 			err = errors.Join(err, workerErr)
 		}
 	}()
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/v1/crls/"+fmt.Sprintf("%x", sha256.Sum256(root.Raw)), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/v1/crl", nil)
 	if err != nil {
 		return err
 	}

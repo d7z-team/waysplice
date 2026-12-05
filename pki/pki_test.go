@@ -69,7 +69,7 @@ func TestIssuanceAndCMS(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			req, err := CreateCSR(signer, pkix.Name{CommonName: name})
 			require.NoError(t, err)
-			enrollment := Enrollment{Name: name, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh"}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
+			enrollment := GrantProfile{Name: name, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh"}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
 			peer, err := NewPeerID(req.PublicKey)
 			require.NoError(t, err)
 			leaf, err := issuer.IssueGrant(req, enrollment)

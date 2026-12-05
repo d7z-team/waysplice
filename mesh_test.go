@@ -188,7 +188,7 @@ func (f *fixture) issue(keyAddr netip.Addr, scope pki.Scope, override ...pki.Add
 	issuer := pki.Issuer{Chain: []*x509.Certificate{f.ca}, Signer: f.key}
 	scope.Network = "lab"
 	approved := sha256.Sum256(csr.RawSubjectPublicKeyInfo)
-	leaf, e := issuer.IssueGrant(csr, pki.Enrollment{Scope: scope, IPv4: addresses.IPv4, IPv6: addresses.IPv6, PublicKeyHash: approved, NotBefore: time.Now().Add(-time.Minute).Truncate(time.Second), NotAfter: time.Now().Add(40 * time.Minute)})
+	leaf, e := issuer.IssueGrant(csr, pki.GrantProfile{Scope: scope, IPv4: addresses.IPv4, IPv6: addresses.IPv6, PublicKeyHash: approved, NotBefore: time.Now().Add(-time.Minute).Truncate(time.Second), NotAfter: time.Now().Add(40 * time.Minute)})
 	require.NoError(f.t, e)
 	node, e := f.root.IssueNode(csr, approved, leaf.NotBefore, leaf.NotAfter)
 	require.NoError(f.t, e)

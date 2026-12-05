@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 
 	"github.com/stretchr/testify/require"
 )
@@ -28,10 +28,7 @@ func TestStateLockCancellation(t *testing.T) {
 	defer func() { _ = unlockFile(f) }()
 	for name, operation := range map[string]func(context.Context) error{
 		"open": func(ctx context.Context) error {
-			opened, e := Open(ctx, s.dir, Options{Authority: ca})
-			if opened != nil {
-				opened.Close()
-			}
+			_, e := Open(ctx, s.dir, Options{Authority: ca})
 			return e
 		},
 		"read":     func(ctx context.Context) error { _, e := ReadStatus(ctx, s.dir, ca.Chain); return e },
@@ -67,7 +64,7 @@ func TestHistoricalStatusLeavesPendingState(t *testing.T) {
 	data, err := json.Marshal(first)
 	require.NoError(t, err)
 	require.NoError(t, atomicfile.Write(filepath.Join(dir, recordName(1)), data))
-	metadata, err := json.Marshal(head{Sequence: 1, Hash: pkihttp.Fingerprint(data)})
+	metadata, err := json.Marshal(head{Sequence: 1, Hash: renewal.Fingerprint(data)})
 	require.NoError(t, err)
 	require.NoError(t, atomicfile.Write(filepath.Join(dir, "head.json"), metadata))
 	pending := []byte(`{"sequence":2,"action":"renew"}`)
@@ -84,30 +81,19 @@ func TestHistoricalStatusLeavesPendingState(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestIssuanceParametersAndCancellation(t *testing.T) {
+func TestIssuanceCancellation(t *testing.T) {
 	ca := rootIssuer(t)
 	s := newTestStore(t, Options{Authority: ca})
 	key, err := pki.GenerateKey("ed25519")
 	require.NoError(t, err)
 	csr, err := pki.CreateCSR(key, pkix.Name{})
 	require.NoError(t, err)
-	request := IssueRequest{Role: pkihttp.Identity, CSR: csr, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo), Profile: pki.CAProfile{NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}}
+	profile := pki.NodeProfile{NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
 	records, err := s.Status(t.Context())
 	require.NoError(t, err)
-	for _, configure := range []func(*IssueRequest){
-		func(r *IssueRequest) { r.Profile.Scope = &pki.Scope{Network: "ignored"} },
-		func(r *IssueRequest) { r.Profile.MaxPathLen = 1 },
-		func(r *IssueRequest) { r.Profile.SignatureAlgorithm = x509.PureEd25519 },
-		func(r *IssueRequest) { r.Role = "invalid" },
-	} {
-		invalid := request
-		configure(&invalid)
-		_, err = s.Issue(t.Context(), invalid)
-		require.Error(t, err)
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = s.Issue(ctx, request)
+	_, err = s.IssueNode(ctx, csr, sha256.Sum256(csr.RawSubjectPublicKeyInfo), profile)
 	require.ErrorIs(t, err, context.Canceled)
 	current, err := s.Status(t.Context())
 	require.NoError(t, err)
@@ -120,10 +106,16 @@ func TestIssuanceParametersAndCancellation(t *testing.T) {
 		}
 		return nil
 	}
-	data, err := s.Issue(ctx, request)
+	data, err := s.IssueNode(ctx, csr, sha256.Sum256(csr.RawSubjectPublicKeyInfo), profile)
 	require.NoError(t, err)
 	require.NotEmpty(t, data)
-	current, err = s.Status(t.Context())
-	require.NoError(t, err)
-	require.Len(t, current, len(records)+1)
+}
+
+func TestCommittedHistoryRequiresAllRecords(t *testing.T) {
+	ca := rootIssuer(t)
+	s := newTestStore(t, Options{Authority: ca})
+	registeredNode(t, s)
+	require.NoError(t, os.Remove(filepath.Join(s.dir, recordName(1))))
+	_, err := Open(t.Context(), s.dir, Options{Authority: ca})
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

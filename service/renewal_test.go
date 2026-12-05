@@ -15,6 +15,7 @@ import (
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"github.com/stretchr/testify/require"
@@ -37,14 +38,14 @@ func TestRenewalRecoveryStatus(t *testing.T) {
 	defer node.Close()
 
 	set := c.opts.Auth.Certificates
-	job := renewalJob{RenewalStatus: localapi.RenewalStatus{Role: pkihttp.Identity}, path: c.PKI.Cert}
+	job := renewalJob{RenewalStatus: localapi.RenewalStatus{Role: renewal.Identity}, path: c.PKI.Cert, root: root.Chain[0]}
 	job.schedule(set)
 
 	for _, failure := range []struct {
 		code  int
 		state string
 	}{{http.StatusServiceUnavailable, "retrying"}, {http.StatusForbidden, "needs_review"}} {
-		err = job.finishRenewal(t.Context(), c, node, set, nil, &pkihttp.ResponseError{Code: failure.code})
+		err = job.finishRenewal(c, set, nil, &pkihttp.ResponseError{Code: failure.code})
 		require.Error(t, err)
 		require.Equal(t, failure.state, job.State)
 	}
@@ -55,29 +56,28 @@ func TestRenewalRecoveryStatus(t *testing.T) {
 	grantIdentity, err := pki.ReadIdentity(grant)
 	require.NoError(t, err)
 	grantIdentity.RoutedPrefixes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
-	broader, err := cluster.IssueGrant(csr, pki.Enrollment{Name: grant.Subject.CommonName, IPv4: grantIdentity.IPv4, IPv6: grantIdentity.IPv6, Scope: grantIdentity.Scope, PublicKeyHash: host.ID, NotBefore: grant.NotBefore, NotAfter: grant.NotAfter.Add(time.Minute)})
+	broader, err := cluster.IssueGrant(csr, pki.GrantProfile{Name: grant.Subject.CommonName, IPv4: grantIdentity.IPv4, IPv6: grantIdentity.IPv6, Scope: grantIdentity.Scope, PublicKeyHash: host.ID, NotBefore: grant.NotBefore, NotAfter: grant.NotAfter.Add(time.Minute)})
 	require.NoError(t, err)
-	grantResponse := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: broader.Raw})
-	for _, der := range set.Grant[1:] {
-		grantResponse = append(grantResponse, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
-	}
-	grantJob := renewalJob{RenewalStatus: localapi.RenewalStatus{Role: pkihttp.Grant}, path: c.PKI.Grant}
+	grantResponse := append([][]byte{broader.Raw}, set.Grant[1:]...)
+	grantJob := renewalJob{RenewalStatus: localapi.RenewalStatus{Role: renewal.Grant}, path: c.PKI.Grant, root: root.Chain[len(root.Chain)-1]}
 	grantJob.schedule(set)
-	require.Error(t, grantJob.install(t.Context(), node, &c.opts.Auth.Certificates, grantResponse), "renewal must preserve the approved permissions")
+	require.Error(t, grantJob.persistCandidate(&c.opts.Auth.Certificates, grantResponse), "renewal must preserve the approved permissions")
 	require.Equal(t, set.Grant, c.opts.Auth.Certificates.Grant)
 	next, err := root.IssueNode(csr, host.ID, job.leaf.NotBefore, job.leaf.NotAfter.Add(time.Minute))
 	require.NoError(t, err)
-	response := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Raw})
+	response := [][]byte{next.Raw}
+	responsePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Raw})
 	original, err := os.ReadFile(job.path)
 	require.NoError(t, err)
 	// A concurrent operator edit must survive a successful remote issuance.
-	require.NoError(t, os.WriteFile(job.path, response, 0o600))
-	require.ErrorContains(t, job.finishRenewal(t.Context(), c, node, set, response, nil), "changed on disk")
+	require.NoError(t, os.WriteFile(job.path, responsePEM, 0o600))
+	require.ErrorContains(t, job.finishRenewal(c, set, response, nil), "changed on disk")
 	require.Equal(t, "install_failed", job.State)
 	require.NoError(t, os.WriteFile(job.path, original, 0o600))
-	require.NoError(t, job.finishRenewal(t.Context(), c, node, set, response, nil))
-	require.Equal(t, "pending_confirmation", job.State)
+	require.NoError(t, job.finishRenewal(c, set, response, nil))
+	require.Equal(t, "awaiting_authorization", job.State)
 	require.Empty(t, job.LastError)
+	require.NoError(t, node.ReloadCertificates(t.Context(), c.opts.Auth.Certificates))
 	require.Equal(t, next.SerialNumber.String(), node.ControlStatus().NodeSerial)
 
 	// Responses for the previous credentials can arrive after a manual reload.
@@ -86,8 +86,8 @@ func TestRenewalRecoveryStatus(t *testing.T) {
 	report := c.reload(t.Context(), node, revocations)
 	require.Contains(t, report.Applied, "credentials")
 	for _, result := range []error{&pkihttp.ResponseError{Code: http.StatusForbidden}, nil} {
-		require.NoError(t, job.finishRenewal(t.Context(), c, node, requested, response, result))
-		require.Equal(t, "pending_confirmation", job.State)
+		require.NoError(t, job.finishRenewal(c, requested, response, result))
+		require.Equal(t, "scheduled", job.State)
 	}
 }
 
@@ -97,7 +97,4 @@ func TestRenewalEndpointConfiguration(t *testing.T) {
 	cfg, err := readSettings(path)
 	require.NoError(t, err)
 	require.Equal(t, []string{"http://10.13.0.10:8080", "https://identity.example/prefix"}, cfg.PKI.Renew["identity"])
-	require.NoError(t, os.WriteFile(path, []byte("pki: {renew: {identity: [http://10.13.0.10:8080]}}\n"), 0o600))
-	_, err = readSettings(path)
-	require.ErrorContains(t, err, "requires an HTTPS recovery service")
 }

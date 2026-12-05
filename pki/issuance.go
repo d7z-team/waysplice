@@ -41,8 +41,13 @@ type CAProfile struct {
 	PermittedIPs []netip.Prefix
 }
 
-// Enrollment describes the identity and SPKI SHA-256 digest approved by the registration authority.
-type Enrollment struct {
+// NodeProfile sets the validity of an address-free node identity.
+type NodeProfile struct {
+	NotBefore, NotAfter time.Time
+}
+
+// GrantProfile describes the identity and SPKI SHA-256 digest approved by the registration authority.
+type GrantProfile struct {
 	Name       string
 	IPv4, IPv6 netip.Addr
 	Scope
@@ -291,7 +296,7 @@ func (ca Issuer) IssueCA(csr *x509.CertificateRequest, p CAProfile, approvedKeyH
 
 // IssueGrant checks the CSR signature and approved public key hash, then issues
 // a code-signing grant for the approved addresses and network permissions.
-func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e Enrollment) (*x509.Certificate, error) {
+func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e GrantProfile) (*x509.Certificate, error) {
 	parent, err := ca.authority(time.Now())
 	if err != nil {
 		return nil, err

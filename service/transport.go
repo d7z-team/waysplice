@@ -103,6 +103,7 @@ func (c *config) hostDialer() *net.Dialer {
 func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, error) {
 	opts := c.opts
 	if check {
+		opts.Auth.CRLCacheDir = ""
 		return waysplice.New(ctx, opts)
 	}
 	var owned []io.Closer

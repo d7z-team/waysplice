@@ -60,7 +60,8 @@ type Service struct {
 
 var errClosed = errors.New("service closed")
 
-// Check validates the deployment offline without binding sockets or opening a device.
+// Check validates credential structure and deployment settings offline without
+// writing state, binding sockets or opening a device.
 func Check(ctx context.Context, path string, opts Options) error {
 	c, err := loadConfig(path, opts)
 	if err != nil {
@@ -83,8 +84,8 @@ func Check(ctx context.Context, path string, opts Options) error {
 	return context.Cause(ctx)
 }
 
-// Start returns when the local node and its interfaces are ready. Configured
-// neighbors may still be offline. Canceling ctx stops the service.
+// Start returns when management and recovery resources are running. Data-plane
+// authorization is reported by Status in Snapshot.Node.Ready. Canceling ctx stops the service.
 func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	c, err := loadConfig(path, opts)
 	if err != nil {
@@ -269,7 +270,7 @@ func (s *Service) run(c *config, ready chan struct{}) error {
 		s.cancel(nil)
 		wg.Wait()
 	}()
-	logger.Printf("ready peer=%s ipv4=%s ipv6=%s mode=%s", node.ID(), node.Addresses().IPv4, node.Addresses().IPv6, c.Interface.Mode)
+	logger.Printf("ready peer=%s ipv4=%s ipv6=%s mode=%s authorized=%t", node.ID(), node.Addresses().IPv4, node.Addresses().IPv6, c.Interface.Mode, node.ControlStatus().Ready)
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}

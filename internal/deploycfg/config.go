@@ -16,11 +16,12 @@ import (
 
 // PKI selects the node credentials and optional online certificate service.
 type PKI struct {
-	RootCA string              `yaml:"root_ca,omitempty"`
-	Cert   string              `yaml:",omitempty"`
-	Key    string              `yaml:",omitempty"`
-	Grant  string              `yaml:",omitempty"`
-	Renew  map[string][]string `yaml:",omitempty"`
+	RootCA       string              `yaml:"root_ca,omitempty"`
+	Cert         string              `yaml:",omitempty"`
+	Key          string              `yaml:",omitempty"`
+	Grant        string              `yaml:",omitempty"`
+	Renew        map[string][]string `yaml:",omitempty"`
+	ServiceRoots string              `yaml:"service_roots,omitempty"`
 }
 
 // File contains the node deployment settings.
@@ -32,7 +33,9 @@ type File struct {
 }
 
 type Revocation struct {
-	Required *bool `yaml:",omitempty"`
+	Required *bool    `yaml:",omitempty"`
+	Files    []string `yaml:",omitempty"`
+	CacheDir string   `yaml:"cache_dir,omitempty"`
 }
 
 // IsRequired applies the default strict verification policy.

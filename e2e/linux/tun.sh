@@ -36,7 +36,7 @@ pki keygen -out root.key
 pki root -name "Test Root" -key root.key -path-len 2 -out root.pem
 pki keygen -out ca.key
 pki request -key ca.key -out ca.csr
-pki issue -role ca -crl-url http://10.13.0.2:8082/root.crl -crl-url https://192.0.2.2:8081/root.crl -name "Test Cluster" -cluster -network lab -path-len 1 -permit-ips '10.13.0.0/24,fd13::/64' -routes '0.0.0.0/0,::/0' -anycast-pools '10.13.0.192/27' -ca root.pem -ca-key root.key -in ca.csr -approved-key "$(pki inspect -in ca.key -fingerprint)" -out cluster.pem
+pki issue ca -crl-url http://10.13.0.2:8082/root.crl -crl-url https://192.0.2.2:8081/root.crl -name "Test Cluster" -cluster -network lab -path-len 1 -permit-ips '10.13.0.0/24,fd13::/64' -routes '0.0.0.0/0,::/0' -anycast-pools '10.13.0.192/27' -ca root.pem -ca-key root.key -in ca.csr -approved-key "$(pki inspect -in ca.key --fingerprint spki)" -out cluster.pem
 cat cluster.pem root.pem > cluster-chain.pem
 pki init -ca cluster-chain.pem -key ca.key -first
 i=0
@@ -115,13 +115,13 @@ for ns in a b site exit; do
   key="$ns/pki/node.key"
   pki keygen -out "$key"
   pki request -key "$key" -out "$ns.csr"
-  id=$(pki inspect -in "$key" -fingerprint)
+  id=$(pki inspect -in "$key" --fingerprint spki)
   echo "$id" > "$ns.id"
-  pki issue -role node -crl-url http://10.13.0.2:8082/root.crl -crl-url https://192.0.2.2:8081/root.crl -ca root.pem -ca-key root.key -in "$ns.csr" -approved-key "$id" -out "$ns/pki/node.pem"
+  pki issue node -crl-url http://10.13.0.2:8082/root.crl -crl-url https://192.0.2.2:8081/root.crl -ca root.pem -ca-key root.key -in "$ns.csr" -approved-key "$id" -out "$ns/pki/node.pem"
   routes=()
   if [[ $ns == site ]]; then routes=(-routes '172.30.0.0/24,2001:db8:42::/64' -anycast-ips '10.13.0.200'); fi
   if [[ $ns == exit ]]; then routes=(-routes '0.0.0.0/0,::/0'); fi
-  pki issue -role grant -identity "$ns/pki/node.pem" -crl-url http://10.13.0.2:8082/cluster.crl -crl-url https://192.0.2.2:8081/cluster.crl -ipv4 "10.13.0.$i" -ipv6 "fd13::$i" "${routes[@]}" -ca cluster-chain.pem -ca-key ca.key -in "$ns.csr" -approved-key "$id" -out "$ns.leaf"
+  pki issue grant -crl-url http://10.13.0.2:8082/cluster.crl -crl-url https://192.0.2.2:8081/cluster.crl -ipv4 "10.13.0.$i" -ipv6 "fd13::$i" "${routes[@]}" -ca cluster-chain.pem -ca-key ca.key -in "$ns.csr" -approved-key "$id" -out "$ns.leaf"
   cp "$ns.leaf" "$ns/pki/grant.pem"
   cat > "$ns/node.yml" <<YAML
 interface: {mode: tun}
@@ -229,10 +229,10 @@ echo invalid > a/pki/grant.pem
 kill -HUP "$apid"
 wait_log a '^reload .*failed=\["credentials: .*ready=true'
 ping_from a fd13::2
-pki issue -role grant -identity a/pki/node.pem -crl-url http://10.13.0.2:8082/cluster.crl -crl-url https://192.0.2.2:8081/cluster.crl -ipv4 10.13.0.1 -ipv6 fd13::1 -ca cluster-chain.pem -ca-key ca.key -in a.csr -approved-key "$(cat a.id)" -out renewed.leaf
+pki issue grant -crl-url http://10.13.0.2:8082/cluster.crl -crl-url https://192.0.2.2:8081/cluster.crl -ipv4 10.13.0.1 -ipv6 fd13::1 -ca cluster-chain.pem -ca-key ca.key -in a.csr -approved-key "$(cat a.id)" -out renewed.leaf
 cp renewed.leaf a/pki/grant.pem
 kill -HUP "$apid"
-wait_log a '^reload applied=\["credentials"\].*failed=\[\].*ready=true'
+wait_log a '^reload applied=\[[^]]*"credentials"[^]]*\] failed=\[\] ready=true$'
 : > resume
 wait "$clientpid"
 wait "$serverpid"

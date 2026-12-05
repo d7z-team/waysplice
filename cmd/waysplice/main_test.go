@@ -223,6 +223,8 @@ func TestServeCheckConfiguration(t *testing.T) {
 	config := fmt.Appendf(minimal, "\ntransport: {listen: {tcp: ['%s']}}\n", listener.Addr())
 	require.NoError(t, os.WriteFile(path, config, 0o600))
 	require.NoError(t, serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard))
+	_, err = os.Stat(filepath.Join(dir, ".waysplice"))
+	require.ErrorIs(t, err, os.ErrNotExist, "offline validation must leave deployment files untouched")
 
 	for _, tc := range []struct{ body, want string }{
 		{"static_peers: [tcp://127.0.0.1:0]", "static_peers"},

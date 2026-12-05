@@ -1,30 +1,26 @@
 # 节点身份、签发与证书服务
 
-普通根签发集群 CA 或普通身份中间 CA。节点身份用于双向 TLS，集群或站点 CA 为同一公钥签发双栈地址和权限。每个证书服务绑定一个直属 CA 和完整上级链，多 CA 分别运行。[CLI 完整参考](cli.md) · [Go 接入](integration.md#嵌入证书服务)
+普通根签发身份 CA 和集群 CA；节点用身份链认证，用同钥集群授权取得双栈地址和权限。签发完全本地化，实际准入由使用证书的节点验证。[CLI](cli.md) · [完整实验](quickstart.md)
 
 ## 签发证书
 
-申请方保管私钥并提交 PKCS#10 CSR，签发者通过可信渠道核对 SHA-256 SPKI 指纹，再用 `pki issue` 签发。完整的根、集群及节点签发过程见[双节点快速开始](quickstart.md)，各角色的参数组合见 [issue 参考](cli.md#角色参数组合)。
-
 ```sh
-# 申请方
 waysplice pki keygen --out node.key
 waysplice pki request --key node.key --out node.csr
-waysplice pki inspect --in node.csr --fingerprint
-# 签发方：HEX 为独立核对的申请方指纹，root.pem 对应已初始化的根
-waysplice pki issue --ca root.pem --ca-key root.key --in node.csr \
-  --approved-key HEX --crl-url https://pki.example/root.crl --out node.pem
+waysplice pki inspect --in node.csr --fingerprint spki
+waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
+  --approved-key HEX --crl-url https://pki.example/root/v1/crl --out node.pem
 ```
 
-签发输出叶在前的 PEM 链，普通根单独安装。给 CA 增加普通根后，作为后续签发的完整 `--ca` 链；节点授权文件只到集群 CA。`root` 自动初始化新根，其他 CA 在首次使用前执行 `init --first`，有既往历史时使用 `init --crl`。
+HEX 必须由签发者独立核对。身份与授权可任意顺序签发，grant 不需要先取得身份。CRL URI 只签入扩展，服务可以尚未上线；签发端不查询上级吊销状态。
 
-身份、站点 CA 的路径深度默认零，集群 CA 默认一，普通根默认二。路由和服务地址委派默认空，站点只能进一步收窄上级权限。grant 签发还需同钥、有效且通过在线吊销核验的身份链；已记录主地址不得分给其他公钥。
+输出为叶在前的 PEM 链，普通根单独安装；授权文件止于集群 CA。普通根自动初始化，其他全新 CA 使用 `init --first`。集群 CA 默认允许一层下级 CA，身份和站点 CA 默认不允许下级 CA，根默认两层。网段、路由和服务地址不得超出上级委派。[角色参数](cli.md#角色参数组合)
 
 ## 信任与授权
 
-节点使用 TLS 1.3 双向身份认证，握手后验证集群授权与本机信任策略。只有完成成员验证才允许业务收发。每条新连接重新认证；换证后新连接使用新证书，已有会话仍按握手时的凭据复核。
+节点验证身份链、授权链、公钥一致性和本地策略。中间 CA 被吊销后，实际验证路径包含它的证书均不能获得准入；固定根的撤信任由部署者更新配置。每次新连接重新认证；新握手使用新凭据，旧连接继续按实际握手凭据复核。
 
-普通根和固定集群 CA 共同决定信任范围。节点公钥和身份链对参与 TLS 的对端可见；集群地址与路由权限在独立授权中。静态入口得到授权披露许可，须由部署者选择可信入口。退役入口时同步更新拨号方配置；密钥泄露时按 PeerID 撤权，覆盖同钥续证。[本机策略与生效范围](integration.md#选择本机安全策略)
+静态入口获准接收本机授权，部署者须选择可信入口。移除入口时同步更新拨号方配置；密钥泄漏用 PeerID 拒绝规则覆盖同钥材料。[宿主授权](integration.md#选择本机安全策略)
 
 ## 证书规范
 
@@ -57,48 +53,38 @@ Prefix ::= SEQUENCE { address OCTET STRING, bits INTEGER }
 
 ```sh
 waysplice pki serve --ca issuer-chain.pem --key issuer.key --state ./issuer-state \
-  --listen 127.0.0.1:8081 --retire-delay 1h
+  --listen 127.0.0.1:8081
 ```
 
-服务监听数字回环地址。集群节点通过 mesh 到同机监听的 TCP 映射访问 HTTP；外部入口由 HTTPS 反代承载，正常验证 IP SAN 或域名。多个入口指向同一逻辑服务，反代去掉外部路径前缀。[转发配置](serve-config.md#端口转发) · [节点多入口配置](serve-config.md#在线续约)
+每个服务只管理一个直属 CA。默认回环 HTTP，通过 mesh 映射或 HTTPS 反代公开；也可显式指定数字监听地址和 `--tls-cert/--tls-key`。多个入口必须连接同一逻辑状态；反代去掉配置的外部前缀。
 
-签发时重复传入 `--crl-url`，将直属签发者的完整 CRL URI 写进 Go 的 `x509.Certificate.CRLDistributionPoints`，即 RFC 5280 的 `cRLDistributionPoints`（OID `2.5.29.31`）。例如 `http://10.13.0.10:8080/v1/crls/CA证书指纹` 和 `https://pki.example/v1/crls/CA证书指纹`。[指纹获取方法](cli.md#两类指纹)
+签发时的 `--crl-url` 填写完整分发地址，例如 `http://10.13.0.10:8080/v1/crl`、`https://pki.example/root/v1/crl`。CA 自身的分发点属于它的上级。严格准入需要整链有效 CRL，可使用本地文件、可用缓存、mesh HTTP 或宿主 HTTPS；不硬性要求特定入口形式。
 
-扩展可省略；强制验证部署的每张非根证书须有外部 HTTPS 恢复入口。CA 自身的分发点属于上级，有历史的 CA 初始化时提供它自己签署的完整 CRL，新 CA 则显式声明 `init --first`。[RFC 5280 §4.2.1.13](https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.13)
-
-状态目录记录本地签发、续约、确认和吊销，不保存私钥。CLI 与服务可共用本地目录。Unix 目录权限须为 0700；服务用户需能写入目录，节点需能替换自己的 PEM 文件。备份完整状态目录和外部私钥。历史损坏或不完整时应从完整备份恢复；已有 CA 用完整 CRL 初始化，验签正确的过期基线也可使用。
+本地日志记录签发、唯一续约后继、撤权和公钥禁用；CRL 是派生发布快照，其过期不会使本地历史失效。私钥由调用方保管，Unix 状态目录使用 0700。备份完整目录与私钥；单张 CRL 无法恢复签发清单和续约关系。外部接管用完整 inventory，含签发清单、续约映射、公钥禁用和撤权基线。同钥同主体换证使用 `rebind` 沿用历史。[管理参数](cli.md#pki-init)
 
 ## 续约与撤权
 
-直属有效且未吊销叶默认可同钥、同主题、同权限续约，持续到撤权或 CA 链到期。两张叶在有效期约三分之二时分别续约，新时长沿用原证书时长并截到整链最早到期；CA 换证由管理员处理。
+两张叶分别在有效期约三分之二时同钥、同主题、同权限续约，时长沿用原证书并截到签发链最早到期。直属服务仅检查登记目标、持钥证明和自己的本地状态，不依赖另一条链或上级服务在线。
 
-同一旧证书的重试返回同一后继。节点安装新证书后提交签名确认，确认失败继续使用新证书并单独重试，重启也会补确认。确认后默认等待一小时，以 `superseded`（4）发布旧证书撤销；未确认旧证书保留到自然到期。退役可能关闭仍绑定旧凭据的长连接。[恢复状态与处理](serve.md#在线续约恢复)
+每个目标最多一个持久后继，重复请求返回同一结果；旧叶过期后仍能补取已签结果，未有后继的过期叶须人工重新批准。新旧证书自然重叠至各自到期，提前停用须显式吊销。客户端先验证并持久保存候选，再在整套凭据通过准入后激活，另一角色暂时不可用不丢失结果。
 
 ```sh
-waysplice pki revoke --ca issuer-chain.pem --key issuer.key --state ./issuer-state --cert old.pem --out list.der
-waysplice pki status --ca issuer-chain.pem --state ./issuer-state
+waysplice pki revoke --ca issuer-chain.pem --key issuer.key --cert old.pem --out list.der
+waysplice pki revoke --ca issuer-chain.pem --key issuer.key --cert old.pem --successors --out list.der
+waysplice pki revoke --ca issuer-chain.pem --key issuer.key --peer HEX --reason 1 --out list.der
 ```
 
-`status` 仅需公开 CA 链，也可读取已过期 CA 的历史。`revoke` 覆盖直属序列号及已记录后继，CA 由直属上级吊销。`issue --replace old.pem` 用于同 CA、用途、公钥的人工替换，可显式调整权限，安装确认后退役前驱；后继须先确认才能继续替换或续约。外部未登记的后继需另行撤销。[命令参数](cli.md#pki-revoke)
+单证书吊销不隐式影响后继；`--successors` 明确扩展范围；`--peer` 覆盖本 CA 的同钥材料并禁止继续签发续约。`unblock` 只允许未来签发，不撤回旧序列号吊销。CA 由直属上级吊销。人工改权使用新签发，完成安装后明确停用旧授权。[恢复状态](serve.md#在线续约恢复)
 
-完整 CRL 默认有效 30 天，剩余 7 天刷新，保留撤销历史；DER 上限 16 MiB，达到容量需轮换 CA。HTTP 新鲜期最长 60 秒且不超过 `nextUpdate`，支持 ETag、Last-Modified 和条件请求。节点遵循 HTTP 缓存；强制模式下 CRL 失效且外部入口不可用时拒绝配对。[节点缓存规则](serve-config.md#吊销)
-
-`pki.ParseFullCRL` 校验结构与签名，`pki.ParseCRLUpdate` 检查编号递增及完整撤权历史，调用方另行检查时间窗口。`pki.RevocationIndex` 按签发者和序列号查询。[CRL API 示例](../examples/pki/main.go)
+CRL 默认有效 30 天，剩余 7 天刷新，DER 上限 16 MiB。到期证书可从在线快照清理，完整撤权历史保存在本地日志。使用方保留已知撤权事实和版本，清理条目不会恢复仍有效的旧材料。`pki serve` 发布的 HTTP 新鲜期最长 60 秒且不超过签名期限；支持 ETag 和条件请求。[消费缓存](serve-config.md#吊销)
 
 ## 证书服务 HTTP API
 
-节点自动调用以下接口；嵌入服务使用 `Store.Handler()`，部署者负责入口 HTTPS、请求超时及维护任务。[Go 服务生命周期](integration.md#嵌入证书服务)
-
 | 请求 | 成功响应 |
 | --- | --- |
-| `POST /v1/challenge` | 200，JSON 字符串，单次挑战有效两分钟。 |
-| `POST /v1/renew/identity` | 200，身份叶及普通中间 CA 的 PEM 链。尚未到续约窗口时返回当前证书。 |
-| `POST /v1/renew/grant` | 200，授权叶到集群 CA 的 PEM 链。 |
-| `POST /v1/confirm/{role}` | 200，JSON `{}`，确认当前凭据已安装，重复确认幂等。role 为 `identity` 或 `grant`。 |
-| `GET /v1/crls/{fingerprint}` | 200，`application/pkix-crl` 完整 DER CRL；条件命中可返回 304。指纹为本服务直属 CA 证书 DER 的 SHA-256 小写十六进制。 |
+| `POST /v1/renew` | JSON：`chain` 为叶在前的 DER 数组，`renew_after` 为下次续约窗口。未到窗口返回原证书。 |
+| `GET /v1/crl` | `application/pkix-crl` 完整 DER CRL，支持 304。 |
 
-续约和确认请求为 `application/json`，字段 `node`、`target` 是叶在前的 DER 证书数组，`csr` 是签名 PKCS#10 DER；字节以标准 Base64 编码。身份请求的两条链相同；授权请求的 `node` 为身份链、`target` 为授权链。每条链最多 16 张证书，请求体最大 128 KiB。
+续约请求为 JSON `{ "csr": "BASE64" }`，使用 `pki/renewal.NewRequest(key, issuerDER, targetDER)` 构建。CSR 仅有一个绑定扩展，OID 为 mesh 扩展 OID 后接 `.2`；DER SEQUENCE 依次为 INTEGER 版本 1、字符串 `waysplice-renew`、32 字节直属 CA 证书摘要和32 字节登记目标证书摘要。CSR 公钥必须匹配目标。
 
-自建客户端的 CSR 只含一个绑定扩展，OID 为上述 mesh 扩展 OID 后接 `.2`。扩展值是 DER SEQUENCE，依次为三个 ASN.1 字符串 `action`、`role`、`challenge`，以及四个 32 字节 OCTET STRING `issuer`、`authority`、`node`、`target`。`action` 为 `renew` 或 `confirm`，`role` 为 `identity` 或 `grant`；后四项分别为直属 CA、身份普通根或授权集群 CA、当前身份叶、目标叶的 DER SHA-256。使用当前节点私钥签署 CSR；链须同钥、有效且未吊销。
-
-同一次挑战和提交使用同一入口，重试时取得新挑战。临时失败可换入口，明确拒绝后停止切换。服务错误使用纯文本；400 表示请求格式错误，403 表示证明、挑战或权限拒绝，404 表示角色、CA 或路径不存在，409 表示无法延长或后继尚未确认，429 表示容量不足，503 表示暂时不可用。续约、确认和挑战响应使用 `no-store`。
+请求上限 128 KiB；重放不能新增第二个后继。400 为编码错误，403 为证明或撤权拒绝，409 为无后继的过期目标或无法延长，429 为容量限制，503 为临时不可用。客户端只对临时失败切换入口。续约响应使用 `no-store`。

@@ -72,18 +72,6 @@ func ParseCRLUpdate(data []byte, issuer *x509.Certificate, previous *x509.Revoca
 	if next.Number.Cmp(previous.Number) <= 0 || next.ThisUpdate.Before(previous.ThisUpdate) {
 		return nil, fmt.Errorf("CRL rollback or conflicting number %s (current %s)", next.Number, previous.Number)
 	}
-	if len(previous.RevokedCertificateEntries) > 0 {
-		missing := make(map[string]bool, len(previous.RevokedCertificateEntries))
-		for _, e := range previous.RevokedCertificateEntries {
-			missing[e.SerialNumber.String()] = true
-		}
-		for _, e := range next.RevokedCertificateEntries {
-			delete(missing, e.SerialNumber.String())
-		}
-		if len(missing) != 0 {
-			return nil, errors.New("full CRL must retain recorded withdrawals")
-		}
-	}
 	return next, nil
 }
 

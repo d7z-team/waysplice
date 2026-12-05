@@ -8,7 +8,7 @@
 
 ## 从部署文件运行
 
-Go 应用直接加载 `node.yml`。`service.Start` 与命令 `waysplice serve` 使用相同的凭据、发现、路由、转发及签名 CRL 规则。传入控制实例生命周期的 context。本机接口和监听就绪后调用返回，已配置的物理入口在后台连接。离线校验可单独调用 `service.Check(ctx, path, opts)`。运行 `go run ./examples/service` 可启动一个临时节点并查询，带 `-c /path/to/node.yml` 可使用自己的部署。[完整示例](../examples/service/main.go) · [部署配置](serve-config.md)
+Go 应用直接加载 `node.yml`。`service.Start` 与命令 `waysplice serve` 使用相同的凭据、发现、路由、转发及签名 CRL 规则。传入控制实例生命周期的 context。本机接口和监听就绪后调用返回，已配置的物理入口在后台连接。离线校验可单独调用 `service.Check(ctx, path, opts)`，保持部署文件不变。运行 `go run ./examples/service` 可启动一个临时节点并查询，带 `-c /path/to/node.yml` 可使用自己的部署。[完整示例](../examples/service/main.go) · [部署配置](serve-config.md)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -27,9 +27,11 @@ for _, f := range status.Forwards {
 return svc.Wait()
 ```
 
+服务的管理和恢复可在凭据过期或尚未取得吊销证据时运行；`Ready` 仅表示数据面已获授权。`ValidateCertificates` 检查本地结构，`ReloadCertificates` 检查当前准入；`ReloadCRLs` 更新显式本地证据并复核当前授权。
+
 `Wait` 等待后台任务和设备释放，返回父 context 的取消原因或运行故障。宿主主动调用 `Close` 会等待相同的清理过程，同一实例可重复关闭。`Reload` 应用路径策略、本机凭据和本地拒绝规则的更新，并报告需要重启的设置。Unix 命令将 SIGHUP 转交给这个方法。[重载范围](serve.md#在线重载)
 
-节点从已验证证书路径取得 CRL 分发点，首次在线校验后可通过 `Service.Status` 查询各签发者的状态与名单编号。[模式与缓存](serve-config.md#吊销)
+节点从本地证据、持久缓存及证书分发点取得 CRL，校验后可通过 `Service.Status` 查询各签发者的状态与名单编号。[模式与缓存](serve-config.md#吊销)
 
 同进程调用 `Service` 的管理方法。独立的 Linux 客户端导入 `gopkg.d7z.net/waysplice/service/localapi`。使用会话默认套接字时可用 `localapi.Client{}`，连接自定义地址或安装包中的服务时填写 `localapi.Client{SocketPath: path}`。客户端与 `Service` 均提供 `Status(ctx, ip)`、`Paths(ctx)`、`Reload(ctx)` 和 `SetRelayDraining(ctx, enabled)`。[套接字路径与权限](serve.md#查询正在运行的节点) · [本机 HTTP 接口](serve.md#unix-http-api)
 
@@ -43,11 +45,11 @@ Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥�
 
 ## 嵌入证书服务
 
-使用 `issuer.Options{Authority: pki.Issuer{Chain: chain, Signer: key}}` 绑定一条从直属 CA 到可信普通根的完整链。首次用 `issuer.Initialize(ctx, ...)` 明确选择全新 CA 或既有完整 CRL 基线；以后通过 `issuer.Open(ctx, ...)` 打开原目录。私钥由调用方保管，`issuer.ParseKey` 支持带口令的 PKCS#8。
+使用 `issuer.Options{Authority: pki.Issuer{Chain: chain, Signer: key}}` 绑定直属 CA 与完整公开链。全新历史用 `issuer.Initialize(ctx, dir, opts, issuer.Inventory{})`，以后用 `issuer.Open`；已有 CA 须提供完整 Inventory，不能只导入 CRL。私钥由宿主保管，`issuer.ParseKey` 支持加密 PKCS#8。
 
-`Store.Issue` 接受 CSR、独立核对的 SPKI 指纹和权限；授权签发还需同钥身份链。`Store.Revoke` 覆盖直属序列号及已记录后继，`Store.Status(ctx)` 返回提交回执，独立查询可用 `issuer.ReadStatus(ctx, dir, chain)`，只需公开 CA 链。等待遵循调用方 context；操作开始后可能在取消后完成提交。CLI 与宿主进程可共用本地状态目录，重试前可用状态查询核对结果。
+`Store.IssueNode` 使用 `pki.NodeProfile`，`IssueGrant` 使用 `pki.GrantProfile`，`IssueCA` 使用 `pki.CAProfile`。签发完全离线，grant 不依赖身份链。`Store.Revoke` 使用 `issuer.Revocation` 明确选择单序列号、后继或公钥；`Unblock` 允许未来签发。`Export` 导出独立的完整逻辑状态副本，`Rebind` 更新同钥同主体的链并保留历史。`ReadStatus` 只需公开链，允许 CA 已过期。操作进入可恢复提交后可在 context 取消后完成。
 
-挂载 `Store.Handler()`，用 HTTP Server 设置请求超时；在受控 context 下运行 `Store.Maintain(ctx)`。集群 HTTP 经集群监听或同机端口映射访问，外网通过正常验证的 HTTPS。反代有前缀时，在转发时去掉前缀。关闭时取消维护、停止 HTTP 服务并等待在途请求，最后调用 `Store.Close()`。[可运行示例](../examples/authority/main.go) · [CLI 部署](pki.md#证书服务) · [协议](pki.md#证书服务-http-api)
+挂载 `issuerhttp.Handler(store)`，设置 HTTP 超时并运行 `store.Maintain(ctx)`。关闭时取消维护、停止 HTTP 服务并等待在途请求。Store 不持有 HTTP 客户端，也不要求 Close。[示例](../examples/authority/main.go) · [协议](pki.md#证书服务-http-api)
 
 ## 从节点 API 接入
 
@@ -376,7 +378,7 @@ return err
 
 访问下游失败时，沿报文方向检查以下设置。
 
-1. 在集群 CA 设置下游路由委派上限。为网关签发集群授权时，通过 `Enrollment.Scope.RoutedPrefixes` 或 CLI `-routes` 批准下游 IPv4、IPv6 前缀。
+1. 在集群 CA 设置下游路由委派上限。为网关签发集群授权时，通过 `GrantProfile.Scope.RoutedPrefixes` 或 CLI `-routes` 批准下游 IPv4、IPv6 前缀。
 2. 网关通过本机成员的 `RoutedPrefixes` 启用相应前缀。自动模式下客户端用 `AcceptRoutes` 导入前缀；显式拓扑下客户端批准网关成员的前缀，并将下游路由指向该网关。
 3. 网关的 mesh NIC 和 LAN NIC 都有地址，两个 NIC 对相应地址族均启用 `SetNICForwarding`。
 4. 下游主机把去往 mesh 网段的路由指向网关 LAN 地址。示例中的回显服务会核对它看到的客户端源地址。
@@ -414,7 +416,7 @@ defer resp.Body.Close()
 
 | 排查的问题 | 查看位置 |
 | --- | --- |
-| 节点是否已经启动、具备本机成员资格 | `ControlStatus().Started` 表示已启动收发。`Ready` 表示本机凭据和成员视图有效，有 CRL 分发点时，`Start` 启动在线复核，通过后才就绪。`AuthorizedUntil` 给出本机三个用途、证书链和宿主授权共同限定的截止时刻；`NodeExpires` 和 `GrantExpires` 分别是本机身份和集群授权的叶证书到期时刻。 |
+| 节点是否已经启动、具备本机成员资格 | `ControlStatus().Started` 表示已启动收发。`Ready` 表示本机凭据、成员视图和所需撤权证据均有效；严格模式在 `Start` 启动后台复核后取得准入。`AuthorizedUntil` 给出本机三个用途、证书链和宿主授权共同限定的截止时刻；`NodeExpires` 和 `GrantExpires` 分别是本机身份和集群授权的叶证书到期时刻。 |
 | 哪个入口停止接收连接 | `ControlStatus().ListenerErrors` 按 `udp4`、`udp6`、`tcp4`、`tcp6` 记录异常退出的入口。TCP 遇到暂时性错误会退避重试。共享 UDP 的物理套接字读取遇到永久错误时，两个打开的分支都能取得底层错误。 |
 | 是否因入站建链名额耗尽而拒连 | 比较两次 `ControlStatus().RejectedInboundHandshakes` 的差值，可得这段时间因本节点名额已满而拒绝的连接数。共享端口丢包和 QUIC 传输层拒绝连接发生在节点接入之前。 |
 | 拨号为何失败 | 先看本次连接返回的错误。`ControlStatus().LastError` 保留最近的建链错误，`DialFailures` 累计失败的端点拨号。 |

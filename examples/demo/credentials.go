@@ -52,14 +52,14 @@ func NewIssuers() (root, cluster pki.Issuer, err error) {
 	return root, pki.Issuer{Chain: []*x509.Certificate{cert, anchor}, Signer: key}, nil
 }
 
-// Enrollment builds the issuer's authorization from the approved key and addresses.
-func Enrollment(approved crypto.PublicKey, v4, v6 netip.Addr, routes []netip.Prefix) (pki.Enrollment, error) {
+// GrantProfile builds the issuer's authorization from the approved key and addresses.
+func GrantProfile(approved crypto.PublicKey, v4, v6 netip.Addr, routes []netip.Prefix) (pki.GrantProfile, error) {
 	id, err := pki.NewPeerID(approved)
 	if err != nil {
-		return pki.Enrollment{}, err
+		return pki.GrantProfile{}, err
 	}
 	now := time.Now()
-	return pki.Enrollment{
+	return pki.GrantProfile{
 		PublicKeyHash: id, IPv4: v4, IPv6: v6,
 		Scope:     pki.Scope{Network: "demo", RoutedPrefixes: routes},
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(30 * time.Minute),

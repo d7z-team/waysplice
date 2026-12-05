@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/netip"
 	"os"
@@ -14,6 +17,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service/localapi"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
@@ -187,4 +191,56 @@ func TestChaosForwardReload(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "echo", string(reply[:]))
 	}
+}
+
+func TestLocalCRLReloadTracksAcceptedFiles(t *testing.T) {
+	root, cluster, err := demo.NewIssuers()
+	require.NoError(t, err)
+	opts, err := demo.NodeOptionsWithIssuers(root, cluster, demo.NewHost(1))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+	path := filepath.Join(dir, "node.yml")
+	const base = "interface: {mode: none}\ntransport: {listen: {}}\nrevocation: {required: false, files: [%s]}\n"
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, ""), 0o600))
+	c, err := loadConfig(path, Options{})
+	require.NoError(t, err)
+	node, trust, err := c.prepare(t.Context(), true)
+	require.NoError(t, err)
+	defer node.Close()
+	report := c.reload(t.Context(), node, trust)
+	require.Contains(t, report.Unchanged, "revocation.files")
+	now := time.Now().UTC().Truncate(time.Second)
+	var lists [][]byte
+	for i, ca := range []pki.Issuer{root, cluster} {
+		der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(1), ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)}, ca.Chain[0], ca.Signer)
+		require.NoError(t, err)
+		lists = append(lists, der)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.der", i)), der, 0o600))
+	}
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "0.der, 1.der"), 0o600))
+	report = c.reload(t.Context(), node, trust)
+	require.Empty(t, report.Failed)
+	require.Contains(t, report.Applied, "revocation.files")
+	require.Equal(t, lists, c.opts.Auth.CRLs)
+	require.True(t, node.ControlStatus().Ready)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.der"), []byte("invalid"), 0o600))
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "invalid.der"), 0o600))
+	report = c.reload(t.Context(), node, trust)
+	require.Contains(t, strings.Join(report.Failed, " "), "revocation.files:")
+	require.Equal(t, []string{"0.der", "1.der"}, c.Revocation.Files)
+	require.Equal(t, lists, c.opts.Auth.CRLs)
+	require.True(t, node.ControlStatus().Ready)
+	leaf, err := x509.ParseCertificate(opts[0].Auth.Certificates.Node.Certificate[0])
+	require.NoError(t, err)
+	withdrawal, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(2), ThisUpdate: now, NextUpdate: now.Add(time.Hour), RevokedCertificateEntries: []x509.RevocationListEntry{{SerialNumber: leaf.SerialNumber, RevocationTime: now}}}, root.Chain[0], root.Signer)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "0.der"), withdrawal, 0o600))
+	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "0.der, 1.der"), 0o600))
+	report = c.reload(t.Context(), node, trust)
+	require.Empty(t, report.Failed)
+	require.Contains(t, report.Applied, "revocation.files")
+	require.False(t, node.ControlStatus().Ready)
+	report = c.reload(t.Context(), node, trust)
+	require.Contains(t, report.Unchanged, "revocation.files")
 }

@@ -88,7 +88,7 @@ func (l *lab) issueCredentials(h *host, issuer pki.Issuer) waysplice.LocalCertif
 	req, err := pki.CreateCSR(key, pkix.Name{})
 	require.NoError(t, err)
 	approved := sha256.Sum256(req.RawSubjectPublicKeyInfo)
-	leaf, err := issuer.IssueGrant(req, pki.Enrollment{
+	leaf, err := issuer.IssueGrant(req, pki.GrantProfile{
 		Scope: pki.Scope{Network: "lab", RoutedPrefixes: m.RoutedPrefixes, AnycastIPs: m.AnycastIPs}, IPv4: m.IPv4, IPv6: m.IPv6,
 		PublicKeyHash: approved,
 		NotBefore:     time.Now().Add(-time.Minute), NotAfter: time.Now().Add(30 * time.Minute),

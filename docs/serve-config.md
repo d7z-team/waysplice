@@ -1,6 +1,6 @@
 # waysplice serve 配置参考
 
-`waysplice serve -c node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve -check -c node.yml` 离线校验证书、配置、路由和证书中的吊销分发点。实际启动时才绑定监听、接入网卡和下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
+`waysplice serve -c node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve -check -c node.yml` 离线校验凭据结构、配置、路由和本地 CRL 格式，保持部署文件不变。实际启动时才创建持久缓存、绑定监听、接入网卡并下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
 
 ## 节点配置
 
@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | `pki.root_ca` | `pki/root.pem` | 一张普通根 CA |
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 节点叶、由近及远的普通身份中间 CA，以及对应私钥 |
+| `pki.service_roots` | 系统 HTTPS 根 | 可指定证书服务的私有根 PEM，修改后重启。 |
 | `pki.grant` | `pki/grant.pem` | 按顺序拼接同钥授权叶、各级站点 CA（如有）、集群 CA。服务从 `pki.root_ca` 取得普通根验证该链。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的物理端点，每项为 `udp://IP:端口` 或 `tcp://IP:端口`，IPv6 加方括号。手填端点获准在节点 TLS 认证和集群标记核对后接收本机授权；验证双方完整授权后才登记邻居。多个端点可指向同一成员。按协议和地址族最多保持两条出向路径。已知成员的两个位置都在用时，其余同类入口作为备用，空出位置后再试。 |
 | `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。默认路径与 `status` 一致；也可用 `serve --socket /绝对路径` 显式开启并选址。 |
@@ -64,7 +65,7 @@ forwards:
 
 TCP 和 UDP 转发拨号均以 15 秒为上限。每个 TCP 监听器最多同时占用 128 条连接，包含正在拨号的连接，双向空闲 5 分钟后释放。
 
-原路径的本机凭据、手动吊销名单和 `path_policy` 支持在线重载。其他启动配置变更也需重启，重载报告的 `restart_required` 列出检测到的变化。[重载操作与日志](serve.md#在线重载)
+原路径的本机凭据、本地 CRL 文件及列表、手动吊销名单和 `path_policy` 支持在线重载。其他启动配置变更也需重启，重载报告的 `restart_required` 列出检测到的变化。[重载操作与日志](serve.md#在线重载)
 
 ## 路径策略
 
@@ -82,7 +83,7 @@ path_policy:
 
 ## 证书服务
 
-签发者配置的多个 CRL URI 写入子证书的标准 `cRLDistributionPoints` 扩展。集群内使用数字 IP 的 HTTP 地址，外部使用 HTTPS。首次准入通过外部入口取得整链名单，核验签发者、签名、时间、编号与序列号；正常运行可复用已认证路径访问内网入口。根作为固定信任锚。[签发配置](pki.md#签发证书) · [服务端设置](pki.md#证书服务)
+签发者配置的多个 CRL URI 写入子证书的标准 `cRLDistributionPoints` 扩展。集群内使用数字 IP 的 HTTP 地址，外部使用 HTTPS。准入从显式本地文件、持久缓存或分发入口取得整链名单，核验签发者、签名、时间、编号与序列号；正常运行可复用已认证路径访问内网入口。根作为固定信任锚。[签发配置](pki.md#签发证书) · [服务端设置](pki.md#证书服务)
 
 ## 在线续约
 
@@ -99,18 +100,20 @@ pki:
       - https://cluster.example.org/waysplice
 ```
 
-按列表顺序尝试入口。默认强制模式下，两条证书链的每张非根证书及每个启用的续约角色都须有 HTTPS 恢复入口。内网不可用或 CRL 失效时通过外部入口恢复，HTTP 不回退到宿主网络。
+按列表顺序尝试入口，明确拒绝后停止切换。HTTPS 默认使用系统根，可用 `pki.service_roots` 指定私有服务根 PEM；不会自动信任 mesh 根。HTTP 不回退宿主网络。仅 mesh 的部署须通过本地证据或可用缓存解决冷启动；外部 HTTPS 可提供恢复入口。
 
-两张叶各自在有效期约三分之二时错峰续约，分别重试。节点须有权限替换并同步对应 PEM 文件和父目录。安装后签名确认，确认失败单独重试，启动时补确认。更新基址后重启。[续约和退役](pki.md#续约与撤权) · [恢复方法](serve.md#在线续约恢复)
+两张叶各自在有效期约三分之二时错峰续约，分别重试。节点须有权限替换并同步对应 PEM 文件和父目录。新旧证书自然重叠到期。候选先持久化，整套凭据可授权后激活；过期状态仍可启动管理和恢复。更新基址后重启。[续约和撤权](pki.md#续约与撤权) · [恢复方法](serve.md#在线续约恢复)
 
 ## 吊销
 
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
 | `revocation.required` | `true` | 每条认证路径上的非根证书均须取得有效吊销状态。设为 `false` 时允许状态未知，已确认撤销仍拒绝。修改后重启。 |
+| `revocation.files` | 空 | 本地完整 CRL 文件列表；可随重载更新。 |
+| `revocation.cache_dir` | `.waysplice/crls` | 相对 YAML 的持久证据目录；保存版本、已知撤权和原始新鲜度。修改后重启。 |
 | `trust.deny_peers` | 空列表 | 按 PeerID 拒绝公钥及其同钥续签。 |
 | `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
 HTTP 入口仅在集群就绪且已有目标认证路径时使用；宿主 VPN 的集群拨号接入见[Go 指南](integration.md#热加载与宿主授权)。
 
-名单仅在进程内按 HTTP 缓存规则复用。`max-age` 或 `Expires` 决定新鲜期，扣除响应年龄，且使用期限以签名的 `nextUpdate` 为上限。缓存需要复核时向源站验证，切换入口也不能回滚编号或遗忘已知撤权。签名仍有效且有 ETag 或 Last-Modified 时使用条件请求，304 可更新 HTTP 缓存期限。签名已到期时重新获取完整名单。`no-store` 使后续准入重新获取名单。名单超过验证容量时拒绝依赖该签发者的准入，需处理容量或轮换 CA。手动规则可热重载。[状态与复核](serve.md#证书吊销) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111)
+证据可跨重启复用，重新读取文件或启动进程不会重置 HTTP 新鲜期。本地文件按签名期限使用。网络名单按 HTTP 缓存规则复用。`max-age` 或 `Expires` 决定新鲜期，扣除响应年龄，且使用期限以签名的 `nextUpdate` 为上限。缓存需要复核时向源站验证，切换入口也不能回滚编号或遗忘已知撤权。签名仍有效且有 ETag 或 Last-Modified 时使用条件请求，304 可更新 HTTP 缓存期限。签名已到期时重新获取完整名单。`no-store` 使后续准入重新获取名单。名单超过验证容量时拒绝依赖该签发者的准入，需处理容量或轮换 CA。手动规则可热重载。[状态与复核](serve.md#证书吊销) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111)

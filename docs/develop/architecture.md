@@ -8,7 +8,7 @@
 | `meshwire`、`portshare` | 共享套接字契约和物理监听分流。 |
 | `waysplicegvisor`、`waysplicetun`、`portmap` | 用户态栈、Linux TUN 与 socket 转发。 |
 | `service`、`service/localapi` | 部署资源生命周期、换证、重载和本机管理 API。 |
-| `pki`、`pki/issuer` | 证书约束与单 CA 文件签发状态。 |
+| `pki`、`pki/issuer`、`pki/renewal`、`pki/issuerhttp` | 证书规范、本地单 CA 事务、续约证明、HTTP 发布。 |
 | `internal/deploycfg`、`internal/pkihttp`、`internal/atomicfile` | 部署解析、节点证书服务传输与缓存、持久替换。 |
 | `cmd` | 参数、进程信号和诊断输出。 |
 
@@ -16,15 +16,17 @@
 
 ## 签发状态与持久化
 
-`pki/issuer` 将一份状态绑定到完整公开 CA 链和外部私钥。`.lock` 串行化进程间写者，同进程门控也响应 context；获得锁后重新读取提交。`ca.pem` 保存绑定链，`records/` 保存带前项摘要的 JSON 操作记录，`head.json` 确定已提交前缀。签名 DER 保留在记录中，内存状态只留索引和回执摘要。[状态实现](../../pki/issuer/store.go)
+`pki/issuer` 将一份状态绑定到完整公开 CA 链和外部私钥。`.lock` 串行化进程间写者，同进程门控也响应 context；获得锁后重新读取提交。`ca.pem` 保存初始绑定链，重绑定链随日志重放生效；`records/` 保存带前项摘要的 JSON 操作记录，`head.json` 确定已提交前缀。签名 DER 保留在记录中，内存保留查询索引、证书与 CRL，以及回执摘要。[状态索引](../../pki/issuer/store.go) · [日志事务](../../pki/issuer/journal.go)
 
 事务先写 `intent.json`，再保存签名 `result.json`，最后更新记录和 head。意图落盘前可取消，之后完成可恢复提交；故障恢复遇到已签名结果时复用它。CRL 编号先预留，崩溃后不复用。历史损坏、CA 不匹配或已提交记录缺失必须报错。
 
 `ReadStatus` 只使用公开链验证已提交记录，允许 CA 已过期，保留 pending 文件供签发端恢复。写路径打开状态时执行恢复。新增字段和索引须同时检查恢复、历史重放和撤权后继。[历史读取](../../pki/issuer/status.go) · [状态测试](../../pki/issuer/state_test.go)
 
-每张旧叶仅有一个后继，签发和替换关系一起持久化。安装确认前不退役，未确认后继不能继续派生。节点先同步暂存文件、加载新凭据、持久替换，再签名确认；失败确认独立重试，启动补确认。Unix 替换后同步父目录，Windows 使用 `MoveFileEx` 的替换与写穿透选项。替换已发生但同步失败时停止节点，避免错误确认。[节点安装](../../service/renewal.go) · [原子文件](../../internal/atomicfile)
+每张目标最多一个持久后继，绑定证明和本地状态决定续约资格；补取已有结果不受旧叶到期限制。新旧叶自然重叠至各自到期。单证书、后继和公钥撤权范围显式指定，撤权记录与 CRL 原子提交。撤权历史独立于在线 CRL，清理到期条目不丢历史。[签发](../../pki/issuer/issuance.go) · [撤权](../../pki/issuer/crl.go)
 
-CRL HTTP 使用不可变签名快照和预计算 ETag，条件请求不复制或重新解析全表。更新时才复制撤销条目。网络缓存按 URL 隔离，编号与已知撤权按签发者统一维护，防止切入口回滚。[CRL 发布](../../pki/issuer/crl.go) · [验证缓存](../../internal/pkihttp/revocation.go)
+节点每角色独立续约，候选验证后先原子持久化，再尝试完整准入。结构有效但过期的初始凭据允许管理和恢复运行，数据面保持未授权。磁盘发生人工改动时不覆盖，原子替换后的同步不确定性停止进程。[候选管理](../../service/renewal.go)
+
+HTTP 层发布续约与 CRL；续约 CSR 只绑定版本、用途、直属 CA 和目标摘要。发布使用不可变签名快照和预计算 ETag。使用方缓存按 URL 保留新鲜度，按签发者统一保存版本和已知撤权，重启保留原始新鲜度，淘汰后从本地来源恢复；写盘故障保留已观察版本与撤权事实。[HTTP](../../pki/issuerhttp) · [证据](../../internal/pkihttp/evidence.go)
 
 ## 共享端口
 

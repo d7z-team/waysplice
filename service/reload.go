@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -38,6 +39,8 @@ func (c *config) restartFields(next *settings) []string {
 	}
 	changed("pki.renew", !maps.EqualFunc(c.PKI.Renew, next.PKI.Renew, slices.Equal[[]string]))
 	changed("management", c.host.SocketPath == "" && c.Management != next.Management)
+	changed("pki.service_roots", c.PKI.ServiceRoots != next.PKI.ServiceRoots)
+	changed("revocation.cache_dir", c.Revocation.CacheDir != next.Revocation.CacheDir)
 	changed("pki.root_ca", c.PKI.RootCA != next.PKI.RootCA)
 	changed("pki.cert", c.PKI.Cert != next.PKI.Cert)
 	changed("pki.key", c.PKI.Key != next.PKI.Key)
@@ -83,7 +86,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		}
 	}
 
-	var trustChanged bool
+	var trustChanged, reviewed bool
 	next, err := readSettings(c.path)
 	if err != nil {
 		record("config", false, err)
@@ -107,18 +110,37 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		record("path_policy", changed, err)
 		trustChanged, err = r.load(next)
 		record("trust", trustChanged, err)
+		local, evidenceErr := next.readCRLFiles()
+		changed = !slices.Equal(c.Revocation.Files, next.Revocation.Files) || !slices.EqualFunc(c.opts.Auth.CRLs, local, bytes.Equal)
+		if evidenceErr == nil && changed {
+			evidenceErr = node.ReloadCRLs(ctx, local)
+			if evidenceErr == nil {
+				c.Revocation.Files = slices.Clone(next.Revocation.Files)
+				c.opts.Auth.CRLs = local
+				reviewed = true
+			}
+		}
+		record("revocation.files", changed, evidenceErr)
 	}
-	record("trust.policy", trustChanged, node.Revalidate(ctx))
+	var reviewErr error
+	if !reviewed {
+		reviewErr = node.Revalidate(ctx)
+	}
+	record("trust.policy", trustChanged, reviewErr)
 
 	set, _, err := loadCredentials(c.PKI)
 	active := &c.opts.Auth.Certificates
 	changed := err == nil && !sameCertificateChains(*active, set)
 	if changed {
-		err = node.ReloadCertificates(ctx, set)
+		err = node.ValidateCertificates(set)
 		if err == nil {
 			*active = set
+			record("credentials", true, nil)
+			record("credentials.authorization", true, node.ReloadCertificates(ctx, set))
+			return report
 		}
 	}
+
 	record("credentials", changed, err)
 
 	return report

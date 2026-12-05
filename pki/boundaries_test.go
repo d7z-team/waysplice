@@ -63,7 +63,7 @@ func TestIssuanceBoundaries(t *testing.T) {
 	require.NoError(t, err)
 	req, err := x509.ParseCertificateRequest(der)
 	require.NoError(t, err)
-	enroll := Enrollment{Name: "publisher", IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh"}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
+	enroll := GrantProfile{Name: "publisher", IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh"}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
 	peer, err := NewPeerID(req.PublicKey)
 	require.NoError(t, err)
 	leaf, err := interIssuer.IssueGrant(req, enroll)
@@ -78,13 +78,13 @@ func TestIssuanceBoundaries(t *testing.T) {
 	require.Equal(t, []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}, inter.ExtKeyUsage)
 	for _, tc := range []struct {
 		name   string
-		change func(*Enrollment)
+		change func(*GrantProfile)
 	}{
-		{"before-parent", func(e *Enrollment) { e.NotBefore = inter.NotBefore.Add(-time.Second) }},
-		{"after-parent", func(e *Enrollment) { e.NotAfter = inter.NotAfter.Add(time.Second) }},
-		{"same-DER-second", func(e *Enrollment) { e.NotBefore = now; e.NotAfter = now.Add(time.Millisecond) }},
-		{"zoned-address", func(e *Enrollment) { e.IPv6 = netip.MustParseAddr("fe80::1%eth0") }},
-		{"other-approved-key", func(e *Enrollment) { e.PublicKeyHash = approvedHash }},
+		{"before-parent", func(e *GrantProfile) { e.NotBefore = inter.NotBefore.Add(-time.Second) }},
+		{"after-parent", func(e *GrantProfile) { e.NotAfter = inter.NotAfter.Add(time.Second) }},
+		{"same-DER-second", func(e *GrantProfile) { e.NotBefore = now; e.NotAfter = now.Add(time.Millisecond) }},
+		{"zoned-address", func(e *GrantProfile) { e.IPv6 = netip.MustParseAddr("fe80::1%eth0") }},
+		{"other-approved-key", func(e *GrantProfile) { e.PublicKeyHash = approvedHash }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := enroll
@@ -241,7 +241,7 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 	req, err = CreateCSR(leafKey, pkix.Name{})
 	require.NoError(t, err)
 	// .31 is a primary address on the cluster subnet. The issuer's /27 limits its SANs.
-	enrollment := Enrollment{
+	enrollment := GrantProfile{
 		IPv4: addr("10.1.2.31"), IPv6: addr("fd42::7"),
 		Scope:         Scope{Network: restricted.Network, RoutedPrefixes: restricted.RoutedPrefixes, AnycastIPs: []netip.Addr{addr("192.0.2.200")}},
 		PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo),
@@ -293,12 +293,12 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
-	for name, modify := range map[string]func(*Enrollment){
-		"network":     func(e *Enrollment) { e.Network = "other" },
-		"route":       func(e *Enrollment) { e.RoutedPrefixes = scope.RoutedPrefixes },
-		"san":         func(e *Enrollment) { e.IPv6 = addr("fd43::7") },
-		"issuer-vip":  func(e *Enrollment) { e.AnycastIPs = []netip.Addr{addr("192.0.2.10")} },
-		"cluster-vip": func(e *Enrollment) { e.AnycastIPs = []netip.Addr{addr("198.51.100.1")} },
+	for name, modify := range map[string]func(*GrantProfile){
+		"network":     func(e *GrantProfile) { e.Network = "other" },
+		"route":       func(e *GrantProfile) { e.RoutedPrefixes = scope.RoutedPrefixes },
+		"san":         func(e *GrantProfile) { e.IPv6 = addr("fd43::7") },
+		"issuer-vip":  func(e *GrantProfile) { e.AnycastIPs = []netip.Addr{addr("192.0.2.10")} },
+		"cluster-vip": func(e *GrantProfile) { e.AnycastIPs = []netip.Addr{addr("198.51.100.1")} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := enrollment
@@ -346,7 +346,7 @@ func TestNodeAndGrantProof(t *testing.T) {
 	hash := sha256.Sum256(csr.RawSubjectPublicKeyInfo)
 	node, err := authority.IssueNode(csr, hash, now, root.NotAfter)
 	require.NoError(t, err)
-	grant, err := issuer.IssueGrant(csr, Enrollment{Scope: Scope{Network: "private"}, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd00::1"), PublicKeyHash: hash, NotBefore: now, NotAfter: root.NotAfter})
+	grant, err := issuer.IssueGrant(csr, GrantProfile{Scope: Scope{Network: "private"}, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd00::1"), PublicKeyHash: hash, NotBefore: now, NotAfter: root.NotAfter})
 	require.NoError(t, err)
 	other, err := authority.IssueNode(csr, hash, now, root.NotAfter)
 	require.NoError(t, err)
@@ -411,7 +411,7 @@ func TestCAUsageConstraints(t *testing.T) {
 	peer := PeerID(sha256.Sum256(req.RawSubjectPublicKeyInfo))
 	node, err := (Issuer{Chain: []*x509.Certificate{identity, root}, Signer: caKey}).IssueNode(req, peer, now, root.NotAfter)
 	require.NoError(t, err)
-	enrollment := Enrollment{Name: "edge", PublicKeyHash: peer, IPv4: netip.MustParseAddr("10.13.0.1"), IPv6: netip.MustParseAddr("fd13::1"), Scope: Scope{Network: "lab"}, NotBefore: now, NotAfter: root.NotAfter}
+	enrollment := GrantProfile{Name: "edge", PublicKeyHash: peer, IPv4: netip.MustParseAddr("10.13.0.1"), IPv6: netip.MustParseAddr("fd13::1"), Scope: Scope{Network: "lab"}, NotBefore: now, NotAfter: root.NotAfter}
 	grant, err := (Issuer{Chain: []*x509.Certificate{cluster, root}, Signer: caKey}).IssueGrant(req, enrollment)
 	require.NoError(t, err)
 	rootTemplate := *root

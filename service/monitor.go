@@ -2,17 +2,19 @@ package service
 
 import (
 	"context"
+	"crypto"
 	"errors"
 	"sync"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/pkihttp"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
 func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPolicy, requests <-chan managementRequest) error {
-	client := pkihttp.NewClient(pkihttp.ClientOptions{HostDial: c.hostDialer().DialContext, MeshDial: node.DialCertificateTCP, RootCA: c.opts.Auth.RootCA})
+	client := pkihttp.NewClient(pkihttp.ClientOptions{HostDial: c.hostDialer().DialContext, MeshDial: node.DialCertificateTCP, Roots: c.opts.Auth.ServiceRoots})
 	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
@@ -20,94 +22,109 @@ func (c *config) monitor(ctx context.Context, node *waysplice.Node, r *trustPoli
 	defer cancel()
 	var jobs []*renewalJob
 	auth := &c.opts.Auth
-	for _, j := range []*renewalJob{
-		{RenewalStatus: localapi.RenewalStatus{Role: pkihttp.Identity}, bases: c.PKI.Renew[pkihttp.Identity], path: c.PKI.Cert, domain: auth.RootCA.Raw},
-		{RenewalStatus: localapi.RenewalStatus{Role: pkihttp.Grant}, bases: c.PKI.Renew[pkihttp.Grant], path: c.PKI.Grant, domain: auth.ClusterCA.Raw},
-	} {
+	for _, j := range []*renewalJob{{RenewalStatus: localapi.RenewalStatus{Role: renewal.Identity}, bases: c.PKI.Renew[renewal.Identity], path: c.PKI.Cert}, {RenewalStatus: localapi.RenewalStatus{Role: renewal.Grant}, bases: c.PKI.Renew[renewal.Grant], path: c.PKI.Grant}} {
 		if len(j.bases) > 0 {
-			j.awaitConfirmation(auth.Certificates)
+			j.root = auth.RootCA
+			j.schedule(auth.Certificates)
 			jobs = append(jobs, j)
 		}
 	}
-	type renewalResult struct {
+	type result struct {
+		job       *renewalJob
 		requested waysplice.LocalCertificates
-		data      []byte
+		response  renewal.Response
 		url       string
 		err       error
-		confirm   bool
 	}
-	renewed := make(chan renewalResult)
-	var next *renewalJob
-	var wake <-chan time.Time
+	type activationResult struct {
+		requested waysplice.LocalCertificates
+		err       error
+	}
+	activated := make(chan activationResult)
+	activating, wantActivation := false, false
+	activatedSet := auth.Certificates
+	results := make(chan result)
+	timer := time.NewTicker(time.Second)
+	defer timer.Stop()
+	activation := time.NewTicker(5 * time.Second)
+	defer activation.Stop()
 	for {
-		if next == nil && len(jobs) > 0 {
-			for _, j := range jobs {
-				if next == nil || j.NextAttempt.Before(next.NextAttempt) {
-					next = j
-				}
+		now := time.Now()
+		for _, j := range jobs {
+			if j.Pending || now.Before(j.NextAttempt) {
+				continue
 			}
-			wake = time.After(time.Until(next.NextAttempt))
-		}
-		select {
-		case <-wake:
-			wake = nil
-			next.Pending = true
-			next.NextAttempt = time.Time{}
-			job, set, confirming := next, auth.Certificates, next.confirm
+			j.Pending = true
+			job, set := j, auth.Certificates
+			chain := roleChain(set, job.Role)
+			issuer := job.root.Raw
+			if len(chain) > 1 {
+				issuer = chain[1]
+			}
 			wg.Go(func() {
-				targetChain := set.Node.Certificate
-				if job.Role == pkihttp.Grant {
-					targetChain = set.Grant
-				}
-				action := "renew"
-				if confirming {
-					action = "confirm"
-				}
-				issuer := auth.RootCA.Raw
-				if len(targetChain) > 1 {
-					issuer = targetChain[1]
-				}
-				binding := pkihttp.Binding{Action: action, Role: job.Role, Issuer: pkihttp.Digest(issuer), Authority: pkihttp.Digest(job.domain)}
-				data, url, err := pkihttp.Exchange(ctx, client, job.bases, binding, set.Node, targetChain)
+				response, url, err := pkihttp.Renew(ctx, client, job.bases, set.Node.PrivateKey.(crypto.Signer), issuer, chain[0])
 				select {
-				case renewed <- renewalResult{set, data, url, err, confirming}:
+				case results <- result{job, set, response, url, err}:
 				case <-ctx.Done():
 				}
 			})
-		case res := <-renewed:
-			next.Pending = false
-			next.URL = res.url
-			if res.confirm {
-				if sameCertificateChains(auth.Certificates, res.requested) {
-					next.schedule(auth.Certificates)
-					next.confirm = res.err != nil
-					if res.err != nil {
-						next.State = "confirmation_failed"
-						next.LastError = res.err.Error()
-						next.NextAttempt = time.Now().Add(time.Minute)
-					}
-				} else {
-					next.awaitConfirmation(auth.Certificates)
+		}
+		if wantActivation && !activating {
+			snapshot := auth.Certificates
+			activating = true
+			wantActivation = false
+			wg.Go(func() {
+				err := node.ReloadCertificates(ctx, snapshot)
+				select {
+				case activated <- activationResult{snapshot, err}:
+				case <-ctx.Done():
 				}
-			} else if err := next.finishRenewal(ctx, c, node, res.requested, res.data, res.err); errors.Is(err, errRestoreCredentials) {
+			})
+		}
+		select {
+		case <-timer.C:
+		case res := <-results:
+			j := res.job
+			j.Pending = false
+			j.URL = res.url
+			if err := j.finishRenewal(c, res.requested, res.response.Chain, res.err); errors.Is(err, errCredentialDurability) {
 				return err
 			}
-			next = nil
+			wantActivation = !sameCertificateChains(auth.Certificates, activatedSet)
+		case <-activation.C:
+			wantActivation = !sameCertificateChains(auth.Certificates, activatedSet)
+		case res := <-activated:
+			activating = false
+			if res.err == nil {
+				activatedSet = res.requested
+			}
+			if !sameCertificateChains(auth.Certificates, res.requested) {
+				wantActivation = true
+				continue
+			}
+			for _, j := range jobs {
+				if j.State == "awaiting_authorization" {
+					if res.err == nil {
+						j.State = "scheduled"
+						j.LastError = ""
+					} else {
+						j.LastError = res.err.Error()
+					}
+				}
+			}
 		case <-ctx.Done():
 			return context.Cause(ctx)
 		case req := <-requests:
 			var report localapi.Report
 			if req.reload {
 				report = c.reload(ctx, node, r)
-				c.logger.Printf("reload applied=%q unchanged=%q failed=%q restart_required=%q ready=%t", report.Applied, report.Unchanged, report.Failed, report.Restart, node.ControlStatus().Ready)
+				wantActivation = true
 				for _, j := range jobs {
 					if !j.Pending {
-						j.awaitConfirmation(auth.Certificates)
+						j.schedule(auth.Certificates)
 					}
 				}
-				if wake != nil {
-					next, wake = nil, nil
-				}
+				c.logger.Printf("reload applied=%q failed=%q ready=%t", report.Applied, report.Failed, node.ControlStatus().Ready)
 			}
 			list := r.active.Load()
 			report.DeniedPeers = len(list.peers)

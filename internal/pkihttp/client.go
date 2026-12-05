@@ -1,3 +1,4 @@
+// Package pkihttp implements certificate service transport and revocation evidence.
 package pkihttp
 
 import (
@@ -13,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
+	"strings"
 	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 )
 
 // ResponseError preserves the HTTP status for renewal recovery decisions.
@@ -38,7 +42,7 @@ const (
 type ClientOptions struct {
 	HostDial func(context.Context, string, string) (net.Conn, error)
 	MeshDial func(context.Context, netip.AddrPort) (net.Conn, error)
-	RootCA   *x509.Certificate
+	Roots    *x509.CertPool
 }
 
 type certificateTransport struct {
@@ -47,13 +51,9 @@ type certificateTransport struct {
 }
 
 func NewClient(options ClientOptions) *http.Client {
-	var roots *x509.CertPool
-	if options.RootCA != nil {
-		roots, _ = x509.SystemCertPool()
-		if roots == nil {
-			roots = x509.NewCertPool()
-		}
-		roots.AddCert(options.RootCA)
+	roots := options.Roots
+	if roots != nil {
+		roots = roots.Clone()
 	}
 	transport := &certificateTransport{
 		host:     &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, TLSHandshakeTimeout: 10 * time.Second, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10},
@@ -126,67 +126,73 @@ func AttemptContext(ctx context.Context, remaining int) (context.Context, contex
 	return context.WithTimeout(ctx, budget)
 }
 
-func post(ctx context.Context, client *http.Client, url string, payload []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, &ResponseError{Path: req.URL.Path, Code: resp.StatusCode}
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxMessage+1))
-	if len(data) > MaxMessage {
-		return nil, fmt.Errorf("%s: response exceeds %d bytes", req.URL.Path, MaxMessage)
-	}
-	return data, err
-}
-
-// Exchange completes a fresh challenge and proof at each attempted entrypoint.
-func Exchange(ctx context.Context, client *http.Client, bases []string, binding Binding, identity tls.Certificate, target [][]byte) ([]byte, string, error) {
+// Renew retrieves the one committed successor from the first available service.
+func Renew(ctx context.Context, client *http.Client, bases []string, key crypto.Signer, issuer, target []byte) (renewal.Response, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	node := identity.Certificate[0]
-	binding.Node = Digest(node)
-	if len(target) == 0 {
-		return nil, "", errors.New("missing target chain")
+	req, err := renewal.NewRequest(key, issuer, target)
+	if err != nil {
+		return renewal.Response{}, "", err
 	}
-	binding.Target = Digest(target[0])
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return renewal.Response{}, "", err
+	}
 	var lastErr error
 	var selected string
 	for i, base := range bases {
 		selected = base
 		attempt, stop := AttemptContext(ctx, len(bases)-i)
-		data, err := post(attempt, client, base+"/v1/challenge", nil)
-		var csr, payload []byte
-		var challenge string
-		if err == nil && (json.Unmarshal(data, &challenge) != nil || challenge == "") {
-			err = errors.New("invalid issuer challenge")
+		request, err := http.NewRequestWithContext(attempt, http.MethodPost, base+"/v1/renew", bytes.NewReader(payload))
+		if err != nil {
+			stop()
+			return renewal.Response{}, base, err
 		}
+		request.Header.Set("Content-Type", "application/json")
+		response, err := client.Do(request)
+		var data []byte
 		if err == nil {
-			binding.Challenge = challenge
-			csr, err = binding.Sign(identity.PrivateKey.(crypto.Signer))
-		}
-		if err == nil {
-			payload, err = json.Marshal(Request{Node: identity.Certificate, Target: target, CSR: csr})
-		}
-		if err == nil {
-			data, err = post(attempt, client, base+"/v1/"+binding.Action+"/"+binding.Role, payload)
+			if response.StatusCode != http.StatusOK {
+				err = &ResponseError{Path: request.URL.Path, Code: response.StatusCode}
+			} else {
+				data, err = io.ReadAll(io.LimitReader(response.Body, renewal.MaxMessage+1))
+				if len(data) > renewal.MaxMessage {
+					err = fmt.Errorf("%s: response exceeds %d bytes", request.URL.Path, renewal.MaxMessage)
+				}
+			}
+			_ = response.Body.Close()
 		}
 		stop()
 		if err == nil {
-			return data, base, nil
+			var response renewal.Response
+			if err = json.Unmarshal(data, &response); err == nil && len(response.Chain) > 0 {
+				return response, base, nil
+			}
+			if err == nil {
+				err = errors.New("empty renewal chain")
+			}
 		}
 		lastErr = err
-		var response *ResponseError
-		if ctx.Err() != nil || errors.As(err, &response) && response.Code < 500 && response.Code != http.StatusRequestTimeout && response.Code != http.StatusTooManyRequests {
+		var status *ResponseError
+		if ctx.Err() != nil || errors.As(err, &status) && status.Code < 500 && status.Code != http.StatusRequestTimeout && status.Code != http.StatusTooManyRequests {
 			break
 		}
 	}
-	return nil, selected, lastErr
+	return renewal.Response{}, selected, lastErr
+}
+
+func CRLURL(service string) string { return strings.TrimRight(service, "/") + "/v1/crl" }
+
+func NormalizeServiceURLs(urls []string) ([]string, error) {
+	var normalized []string
+	for _, raw := range urls {
+		base := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if !pki.ValidCRLURL(base) || strings.ContainsAny(base, "?#") {
+			return nil, errors.New("expected HTTPS or numeric mesh HTTP service URLs without credentials, query or fragment")
+		}
+		if !slices.Contains(normalized, base) {
+			normalized = append(normalized, base)
+		}
+	}
+	return normalized, nil
 }

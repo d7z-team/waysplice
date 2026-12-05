@@ -1,4 +1,4 @@
-// Package issuer records operations for one CA and serves signed certificate renewals.
+// Package issuer records local issuance, renewal and revocation for one signing authority.
 package issuer
 
 import (
@@ -7,39 +7,31 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
-	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/pki/renewal"
 )
 
 // Options binds a private state directory to a complete, explicitly trusted CA chain.
-type Options struct {
-	Authority   pki.Issuer
-	RetireDelay time.Duration
-	// Client controls CRL retrieval; HTTP must stay on authenticated mesh paths.
-	Client *http.Client
-}
+type Options struct{ Authority pki.Issuer }
 
-// record is an immutable journal entry. Certificate and CRL contain signed DER.
-type record struct {
-	Sequence    uint64    `json:"sequence"`
-	Previous    string    `json:"previous"`
-	Action      string    `json:"action"`
-	Time        time.Time `json:"time"`
-	Certificate []byte    `json:"certificate,omitempty"`
-	Predecessor []byte    `json:"predecessor,omitempty"`
-	Confirm     string    `json:"confirm,omitempty"`
-	RetireAt    time.Time `json:"retire_at,omitzero"`
-	CRL         []byte    `json:"crl,omitempty"`
-	Number      string    `json:"number,omitempty"`
+// Inventory imports a complete externally managed issuance history.
+type Inventory struct {
+	Certificates [][]byte                   `json:"certificates"`
+	CRL          []byte                     `json:"crl"`
+	Renewals     map[string]string          `json:"renewals,omitempty"`
+	Blocked      []pki.PeerID               `json:"blocked,omitempty"`
+	Withdrawals  []x509.RevocationListEntry `json:"withdrawals,omitempty"`
+	History      [][]byte                   `json:"history,omitempty"`
+	Number       string                     `json:"number,omitempty"`
 }
 
 // Receipt describes a committed operation without duplicating its signed material in memory.
@@ -50,20 +42,8 @@ type Receipt struct {
 	Certificate string    `json:"certificate,omitempty"`
 	Serial      string    `json:"serial,omitempty"`
 	Predecessor string    `json:"predecessor,omitempty"`
-	Confirm     string    `json:"confirm,omitempty"`
-	RetireAt    time.Time `json:"retire_at,omitzero"`
-	Number      string    `json:"number,omitempty"`
-}
 
-type head struct {
-	Sequence uint64 `json:"sequence"`
-	Hash     string `json:"hash"`
-}
-
-type replacement struct {
-	Old, Next *x509.Certificate
-	Confirmed bool
-	RetireAt  time.Time
+	Number string `json:"number,omitempty"`
 }
 
 // Store serializes each operation with other CLI and server processes using the same directory.
@@ -71,17 +51,17 @@ type Store struct {
 	gate         chan struct{}
 	dir          string
 	authority    pki.Issuer
-	delay        time.Duration
-	verifier     *pkihttp.Verifier
-	ownsClient   bool
 	head         head
 	number       *big.Int
 	list         *x509.RevocationList
 	crlETag      string
-	withdrawn    map[string]bool
+	withdrawn    map[string]x509.RevocationListEntry
+	blocked      map[pki.PeerID]bool
+	allocations  map[netip.Addr]map[string]*x509.Certificate
 	certificates map[string]*x509.Certificate
-	successors   map[string]*replacement
-	predecessors map[string]*replacement
+	serials      map[string]string
+	history      [][]*x509.Certificate
+	successors   map[string]string
 	records      []Receipt
 	// fault is used only by crash-boundary tests.
 	fault func(string) error
@@ -89,47 +69,52 @@ type Store struct {
 
 // Open opens initialized state and recovers interrupted commits. It never creates a new history.
 func Open(ctx context.Context, dir string, opts Options) (*Store, error) {
-	if err := opts.Authority.Validate(time.Now()); err != nil {
+	if err := validateAuthority(opts.Authority); err != nil {
 		return nil, err
 	}
-	if opts.Authority.Chain[0].KeyUsage&x509.KeyUsageCRLSign == 0 {
-		return nil, errors.New("CA requires CRL signing usage")
-	}
-	if opts.RetireDelay < 0 {
-		return nil, errors.New("negative retirement delay")
-	}
-	if opts.RetireDelay == 0 {
-		opts.RetireDelay = time.Hour
-	}
 	s := newStore(dir, opts.Authority)
-	s.delay = opts.RetireDelay
-	client := opts.Client
-	if client == nil {
-		client = pkihttp.NewClient(pkihttp.ClientOptions{RootCA: opts.Authority.Chain[len(opts.Authority.Chain)-1]})
-		s.ownsClient = true
-	}
-	s.verifier = pkihttp.NewVerifier(client)
-	err := s.withState(ctx, func() error { return nil })
-	if err != nil {
-		s.Close()
+	if err := s.withState(ctx, func() error { return nil }); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-// Initialize starts a history from an explicit first issuance or a verified full CRL baseline.
-func Initialize(ctx context.Context, dir string, opts Options, first bool, baseline []byte) error {
+func validateAuthority(ca pki.Issuer) error {
+	if len(ca.Chain) == 0 || ca.Chain[0] == nil {
+		return errors.New("CA chain required")
+	}
+	at := ca.Chain[0].NotBefore
+	for _, c := range ca.Chain {
+		if c == nil {
+			return errors.New("invalid CA chain")
+		}
+		if c.NotBefore.After(at) {
+			at = c.NotBefore
+		}
+	}
+	if err := pki.ValidateIssuerChain(ca.Chain, at); err != nil {
+		return err
+	}
+	if ca.Chain[0].KeyUsage&x509.KeyUsageCRLSign == 0 {
+		return errors.New("CA requires CRL signing usage")
+	}
+	if ca.Signer != nil && !pki.MatchesKey(ca.Signer, ca.Chain[0]) {
+		return errors.New("issuer key mismatch")
+	}
+	return nil
+}
+
+// Initialize creates a new history or imports a complete inventory and revocation baseline.
+func Initialize(ctx context.Context, dir string, opts Options, inventory Inventory) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if first == (len(baseline) != 0) {
-		return errors.New("choose exactly one of first issuance or a full CRL baseline")
-	}
-	if err := opts.Authority.Validate(time.Now()); err != nil {
+	if err := validateAuthority(opts.Authority); err != nil {
 		return err
 	}
-	if opts.Authority.Chain[0].KeyUsage&x509.KeyUsageCRLSign == 0 {
-		return errors.New("CA requires CRL signing usage")
+	baseline := inventory.CRL
+	if len(inventory.Certificates) > 0 && len(baseline) == 0 {
+		return errors.New("inventory requires a full CRL baseline")
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -175,6 +160,11 @@ func Initialize(ctx context.Context, dir string, opts Options, first bool, basel
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	initial := record{Sequence: 1, Action: "initialize", Time: time.Now().UTC(), CRL: baseline, Inventory: &inventory, Number: inventory.Number}
+	preview := newStore(dir, opts.Authority)
+	if err := preview.apply(initial); err != nil {
+		return err
+	}
 	chain := ChainPEM(opts.Authority.Chain, true)
 	if err = atomicfile.Write(filepath.Join(dir, "ca.pem"), chain); err != nil {
 		return err
@@ -182,7 +172,6 @@ func Initialize(ctx context.Context, dir string, opts Options, first bool, basel
 	if err = os.Mkdir(filepath.Join(dir, "records"), 0o700); err != nil {
 		return err
 	}
-	initial := record{Sequence: 1, Action: "initialize", Time: time.Now().UTC(), CRL: baseline}
 	data, err := json.Marshal(initial)
 	if err != nil {
 		return err
@@ -190,7 +179,7 @@ func Initialize(ctx context.Context, dir string, opts Options, first bool, basel
 	if err = atomicfile.Write(filepath.Join(dir, "records", "00000000000000000001.json"), data); err != nil {
 		return err
 	}
-	h, err := json.Marshal(head{Sequence: 1, Hash: pkihttp.Fingerprint(data)})
+	h, err := json.Marshal(head{Sequence: 1, Hash: renewal.Fingerprint(data)})
 	if err != nil {
 		return err
 	}
@@ -201,116 +190,7 @@ func Initialize(ctx context.Context, dir string, opts Options, first bool, basel
 }
 
 func newStore(dir string, authority pki.Issuer) *Store {
-	return &Store{dir: dir, authority: authority, gate: make(chan struct{}, 1), number: new(big.Int), certificates: map[string]*x509.Certificate{}, successors: map[string]*replacement{}, predecessors: map[string]*replacement{}}
-}
-
-func (s *Store) withLock(ctx context.Context, fn func() error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	select {
-	case s.gate <- struct{}{}:
-		defer func() { <-s.gate }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	info, err := os.Lstat(s.dir)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() || runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		return errors.New("state directory requires mode 0700")
-	}
-	f, err := os.Open(filepath.Join(s.dir, ".lock"))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = f.Close() }()
-	if err = lockFile(ctx, f); err != nil {
-		return err
-	}
-	defer func() { _ = unlockFile(f) }()
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	chain, err := os.ReadFile(filepath.Join(s.dir, "ca.pem"))
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(chain, ChainPEM(s.authority.Chain, true)) {
-		return errors.New("state belongs to a different CA chain")
-	}
-	return fn()
-}
-
-func (s *Store) withState(ctx context.Context, fn func() error) error {
-	return s.withLock(ctx, func() error {
-		if err := s.load(ctx); err != nil {
-			return err
-		}
-		if err := s.recover(); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return fn()
-	})
-}
-
-func (s *Store) readJSON(name string, value any) error {
-	data, err := os.ReadFile(filepath.Join(s.dir, name))
-	if err != nil {
-		return err
-	}
-	if len(data) > 24<<20 {
-		return errors.New("oversized state record")
-	}
-	return json.Unmarshal(data, value)
-}
-
-func (s *Store) writeJSON(name string, value any) error {
-	data, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return atomicfile.Write(filepath.Join(s.dir, name), data)
-}
-
-func recordName(seq uint64) string { return fmt.Sprintf("records/%020d.json", seq) }
-
-func (s *Store) load(ctx context.Context) error {
-	var h head
-	if err := s.readJSON("head.json", &h); err != nil {
-		return err
-	}
-	if h.Sequence < s.head.Sequence || h.Sequence == 0 {
-		return errors.New("state history rolled back")
-	}
-	for seq := s.head.Sequence + 1; seq <= h.Sequence; seq++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		data, err := os.ReadFile(filepath.Join(s.dir, recordName(seq)))
-		if err != nil {
-			return err
-		}
-		var r record
-		if err = json.Unmarshal(data, &r); err != nil {
-			return err
-		}
-		if r.Sequence != seq || r.Previous != s.head.Hash {
-			return errors.New("broken state history")
-		}
-		if err = s.apply(r); err != nil {
-			return err
-		}
-		s.head = head{Sequence: seq, Hash: pkihttp.Fingerprint(data)}
-	}
-	if s.head != h {
-		return errors.New("state head digest mismatch")
-	}
-	return nil
+	return &Store{dir: dir, authority: authority, gate: make(chan struct{}, 1), number: new(big.Int), certificates: map[string]*x509.Certificate{}, serials: map[string]string{}, successors: map[string]string{}, withdrawn: map[string]x509.RevocationListEntry{}, blocked: map[pki.PeerID]bool{}, allocations: map[netip.Addr]map[string]*x509.Certificate{}}
 }
 
 func (s *Store) apply(r record) error {
@@ -321,190 +201,206 @@ func (s *Store) apply(r record) error {
 		}
 		s.number = n
 	}
-	if len(r.CRL) != 0 {
+	if len(r.Chain) > 0 {
+		chain, err := pki.ParseCertificatesPEM(r.Chain)
+		if err != nil {
+			return err
+		}
+		next := pki.Issuer{Chain: chain, Signer: s.authority.Signer, CRLURLs: s.authority.CRLURLs}
+		if err = validateAuthority(next); err != nil {
+			return err
+		}
+		if !bytes.Equal(chain[0].RawSubject, s.authority.Chain[0].RawSubject) || !bytes.Equal(chain[0].RawSubjectPublicKeyInfo, s.authority.Chain[0].RawSubjectPublicKeyInfo) {
+			return errors.New("rebind changed signing identity")
+		}
+		s.history = append(s.history, s.authority.Chain)
+		s.authority = next
+	}
+	if r.Inventory != nil {
+		for _, encoded := range r.Inventory.History {
+			chain, err := pki.ParseCertificatesPEM(encoded)
+			if err != nil {
+				return err
+			}
+			if err = validateAuthority(pki.Issuer{Chain: chain}); err != nil {
+				return err
+			}
+			if !bytes.Equal(chain[0].RawSubject, s.authority.Chain[0].RawSubject) || !bytes.Equal(chain[0].RawSubjectPublicKeyInfo, s.authority.Chain[0].RawSubjectPublicKeyInfo) {
+				return errors.New("inventory changed signing identity")
+			}
+			s.history = append(s.history, chain)
+		}
+		for _, der := range r.Inventory.Certificates {
+			if err := s.indexCertificate(der); err != nil {
+				return err
+			}
+		}
+		for old, next := range r.Inventory.Renewals {
+			a, b := s.certificates[old], s.certificates[next]
+			if a == nil || b == nil || !bytes.Equal(a.RawSubjectPublicKeyInfo, b.RawSubjectPublicKeyInfo) || !bytes.Equal(a.RawSubject, b.RawSubject) || !b.NotAfter.After(a.NotAfter) || !reflect.DeepEqual(a.Extensions, b.Extensions) {
+				return errors.New("invalid imported renewal")
+			}
+			s.successors[old] = next
+		}
+		for _, e := range r.Inventory.Withdrawals {
+			if e.SerialNumber == nil || e.SerialNumber.Sign() <= 0 {
+				return errors.New("invalid imported withdrawal")
+			}
+			s.withdrawn[e.SerialNumber.String()] = e
+		}
+		for _, peer := range r.Inventory.Blocked {
+			s.blocked[peer] = true
+		}
+	}
+	if len(r.CRL) > 0 {
 		list, err := pki.ParseCRLUpdate(r.CRL, s.authority.Chain[0], s.list)
 		if err != nil {
 			return err
 		}
 		s.list = list
-		s.crlETag = `"` + pkihttp.Fingerprint(list.Raw) + `"`
-		s.withdrawn = make(map[string]bool, len(list.RevokedCertificateEntries))
-		for _, entry := range list.RevokedCertificateEntries {
-			s.withdrawn[entry.SerialNumber.String()] = true
+		s.crlETag = `"` + renewal.Fingerprint(list.Raw) + `"`
+		if r.Action == "initialize" {
+			for _, e := range list.RevokedCertificateEntries {
+				s.withdrawn[e.SerialNumber.String()] = e
+			}
 		}
 		if list.Number.Cmp(s.number) > 0 {
 			s.number.Set(list.Number)
 		}
 	}
-	if len(r.Certificate) != 0 {
-		c, err := x509.ParseCertificate(r.Certificate)
-		if err != nil {
-			return err
-		}
-		if err = c.CheckSignatureFrom(s.authority.Chain[0]); err != nil {
-			return err
-		}
-		id := pkihttp.Fingerprint(c.Raw)
-		s.certificates[id] = c
-		if len(r.Predecessor) != 0 {
-			old, err := x509.ParseCertificate(r.Predecessor)
-			if err != nil {
-				return err
-			}
-			if err = old.CheckSignatureFrom(s.authority.Chain[0]); err != nil {
-				return err
-			}
-			prev := pkihttp.Fingerprint(old.Raw)
-			if s.successors[prev] != nil {
-				return errors.New("duplicate replacement")
-			}
-			s.certificates[prev] = old
-			link := &replacement{Old: old, Next: c}
-			s.successors[prev] = link
-			s.predecessors[id] = link
-		}
+	for _, e := range r.Revocations {
+		s.withdrawn[e.SerialNumber.String()] = e
 	}
-	if r.Confirm != "" {
-		link := s.predecessors[r.Confirm]
-		if link == nil || link.Confirmed {
-			return errors.New("invalid confirmation record")
-		}
-		link.Confirmed = true
-		link.RetireAt = r.RetireAt
+	if r.Block != nil {
+		s.blocked[*r.Block] = true
 	}
-	receipt := Receipt{Sequence: r.Sequence, Action: r.Action, Time: r.Time, Confirm: r.Confirm, RetireAt: r.RetireAt, Number: r.Number}
+	if r.Unblock != nil {
+		delete(s.blocked, *r.Unblock)
+	}
 	if len(r.Certificate) > 0 {
-		receipt.Certificate = pkihttp.Fingerprint(r.Certificate)
+		if err := s.indexCertificate(r.Certificate); err != nil {
+			return err
+		}
+		if len(r.Predecessor) > 0 {
+			prev := renewal.Fingerprint(r.Predecessor)
+			if s.certificates[prev] == nil || s.successors[prev] != "" {
+				return errors.New("invalid renewal predecessor")
+			}
+			s.successors[prev] = renewal.Fingerprint(r.Certificate)
+		}
+	}
+	receipt := Receipt{Sequence: r.Sequence, Action: r.Action, Time: r.Time, Number: r.Number}
+	if len(r.Certificate) > 0 {
+		receipt.Certificate = renewal.Fingerprint(r.Certificate)
 		receipt.Serial = s.certificates[receipt.Certificate].SerialNumber.String()
 	}
 	if len(r.Predecessor) > 0 {
-		receipt.Predecessor = pkihttp.Fingerprint(r.Predecessor)
+		receipt.Predecessor = renewal.Fingerprint(r.Predecessor)
 	}
 	s.records = append(s.records, receipt)
 	return nil
 }
 
-func (s *Store) recover() error {
-	var intent record
-	err := s.readJSON("intent.json", &intent)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func (s *Store) indexCertificate(der []byte) error {
+	c, err := x509.ParseCertificate(der)
 	if err != nil {
 		return err
 	}
-	if intent.Sequence == s.head.Sequence {
-		// The head was committed before the cleanup was interrupted.
-		if err = s.readJSON(recordName(intent.Sequence), new(record)); err != nil {
+	if err = c.CheckSignatureFrom(s.authority.Chain[0]); err != nil {
+		return err
+	}
+	if !bytes.Equal(c.RawIssuer, s.authority.Chain[0].RawSubject) {
+		return errors.New("certificate issuer mismatch")
+	}
+	id := renewal.Fingerprint(der)
+	if oldID := s.serials[c.SerialNumber.String()]; oldID != "" && oldID != id {
+		return errors.New("duplicate certificate serial")
+	}
+	s.serials[c.SerialNumber.String()] = id
+	validErr := validateIssuedProfile(c, s.authority.Chain)
+	for _, historical := range s.history {
+		if validErr == nil {
+			break
+		}
+		validErr = validateIssuedProfile(c, historical)
+	}
+	if validErr != nil {
+		return validErr
+	}
+	s.certificates[id] = c
+	if !c.IsCA {
+		for _, ip := range c.IPAddresses {
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				return errors.New("invalid certificate address")
+			}
+			addr = addr.Unmap()
+			if s.allocations[addr] == nil {
+				s.allocations[addr] = map[string]*x509.Certificate{}
+			}
+			s.allocations[addr][id] = c
+		}
+	}
+	return nil
+}
+
+func validateIssuedProfile(c *x509.Certificate, chain []*x509.Certificate) error {
+	at := c.NotBefore
+	for _, parent := range chain {
+		if parent.NotBefore.After(at) {
+			at = parent.NotBefore
+		}
+	}
+	full := append([]*x509.Certificate{c}, chain...)
+	if c.IsCA {
+		if err := pki.ValidateIssuerChain(full, at); err != nil {
 			return err
+		}
+	} else if len(c.IPAddresses) == 0 {
+		for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth} {
+			if _, _, err := pki.VerifyNode(full, chain[len(chain)-1], usage, at); err != nil {
+				return err
+			}
 		}
 	} else {
-		if intent.Sequence != s.head.Sequence+1 || intent.Previous != s.head.Hash {
-			return errors.New("invalid pending operation")
+		var cluster *x509.Certificate
+		for _, parent := range chain {
+			scope, ok, err := pki.CertificateScope(parent)
+			if err != nil {
+				return err
+			}
+			if ok && scope.Cluster {
+				cluster = parent
+				break
+			}
 		}
-		var r record
-		err = s.readJSON("result.json", &r)
-		if errors.Is(err, os.ErrNotExist) {
-			r = intent
-			r.Action = "aborted"
-		} else if err != nil {
+		plan, err := pki.ReadClusterCA(cluster)
+		if err != nil {
 			return err
 		}
-		if r.Sequence != intent.Sequence || r.Previous != intent.Previous || r.Number != intent.Number {
-			return errors.New("pending result does not match intent")
+		roots := x509.NewCertPool()
+		roots.AddCert(chain[len(chain)-1])
+		peer, err := pki.NewPeerID(c.PublicKey)
+		if err != nil {
+			return err
 		}
-		if err = s.commit(r); err != nil {
+		if _, err = pki.VerifyGrant(full, roots, plan, peer, at); err != nil {
 			return err
 		}
 	}
-	for _, name := range []string{"result.json", "intent.json"} {
-		if err = os.Remove(filepath.Join(s.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return atomicfile.SyncDir(s.dir)
+	return nil
 }
 
-func (s *Store) commit(r record) error {
-	data, err := json.Marshal(r)
-	if err != nil {
-		return err
-	}
-	if err = atomicfile.Write(filepath.Join(s.dir, recordName(r.Sequence)), data); err != nil {
-		return err
-	}
-	h := head{Sequence: r.Sequence, Hash: pkihttp.Fingerprint(data)}
-	if err = s.writeJSON("head.json", h); err != nil {
-		return err
-	}
-	// Reloading also verifies signed material before exposing it to callers.
-	return s.load(context.Background())
-}
-
-func (s *Store) mutate(ctx context.Context, action string, crl bool, build func(*record) error) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	r := record{Sequence: s.head.Sequence + 1, Previous: s.head.Hash, Action: action, Time: time.Now().UTC()}
-	if crl {
-		r.Number = new(big.Int).Add(s.number, big.NewInt(1)).String()
-	}
-	if err := s.writeJSON("intent.json", r); err != nil {
-		return err
-	}
-	if s.fault != nil {
-		if err := s.fault("intent"); err != nil {
+// Rebind explicitly installs a new chain for the same signing key and subject.
+func (s *Store) Rebind(ctx context.Context, chain []*x509.Certificate) error {
+	return s.withState(ctx, func() error {
+		next := pki.Issuer{Chain: chain, Signer: s.authority.Signer}
+		if err := validateAuthority(next); err != nil {
 			return err
 		}
-	}
-	if err := build(&r); err != nil {
-		return errors.Join(err, s.recover())
-	}
-	if err := s.writeJSON("result.json", r); err != nil {
-		return err
-	}
-	if s.fault != nil {
-		if err := s.fault("result"); err != nil {
-			return err
+		if !bytes.Equal(chain[0].RawSubject, s.authority.Chain[0].RawSubject) || !bytes.Equal(chain[0].RawSubjectPublicKeyInfo, s.authority.Chain[0].RawSubjectPublicKeyInfo) {
+			return errors.New("rebind changed signing identity")
 		}
-	}
-	if err := s.commit(r); err != nil {
-		return err
-	}
-	if s.fault != nil {
-		if err := s.fault("commit"); err != nil {
-			return err
-		}
-	}
-	return s.recover()
-}
-
-// Close releases cached HTTP connections. No directory lock is held between operations.
-func (s *Store) Close() {
-	if s.ownsClient {
-		s.verifier.Client.CloseIdleConnections()
-	}
-}
-
-// Maintain publishes due withdrawals and refreshes the CRL until ctx is canceled.
-func (s *Store) Maintain(ctx context.Context) error {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		if _, err := s.currentCRL(ctx, false); err != nil {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// Status returns committed receipts, including any external CLI operations.
-func (s *Store) Status(ctx context.Context) ([]Receipt, error) {
-	var records []Receipt
-	err := s.withState(ctx, func() error { records = append([]Receipt(nil), s.records...); return nil })
-	return records, err
+		return s.mutate(ctx, "rebind", false, func(r *record) error { r.Chain = ChainPEM(chain, true); return nil })
+	})
 }

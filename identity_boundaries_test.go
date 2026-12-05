@@ -51,7 +51,7 @@ func TestAuthorizedPKIXPaths(t *testing.T) {
 	leafKey := labKey(f.ips[0])
 	req, err = pki.CreateCSR(leafKey, pkix.Name{})
 	require.NoError(t, err)
-	enroll := pki.Enrollment{Name: "host-1", Scope: pki.Scope{Network: "lab"}, IPv4: f.ips[0], IPv6: f.cfg.Members[0].IPv6, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(5 * time.Minute)}
+	enroll := pki.GrantProfile{Name: "host-1", Scope: pki.Scope{Network: "lab"}, IPv4: f.ips[0], IPv6: f.cfg.Members[0].IPv6, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(5 * time.Minute)}
 	leaf, err := (pki.Issuer{Chain: []*x509.Certificate{inter, f.ca}, Signer: key}).IssueGrant(req, enroll)
 	require.NoError(t, err)
 	chain := []*x509.Certificate{leaf, inter, alt, f.ca}

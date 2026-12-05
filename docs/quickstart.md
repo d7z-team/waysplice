@@ -1,8 +1,8 @@
 # 用 CLI 连接两个节点
 
-以下完整实验在仓库根目录的 Bash 中运行，需要 Go、OpenSSL、Python 3 和 curl，以及空闲的本机端口 4242、18080、18443、28080。它创建临时凭据，经 Bob 的宿主端口访问 Alice 的 HTTP 服务，成功后停止全部测试进程。临时文件保留在输出的目录中。
+以下完整实验在仓库根目录的 Bash 中运行，需要 Go、Python 3 和 curl，以及空闲的本机端口 4242、18080、28080。它创建临时凭据，经 Bob 的宿主端口访问 Alice 的 HTTP 服务，成功后停止全部测试进程。临时文件保留在输出的目录中。
 
-演示配置允许未知吊销状态；正式部署使用[强制验证与 HTTPS 恢复入口](serve-config.md#证书服务)。[全部命令参数](cli.md)
+演示配置允许未知吊销状态；正式部署使用[强制验证与证书服务](serve-config.md#证书服务)。[全部命令参数](cli.md)
 
 ```sh
 (
@@ -16,25 +16,11 @@
 
   ./waysplice pki keygen --out root.key
   ./waysplice pki root --key root.key --name 'Identity Root' --out root.pem
-  ./waysplice pki crl --ca root.pem --key root.key --out root.crl
-
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
-    -addext 'subjectAltName=IP:127.0.0.1' -keyout https.key -out https.pem > https-setup.log 2>&1
-  export SSL_CERT_FILE="$lab/https.pem"
-  openssl s_server -quiet -accept 127.0.0.1:18443 -cert https.pem -key https.key -WWW > https.log 2>&1 &
-  pids="$pids $!"
-  attempt=0
-  until curl --cacert https.pem --max-time 1 -fsS https://127.0.0.1:18443/root.crl -o /dev/null 2>/dev/null; do
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 50 ]; then cat https.log; exit 1; fi
-    sleep 0.1
-  done
-
   ./waysplice pki keygen --out cluster.key
   ./waysplice pki request --key cluster.key --out cluster.csr
-  ./waysplice pki issue --role ca --cluster --network demo --name 'Demo Cluster' \
+  ./waysplice pki issue ca --cluster --network demo --name 'Demo Cluster' \
     --permit-ips 10.13.0.0/24,fd13::/64 --ca root.pem --ca-key root.key --in cluster.csr \
-    --approved-key "$(./waysplice pki inspect --in cluster.csr --fingerprint)" --out cluster.pem
+    --approved-key "$(./waysplice pki inspect --in cluster.csr --fingerprint spki)" --out cluster.pem
   cat cluster.pem root.pem > cluster-chain.pem
   ./waysplice pki init --ca cluster-chain.pem --key cluster.key --first
 
@@ -45,10 +31,10 @@
     cp root.pem "$name/pki/root.pem"
     ./waysplice pki keygen --out "$name/pki/node.key"
     ./waysplice pki request --key "$name/pki/node.key" --out "$name.csr"
-    id=$(./waysplice pki inspect --in "$name.csr" --fingerprint)
-    ./waysplice pki issue --ca root.pem --ca-key root.key --in "$name.csr" \
-      --approved-key "$id" --crl-url https://127.0.0.1:18443/root.crl --out "$name/pki/node.pem"
-    ./waysplice pki issue --role grant --identity "$name/pki/node.pem" \
+    id=$(./waysplice pki inspect --in "$name.csr" --fingerprint spki)
+    ./waysplice pki issue node --ca root.pem --ca-key root.key --in "$name.csr" \
+      --approved-key "$id" --out "$name/pki/node.pem"
+    ./waysplice pki issue grant \
       --ca cluster-chain.pem --ca-key cluster.key --in "$name.csr" --approved-key "$id" \
       --ipv4 "10.13.0.$n" --ipv6 "fd13::$n" --out "$name/pki/grant.pem"
     ./waysplice pki verify --root root.pem --peer "$id" --in "$name/pki/node.pem"

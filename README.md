@@ -40,7 +40,7 @@ go run gopkg.d7z.net/waysplice/examples/quickstart@latest
 
 For application code, start with the [runnable Go example](examples/quickstart/main.go) and [integration guide](docs/integration.md). For standalone nodes, follow the [CLI walkthrough](docs/quickstart.md) to issue credentials, prepare YAML, and forward an HTTP request through the mesh.
 
-A certificate service uses one initialized CA state directory and its signing key. The [PKI guide](docs/pki.md) covers initialization for a new CA or an existing CRL history, issuing credentials, and exposing renewal and CRL endpoints.
+A certificate service uses one initialized CA state directory and its signing key. The [PKI guide](docs/pki.md) covers offline issuance, initialization for a new CA or a complete inventory, issuing credentials, and exposing renewal and CRL endpoints.
 
 ## Packages
 
@@ -52,7 +52,8 @@ A certificate service uses one initialized CA state directory and its signing ke
 | `portshare`, `meshwire` | Sharing TCP/UDP listeners with host services |
 | `portmap` | TCP/UDP forwarding between host and mesh sockets |
 | `service`, `service/localapi` | YAML deployments and local node management |
-| `pki`, `pki/issuer` | Certificate primitives and a file-backed, single-CA signing service |
+| `pki`, `pki/renewal` | Certificate profiles, validation, and renewal proofs |
+| `pki/issuer`, `pki/issuerhttp` | Local CA history and HTTP renewal/CRL publication |
 
 Linux TUN and the local management socket require Linux. The embedded service also supports host-provided VPN interfaces; Android/iOS integration is described in the [host interface guide](docs/integration.md#接入宿主-vpn-接口).
 

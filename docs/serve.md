@@ -2,14 +2,14 @@
 
 [CLI 完整参考](cli.md#serve) · [状态命令参数](cli.md#status)
 
-通过 CLI 签发后，部署目录需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式从两条链上各证书签入的地址取得 CRL，冷启动和内网不可用时使用外部 HTTPS 入口。先校验，再启动。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
+通过 CLI 签发后，部署目录需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式使用本地 CRL、持久证据或证书分发点取得撤权证据；冷启动可用本地证据或外部 HTTPS 入口。结构有效的凭据允许启动管理与恢复，取得完整准入后开放数据面。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
 
 ```sh
 waysplice serve -check -c node.yml
 waysplice serve -c node.yml
 ```
 
-启动日志中的 `ready` 表示本机节点和接口已就绪，并列出公钥指纹和双栈地址。入口连接在后台建立。该配置使用用户态网络，在系统支持的地址族上监听 UDP 4242，等待成员接入。主动加入的一侧填写入口的物理地址。例如：
+启动日志中的 `ready` 表示部署资源已启动，并列出公钥指纹、双栈地址和当时的数据面资格 `authorized`。当前授权以 `status` 中的 `Credentials ready` 为准。入口连接在后台建立。该配置使用用户态网络，在系统支持的地址族上监听 UDP 4242，等待成员接入。主动加入的一侧填写入口的物理地址。例如：
 
 ```yaml
 static_peers:
@@ -213,12 +213,12 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-在 Unix 上向运行中的 `waysplice serve` 进程发送 `kill -HUP PID`。进程重读路径策略、手动吊销名单，以及启动时路径中的节点证书、私钥和集群授权。每组独立生效，校验失败时保留该组上一次有效内容。应用路径变更时关闭不再允许的会话，后续流量按新策略建链。换证沿用同一节点公钥和双栈主地址。符合策略的在用会话继续使用原握手凭据。
+在 Unix 上向运行中的 `waysplice serve` 进程发送 `kill -HUP PID`。进程重读路径策略、手动吊销名单、本地 CRL 文件及列表，以及启动时路径中的节点证书、私钥和集群授权。每组独立生效，校验失败时保留该组上一次有效内容。应用路径变更时关闭不再允许的会话，后续流量按新策略建链。换证沿用同一节点公钥和双栈主地址。符合策略的在用会话继续使用原握手凭据。
 
-每次处理信号会输出一行本地结果。下面这条日志中，凭据已经生效，监听地址会在重启后更新。
+每次处理信号会输出一行本地结果。下面这条日志表示凭据已重载并取得准入。
 
 ```text
-reload applied=["credentials"] unchanged=["path_policy" "trust" "trust.policy"] failed=[] restart_required=["transport.listen"] ready=true
+reload applied=["credentials" "credentials.authorization"] failed=[] ready=true
 ```
 
 `failed` 列出校验失败的项目，`ready` 报告复核后的本机资格。修正文件后可再次重载。[配置生效范围](serve-config.md#节点配置)
@@ -232,9 +232,8 @@ reload applied=["credentials"] unchanged=["path_policy" "trust" "trust.policy"] 
 | `scheduled` | 已排定下一次检查，`pending` 表示请求正在执行。 |
 | `retrying` | 检查签发服务连通性和可用性。 |
 | `needs_review` | 核对服务地址、撤权记录与签发链期限。证书已过期或链无法延长时，人工[重新签发](pki.md#签发证书)。 |
-| `pending_confirmation` | 新凭据已安装，正在提交确认；旧凭据尚未进入退役宽限期。 |
-| `confirmation_failed` | 新凭据继续使用，确认独立重试；启动时会补确认。 |
-| `install_failed` | 签发服务已返回响应。本机保留当前凭据并记录具体错误。核对文件是否被替换、目录写权限、签发链和另一张叶的有效性。手动安装核验通过的凭据后重载；若进程因凭据过期无法启动，先替换部署文件再启动。 |
+| `awaiting_authorization` | 候选已持久保存，等待整套凭据取得准入；检查另一角色及 CRL，服务继续重试激活。 |
+| `install_failed` | 签发服务已返回响应。本机保留当前凭据并记录具体错误。核对文件是否被替换、目录写权限及签发链。手动安装核验通过的凭据后重载；管理与恢复可在凭据过期时启动；没有已签后继的过期目标须重新批准。 |
 
 ## 证书吊销
 
@@ -242,7 +241,7 @@ reload applied=["credentials"] unchanged=["path_policy" "trust" "trust.policy"] 
 
 ```sh
 mkdir -p incidents
-openssl x509 -in /path/to/alice/pki/grant.pem -out incidents/alice-grant.pem
+waysplice pki export --in /path/to/alice/pki/grant.pem --out incidents/alice-grant.pem
 ```
 
 ```yaml
@@ -251,10 +250,10 @@ trust:
     - incidents/alice-grant.pem
 ```
 
-若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect -fingerprint -in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝同钥续签的证书。
+若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect --fingerprint spki --in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝同钥续签的证书。
 
 保存名单后触发在线重载。每次重载都按当前生效的名单复核本机和在用会话，结果记在 `trust.policy`。复核中断后可直接再次重载。本机被吊销时显示 `ready=false`。
 
-进程启动时，从证书分发点取得自身身份链和授权链的 CRL。默认强制模式下，分发不可达时本机保持未就绪，管理接口可用于排查。遇到新对端或签名介绍时，按其实际证书链验证，新站点自动使用证书上的地址。新鲜且签名仍有效的响应可用于多次配对。需要重新验证而分发失败时，拒绝依赖该状态的配对。
+进程启动后，从本地文件、持久证据或证书分发点取得自身身份链和授权链的 CRL。默认强制模式下，缺少可用证据时本机保持未就绪，管理接口可用于排查。遇到新对端或签名介绍时，按其实际证书链验证，新站点自动使用证书上的地址。新鲜且签名仍有效的响应可用于多次配对。需要重新验证而分发失败时，拒绝依赖该状态的配对。
 
-节点约每五分钟复核活动凭据，并受证书和名单期限约束。发现有效撤销后复核会话及介绍。本机名单恢复后自动恢复就绪。重启会重新取证。用 `waysplice status` 查看每个签发者的入口 URL、`state`、`number`、`next_update` 和 `last_error`。立即复核可发送 SIGHUP 或调用 `POST /reload`。[缓存与模式](serve-config.md#吊销) · [发布名单](pki.md#续约与撤权)
+节点约每五分钟复核活动凭据，并受证书和名单期限约束。发现有效撤销后复核会话及介绍。本机名单恢复后自动恢复就绪。重启沿用仍可用的持久证据并按原新鲜期更新。用 `waysplice status` 查看每个签发者的入口 URL、`state`、`number`、`next_update` 和 `last_error`。立即复核可发送 SIGHUP 或调用 `POST /reload`。[缓存与模式](serve-config.md#吊销) · [发布名单](pki.md#续约与撤权)

@@ -55,7 +55,7 @@ func NodeOptionsWithIssuers(root, issuer pki.Issuer, hosts ...Host) ([]waysplice
 	options := make([]waysplice.Options, len(hosts))
 	for i, host := range hosts {
 		key := host.key
-		enrollment, err := Enrollment(key.Public(), host.IPv4, host.IPv6, host.CertificateRoutes)
+		enrollment, err := GrantProfile(key.Public(), host.IPv4, host.IPv6, host.CertificateRoutes)
 		if err != nil {
 			return nil, err
 		}

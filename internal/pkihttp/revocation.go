@@ -51,6 +51,7 @@ type cachedList struct {
 	until   time.Time
 	revoked map[string]bool
 	size    int
+	der     []byte
 }
 
 func (list *cachedList) validAt(at time.Time) bool {
@@ -65,21 +66,26 @@ type download struct {
 }
 
 type issuerState struct {
-	status     CRLStatus
-	list       *cachedList
-	responses  map[string]CRLCache
-	validUntil time.Time
-	unstored   *listVersion
-	pending    *download
-	used       time.Time
+	key         [32]byte
+	loaded      bool
+	local       bool
+	status      CRLStatus
+	list        *cachedList
+	responses   map[string]CRLCache
+	validUntil  time.Time
+	uncommitted *listVersion
+	pending     *download
+	used        time.Time
 }
 
 type Verifier struct {
-	Client  *http.Client
-	Changed chan struct{}
-	mu      sync.Mutex
-	issuers map[[32]byte]*issuerState
-	slots   chan struct{}
+	Client   *http.Client
+	Changed  chan struct{}
+	mu       sync.Mutex
+	issuers  map[[32]byte]*issuerState
+	slots    chan struct{}
+	local    [][]byte
+	cacheDir string
 }
 
 func NewVerifier(client *http.Client) *Verifier {
@@ -94,14 +100,6 @@ func DistributionPoints(cert *x509.Certificate) []string {
 		}
 	}
 	return points
-}
-
-func HasRecoveryPoint(cert *x509.Certificate) bool {
-	return HasHTTPS(DistributionPoints(cert))
-}
-
-func HasHTTPS(urls []string) bool {
-	return slices.ContainsFunc(urls, func(point string) bool { return strings.HasPrefix(point, "https://") && pki.ValidCRLURL(point) })
 }
 
 // Recheck requests validation of stored responses on explicit policy reload.
@@ -153,6 +151,9 @@ func (v *Verifier) Check(ctx context.Context, chain []*x509.Certificate, optiona
 
 func (v *Verifier) checkCertificate(ctx context.Context, cert, issuer *x509.Certificate, optional bool) (time.Time, error) {
 	key := sha256.Sum256(bytes.Join([][]byte{issuer.RawSubject, issuer.RawSubjectPublicKeyInfo}, nil))
+	if err := v.loadEvidence(key, issuer); err != nil {
+		return time.Time{}, err
+	}
 	serial := cert.SerialNumber.String()
 	recorded := func() error {
 		v.mu.Lock()
@@ -161,7 +162,7 @@ func (v *Verifier) checkCertificate(ctx context.Context, cert, issuer *x509.Cert
 			if s.list != nil && s.list.revoked[serial] {
 				return ErrRevoked
 			}
-			if s.unstored != nil {
+			if s.uncommitted != nil {
 				return errCapacity
 			}
 		}
@@ -170,6 +171,18 @@ func (v *Verifier) checkCertificate(ctx context.Context, cert, issuer *x509.Cert
 	if recorded() == ErrRevoked {
 		return time.Time{}, ErrRevoked
 	}
+	v.mu.Lock()
+	localList := v.issuers[key]
+	if localList != nil && localList.local && localList.uncommitted == nil && localList.list.validAt(time.Now()) {
+		end := time.Now().Add(ReviewInterval)
+		if localList.list.until.Before(end) {
+			end = localList.list.until
+		}
+		localList.status.State, localList.status.URL, localList.status.LastError = "valid", "local", ""
+		v.mu.Unlock()
+		return end, nil
+	}
+	v.mu.Unlock()
 	var lastErr error
 	points := DistributionPoints(cert)
 	for i, point := range points {
@@ -202,7 +215,7 @@ func (v *Verifier) checkCertificate(ctx context.Context, cert, issuer *x509.Cert
 		return time.Time{}, nil
 	}
 	if lastErr == nil {
-		lastErr = errors.New("missing HTTPS CRL distribution point")
+		lastErr = errors.New("no usable CRL evidence")
 	}
 	return time.Time{}, lastErr
 }
@@ -212,7 +225,7 @@ func (v *Verifier) evictIdle(now time.Time) bool {
 	var oldest *issuerState
 	var key [32]byte
 	for k, s := range v.issuers {
-		if s.pending != nil || now.Before(s.validUntil) && (s.unstored != nil || s.list != nil && len(s.list.revoked) > 0) {
+		if s.pending != nil || now.Before(s.validUntil) && (s.uncommitted != nil || s.list != nil && len(s.list.revoked) > 0) {
 			continue
 		}
 		if oldest == nil || s.used.Before(oldest.used) {
@@ -230,22 +243,14 @@ func (v *Verifier) get(ctx context.Context, key [32]byte, issuer *x509.Certifica
 	for {
 		v.mu.Lock()
 		now := time.Now()
-		s := v.issuers[key]
-		if s == nil {
-			if len(v.issuers) >= 128 && !v.evictIdle(now) {
-				v.mu.Unlock()
-				return nil, errCapacity
-			}
-			s = &issuerState{responses: make(map[string]CRLCache), status: CRLStatus{Issuer: Fingerprint(issuer.Raw)}}
-			v.issuers[key] = s
+		s, err := v.stateForIssuer(key, issuer)
+		if err != nil {
+			v.mu.Unlock()
+			return nil, err
 		}
-		s.used = now
 		previous := s.list
 		cache := s.responses[point]
-		if issuer.NotAfter.After(s.validUntil) {
-			s.validUntil = issuer.NotAfter
-		}
-		if s.unstored != nil {
+		if s.uncommitted != nil {
 			cache = CRLCache{}
 		}
 		if now.Before(cache.fresh) && previous.validAt(now) {
@@ -274,7 +279,6 @@ func (v *Verifier) get(ctx context.Context, key [32]byte, issuer *x509.Certifica
 		s.status.URL = point
 		v.mu.Unlock()
 		var list *cachedList
-		var err error
 		select {
 		case v.slots <- struct{}{}:
 			list, cache, err = v.fetch(ctx, issuer, point, previous, cache)
@@ -284,7 +288,7 @@ func (v *Verifier) get(ctx context.Context, key [32]byte, issuer *x509.Certifica
 		}
 		v.mu.Lock()
 		if err == nil {
-			err = v.accept(s, point, list, cache)
+			list, err = v.accept(s, point, list, cache)
 		}
 		if err != nil {
 			list = nil
@@ -300,10 +304,20 @@ func (v *Verifier) get(ctx context.Context, key [32]byte, issuer *x509.Certifica
 }
 
 // accept commits a verified list and its HTTP metadata together under v.mu.
-func (v *Verifier) accept(s *issuerState, point string, list *cachedList, cache CRLCache) error {
+func (v *Verifier) accept(s *issuerState, point string, list *cachedList, cache CRLCache) (*cachedList, error) {
 	previous := s.list
-	if floor := s.unstored; floor != nil && list.hash != floor.hash && !list.supersedes(*floor) {
-		return errors.New("CRL rollback or conflicting number")
+	if previous != nil {
+		if list.hash == previous.hash {
+			list = previous
+		} else {
+			if !list.supersedes(previous.listVersion) {
+				return nil, errors.New("CRL rollback during evidence update")
+			}
+			list.remember(previous.revoked)
+		}
+	}
+	if floor := s.uncommitted; floor != nil && list.hash != floor.hash && !list.supersedes(*floor) {
+		return nil, errors.New("CRL rollback or conflicting number")
 	}
 	if previous == nil || list.size > previous.size {
 		total := list.size
@@ -320,19 +334,19 @@ func (v *Verifier) accept(s *issuerState, point string, list *cachedList, cache 
 		if total > 64<<20 {
 			// Retain the signed version even when its serial index does not fit.
 			version := list.listVersion
-			first := s.unstored == nil
-			s.unstored = &version
+			first := s.uncommitted == nil
+			s.uncommitted = &version
 			if first {
 				v.notifyChanged()
 			}
-			return errCapacity
+			return nil, errCapacity
 		}
 	}
 	changed := previous != nil && list.hash != previous.hash
-	if changed || previous == nil && len(list.revoked) > 0 || s.unstored != nil {
+	if changed || previous == nil && len(list.revoked) > 0 || s.uncommitted != nil {
 		v.notifyChanged()
 	}
-	s.unstored = nil
+	s.uncommitted = nil
 	if changed {
 		clear(s.responses)
 	}
@@ -344,10 +358,18 @@ func (v *Verifier) accept(s *issuerState, point string, list *cachedList, cache 
 		}
 		s.responses[point] = cache
 	}
+	if err := v.persist(s, list, point, cache); err != nil {
+		s.list = list
+		version := list.listVersion
+		s.uncommitted = &version
+		v.notifyChanged()
+		return nil, err
+	}
+	s.local = s.local && previous != nil && list.hash == previous.hash
 	s.list = list
 	s.status.State, s.status.LastError, s.status.Accepted = "valid", "", time.Now()
 	s.status.NextUpdate, s.status.Number, s.status.Entries = list.until, list.number.String(), len(list.revoked)
-	return nil
+	return list, nil
 }
 
 func (v *Verifier) notifyChanged() {
@@ -389,18 +411,5 @@ func (v *Verifier) fetch(ctx context.Context, issuer *x509.Certificate, point st
 	if previous != nil && !version.supersedes(previous.listVersion) {
 		return nil, CRLCache{}, errors.New("CRL rollback or conflicting number")
 	}
-	list := &cachedList{listVersion: version, until: crl.NextUpdate, revoked: make(map[string]bool, len(crl.RevokedCertificateEntries))}
-	for _, entry := range crl.RevokedCertificateEntries {
-		serial := entry.SerialNumber.String()
-		list.revoked[serial] = true
-		list.size += len(serial) + 64
-	}
-	if previous != nil {
-		for serial := range previous.revoked {
-			if !list.revoked[serial] {
-				return nil, CRLCache{}, errors.New("full CRL omits recorded withdrawal")
-			}
-		}
-	}
-	return list, cache, nil
+	return cacheList(crl), cache, nil
 }

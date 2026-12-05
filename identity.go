@@ -64,11 +64,6 @@ func prepareCertificates(c LocalCertificates) (*credentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i := 1; i < len(chain); i++ {
-		if err := chain[i-1].CheckSignatureFrom(chain[i]); err != nil {
-			return nil, err
-		}
-	}
 	if !pki.MatchesKey(c.Node.PrivateKey, leaf) || !pki.MatchesKey(c.Node.PrivateKey, chain[0]) {
 		return nil, errors.New("grant, node and private key must match")
 	}
@@ -125,12 +120,7 @@ func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x
 		for _, c := range path[1:] {
 			end = earlierDeadline(c.NotAfter, end)
 		}
-		if n.crls == nil {
-			if !n.o.Auth.AllowUnknownRevocation && slices.ContainsFunc(path[:len(path)-1], func(cert *x509.Certificate) bool { return !pkihttp.HasRecoveryPoint(cert) }) {
-				denied = errors.New("missing HTTPS CRL distribution point")
-				continue
-			}
-		} else {
+		if n.crls != nil {
 			limit, err := n.crls.Check(ctx, path, n.o.Auth.AllowUnknownRevocation)
 			if err != nil {
 				denied = err
@@ -249,6 +239,47 @@ func (s *session) authorizationDeadline(ctx context.Context, p *topologyView) (t
 	return earlierDeadline(localEnd, remoteEnd), nil
 }
 
+func (n *Node) validateCredentialStructure(view *topologyView, c *credentials) error {
+	if sha256.Sum256(c.grantChain[len(c.grantChain)-1].Raw) != n.clusterFingerprint || c.identity.ID != n.id || !view.acceptsIdentity(c.identity) {
+		return ErrPathPolicy
+	}
+	for i, chain := range [][]*x509.Certificate{c.nodeChain, c.grantChain} {
+		at := n.o.Auth.RootCA.NotBefore
+		for _, cert := range chain {
+			if cert.NotBefore.After(at) {
+				at = cert.NotBefore
+			}
+		}
+		if i == 0 {
+			for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth} {
+				if _, _, err := pki.VerifyNode(chain, n.o.Auth.RootCA, usage, at); err != nil {
+					return err
+				}
+			}
+		} else if _, err := pki.VerifyGrant(chain, n.roots, view.cluster, n.id, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ValidateCertificates checks profiles, signatures and local permissions without requiring current authorization.
+func (n *Node) ValidateCertificates(in LocalCertificates) error {
+	c, err := prepareCertificates(in)
+	if err != nil {
+		return err
+	}
+	return n.validateCredentialStructure(n.policy.Load(), c)
+}
+
+// ReloadCRLs replaces explicit local evidence and rechecks current authorizations.
+func (n *Node) ReloadCRLs(ctx context.Context, lists [][]byte) error {
+	if err := n.crls.Configure(lists, n.o.Auth.CRLCacheDir); err != nil {
+		return err
+	}
+	return n.Revalidate(ctx)
+}
+
 // ReloadCertificates verifies and atomically installs a complete credential set
 // for the same member. An error leaves the current set in place. New handshakes
 // and signatures use the new credentials. Paths reports the certificates
@@ -299,7 +330,7 @@ func (n *Node) ready(p *topologyView) bool {
 	return n.memberOf(p) && time.Now().Before(n.cred.Load().until)
 }
 
-// CRLStatus describes the last online check for an issuer.
+// CRLStatus describes the latest revocation evidence for an issuer.
 type CRLStatus = pkihttp.CRLStatus
 
 // RevocationStatus reports the issuers encountered while verifying credentials.

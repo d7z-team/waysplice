@@ -20,8 +20,8 @@ func Run(ctx context.Context, args []string, diagnostics io.Writer) error {
 	f.Usage = func() {
 		_, _ = fmt.Fprintln(f.Output(), `Run a mesh node from YAML until SIGINT or SIGTERM.
 Usage: waysplice serve [flags]
---check validates offline without opening listeners or downloading CRLs.
-On Unix, SIGHUP reloads credentials, path policy and local denial rules.
+--check validates offline without writing state, opening listeners or downloading CRLs.
+On Unix, SIGHUP reloads credentials, local CRLs, path policy and local denial rules.
 Example: waysplice serve --check -c node.yml`)
 		_, _ = fmt.Fprintln(f.Output(), "\nFlags:")
 		f.PrintDefaults()
