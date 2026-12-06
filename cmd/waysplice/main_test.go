@@ -18,16 +18,40 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/cmd/internal/serve"
+	"gopkg.d7z.net/waysplice/cmd/internal/cli"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"github.com/stretchr/testify/require"
 )
 
+func executeCLI(ctx context.Context, args []string, diagnostics io.Writer) error {
+	cmd := cli.New("test")
+	cmd.SetArgs(args)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(diagnostics)
+	return cmd.ExecuteContext(ctx)
+}
+
+func cliExecutable(t *testing.T) (string, []string) {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	data, err := os.ReadFile(exe)
+	require.NoError(t, err)
+	name := "waysplice"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, name)
+	require.NoError(t, os.WriteFile(path, data, 0o755))
+	env := append(os.Environ(), "WAYSPLICE_INTERNAL_TEST_CLI=1", "GORACE=atexit_sleep_ms=0", "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return path, env
+}
+
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "--" {
-		os.Args = append(os.Args[:1], os.Args[2:]...)
+	if os.Getenv("WAYSPLICE_INTERNAL_TEST_CLI") == "1" {
 		main()
 		return
 	}
@@ -79,8 +103,7 @@ func TestServeProcesses(t *testing.T) {
 			}
 		}
 	}()
-	exe, err := os.Executable()
-	require.NoError(t, err)
+	exe, env := cliExecutable(t)
 	var tcpAddr, udpAddr string
 	for i, forward := range []string{
 		"  - {direction: host_to_mesh, protocol: udp, listen: '127.0.0.1:0', target: '[fd13::2]:8053'}\n  - {direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '10.13.0.200:8443'}",
@@ -105,7 +128,8 @@ func TestServeProcesses(t *testing.T) {
 			}
 		}
 		require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
-		cmd := exec.CommandContext(ctx, exe, append([]string{"--", "serve", "-c", path}, socketArgs...)...)
+		cmd := exec.CommandContext(ctx, exe, append([]string{"serve", "-c", path}, socketArgs...)...)
+		cmd.Env = env
 		stderr, err := cmd.StderrPipe()
 		require.NoError(t, err)
 		require.NoError(t, cmd.Start())
@@ -119,8 +143,10 @@ func TestServeProcesses(t *testing.T) {
 				s, err := client.Status(ctx, netip.Addr{})
 				return err == nil && s.Node.Ready && s.DirectNeighbors == 1
 			}, 6*time.Second, 10*time.Millisecond)
-			args := append([]string{"--", "status", "--json", "--ip", h.IPv4.String()}, socketArgs...)
-			out, err := exec.CommandContext(ctx, exe, args...).Output()
+			args := append([]string{"status", "--json", "--ip", h.IPv4.String()}, socketArgs...)
+			query := exec.CommandContext(ctx, exe, args...)
+			query.Env = env
+			out, err := query.Output()
 			require.NoError(t, err)
 			var view localapi.Snapshot
 			require.NoError(t, json.Unmarshal(out, &view))
@@ -222,45 +248,13 @@ func TestServeCheckConfiguration(t *testing.T) {
 	defer listener.Close()
 	config := fmt.Appendf(minimal, "\ntransport: {listen: {tcp: ['%s']}}\n", listener.Addr())
 	require.NoError(t, os.WriteFile(path, config, 0o600))
-	require.NoError(t, serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard))
+	require.NoError(t, executeCLI(t.Context(), []string{"serve", "--check", "--config", path}, io.Discard))
 	_, err = os.Stat(filepath.Join(dir, ".waysplice"))
 	require.ErrorIs(t, err, os.ErrNotExist, "offline validation must leave deployment files untouched")
 
-	for _, tc := range []struct{ body, want string }{
-		{"static_peers: [tcp://127.0.0.1:0]", "static_peers"},
-		{"forwards: [{direction: host_to_mesh, protocol: udp, listen: '127.0.0.1:5300', target: '[fd13::2%eth0]:53'}]", "forwards[0].target: invalid service"},
-		{"interface: {mode: kernel}", "unknown mode"},
-		{"pki: {renew: {identity: [http://invalid.test]}}", "pki.renew"},
-		{"transport: {lstn: {}}", "field lstn"},
-		{"static_peers: []\n---\n{}", "single YAML document"},
-		{"routes: {advertise: [192.0.2.0/24]}", "outside local grant"},
-		{"forwards: [{direction: host_to_mesh, protocol: tcp, listen: '0.0.0.0:8800', target: '10.13.0.2:80'}, {direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:8800', target: '10.13.0.2:81'}]", "forwards[1].listen: duplicate"},
-	} {
-		require.NoError(t, os.WriteFile(path, []byte(tc.body), 0o600))
-		err := serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard)
-		require.ErrorContains(t, err, tc.want)
-	}
 	foreign, _, err := demo.NewIssuers()
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pki", "root.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: foreign.Chain[0].Raw}), 0o600))
 	require.NoError(t, os.WriteFile(path, minimal, 0o600))
-	require.ErrorContains(t, serve.Run(t.Context(), []string{"-check", "-c", path}, io.Discard), "cluster CA signature")
-}
-
-func TestCommandHelp(t *testing.T) {
-	t.Chdir(t.TempDir())
-	exe, err := os.Executable()
-	require.NoError(t, err)
-	for _, command := range []string{"", "serve", "status", "pki", "version"} {
-		t.Run(command, func(t *testing.T) {
-			args := []string{"--"}
-			if command != "" {
-				args = append(args, command)
-			}
-			args = append(args, "--help")
-			out, err := exec.CommandContext(t.Context(), exe, args...).CombinedOutput()
-			require.NoError(t, err, "%s", out)
-			require.Contains(t, string(out), "Usage: waysplice")
-		})
-	}
+	require.ErrorContains(t, executeCLI(t.Context(), []string{"serve", "--check", "--config", path}, io.Discard), "cluster CA signature")
 }

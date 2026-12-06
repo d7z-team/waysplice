@@ -15,7 +15,7 @@ quic-go 的 `failed to sufficiently increase receive buffer size` 表示物理�
 签发与 CRL 事务在 `pki/issuer`，共享证明位于 `pki/renewal`、HTTP 层在 `pki/issuerhttp`，使用方证据在 `internal/pkihttp`，节点候选与激活在 `service`。节点本机接口使用 `service/localapi`。[签发引擎](../../pki/issuer) · [部署配置](../../internal/deploycfg/config.go)
 
 ```sh
-go test -race ./pki/... ./internal/pkihttp ./service/... ./cmd/waysplice
+go test -race ./pki/... ./internal/pkihttp ./service/... ./cmd/...
 ```
 
 | 场景 | 验收行为 |
@@ -27,7 +27,9 @@ go test -race ./pki/... ./internal/pkihttp ./service/... ./cmd/waysplice
 | 端口转发 | 显式方向选择集群或宿主监听、双栈与 VIP 绑定、端口 0 和重叠监听校验；`TestChaosForwardReload` 在配置损坏、待重启变化与恢复期间核对同一 TCP 连接的回执和监听地址。[配置校验](../../internal/deploycfg/config_test.go) · [重载故障](../../service/reload_test.go) |
 | 本机管理 | 离线检查保持部署目录不变、Unix 套接字权限、异常退出及本地 CRL 重载。[监听测试](../../service/internal/localsocket/socket_linux_test.go) · [双进程](../../cmd/waysplice/main_test.go) |
 
-`make build` 直接构建 Go 命令，`make package` 生成 Linux 软件包。
+`make build` 构建命令，`make cli-assets` 从同一命令树生成四种补全脚本和压缩手册，`make package` 生成两种架构的四种 Linux 软件包并包含资源。生成器在构建主机运行，每次重建输出目录中的 `completions/` 和 `man/`；`SOURCE_DATE_EPOCH` 控制手册日期，缺省使用 Unix 起点以保证可复现。
+
+`cmd/internal/pki` 覆盖离线签发、撤权、状态导入及证书服务启动关闭；`cmd/waysplice` 的双进程实验使用快速开始中的本地 CRL 与配置完成真实 HTTP 请求。
 
 ## 嵌入式服务
 

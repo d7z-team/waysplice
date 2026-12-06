@@ -43,3 +43,20 @@ contents:
     dst: /usr/share/licenses/waysplice/LICENSE
   - src: yamux/LICENSE
     dst: /usr/share/licenses/waysplice/yamux/LICENSE
+
+  - src: ${PKG_ASSETS}/completions/waysplice.bash
+    dst: /usr/share/bash-completion/completions/waysplice
+    expand: true
+    file_info: {mode: 0644}
+  - src: ${PKG_ASSETS}/completions/_waysplice
+    dst: ${PKG_ZSH_DIR}/_waysplice
+    expand: true
+    file_info: {mode: 0644}
+  - src: ${PKG_ASSETS}/completions/waysplice.fish
+    dst: /usr/share/fish/vendor_completions.d/waysplice.fish
+    expand: true
+    file_info: {mode: 0644}
+  - src: ${PKG_ASSETS}/man/*.1.gz
+    dst: /usr/share/man/man1/
+    expand: true
+    file_info: {mode: 0644}

@@ -6,19 +6,20 @@
 waysplice serve [flags]
 waysplice status [flags]
 waysplice version
+waysplice completion <shell>
 waysplice pki <command> [flags]
 ```
 
-`waysplice --help` 列出命令，`waysplice pki --help` 列出证书命令，每个子命令支持 `--help`。长参数可用 `--name value` 或 `--name=value`，`serve` 的配置参数为 `-c`。命令不接受位置参数。
+`waysplice --help` 列出命令，`waysplice pki --help` 列出证书命令，每个子命令支持 `--help`。长参数可用 `--name value` 或 `--name=value`，`serve` 的配置参数为 `--config`，简写 `-c`；`--help` 简写 `-h`。业务命令使用命名参数，`completion` 选择 Shell。
 
 ## 输入、输出与路径
 
 - CLI 文件路径和默认 CA 状态目录相对当前工作目录；节点 YAML 内的文件路径相对 YAML 所在目录。
 - 支持 `--in` 的命令默认从标准输入读取（`--in -`）；`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。此类输入上限为 4 MiB。
 - 支持 `--out` 的命令默认输出到标准输出（`--out -`）。`keygen` 必须指定文件。命令创建的新文件权限为 0600，父目录须已存在，文件须尚不存在；shell 的 `>` 重定向遵循 shell 自己的权限和覆盖规则。
-- 标准输出承载命令结果，标准错误承载诊断和服务日志。普通操作及帮助成功退出码为 0，错误为 1。`serve` 和 `pki serve` 收到 SIGINT 或 SIGTERM 后正常关闭。
+- 标准输出承载命令结果，标准错误承载诊断和服务日志。成功退出码为 0，启动、运行及关闭错误为 1。`serve` 和 `pki serve` 收到 SIGINT 或 SIGTERM 后正常关闭并返回 0。
 - `--password-file` 读取 PKCS#8 密钥口令，去掉末尾 CR/LF 后须非空。`keygen` 用它加密输出，其他适用命令用它解锁密钥。
-- `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔；重复传入时以最后一次为准，空字符串清空该项。`--crl-url` 每次增加一个完整 URI。
+- `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加；未设置或仅传一个空值时为空列表。`--crl-url` 每次增加一个完整 URI。
 
 ## serve
 
@@ -32,7 +33,7 @@ waysplice serve -c node.yml --socket /run/waysplice/waysplice.sock
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `-c FILE` | `node.yml` | 节点配置文件。 |
+| `--config FILE`、`-c FILE` | `node.yml` | 节点配置文件。 |
 | `--check` | `false` | 离线校验凭据结构、配置、路由及本地 CRL 格式，保持部署文件不变；实际启动负责绑定监听和在线 CRL 校验。 |
 | `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径；省略时由 YAML 的 `management` 决定。 |
 
@@ -58,7 +59,32 @@ waysplice status --ip fd13::2 --json
 waysplice version
 ```
 
-打印版本和可用的构建信息。
+打印版本和可用的构建信息。`waysplice --version` 输出相同内容。
+
+## Shell 补全与手册
+
+`waysplice completion bash|zsh|fish|powershell` 将对应脚本写到标准输出。补全支持完整命令树、参数、算法/格式/角色枚举，以及文件和目录。帮助与补全只使用命令元数据和本地路径。
+
+| Shell | 当前会话加载 |
+| --- | --- |
+| Bash | `source <(waysplice completion bash)` |
+| Zsh | `source <(waysplice completion zsh)` |
+| Fish | `waysplice completion fish \| source` |
+| PowerShell | `waysplice completion powershell \| Out-String \| Invoke-Expression` |
+
+Bash 需已加载 `bash-completion`；Zsh 先运行 `autoload -Uz compinit; compinit`。单个 Shell 的永久加载说明见 `waysplice completion bash --help` 等帮助。
+
+源码安装的 Bash 用户可保存到用户补全目录：
+
+```sh
+completion_dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+mkdir -p "$completion_dir"
+waysplice completion bash > "$completion_dir/waysplice"
+```
+
+Linux 软件包自动安装 `/usr/share/bash-completion/completions/waysplice` 和 `/usr/share/fish/vendor_completions.d/waysplice.fish`。Zsh 使用 `/usr/share/zsh/site-functions/_waysplice`，deb 包使用 `/usr/share/zsh/vendor-completions/_waysplice`。相应 Shell 的补全系统会加载这些文件。PowerShell 可将生成脚本保存为用户文件，并在 `$PROFILE` 中加载。
+
+软件包也提供 `man waysplice` 和 `man waysplice-pki-issue-node` 等子命令手册；帮助、补全和手册来自同一命令树。
 
 ## pki 通用约定
 

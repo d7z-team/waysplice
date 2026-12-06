@@ -1,6 +1,6 @@
 # waysplice serve 配置参考
 
-`waysplice serve -c node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve -check -c node.yml` 离线校验凭据结构、配置、路由和本地 CRL 格式，保持部署文件不变。实际启动时才创建持久缓存、绑定监听、接入网卡并下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
+`waysplice serve --config node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve --check -c node.yml` 离线校验凭据结构、配置、路由和本地 CRL 格式，保持部署文件不变。实际启动时才创建持久缓存、绑定监听、接入网卡并下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
 
 ## 节点配置
 

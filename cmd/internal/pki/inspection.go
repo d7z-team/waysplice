@@ -7,151 +7,143 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"time"
 
+	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/pki/renewal"
+
+	"github.com/spf13/cobra"
 )
 
-func runInspection(args []string, in io.Reader, out, diagnostics io.Writer) error {
-	op := args[0]
-	fs := flag.NewFlagSet("waysplice pki "+op, flag.ContinueOnError)
-	fs.SetOutput(diagnostics)
-	setUsage(fs, op)
+func newInspectionCommand(op, short string) *cobra.Command {
+	cmd := command.New(op, short)
+	flags := cmd.Flags()
 	var src, dst, fingerprint, format, role, rootFile, pin string
 	var peer pki.PeerID
-	fs.StringVar(&src, "in", "-", "input file or stdin")
-	fs.StringVar(&dst, "out", "-", "new output file or stdout")
+	flags.StringVar(&src, "in", "-", "input file or stdin")
+	command.Output(cmd, &dst, true)
 	switch op {
 	case "inspect":
-		fs.StringVar(&fingerprint, "fingerprint", "", "spki or certificate digest only")
-		fs.StringVar(&format, "format", "text", "text or json")
+		command.Enum(cmd, &fingerprint, "fingerprint", "", "digest only", "spki", "certificate")
+		command.Enum(cmd, &format, "format", "text", "output format", "text", "json")
 	case "export":
-		fs.StringVar(&format, "format", "pem", "pem or der")
+		command.Enum(cmd, &format, "format", "pem", "output format", "pem", "der")
 	case "verify":
-		fs.StringVar(&role, "role", "node", "node or grant")
-		fs.StringVar(&rootFile, "root", "", "ordinary trusted root")
-		fs.StringVar(&pin, "cluster-ca", "", "pinned cluster CA")
-		fs.TextVar(&peer, "peer", pki.PeerID{}, "optional expected public key")
+		command.Enum(cmd, &role, "role", "node", "credential role", "node", "grant")
+		flags.StringVar(&rootFile, "root", "", "ordinary trusted root")
+		flags.StringVar(&pin, "cluster-ca", "", "pinned cluster CA")
+		flags.TextVar(&peer, "peer", pki.PeerID{}, "optional expected public key")
+		flags.Lookup("peer").DefValue = ""
 	}
-	if err := fs.Parse(args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
+	command.Files(cmd, "in")
+	if op == "verify" {
+		command.Required(cmd, "root")
+		command.Files(cmd, "root", "cluster-ca")
 	}
-	if fs.NArg() != 0 {
-		return errors.New("unexpected positional arguments")
-	}
-	peerProvided := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "peer" {
-			peerProvided = true
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		in, out := cmd.InOrStdin(), cmd.OutOrStdout()
+		peerProvided := flags.Changed("peer")
+		if op == "verify" && role == "grant" && pin == "" {
+			return errors.New("grant verification requires --cluster-ca")
 		}
-	})
-	b, err := input(src, in)
-	if err != nil {
-		return err
-	}
-	now := time.Now().UTC().Truncate(time.Second)
-	var data []byte
-	switch op {
-	case "verify":
-		cs, e := readChain(rootFile)
-		if e != nil {
-			return e
+		inputData, err := readInput(src, in)
+		if err != nil {
+			return err
 		}
-		if len(cs) != 1 {
-			return errors.New("one ordinary root required")
-		}
-		chain, e := pki.ParseCertificatesPEM(b)
-		if e != nil {
-			return e
-		}
-		if !peerProvided {
-			peer, e = pki.NewPeerID(chain[0].PublicKey)
-			if e != nil {
-				return e
+		now := time.Now().UTC().Truncate(time.Second)
+		var data []byte
+		switch op {
+		case "verify":
+			roots, err := readChain(rootFile)
+			if err != nil {
+				return err
 			}
-		}
-		switch role {
-		case "node":
-			for _, u := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
-				id, _, err := pki.VerifyNode(chain, cs[0], u, now)
+			if len(roots) != 1 {
+				return errors.New("one ordinary root required")
+			}
+			chain, err := pki.ParseCertificatesPEM(inputData)
+			if err != nil {
+				return err
+			}
+			if !peerProvided {
+				peer, err = pki.NewPeerID(chain[0].PublicKey)
 				if err != nil {
 					return err
 				}
-				if id != peer {
-					return errors.New("unexpected node key")
+			}
+			switch role {
+			case "node":
+				for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+					id, _, err := pki.VerifyNode(chain, roots[0], usage, now)
+					if err != nil {
+						return err
+					}
+					if id != peer {
+						return errors.New("unexpected node key")
+					}
+				}
+			case "grant":
+				clusterChain, err := readChain(pin)
+				if err != nil {
+					return err
+				}
+				if clusterChain[0].CheckSignatureFrom(roots[0]) != nil {
+					return errors.New("root-issued cluster CA required")
+				}
+				cluster, err := pki.ReadClusterCA(clusterChain[0])
+				if err != nil {
+					return err
+				}
+				pool := x509.NewCertPool()
+				pool.AddCert(roots[0])
+				if _, err = pki.VerifyGrant(chain, pool, cluster, peer, now); err != nil {
+					return err
 				}
 			}
-		case "grant":
-			pins, err := readChain(pin)
+			data = fmt.Appendf(nil, "%s peer=%s role=%s\n", chain[0].Subject, peer, role)
+		case "inspect":
+			data, err = inspect(inputData, fingerprint, format)
+		case "export":
+			if block, _ := pem.Decode(inputData); block != nil {
+				inputData = block.Bytes
+			}
+			cert, err := x509.ParseCertificate(inputData)
 			if err != nil {
 				return err
 			}
-			if pins[0].CheckSignatureFrom(cs[0]) != nil {
-				return errors.New("root-issued cluster CA required")
+			data = cert.Raw
+			if format == "pem" {
+				data = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 			}
-			cluster, err := pki.ReadClusterCA(pins[0])
-			if err != nil {
-				return err
-			}
-			pool := x509.NewCertPool()
-			pool.AddCert(cs[0])
-			if _, err = pki.VerifyGrant(chain, pool, cluster, peer, now); err != nil {
-				return err
-			}
-		default:
-			return errors.New("unknown verification role")
 		}
-		data = fmt.Appendf(nil, "%s peer=%s role=%s\n", chain[0].Subject, peer, role)
-	case "inspect":
-		data, err = inspect(b, fingerprint, format)
-	case "export":
-		if block, _ := pem.Decode(b); block != nil {
-			b = block.Bytes
+		if err != nil {
+			return err
 		}
-		c, e := x509.ParseCertificate(b)
-		if e != nil {
-			return e
-		}
-		switch format {
-		case "pem":
-			data = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-		case "der":
-			data = c.Raw
-		default:
-			return errors.New("format must be pem or der")
-		}
+		return writeOutput(dst, data, out)
 	}
-	if err != nil {
-		return err
-	}
-	return save(dst, data, out)
+	return cmd
 }
 
-func inspect(b []byte, fingerprint, format string) ([]byte, error) {
-	block, _ := pem.Decode(b)
+func inspect(inputData []byte, fingerprint, format string) ([]byte, error) {
+	block, _ := pem.Decode(inputData)
 	if block != nil {
-		b = block.Bytes
+		inputData = block.Bytes
 	}
 	var spki, certificate []byte
 	var detail string
-	if c, e := x509.ParseCertificate(b); e == nil {
-		spki = c.RawSubjectPublicKeyInfo
-		certificate = c.Raw
-		detail = fmt.Sprintf("certificate subject=%s issuer=%s serial=%s expires=%s publicKey=%s signature=%s", c.Subject, c.Issuer, c.SerialNumber, c.NotAfter, c.PublicKeyAlgorithm, c.SignatureAlgorithm)
-		detail += fmt.Sprintf(" extendedKeyUsage=%v unknownExtendedKeyUsage=%v", c.ExtKeyUsage, c.UnknownExtKeyUsage)
-		if len(c.CRLDistributionPoints) > 0 {
-			detail += fmt.Sprintf(" crlDistributionPoints=%v", c.CRLDistributionPoints)
+	if cert, err := x509.ParseCertificate(inputData); err == nil {
+		spki = cert.RawSubjectPublicKeyInfo
+		certificate = cert.Raw
+		detail = fmt.Sprintf("certificate subject=%s issuer=%s serial=%s expires=%s publicKey=%s signature=%s", cert.Subject, cert.Issuer, cert.SerialNumber, cert.NotAfter, cert.PublicKeyAlgorithm, cert.SignatureAlgorithm)
+		detail += fmt.Sprintf(" extendedKeyUsage=%v unknownExtendedKeyUsage=%v", cert.ExtKeyUsage, cert.UnknownExtKeyUsage)
+		if len(cert.CRLDistributionPoints) > 0 {
+			detail += fmt.Sprintf(" crlDistributionPoints=%v", cert.CRLDistributionPoints)
 		}
-		if c.IsCA {
-			detail += fmt.Sprintf(" pathLen=%d", c.MaxPathLen)
-			scope, present, err := pki.CertificateScope(c)
+		if cert.IsCA {
+			detail += fmt.Sprintf(" pathLen=%d", cert.MaxPathLen)
+			scope, present, err := pki.CertificateScope(cert)
 			if err != nil {
 				return nil, err
 			}
@@ -159,37 +151,37 @@ func inspect(b []byte, fingerprint, format string) ([]byte, error) {
 				detail += fmt.Sprintf(" network=%s cluster=%t routes=%v anycastPools=%v", scope.Network, scope.Cluster, scope.RoutedPrefixes, scope.AnycastPools)
 			}
 			if scope.Cluster {
-				plan, err := pki.ReadClusterCA(c)
+				plan, err := pki.ReadClusterCA(cert)
 				if err != nil {
 					return nil, err
 				}
 				v4, v6 := plan.MemberPrefixes()
 				detail += fmt.Sprintf(" memberIPv4=%s memberIPv6=%s", v4, v6)
 			} else {
-				detail += fmt.Sprintf(" permittedIPs=%v", c.PermittedIPRanges)
+				detail += fmt.Sprintf(" permittedIPs=%v", cert.PermittedIPRanges)
 			}
-		} else if len(c.IPAddresses) > 0 {
-			identity, err := pki.ReadIdentity(c)
+		} else if len(cert.IPAddresses) > 0 {
+			identity, err := pki.ReadIdentity(cert)
 			if err != nil {
 				return nil, err
 			}
 			detail += fmt.Sprintf(" network=%s peer=%s ipv4=%s ipv6=%s routes=%v anycastIPs=%v", identity.Network, identity.ID, identity.IPv4, identity.IPv6, identity.RoutedPrefixes, identity.AnycastIPs)
 		}
-	} else if r, e := x509.ParseCertificateRequest(b); e == nil {
-		spki = r.RawSubjectPublicKeyInfo
-		detail = "CSR " + r.Subject.String()
-	} else if k, e := x509.ParsePKCS8PrivateKey(b); e == nil {
-		signer, ok := k.(crypto.Signer)
+	} else if csr, err := x509.ParseCertificateRequest(inputData); err == nil {
+		spki = csr.RawSubjectPublicKeyInfo
+		detail = "CSR " + csr.Subject.String()
+	} else if key, err := x509.ParsePKCS8PrivateKey(inputData); err == nil {
+		signer, ok := key.(crypto.Signer)
 		if !ok {
 			return nil, errors.New("unsupported key")
 		}
-		spki, e = x509.MarshalPKIXPublicKey(signer.Public())
-		if e != nil {
-			return nil, e
+		spki, err = x509.MarshalPKIXPublicKey(signer.Public())
+		if err != nil {
+			return nil, err
 		}
 		detail = "private key"
-	} else if _, e := x509.ParsePKIXPublicKey(b); e == nil {
-		spki = b
+	} else if _, err := x509.ParsePKIXPublicKey(inputData); err == nil {
+		spki = inputData
 		detail = "public key"
 	} else {
 		return nil, errors.New("unrecognized certificate, CSR, or key")
@@ -207,9 +199,6 @@ func inspect(b []byte, fingerprint, format string) ([]byte, error) {
 			return nil, errors.New("certificate input required")
 		}
 		return []byte(certHash + "\n"), nil
-	case "":
-	default:
-		return nil, errors.New("fingerprint must be spki or certificate")
 	}
 	if format == "json" {
 		return json.Marshal(struct {
@@ -217,9 +206,6 @@ func inspect(b []byte, fingerprint, format string) ([]byte, error) {
 			SPKI        string `json:"spki_sha256"`
 			Certificate string `json:"certificate_sha256,omitempty"`
 		}{detail, spkiHash, certHash})
-	}
-	if format != "text" {
-		return nil, errors.New("format must be text or json")
 	}
 	return fmt.Appendf(nil, "%s SPKI-SHA256=%s certificate-SHA256=%s\n", detail, spkiHash, certHash), nil
 }

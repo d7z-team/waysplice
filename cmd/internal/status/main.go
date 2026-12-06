@@ -2,17 +2,17 @@
 package status
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net/netip"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/service/localapi"
+
+	"github.com/spf13/cobra"
 )
 
 func format(s localapi.Snapshot) string {
@@ -101,47 +101,34 @@ func format(s localapi.Snapshot) string {
 	return b.String()
 }
 
-// Run queries the live process over its management socket.
-func Run(ctx context.Context, args []string, out, diagnostics io.Writer) error {
-	f := flag.NewFlagSet("waysplice status", flag.ContinueOnError)
-	f.SetOutput(diagnostics)
-	f.Usage = func() {
-		_, _ = fmt.Fprintln(f.Output(), `Query a running node over its Linux management socket.
-Usage: waysplice status [flags]
-Enable management in node.yml or start serve with --socket; use the same service user.
-This command queries a live node, not CA history (waysplice pki status).
-Example: waysplice status --ip 10.13.0.8 --json`)
-		_, _ = fmt.Fprintln(f.Output(), "\nFlags:")
-		f.PrintDefaults()
-	}
-	socket := f.String("socket", localapi.DefaultSocket(), "local management socket")
-	ip := f.String("ip", "", "inspect a destination IP")
-	asJSON := f.Bool("json", false, "print JSON")
-	if err := f.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
+func NewCommand() *cobra.Command {
+	var socket, ip string
+	var asJSON bool
+	cmd := command.New("status", "Query a running node over its local management socket")
+	cmd.Example = "  waysplice status --ip fd13::2 --json"
+	cmd.Flags().StringVar(&socket, "socket", "", "local management socket (default: service runtime directory)")
+	cmd.Flags().StringVar(&ip, "ip", "", "inspect a destination IP")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
+	command.Files(cmd, "socket")
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		var addr netip.Addr
+		if ip != "" {
+			var err error
+			addr, err = netip.ParseAddr(ip)
+			if err != nil {
+				return err
+			}
 		}
-		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("unexpected arguments to status")
-	}
-	var addr netip.Addr
-	if *ip != "" {
-		var err error
-		addr, err = netip.ParseAddr(*ip)
+		client := localapi.Client{SocketPath: socket}
+		snapshot, err := client.Status(cmd.Context(), addr)
 		if err != nil {
 			return err
 		}
-	}
-	client := localapi.Client{SocketPath: *socket}
-	s, err := client.Status(ctx, addr)
-	if err != nil {
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(snapshot)
+		}
+		_, err = io.WriteString(cmd.OutOrStdout(), format(snapshot))
 		return err
 	}
-	if *asJSON {
-		return json.NewEncoder(out).Encode(s)
-	}
-	_, err = io.WriteString(out, format(s))
-	return err
+	return cmd
 }

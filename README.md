@@ -42,6 +42,8 @@ For application code, start with the [runnable Go example](examples/quickstart/m
 
 A certificate service uses one initialized CA state directory and its signing key. The [PKI guide](docs/pki.md) covers offline issuance, initialization for a new CA or a complete inventory, issuing credentials, and exposing renewal and CRL endpoints.
 
+Shell completion is available with `waysplice completion bash`, `zsh`, `fish`, or `powershell`. Linux packages install completion files and man pages. [CLI reference](docs/cli.md#shell-补全与手册)
+
 ## Packages
 
 | Package | Purpose |

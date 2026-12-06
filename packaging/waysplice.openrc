@@ -2,14 +2,13 @@
 
 description="Waysplice TLS mesh node"
 command=/usr/bin/waysplice
-command_args="serve -c /etc/waysplice/node.yml"
+command_args="serve --config /etc/waysplice/node.yml"
 command_user=root:root
 supervisor=supervise-daemon
 respawn_delay=3
 umask=0077
 extra_started_commands="reload"
-description_reload="Reload path policy, credentials and manual revocations"
-
+description_reload="Reload credentials, local CRLs, path policy and revocations"
 
 depend() {
 	after networking

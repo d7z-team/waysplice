@@ -3,7 +3,7 @@ NFPM_PACKAGE ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 VERSION ?= 0.0.0
 RELEASE ?= 1
 
-.PHONY: check fmt lint test race chaos vet tidy build package
+.PHONY: check fmt lint test race chaos vet tidy build cli-assets package
 
 check: vet test
 
@@ -46,6 +46,9 @@ tidy:
 build:
 	go build -o build/waysplice ./cmd/waysplice
 
+cli-assets:
+	GOOS=$$(go env GOHOSTOS) GOARCH=$$(go env GOHOSTARCH) go run ./cmd/internal/gendocs build/cli "$(VERSION)"
+
 package: export PKG_VERSION = $(VERSION)
 package: export PKG_RELEASE = $(RELEASE)
 package:
@@ -56,13 +59,16 @@ package:
 	mkdir "$$stage/packages"; \
 	host_os=$$(go env GOHOSTOS); \
 	host_arch=$$(go env GOHOSTARCH); \
+	GOOS=$$host_os GOARCH=$$host_arch go run ./cmd/internal/gendocs "$$stage/cli" "$$PKG_VERSION"; \
 	for arch in amd64 arm64; do \
 		binary="$$stage/waysplice-$$arch"; \
 		CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build -trimpath \
 			-ldflags "-s -w -X main.buildVersion=$$PKG_VERSION -X gopkg.d7z.net/waysplice/service/localapi.defaultSocketPath=/run/waysplice/waysplice.sock" \
 			-o "$$binary" ./cmd/waysplice; \
 		for format in apk deb rpm archlinux; do \
-			GOOS=$$host_os GOARCH=$$host_arch PKG_ARCH=$$arch PKG_BINARY="$$binary" go run $(NFPM_PACKAGE) package \
+			zsh_dir=/usr/share/zsh/site-functions; \
+			if [ "$$format" = deb ]; then zsh_dir=/usr/share/zsh/vendor-completions; fi; \
+			GOOS=$$host_os GOARCH=$$host_arch PKG_ARCH=$$arch PKG_BINARY="$$binary" PKG_ASSETS="$$stage/cli" PKG_ZSH_DIR="$$zsh_dir" go run $(NFPM_PACKAGE) package \
 				--config packaging/nfpm.yaml --packager "$$format" --target "$$stage/packages/"; \
 		done; \
 	done; \

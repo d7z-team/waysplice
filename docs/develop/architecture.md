@@ -10,7 +10,9 @@
 | `service`、`service/localapi` | 部署资源生命周期、换证、重载和本机管理 API。 |
 | `pki`、`pki/issuer`、`pki/renewal`、`pki/issuerhttp` | 证书规范、本地单 CA 事务、续约证明、HTTP 发布。 |
 | `internal/deploycfg`、`internal/pkihttp`、`internal/atomicfile` | 部署解析、节点证书服务传输与缓存、持久替换。 |
-| `cmd` | 参数、进程信号和诊断输出。 |
+| `cmd/waysplice`、`cmd/internal/cli` | 进程入口、退出码、信号上下文与根命令树。 |
+| `cmd/internal/{pki,serve,status,command}` | 子命令参数与共享元数据；调用签发、部署及本机管理 API。 |
+| `cmd/internal/gendocs` | 构建时生成补全和手册。 |
 
 `yamux/` 独立维护和测试，根模块使用 `go.mod` 固定的发布版本。修改本地模块不会自动改变根模块行为。
 

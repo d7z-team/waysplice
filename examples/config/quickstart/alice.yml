@@ -1,0 +1,9 @@
+revocation:
+  files: [../root.crl, ../cluster.crl]
+transport:
+  listen: {udp: ['127.0.0.1:4242']}
+forwards:
+  - direction: mesh_to_host
+    protocol: tcp
+    listen: ':8080'
+    target: '127.0.0.1:18080'

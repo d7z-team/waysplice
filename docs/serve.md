@@ -5,7 +5,7 @@
 通过 CLI 签发后，部署目录需安装 `pki/root.pem`、`pki/node.pem`、`pki/node.key` 和 `pki/grant.pem`。授权文件从授权叶开始，经站点 CA 到集群 CA 为止。默认强制模式使用本地 CRL、持久证据或证书分发点取得撤权证据；冷启动可用本地证据或外部 HTTPS 入口。结构有效的凭据允许启动管理与恢复，取得完整准入后开放数据面。[证书服务配置](serve-config.md#证书服务) · [最小配置](../examples/config/minimal.yml)
 
 ```sh
-waysplice serve -check -c node.yml
+waysplice serve --check -c node.yml
 waysplice serve -c node.yml
 ```
 
@@ -65,7 +65,7 @@ sudo curl --unix-socket "$sock" -X PUT --json '{"enabled":true}' http://localhos
 软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
 ```sh
-sudo waysplice serve -check -c /etc/waysplice/node.yml
+sudo waysplice serve --check -c /etc/waysplice/node.yml
 ```
 
 **systemd** 使用单个 `waysplice.service`。校验通过后启用服务。[服务单元](../packaging/waysplice.service)
