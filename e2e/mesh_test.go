@@ -291,8 +291,10 @@ func TestMixedTLSCredentials(t *testing.T) {
 	}{
 		{"udp", [2]string{"ed25519", "ml-dsa-44"}, []tls.CurveID{tls.CurveP256}},
 		{"tcp", [2]string{"rsa", "p256"}, nil},
+		{"udp", [2]string{"ml-dsa-65", "ml-dsa-87"}, nil},
+		{"tcp", [2]string{"ml-dsa-87", "ml-dsa-65"}, nil},
 	} {
-		t.Run(tc.transport, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%s-%s", tc.transport, tc.keys[0], tc.keys[1]), func(t *testing.T) {
 			l := newLab(t)
 			a := l.host("wan", "192.0.2.1", "", tc.transport, true)
 			b := l.host("wan", "192.0.2.2", "", tc.transport, true)

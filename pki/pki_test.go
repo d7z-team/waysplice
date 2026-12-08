@@ -6,7 +6,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -59,11 +58,11 @@ func TestIssuanceAndCMS(t *testing.T) {
 	roots.AddCert(anchor)
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	pq, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	pq, err := GenerateKey("ml-dsa-44")
 	require.NoError(t, err)
-	pq65, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	pq65, err := GenerateKey("ml-dsa-65")
 	require.NoError(t, err)
-	pq87, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	pq87, err := GenerateKey("ml-dsa-87")
 	require.NoError(t, err)
 	for name, signer := range map[string]crypto.Signer{"ECDSA": key, "RSA": rsaKey, "Ed25519": interKey, "MLDSA44": pq, "MLDSA65": pq65, "MLDSA87": pq87} {
 		t.Run(name, func(t *testing.T) {

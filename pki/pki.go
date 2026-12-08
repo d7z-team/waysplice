@@ -124,6 +124,10 @@ func GenerateKey(algorithm string) (crypto.Signer, error) {
 		return rsa.GenerateKey(rand.Reader, 3072)
 	case "ml-dsa-44":
 		return mldsa.GenerateKey(mldsa.MLDSA44())
+	case "ml-dsa-65":
+		return mldsa.GenerateKey(mldsa.MLDSA65())
+	case "ml-dsa-87":
+		return mldsa.GenerateKey(mldsa.MLDSA87())
 	default:
 		return nil, errors.New("unsupported key generation algorithm")
 	}

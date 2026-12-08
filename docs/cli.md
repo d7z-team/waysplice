@@ -122,7 +122,7 @@ SPKI SHA-256 用于批准公钥、PeerID；certificate SHA-256 标识整张证�
 waysplice pki keygen --algorithm ed25519 --out node.key
 ```
 
-`--out` 必须为新文件；`--algorithm` 支持 `ed25519`、`p256`、`rsa`、`ml-dsa-44`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
+`--out` 必须为新文件；`--algorithm` 支持 `ed25519`、`p256`、`rsa`、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
 
 ## pki root
 

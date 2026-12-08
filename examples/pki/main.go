@@ -28,7 +28,7 @@ func run() error {
 		return fmt.Errorf("create CA: %w", err)
 	}
 	clusterCA := issuer.Chain[0]
-	siteKey, err := pki.GenerateKey("ml-dsa-44")
+	siteKey, err := pki.GenerateKey("ml-dsa-87")
 	if err != nil {
 		return err
 	}

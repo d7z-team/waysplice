@@ -40,12 +40,12 @@ func TestOfflinePKICommands(t *testing.T) {
 		require.NoError(t, execute(t.Context(), args, strings.NewReader(""), &out, io.Discard), "%v", args)
 		return out.String()
 	}
-	command("keygen", "--password", password, "--out", "root.key")
+	command("keygen", "--algorithm", "ml-dsa-87", "--password", password, "--out", "root.key")
 	err := execute(t.Context(), []string{"request", "--key", "root.key", "--out", "root.csr"}, strings.NewReader(""), io.Discard, io.Discard)
 	require.ErrorContains(t, err, "requires --password")
 	require.NoFileExists(t, "root.csr")
-	command("root", "--key", "root.key", "--password-file", "password.txt", "--name", "Root", "--out", "root.pem")
-	command("keygen", "--password-file", "password.txt", "--out", "cluster.key")
+	command("root", "--key", "root.key", "--password-file", "password.txt", "--signature-algorithm", "ML-DSA-87", "--name", "Root", "--out", "root.pem")
+	command("keygen", "--algorithm", "ml-dsa-65", "--password-file", "password.txt", "--out", "cluster.key")
 	var diagnostics bytes.Buffer
 	require.NoError(t, execute(t.Context(), []string{"request", "--key", "cluster.key", "--password-stdin", "--out", "cluster.csr"}, strings.NewReader(password+"\r\n"), io.Discard, &diagnostics))
 	require.Empty(t, diagnostics.String())
@@ -55,7 +55,7 @@ func TestOfflinePKICommands(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile("cluster.pem", append([]byte(ca), root...), 0o600))
 	command("init", "--first", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password)
-	command("keygen", "--out", "node.key")
+	command("keygen", "--algorithm", "ml-dsa-87", "--out", "node.key")
 	command("request", "--key", "node.key", "--out", "node.csr")
 	peer := strings.TrimSpace(command("inspect", "--in", "node.csr", "--fingerprint", "spki"))
 	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key", "--password-file", "password.txt", "--in", "node.csr", "--approved-key", peer, "--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--crl-url", "https://127.0.0.1:1/cluster.crl", "--out", "grant.pem")
@@ -70,6 +70,7 @@ func TestOfflinePKICommands(t *testing.T) {
 	certs, err := readChain("leaf.pem")
 	require.NoError(t, err)
 	require.Len(t, certs, 1)
+	require.Equal(t, x509.MLDSA65, certs[0].SignatureAlgorithm)
 	command("revoke", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password, "--peer", peer, "--out", "list.der")
 	command("inventory", "--ca", "cluster.pem", "--out", "inventory.json")
 	var inventory issuer.Inventory

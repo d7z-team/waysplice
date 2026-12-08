@@ -70,7 +70,7 @@ func newKeyCommand(kind, short string) *cobra.Command {
 	password.bind(cmd)
 	command.Output(cmd, &dst, kind != "keygen")
 	if kind == "keygen" {
-		command.Enum(cmd, &algorithm, "algorithm", "ed25519", "private key algorithm", "ed25519", "p256", "rsa", "ml-dsa-44")
+		command.Enum(cmd, &algorithm, "algorithm", "ed25519", "private key algorithm", "ed25519", "p256", "rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87")
 	} else {
 		flags.StringVar(&keyFile, "key", "", "local PKCS#8 private key")
 		flags.StringVar(&name, "name", "", "subject common name")
