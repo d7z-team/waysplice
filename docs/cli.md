@@ -18,7 +18,6 @@ waysplice pki <command> [flags]
 - 支持 `--in` 的命令默认从标准输入读取（`--in -`）；`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。此类输入上限为 4 MiB。
 - 支持 `--out` 的命令默认输出到标准输出（`--out -`）。`keygen` 必须指定文件。命令创建的新文件权限为 0600，父目录须已存在，文件须尚不存在；shell 的 `>` 重定向遵循 shell 自己的权限和覆盖规则。
 - 标准输出承载命令结果，标准错误承载诊断和服务日志。成功退出码为 0，启动、运行及关闭错误为 1。`serve` 和 `pki serve` 收到 SIGINT 或 SIGTERM 后正常关闭并返回 0。
-- `--password-file` 读取 PKCS#8 密钥口令，去掉末尾 CR/LF 后须非空。`keygen` 用它加密输出，其他适用命令用它解锁密钥。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加；未设置或仅传一个空值时为空列表。`--crl-url` 每次增加一个完整 URI。
 
 ## serve
@@ -90,6 +89,23 @@ Linux 软件包自动安装 `/usr/share/bash-completion/completions/waysplice` �
 
 `--ca CHAIN` 为直属签发者在前、普通根在后的完整链。人工签发完全离线，CRL URL 只写入证书。签发者须独立核对申请方公钥指纹。支持状态的命令共用同一 `--state DIR`；默认按签发者主体与公钥摘要选址，同钥同主体换证沿用历史。
 
+### 密钥口令
+
+`keygen`、`request`、`root`、`issue` 各子命令及需要私钥的 CA 管理命令共用以下互斥参数：
+
+| 参数 | 输入方式 |
+| --- | --- |
+| `--password VALUE` | 原样使用参数值，包括空白和换行；值须非空。口令会出现在进程参数中，也可能留在 shell 历史中。 |
+| `--password-file FILE` | 读取文件，去掉末尾 CR/LF 后须非空。 |
+| `--password-stdin` | 终端隐藏输入；`keygen` 输入两次确认，解锁输入一次。管道或重定向读取至 EOF，去掉末尾 CR/LF 后须非空，无提示和确认。 |
+
+未指定口令来源时，`keygen` 输出未加密 PKCS#8；使用加密密钥的命令须显式选择一个来源。终端提示写到标准错误，取消或出错后恢复终端。`issue --password-stdin` 必须用 `--in FILE` 单独提供 CSR。
+
+```sh
+waysplice pki keygen --password-stdin --out root.key
+waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out root.pem
+```
+
 ### 两类指纹
 
 ```sh
@@ -106,7 +122,7 @@ SPKI SHA-256 用于批准公钥、PeerID；certificate SHA-256 标识整张证�
 waysplice pki keygen --algorithm ed25519 --out node.key
 ```
 
-`--out` 必须为新文件；`--algorithm` 支持 `ed25519`、`p256`、`rsa`、`ml-dsa-44`，默认 ed25519。`--password-file` 可加密 PKCS#8；需要私钥的其他命令用同一参数解锁。
+`--out` 必须为新文件；`--algorithm` 支持 `ed25519`、`p256`、`rsa`、`ml-dsa-44`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
 
 ## pki root
 
@@ -114,7 +130,7 @@ waysplice pki keygen --algorithm ed25519 --out node.key
 waysplice pki root --key root.key --name 'Identity Root' --days 365 --out root.pem
 ```
 
-创建普通自签根、初始化历史并生成首份本地 CRL。`--key`、`--name` 必填；`--days` 默认 30；`--path-len` 默认 2，零只允许叶，`-1` 不施加本级深度限制。支持 `--state`、`--password-file`、`--out` 和 `--signature-algorithm`。
+创建普通自签根、初始化历史并生成首份本地 CRL。`--key`、`--name` 必填；`--days` 默认 30；`--path-len` 默认 2，零只允许叶，`-1` 不施加本级深度限制。支持 `--state`、`--out` 和 `--signature-algorithm`。
 
 签名算法：`SHA256-RSA`、`SHA384-RSA`、`SHA512-RSA`、`SHA256-RSAPSS`、`SHA384-RSAPSS`、`SHA512-RSAPSS`、`ECDSA-SHA256`、`ECDSA-SHA384`、`ECDSA-SHA512`、`Ed25519`、`ML-DSA-44`、`ML-DSA-65`、`ML-DSA-87`。名称不区分大小写，须与签发密钥相符，省略时由 Go 选择。
 
@@ -124,7 +140,7 @@ waysplice pki root --key root.key --name 'Identity Root' --days 365 --out root.p
 waysplice pki request --key node.key --out node.csr
 ```
 
-`--key` 必填；`--name` 设置可选的申请方 CN，最终主题与权限由签发者批准；支持 `--password-file`、`--out`。
+`--key` 必填；`--name` 设置可选的申请方 CN，最终主题与权限由签发者批准；支持 `--out`。
 
 ## pki issue
 
@@ -133,7 +149,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
   --approved-key HEX --crl-url https://pki.example/root/v1/crl --out node.pem
 ```
 
-共同参数：`--ca`、`--ca-key`、`--approved-key` 必填；`--in`、`--out` 默认 `-`；`--days` 默认 30，截到整条签发链最早到期；支持 `--state`、`--password-file`。`--crl-url URI` 可重复，支持外部 HTTPS 与数字集群 IP HTTP，发布服务可以尚未上线。
+共同参数：`--ca`、`--ca-key`、`--approved-key` 必填；`--in`、`--out` 默认 `-`；`--days` 默认 30，截到整条签发链最早到期；支持 `--state`。`--crl-url URI` 可重复，支持外部 HTTPS 与数字集群 IP HTTP，发布服务可以尚未上线。
 
 ### 角色参数组合
 
@@ -162,7 +178,7 @@ waysplice pki init --ca issuer-chain.pem --key issuer.key --inventory complete.j
 waysplice pki serve --ca issuer-chain.pem --key issuer.key --listen 127.0.0.1:8081
 ```
 
-`--listen` 默认 `127.0.0.1:8081`，支持显式数字 IP，端口 0 自动分配；实际地址写入诊断日志。`--tls-cert FILE --tls-key FILE` 同时提供时直接使用 HTTPS，否则由 mesh 转发或 HTTPS 反代承载。支持 `--state` 和 `--password-file`。提供续约与 CRL 接口。
+`--listen` 默认 `127.0.0.1:8081`，支持显式数字 IP，端口 0 自动分配；实际地址写入诊断日志。`--tls-cert FILE --tls-key FILE` 同时提供时直接使用 HTTPS，否则由 mesh 转发或 HTTPS 反代承载。支持 `--state`。提供续约与 CRL 接口。
 
 ## pki revoke
 
@@ -172,7 +188,7 @@ waysplice pki revoke --ca issuer-chain.pem --key issuer.key --cert old.pem --suc
 waysplice pki revoke --ca issuer-chain.pem --key issuer.key --peer HEX --reason 1 --out list.der
 ```
 
-`--cert FILE`、正十进制 `--serial N`、`--peer HEX` 三选一。默认为单证书；`--successors` 显式覆盖其自动续约后继；`--peer` 撤销本 CA 登记的同钥证书并禁止未来签发、续约。`--reason` 默认 0，接受 RFC 5280 原因 0–6、9、10。支持 `--out`、`--state`、`--password-file`。
+`--cert FILE`、正十进制 `--serial N`、`--peer HEX` 三选一。默认为单证书；`--successors` 显式覆盖其自动续约后继；`--peer` 撤销本 CA 登记的同钥证书并禁止未来签发、续约。`--reason` 默认 0，接受 RFC 5280 原因 0–6、9、10。支持 `--out`、`--state`。
 
 ## pki unblock
 
@@ -180,7 +196,7 @@ waysplice pki revoke --ca issuer-chain.pem --key issuer.key --peer HEX --reason 
 waysplice pki unblock --ca issuer-chain.pem --key issuer.key --peer HEX
 ```
 
-允许未来签发，不撤回既有序列号吊销。支持 `--state`、`--password-file`。
+允许未来签发，不撤回既有序列号吊销。支持 `--state`。
 
 ## pki rebind
 
@@ -188,7 +204,7 @@ waysplice pki unblock --ca issuer-chain.pem --key issuer.key --peer HEX
 waysplice pki rebind --ca old-chain.pem --key issuer.key --new-ca new-chain.pem
 ```
 
-新链必须使用同一直属签发公钥和主体；显式更新链并保留全部历史。自动续叶不切换签发链；节点的根与集群固定证书仍由部署者更新。支持 `--state`、`--password-file`。
+新链必须使用同一直属签发公钥和主体；显式更新链并保留全部历史。自动续叶不切换签发链；节点的根与集群固定证书仍由部署者更新。支持 `--state`。
 
 ## pki inventory
 
@@ -204,7 +220,7 @@ waysplice pki inventory --ca issuer-chain.pem --out complete.json
 waysplice pki crl --ca issuer-chain.pem --key issuer.key --refresh --out current.der
 ```
 
-导出完整 DER CRL，到刷新窗口自动刷新；`--refresh` 强制发布新编号。支持 `--state`、`--password-file`、`--out`。本地完整撤权历史不会因发布快照过期或清理到期条目丢失。
+导出完整 DER CRL，到刷新窗口自动刷新；`--refresh` 强制发布新编号。支持 `--state`、`--out`。本地完整撤权历史不会因发布快照过期或清理到期条目丢失。
 
 ## pki status
 

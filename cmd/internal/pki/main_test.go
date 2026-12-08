@@ -20,10 +20,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func execute(ctx context.Context, args []string, out, diagnostics io.Writer) error {
+func execute(ctx context.Context, args []string, in io.Reader, out, diagnostics io.Writer) error {
 	cmd := NewCommand()
 	cmd.SetArgs(args)
-	cmd.SetIn(strings.NewReader(""))
+	cmd.SetIn(in)
 	cmd.SetOut(out)
 	cmd.SetErr(diagnostics)
 	return cmd.ExecuteContext(ctx)
@@ -32,30 +32,37 @@ func execute(ctx context.Context, args []string, out, diagnostics io.Writer) err
 func TestOfflinePKICommands(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PATH", "")
+	const password = " local CA secret "
+	require.NoError(t, os.WriteFile("password.txt", []byte(password+"\r\n"), 0o600))
 	command := func(args ...string) string {
 		t.Helper()
 		var out bytes.Buffer
-		require.NoError(t, execute(t.Context(), args, &out, io.Discard), "%v", args)
+		require.NoError(t, execute(t.Context(), args, strings.NewReader(""), &out, io.Discard), "%v", args)
 		return out.String()
 	}
-	command("keygen", "--out", "root.key")
-	command("root", "--key", "root.key", "--name", "Root", "--out", "root.pem")
-	command("keygen", "--out", "cluster.key")
-	command("request", "--key", "cluster.key", "--out", "cluster.csr")
+	command("keygen", "--password", password, "--out", "root.key")
+	err := execute(t.Context(), []string{"request", "--key", "root.key", "--out", "root.csr"}, strings.NewReader(""), io.Discard, io.Discard)
+	require.ErrorContains(t, err, "requires --password")
+	require.NoFileExists(t, "root.csr")
+	command("root", "--key", "root.key", "--password-file", "password.txt", "--name", "Root", "--out", "root.pem")
+	command("keygen", "--password-file", "password.txt", "--out", "cluster.key")
+	var diagnostics bytes.Buffer
+	require.NoError(t, execute(t.Context(), []string{"request", "--key", "cluster.key", "--password-stdin", "--out", "cluster.csr"}, strings.NewReader(password+"\r\n"), io.Discard, &diagnostics))
+	require.Empty(t, diagnostics.String())
 	approved := strings.TrimSpace(command("inspect", "--in", "cluster.csr", "--fingerprint", "spki"))
-	ca := command("issue", "ca", "--cluster", "--network", "demo", "--name", "Cluster", "--permit-ips", "10.13.0.0/24,fd13::/64", "--ca", "root.pem", "--ca-key", "root.key", "--in", "cluster.csr", "--approved-key", approved, "--crl-url", "https://127.0.0.1:1/root.crl")
+	ca := command("issue", "ca", "--cluster", "--network", "demo", "--name", "Cluster", "--permit-ips", "10.13.0.0/24,fd13::/64", "--ca", "root.pem", "--ca-key", "root.key", "--password", password, "--in", "cluster.csr", "--approved-key", approved, "--crl-url", "https://127.0.0.1:1/root.crl")
 	root, err := os.ReadFile("root.pem")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile("cluster.pem", append([]byte(ca), root...), 0o600))
-	command("init", "--first", "--ca", "cluster.pem", "--key", "cluster.key")
+	command("init", "--first", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password)
 	command("keygen", "--out", "node.key")
 	command("request", "--key", "node.key", "--out", "node.csr")
 	peer := strings.TrimSpace(command("inspect", "--in", "node.csr", "--fingerprint", "spki"))
-	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key", "--in", "node.csr", "--approved-key", peer, "--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--crl-url", "https://127.0.0.1:1/cluster.crl", "--out", "grant.pem")
-	command("issue", "node", "--ca", "root.pem", "--ca-key", "root.key", "--in", "node.csr", "--approved-key", peer, "--crl-url", "https://127.0.0.1:1/root.crl", "--out", "node.pem")
+	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key", "--password-file", "password.txt", "--in", "node.csr", "--approved-key", peer, "--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--crl-url", "https://127.0.0.1:1/cluster.crl", "--out", "grant.pem")
+	require.NoError(t, execute(t.Context(), []string{"issue", "node", "--ca", "root.pem", "--ca-key", "root.key", "--password-stdin", "--in", "node.csr", "--approved-key", peer, "--crl-url", "https://127.0.0.1:1/root.crl", "--out", "node.pem"}, strings.NewReader(password+"\n"), io.Discard, io.Discard))
 	require.Contains(t, command("verify", "--root", "root.pem", "--in", "node.pem"), peer)
 	require.Contains(t, command("verify", "--role", "grant", "--root", "root.pem", "--cluster-ca", "cluster.pem", "--in", "grant.pem"), peer)
-	require.Error(t, execute(t.Context(), []string{"verify", "--root", "root.pem", "--in", "node.pem", "--peer", strings.Repeat("0", 64)}, io.Discard, io.Discard))
+	require.Error(t, execute(t.Context(), []string{"verify", "--root", "root.pem", "--in", "node.pem", "--peer", strings.Repeat("0", 64)}, strings.NewReader(""), io.Discard, io.Discard))
 	var inspection map[string]any
 	require.NoError(t, json.Unmarshal([]byte(command("inspect", "--in", "node.pem", "--format", "json")), &inspection))
 	require.Equal(t, peer, inspection["spki_sha256"])
@@ -63,7 +70,7 @@ func TestOfflinePKICommands(t *testing.T) {
 	certs, err := readChain("leaf.pem")
 	require.NoError(t, err)
 	require.Len(t, certs, 1)
-	command("revoke", "--ca", "cluster.pem", "--key", "cluster.key", "--peer", peer, "--out", "list.der")
+	command("revoke", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password, "--peer", peer, "--out", "list.der")
 	command("inventory", "--ca", "cluster.pem", "--out", "inventory.json")
 	var inventory issuer.Inventory
 	data, err := os.ReadFile("inventory.json")
@@ -71,8 +78,8 @@ func TestOfflinePKICommands(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &inventory))
 	require.Len(t, inventory.Certificates, 1)
 	require.Len(t, inventory.Blocked, 1)
-	command("init", "--ca", "cluster.pem", "--key", "cluster.key", "--inventory", "inventory.json", "--state", "imported")
-	command("unblock", "--ca", "cluster.pem", "--key", "cluster.key", "--peer", peer, "--state", "imported")
+	command("init", "--ca", "cluster.pem", "--key", "cluster.key", "--password-file", "password.txt", "--inventory", "inventory.json", "--state", "imported")
+	command("unblock", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password, "--peer", peer, "--state", "imported")
 	data, err = os.ReadFile("list.der")
 	require.NoError(t, err)
 	list, err := x509.ParseRevocationList(data)
@@ -89,8 +96,8 @@ func (w serviceLog) Write(data []byte) (int, error) {
 
 func TestDirectHTTPSService(t *testing.T) {
 	t.Chdir(t.TempDir())
-	for _, args := range [][]string{{"keygen", "--out", "root.key"}, {"root", "--key", "root.key", "--name", "Root", "--out", "root.pem"}} {
-		require.NoError(t, execute(t.Context(), args, io.Discard, io.Discard))
+	for _, args := range [][]string{{"keygen", "--password", "service secret", "--out", "root.key"}, {"root", "--key", "root.key", "--password", "service secret", "--name", "Root", "--out", "root.pem"}} {
+		require.NoError(t, execute(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard))
 	}
 	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	fixture.Close()
@@ -104,7 +111,7 @@ func TestDirectHTTPSService(t *testing.T) {
 	log := serviceLog{lines: make(chan string, 1)}
 	done := make(chan error, 1)
 	go func() {
-		done <- execute(ctx, []string{"serve", "--ca", "root.pem", "--key", "root.key", "--listen", "127.0.0.1:0", "--tls-cert", "https.pem", "--tls-key", "https.key"}, io.Discard, log)
+		done <- execute(ctx, []string{"serve", "--ca", "root.pem", "--key", "root.key", "--password-stdin", "--listen", "127.0.0.1:0", "--tls-cert", "https.pem", "--tls-key", "https.key"}, strings.NewReader("service secret\n"), io.Discard, log)
 	}()
 	var base string
 	select {

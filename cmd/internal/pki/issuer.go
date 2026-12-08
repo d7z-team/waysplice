@@ -25,7 +25,8 @@ import (
 func newIssuerCommand(op, short string) *cobra.Command {
 	cmd := command.New(op, short)
 	flags := cmd.Flags()
-	var caFile, keyFile, passwordFile, stateDir string
+	var caFile, keyFile, stateDir string
+	var password passwordInput
 	var inventoryFile, listen, tlsCertFile, tlsKeyFile string
 	var certFile, serialText, newCAFile, dst string
 	var first, refresh, successors bool
@@ -35,9 +36,9 @@ func newIssuerCommand(op, short string) *cobra.Command {
 	flags.StringVar(&caFile, "ca", "", "complete CA PEM chain, issuer first and trusted root last")
 	if !readOnly {
 		flags.StringVar(&keyFile, "key", "", "CA PKCS#8 private key")
-		flags.StringVar(&passwordFile, "password-file", "", "non-empty CA key password file")
+		password.bind(cmd)
 		command.Required(cmd, "key")
-		command.Files(cmd, "key", "password-file")
+		command.Files(cmd, "key")
 	}
 	flags.StringVar(&stateDir, "state", "", "CA state directory (default: .waysplice/issuers/signing-identity)")
 	command.Required(cmd, "ca")
@@ -130,7 +131,7 @@ func newIssuerCommand(op, short string) *cobra.Command {
 		}
 		var key crypto.Signer
 		if !readOnly {
-			key, err = readKey(keyFile, passwordFile)
+			key, err = password.readKey(cmd, keyFile)
 		}
 		if err != nil {
 			return err

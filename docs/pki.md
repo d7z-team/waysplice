@@ -14,6 +14,8 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 HEX 必须由签发者独立核对。身份与授权可任意顺序签发，grant 不需要先取得身份。CRL URI 只签入扩展，服务可以尚未上线；签发端不查询上级吊销状态。
 
+CA 私钥可用 `keygen --password-stdin` 加密保存；后续命令的口令来源见 [CLI 参考](cli.md#密钥口令)。
+
 输出为叶在前的 PEM 链，普通根单独安装；授权文件止于集群 CA。普通根自动初始化，其他全新 CA 使用 `init --first`。集群 CA 默认允许一层下级 CA，身份和站点 CA 默认不允许下级 CA，根默认两层。网段、路由和服务地址不得超出上级委派。[角色参数](cli.md#角色参数组合)
 
 ## 信任与授权

@@ -3,7 +3,6 @@ package pki
 
 import (
 	"bytes"
-	"crypto"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -11,7 +10,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
@@ -66,10 +64,10 @@ func NewCommand() *cobra.Command {
 
 func newKeyCommand(kind, short string) *cobra.Command {
 	cmd := command.New(kind, short)
-	var keyFile, passwordFile, algorithm, name, dst string
+	var keyFile, algorithm, name, dst string
+	var password passwordInput
 	flags := cmd.Flags()
-	flags.StringVar(&passwordFile, "password-file", "", "non-empty PKCS#8 key password file")
-	command.Files(cmd, "password-file")
+	password.bind(cmd)
 	command.Output(cmd, &dst, kind != "keygen")
 	if kind == "keygen" {
 		command.Enum(cmd, &algorithm, "algorithm", "ed25519", "private key algorithm", "ed25519", "p256", "rsa", "ml-dsa-44")
@@ -85,7 +83,7 @@ func newKeyCommand(kind, short string) *cobra.Command {
 			if dst == "-" {
 				return errors.New("--out must name a private key file")
 			}
-			password, err := readPassword(passwordFile)
+			secret, err := password.read(cmd, true)
 			if err != nil {
 				return err
 			}
@@ -93,12 +91,12 @@ func newKeyCommand(kind, short string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, err = issuer.EncodeKey(signer, password)
+			data, err = issuer.EncodeKey(signer, secret)
 			if err != nil {
 				return err
 			}
 		} else {
-			signer, err := readKey(keyFile, passwordFile)
+			signer, err := password.readKey(cmd, keyFile)
 			if err != nil {
 				return err
 			}
@@ -147,33 +145,6 @@ func writeOutput(path string, b []byte, out io.Writer) error {
 		return errors.Join(err, os.Remove(path))
 	}
 	return atomicfile.SyncDir(filepath.Dir(path))
-}
-
-func readPassword(path string) (string, error) {
-	if path == "" {
-		return "", nil
-	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	password := strings.TrimRight(string(b), "\r\n")
-	if password == "" {
-		return "", errors.New("password file must not be empty")
-	}
-	return password, nil
-}
-
-func readKey(path, passwordFile string) (crypto.Signer, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	password, err := readPassword(passwordFile)
-	if err != nil {
-		return nil, err
-	}
-	return issuer.ParseKey(b, password)
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {

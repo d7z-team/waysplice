@@ -27,17 +27,17 @@ var signatureAlgorithms = []x509.SignatureAlgorithm{
 func newIssueCommand(role, short string) *cobra.Command {
 	cmd := command.New(role, short)
 	flags := cmd.Flags()
-	var keyFile, caFile, src, dst, name, signature, stateDir, passwordFile string
+	var keyFile, caFile, src, dst, name, signature, stateDir string
+	var password passwordInput
 	var approved pki.PeerID
 	var routes, anycastIPs, pools, permitted, crlURLs []string
 	var v4, v6 netip.Addr
 	var scope pki.Scope
 	var profile pki.CAProfile
 	var days int
-	flags.StringVar(&passwordFile, "password-file", "", "non-empty PKCS#8 key password file")
+	password.bind(cmd)
 	flags.StringVar(&stateDir, "state", "", "CA state directory (default: .waysplice/issuers/signing-identity)")
 	flags.IntVar(&days, "days", 30, "validity in days")
-	command.Files(cmd, "password-file")
 	command.Directories(cmd, "state")
 	command.Output(cmd, &dst, true)
 	if role == "root" {
@@ -87,6 +87,9 @@ func newIssueCommand(role, short string) *cobra.Command {
 	}
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
 		ctx, in, out := cmd.Context(), cmd.InOrStdin(), cmd.OutOrStdout()
+		if password.stdin && src == "-" {
+			return errors.New("--password-stdin requires --in FILE so the CSR has a separate input")
+		}
 		if days <= 0 {
 			return errors.New("--days must be positive")
 		}
@@ -127,7 +130,7 @@ func newIssueCommand(role, short string) *cobra.Command {
 		profile.Subject = pkix.Name{CommonName: name}
 		profile.NotBefore, profile.NotAfter = now, now.AddDate(0, 0, days)
 		if role == "root" {
-			signer, err := readKey(keyFile, passwordFile)
+			signer, err := password.readKey(cmd, keyFile)
 			if err != nil {
 				return err
 			}
@@ -174,7 +177,7 @@ func newIssueCommand(role, short string) *cobra.Command {
 		if scope.Network != "" || len(scope.RoutedPrefixes)+len(scope.AnycastPools)+len(scope.AnycastIPs) != 0 {
 			profile.Scope = &scope
 		}
-		signer, err := readKey(keyFile, passwordFile)
+		signer, err := password.readKey(cmd, keyFile)
 		if err != nil {
 			return err
 		}
