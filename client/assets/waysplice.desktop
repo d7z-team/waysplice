@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Waysplice
+GenericName=Network Client
+GenericName[zh_CN]=网络客户端
+Exec=waysplice-client
+Icon=waysplice
+Terminal=false
+Categories=Network;

@@ -2,11 +2,15 @@
 
 Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authenticate with X.509 identities, exchange separate cluster grants and carry IP packets over QUIC or TLS 1.3/TCP. Signed discovery, UDP hole punching and authorized relays connect peers across NATs.
 
-Use raw IP packets, a gVisor user-space stack or Linux TUN. The optional [stateful firewall](docs/serve-config.md#防火墙) matches certificate groups, peers, addresses, protocols and destination ports.
+| Goal | Start here |
+| --- | --- |
+| Connect a Linux, Windows or Android device | [Network client](docs/client.md) · [Build the Fyne client](docs/develop/testing.md#网络客户端) |
+| Run a node or gateway | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
+| Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 
 ## Installation
 
-Use Go 1.27.3 or later. Build the CLI from the repository root and add it to the current shell's path.
+Use Go 1.27.3 or later. To build the CLI, run these commands from the repository root in a POSIX shell.
 
 ```sh
 make build
@@ -14,9 +18,7 @@ export PATH="$PWD/build:$PATH"
 waysplice --help
 ```
 
-For a Go application, run `go get gopkg.d7z.net/waysplice@<commit>` in the application's module, replacing `<commit>` with a published commit matching your checkout. The root tags through `v0.0.3` declare the old module path.
-
-Waysplice uses [Mesh v1](docs/develop/mesh.md). Peers and shared listeners must agree on the ALPN, which defaults to `waysplice-mesh/1`.
+For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with a published commit matching your checkout. The root tags through `v0.0.3` use a different module path.
 
 ## Quick start
 
@@ -26,25 +28,25 @@ Run two authenticated nodes on loopback with ephemeral credentials from the repo
 go run ./examples/quickstart
 ```
 
-To run separate processes, follow the [two-node CLI walkthrough](docs/quickstart.md). It covers offline issuance, YAML configuration and an HTTP request through the mesh.
+Bob connects to Alice and sends an IPv6 packet. The example prints the negotiated transport and key exchange group, followed by `IPv6 fd13::2 -> fd13::1 (40 bytes)`.
 
 ## Packages and guides
 
-The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API.
+The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API. Peers and shared listeners must agree on the [Mesh v1](docs/develop/mesh.md) ALPN, which defaults to `waysplice-mesh/1`.
 
 | Package | Guide |
 | --- | --- |
 | `waysplice` | [Embed a node](docs/integration.md) and [configure addressing and routing](docs/addressing.md) |
-| `waysplicegvisor`, `waysplicetun` | [User-space sockets, Linux TUN and host VPN interfaces](docs/integration.md#选择接入方式) |
+| `waysplicegvisor`, `waysplicetun` | [User-space sockets, native TUN and host VPN interfaces](docs/integration.md#选择接入方式) |
 | `portshare`, `meshwire` | [Share TCP and UDP listeners with host services](docs/portshare.md) |
 | `portmap` | [Forward TCP and UDP between host and mesh sockets](docs/serve-config.md#端口转发) |
 | `service`, `service/localapi` | [Deploy and manage a node](docs/serve.md), [YAML reference](docs/serve-config.md) and [CLI reference](docs/cli.md) |
-| `firewall` | [Inbound and outbound rules and connection tracking](docs/serve-config.md#防火墙) |
+| `firewall` | [Stateful rules for groups, peers, addresses, protocols and ports](docs/serve-config.md#防火墙) |
 | `pki` | [Offline issuance, certificate verification and revocation checks](docs/pki.md) |
 
 ## Examples
 
-Run `go run ./examples/<name>` from the repository root. The `tun` example needs Linux, `/dev/net/tun` and `CAP_NET_ADMIN`.
+Run `go run ./examples/<name>` from the repository root. The `tun` example requires [Linux TUN privileges](docs/serve.md#linux-主机与站点网关) or a [Windows administrator shell with Wintun](docs/serve.md#windows-原生-tun). The `vpn` example writes a profile with short-lived credentials to a temporary file. Add `-forward` for port forwarding. Delete the file after use because it contains the node's private key.
 
 | Scenario | Examples |
 | --- | --- |
@@ -52,7 +54,7 @@ Run `go run ./examples/<name>` from the repository root. The `tun` example needs
 | Subnet gateways and service addresses | [gateway](examples/gateway), [addressing](examples/addressing), [anycast](examples/anycast) |
 | Host sockets and interfaces | [netstack](examples/netstack), [tun](examples/tun) |
 | Shared HTTPS and mesh listeners | [portshare](examples/portshare) |
-| Embedded deployments | [service](examples/service) |
+| Embedded deployments and client profiles | [service](examples/service), [vpn](examples/vpn) |
 | Offline issuance and verification | [pki](examples/pki) |
 
 ## Development
@@ -65,7 +67,9 @@ make race
 make chaos
 ```
 
-The root module uses the released yamux version pinned in `go.mod`. Tests also cover the independent `yamux/` module. See the [repository conventions](AGENTS.md), [architecture](docs/develop/architecture.md), [mesh protocol](docs/develop/mesh.md), and [test and fault replay guide](docs/develop/testing.md).
+Run these checks on Linux. They cover the root module and the separate `client/` and `yamux/` modules. The root module uses the yamux release pinned in `go.mod`.
+
+[Repository conventions](AGENTS.md) · [Architecture](docs/develop/architecture.md) · [Mesh protocol](docs/develop/mesh.md) · [Testing and fault replay](docs/develop/testing.md)
 
 ## License
 

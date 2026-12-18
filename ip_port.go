@@ -56,7 +56,7 @@ type IPPortOptions struct {
 	Deliver func(from PeerID, packet []byte)
 	// CountRelayHops charges one TTL or Hop Limit per relay on outgoing unicast.
 	// On expiry, Deliver receives a local ICMP error attributed to the relay
-	// that authenticated the probe response. Linux TUN enables this option.
+	// that authenticated the probe response. Native TUN and service-managed external devices enable this option.
 	CountRelayHops bool
 	// ResolveNextHop chooses a member synchronously for a VIP or downstream
 	// destination when WriteIP has no explicit next hop. The packet is read-only

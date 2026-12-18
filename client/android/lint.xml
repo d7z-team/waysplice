@@ -1,0 +1,9 @@
+<lint>
+    <!-- Fyne is compiled from the Go module cache. Recheck these findings on upgrade. -->
+    <issue id="GestureBackNavigation,WrongConstant,StaticFieldLeak,ObsoleteSdkInt">
+        <ignore path="**/fyne.io/fyne/v2@v2.8.5/internal/driver/mobile/app/GoNativeActivity.java" />
+    </issue>
+    <issue id="ObsoleteSdkInt">
+        <ignore path="**/fyne.io/fyne/v2@v2.8.5/internal/driver/mobile/app/FyneNotificationReceiver.java" />
+    </issue>
+</lint>

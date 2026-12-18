@@ -112,6 +112,10 @@ func TestExternalDeviceRecovery(t *testing.T) {
 	_, err = io.ReadFull(app, reply)
 	require.NoError(t, err)
 	require.Equal(t, packet, reply)
+	require.Eventually(t, func() bool {
+		status, e := svc.Status(ctx, b.IPv6)
+		return e == nil && status.Traffic.SentBytes >= uint64(len(packet)) && status.Traffic.ReceivedBytes >= uint64(len(reply)) && status.Destination.Path != nil && status.Destination.Path.Addresses.IPv4 == b.IPv4
+	}, time.Second, 10*time.Millisecond)
 	require.NoError(t, app.Close())
 	require.ErrorIs(t, svc.Wait(), io.EOF)
 	_, err = svc.Status(ctx, netip.Addr{})

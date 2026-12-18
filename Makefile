@@ -10,20 +10,25 @@ check: vet test
 fmt:
 	go run $(GOLANGCI_LINT_PACKAGE) fmt ./...
 	cd yamux && go run $(GOLANGCI_LINT_PACKAGE) fmt ./...
+	cd client && go run $(GOLANGCI_LINT_PACKAGE) fmt ./...
 
 lint:
 	go run $(GOLANGCI_LINT_PACKAGE) run ./...
 	cd yamux && go run $(GOLANGCI_LINT_PACKAGE) run ./...
+	cd client && go run $(GOLANGCI_LINT_PACKAGE) run --build-tags ci ./...
 
 test:
 	go test ./...
 	cd yamux && go test ./...
+	cd client && go test -tags ci ./...
 
 race:
 	go test -race ./...
 	cd yamux && go test -race ./...
+	cd client && go test -tags ci -race ./...
 
 chaos:
+	cd client && go test -tags ci -race -count=1 -run '^TestChaos' ./internal/platform
 	go test -race -count=1 -timeout=5m -run '^TestChaos' . ./internal/revocation ./service
 	go test -race -count=1 -timeout=5m -run '^TestChaos' ./e2e -args -extended
 	go test -race -count=1 -timeout=5m ./e2e -args -extended -portshare
@@ -38,10 +43,12 @@ chaos:
 vet:
 	go vet ./...
 	cd yamux && go vet ./...
+	cd client && go vet -tags ci ./...
 
 tidy:
 	go mod tidy
 	cd yamux && go mod tidy
+	cd client && go mod tidy
 
 build:
 	go build -o build/waysplice ./cmd/waysplice
@@ -75,3 +82,21 @@ package:
 	(cd "$$stage/packages" && sha256sum waysplice* > SHA256SUMS); \
 	rm -rf build/packages; \
 	mv "$$stage/packages" build/packages
+
+.PHONY: logos client-linux client-windows client-android
+
+logos:
+	rsvg-convert -w 512 -h 512 logos/waysplice.svg -o logos/waysplice.png
+	printf '.background { display: none; }\n' | rsvg-convert -s /dev/stdin -w 512 -h 512 logos/waysplice.svg -o logos/waysplice-transparent.png
+
+client-linux:
+	cd client && go build -o ../build/client/linux/waysplice-client .
+	cd client && go build -o ../build/client/linux/waysplice-vpn ./cmd/waysplice-vpn
+	tar -czf build/client/linux-$$(go env GOARCH).tar.gz -C build/client/linux waysplice-client waysplice-vpn \
+		-C "$(CURDIR)/logos" waysplice.svg -C "$(CURDIR)/client/assets" waysplice.desktop
+
+client-windows:
+	bash client/windows.sh
+
+client-android:
+	bash client/android/build.sh

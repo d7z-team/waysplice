@@ -1,10 +1,10 @@
-# waysplice run 配置参考
+# 节点 YAML 配置参考
 
 `node.yml` 只接受一个 YAML 文档，未知字段会报错。文件路径相对配置文件所在目录解析，时长可写 `500ms`、`4s` 或 `5m`。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
 
 ## 节点配置
 
-以下字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
+下表以 `waysplice run` 读取部署文件为准。[客户端配置包](#客户端配置包)另有默认值和限制。字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
 
 ### 凭据与服务
 
@@ -29,9 +29,9 @@
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。与具体监听地址、NAT 观测一起通告，最多 16 项。 |
 | `transport.hide_endpoints` | `false` | 隐藏签名介绍中的所有物理端点，包括 `advertise`。直连邻居仍能看到套接字地址。 |
 | `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。同名网卡重建后 `run` 自动重开服务。 |
-| `transport.socket_mark` | `0` | Linux 外层套接字及宿主侧 CRL、OCSP 请求的 fwmark，配合系统策略路由 |
+| `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
-| `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，以 Go 的字符串拼写为准 |
+| `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
 | `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时。填零使用默认值。 |
 | `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数。填零使用默认值。 |
 
@@ -39,10 +39,11 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `interface.mode` | `netstack` | 用户态栈 `netstack`、Linux 主机 `tun`、[宿主 VPN](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
-| `interface.name`、`interface.route_table` | `waysplice0`、`0`（主表） | 仅用于 Linux TUN。接口名最多 15 字节。表号 253、255 保留，254 为主表。任一地址族导入默认路由都须使用独立表并设置[宿主策略规则](serve.md#linux-主机与站点网关)。 |
+| `interface.mode` | `netstack` | 用户态栈 `netstack`、Linux 或 Windows 主机 `tun`、[宿主 VPN](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
+| `interface.name` | `waysplice0` | 仅用于 `tun`。Linux 接口名最多 15 字节。[Windows 适配器名](serve.md#windows-原生-tun)最多 128 个 UTF-16 代码单元。 |
+| `interface.route_table` | `0`（主表） | 仅用于 Linux TUN。253、255 保留，254 为主表。导入默认路由须使用独立表并设置[策略规则](serve.md#配置默认路由)。 |
 | `interface.mtu` | `1300` | `tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
-| `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 Linux TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
+| `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
 | `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址。external 模式交给宿主安装。 |
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
@@ -59,7 +60,21 @@
 | `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
 | `bytes_per_second` | `0` | 本机发送和中继的合计字节速率，零表示不限速。 |
 
+## 客户端配置包
+
+[网络客户端](client.md#导入与换证)和 [Go 内存部署](integration.md#内存部署)使用相同的配置校验。归档中的 `node.yml` 可以用 `{}` 表示空配置。
+
+| 配置项 | 导入行为 |
+| --- | --- |
+| `interface.mode` | `tun`、`external` 使用 VPN，`netstack` 使用端口转发。省略时有转发规则选端口转发，否则选 VPN。`none` 仅用于文件部署。 |
+| `forwards` | 仅端口转发模式可用。`tun`、`external` 与非空转发列表互斥。 |
+| `transport.listen` | 省略时使用随机 UDP 端口。VPN 模式下显式指定的物理监听端口为 0 或至少 1024。 |
+| `pki`、`trust` | 凭据使用[默认路径](#凭据与服务)。可用 `trust.deny_peers`，文件拒绝名单 `trust.deny_certificates` 留空。吊销证据仅缓存在内存中。 |
+| 宿主管理的选项 | 省略 `management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。在客户端单独配置 [VPN DNS](client.md#vpn-dns)。 |
+
 ## 配置生效范围
+
+以下操作适用于文件部署。图形客户端的[连接设置](client.md#连接模式)按网络保存在本机。
 
 | 操作 | 生效方式 |
 | --- | --- |
@@ -93,7 +108,7 @@ forwards:
 
 转发仅限 `interface.mode: netstack`，修改需重启。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
 
-配置错误标出 `forwards[索引].字段`。实际绑定地址和自动分配的端口见 `waysplice status`。
+配置错误标出 `forwards[索引].字段`。查看启动日志或在 Linux 启用[本机管理](serve.md#查询正在运行的节点)后用 `waysplice status` 确认实际端口。
 
 TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 条连接，含正在拨号的连接，双向空闲 5 分钟释放。每个 UDP 监听器最多 1024 个客户端会话，双向空闲 2 分钟释放。
 
@@ -151,6 +166,6 @@ path_policy:
 | `trust.deny_peers` | 空列表 | 按 [PeerID](pki.md#身份标识) 拒绝使用该公钥的所有证书。 |
 | `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
-证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。节点在配置目录下按需创建 `.waysplice/revocation` 缓存，保留签名证据、版本和已知吊销。凭据目录只需可读。
+证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。文件部署在配置目录下按需创建 `.waysplice/revocation` 缓存，保留签名证据、版本和已知吊销。凭据目录只需可读。
 
-每轮策略复核共用 15 秒的网络查询时限。重启后按原始新鲜期使用缓存。CRL 支持 ETag 和 Last-Modified 条件请求，HTTP 缓存期限不能延长签名的 `nextUpdate`。发送 SIGHUP 或调用 `POST /reload` 可触发复核。[检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)
+每轮策略复核共用 15 秒的网络查询时限。重启后按原始新鲜期使用缓存。CRL 支持 ETag 和 Last-Modified 条件请求，HTTP 缓存期限不能延长签名的 `nextUpdate`。[触发复核](serve.md#在线重载) · [检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)

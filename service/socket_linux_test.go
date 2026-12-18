@@ -2,7 +2,6 @@ package service
 
 import (
 	"net"
-	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,9 +12,9 @@ func TestBoundTransport(t *testing.T) {
 	c := &config{settings: &settings{}}
 	c.Transport.Interface = "lo"
 	require.NoError(t, c.prepareTransport())
-	link, err := c.transportInterface()
+	link, err := net.InterfaceByName("lo")
 	require.NoError(t, err)
-	c.interfaceIndex = link.Index
+	require.NoError(t, c.prepareUplink())
 	d := c.hostDialer()
 	require.NotNil(t, d.Resolver.Dial)
 	l := net.ListenConfig{Control: d.Control}
@@ -29,11 +28,10 @@ func TestBoundTransport(t *testing.T) {
 	require.NoError(t, raw.Control(func(fd uintptr) { got, socketErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BINDTOIFINDEX) }))
 	require.NoError(t, socketErr)
 	require.Equal(t, link.Index, got)
-	c.interfaceIndex++
+	c.checkUplink = func() error { return ErrInterfaceUnavailable }
 	_, err = d.DialContext(t.Context(), "tcp4", "127.0.0.1:4242")
 	require.ErrorIs(t, err, ErrInterfaceUnavailable)
 	_, err = d.Resolver.Dial(t.Context(), "udp4", "127.0.0.1:53")
 	require.ErrorIs(t, err, ErrInterfaceUnavailable)
-	c.host.SocketControl = func(string, string, syscall.RawConn) error { return nil }
 	require.ErrorContains(t, c.prepareTransport(), "SocketControl")
 }

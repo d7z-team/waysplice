@@ -52,13 +52,14 @@ type settings struct {
 		MTU        uint32 `yaml:"mtu"`
 		RouteTable uint32 `yaml:"route_table"`
 	}
-	Forwards []forwardRule `yaml:"forwards"`
+	Forwards []ForwardRule `yaml:"forwards"`
 	Routes   struct {
 		Advertise []netip.Prefix
 		Accept    waysplice.ImportedRoutes
 	} `yaml:"routes"`
-	path      string
-	Transport struct {
+	path       string
+	policyMark uint32
+	Transport  struct {
 		Listen           *endpoints
 		Advertise        endpoints
 		HideEndpoints    bool `yaml:"hide_endpoints"`
@@ -75,7 +76,7 @@ type settings struct {
 }
 
 func (c *settings) tunOptions() waysplicetun.Options {
-	return waysplicetun.Options{Name: c.Interface.Name, MTU: c.Interface.MTU, RouteTable: c.Interface.RouteTable}
+	return waysplicetun.Options{Name: c.Interface.Name, MTU: c.Interface.MTU, RouteTable: c.Interface.RouteTable, PolicyMark: c.policyMark}
 }
 
 type pathSettings struct {
@@ -120,6 +121,20 @@ func (p pathSettings) parse() (waysplice.PathPolicy, error) {
 	return policy, nil
 }
 
+func (c *settings) checkAdvertisements(id pki.Identity) error {
+	for _, prefix := range c.Routes.Advertise {
+		if !id.AllowsRoute(prefix) {
+			return fmt.Errorf("routes.advertise: %s outside local grant", prefix)
+		}
+	}
+	for _, vip := range c.AnycastIPs {
+		if !slices.Contains(id.AnycastIPs, vip) {
+			return fmt.Errorf("anycast_ips: %s outside local grant", vip)
+		}
+	}
+	return nil
+}
+
 func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 	if c.MaxSessions < 0 {
 		return waysplice.Topology{}, errors.New("max_sessions must be non-negative")
@@ -132,15 +147,8 @@ func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 		Transit: c.Relay, BytesPerSecond: c.BytesPerSecond,
 		RoutedPrefixes: c.Routes.Advertise, AnycastIPs: c.AnycastIPs, MulticastGroups: c.Multicast.Groups,
 	}
-	for _, prefix := range local.RoutedPrefixes {
-		if !id.AllowsRoute(prefix) {
-			return waysplice.Topology{}, fmt.Errorf("routes.advertise: %s outside local grant", prefix)
-		}
-	}
-	for _, vip := range local.AnycastIPs {
-		if !slices.Contains(id.AnycastIPs, vip) {
-			return waysplice.Topology{}, fmt.Errorf("anycast_ips: %s outside local grant", vip)
-		}
+	if err := c.checkAdvertisements(id); err != nil {
+		return waysplice.Topology{}, err
 	}
 	if !c.Multicast.Enabled && len(c.Multicast.Groups) > 0 {
 		return waysplice.Topology{}, errors.New("multicast.groups requires multicast.enabled")
@@ -160,6 +168,9 @@ func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 		}
 	default:
 		return waysplice.Topology{}, fmt.Errorf("interface.mode: unknown mode %q", c.Interface.Mode)
+	}
+	if len(c.Forwards) > 0 && c.Interface.Mode != "netstack" {
+		return waysplice.Topology{}, errors.New("forwards require netstack")
 	}
 	if c.Interface.Mode == "none" && (len(c.Routes.Accept)+len(c.Routes.Advertise)+len(c.AnycastIPs) > 0 || c.Interface.MTU != 0) {
 		return waysplice.Topology{}, errors.New("routes and MTU require an IP interface")

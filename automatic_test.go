@@ -234,6 +234,7 @@ func TestAutomaticRoutingAndServiceWithdrawal(t *testing.T) {
 			require.Equal(t, delivery{f.nodes[1].id, vip}, next())
 		}
 	}
+	require.Equal(t, []ExitStatus{{Prefix: def, Advertised: 1, Established: 1}}, a.DefaultRoutes())
 	send(vip)
 	require.Equal(t, delivery{f.nodes[1].id, vip}, next())
 	send(dst)

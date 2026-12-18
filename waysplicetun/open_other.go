@@ -1,14 +1,19 @@
-//go:build !linux
+//go:build (!linux || android) && !windows
 
 package waysplicetun
 
 import (
 	"errors"
+	"net/netip"
 
 	"gopkg.d7z.net/waysplice"
 )
 
-// Open reports that a native mesh TUN requires Linux.
-func Open(_ *waysplice.Node, _ Options) (*Device, error) {
-	return nil, errors.New("TUN devices require Linux")
+var errUnsupported = errors.New("native TUN requires Linux or Windows")
+
+// ValidateRoutes rejects native TUN on platforms using a host VPN interface.
+func (Options) ValidateRoutes([]netip.Prefix) error { return errUnsupported }
+
+func (Options) openNative(*waysplice.Node, uint32, []netip.Prefix) (*nativeLink, error) {
+	return nil, errUnsupported
 }

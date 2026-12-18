@@ -16,7 +16,8 @@ import (
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 )
 
-type forwardRule struct{ Direction, Protocol, Listen, Target string }
+// ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
+type ForwardRule struct{ Direction, Protocol, Listen, Target string }
 
 type forwardBinding struct {
 	ListenOnMesh   bool
@@ -60,19 +61,22 @@ func (listeners forwardListeners) reserve(b forwardBinding) bool {
 	return true
 }
 
-func (c *settings) forwardBindings(local pki.Addresses) ([]forwardBinding, error) {
-	if len(c.Forwards) == 0 {
+// ValidateForwards checks a client draft against the member's assigned addresses.
+func (info *ProfileInfo) ValidateForwards(rules []ForwardRule) error {
+	_, err := parseForwardBindings(rules, info.Member.Addresses, info.AnycastIPs)
+	return err
+}
+
+func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []netip.Addr) ([]forwardBinding, error) {
+	if len(rules) == 0 {
 		return nil, nil
 	}
-	bindings := make([]forwardBinding, 0, len(c.Forwards))
-	listeners := make(forwardListeners, len(c.Forwards))
-	for i, r := range c.Forwards {
+	bindings := make([]forwardBinding, 0, len(rules))
+	listeners := make(forwardListeners, len(rules))
+	for i, r := range rules {
 		mesh := r.Direction == "mesh_to_host"
 		if !mesh && r.Direction != "host_to_mesh" {
 			return nil, fmt.Errorf("forwards[%d].direction: expected mesh_to_host or host_to_mesh", i)
-		}
-		if c.Interface.Mode != "netstack" {
-			return nil, fmt.Errorf("forwards[%d] requires netstack", i)
 		}
 		if r.Protocol != "udp" && r.Protocol != "tcp" {
 			return nil, fmt.Errorf("forwards[%d].protocol: expected tcp or udp", i)
@@ -88,7 +92,7 @@ func (c *settings) forwardBindings(local pki.Addresses) ([]forwardBinding, error
 		} else {
 			ap, err := netip.ParseAddrPort(r.Listen)
 			addr := ap.Addr()
-			unassigned := mesh && addr != local.IPv4 && addr != local.IPv6 && !slices.Contains(c.AnycastIPs, addr)
+			unassigned := mesh && addr != local.IPv4 && addr != local.IPv6 && !slices.Contains(anycast, addr)
 			if err != nil || addr.Is4In6() || addr.IsMulticast() || unassigned {
 				return nil, fmt.Errorf("forwards[%d].listen: invalid bind address %q", i, r.Listen)
 			}

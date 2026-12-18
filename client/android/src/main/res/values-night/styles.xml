@@ -1,0 +1,3 @@
+<resources>
+    <style name="WayspliceTheme" parent="@android:style/Theme.Material.NoActionBar" />
+</resources>

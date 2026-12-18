@@ -66,32 +66,36 @@ func GrantProfile(approved crypto.PublicKey, v4, v6 netip.Addr, routes []netip.P
 	}, nil
 }
 
+// CredentialFiles returns the four PEM files of a demo deployment.
+func CredentialFiles(auth waysplice.AuthOptions) (map[string][]byte, error) {
+	key, err := x509.MarshalPKCS8PrivateKey(auth.Certificates.Node.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	files := map[string][]byte{"pki/node.key": pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})}
+	for name, chain := range map[string][][]byte{"pki/root.pem": {auth.RootCA.Raw}, "pki/node.pem": auth.Certificates.Node.Certificate, "pki/grant.pem": auth.Certificates.Grant} {
+		var buf bytes.Buffer
+		for _, der := range chain {
+			if err := pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: der}); err != nil {
+				return nil, err
+			}
+		}
+		files[name] = buf.Bytes()
+	}
+	return files, nil
+}
+
 // WriteCredentials writes freshly issued demo credentials under dir/pki.
 func WriteCredentials(dir string, auth waysplice.AuthOptions) error {
-	dir = filepath.Join(dir, "pki")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "pki"), 0o700); err != nil {
 		return err
 	}
-	key, err := x509.MarshalPKCS8PrivateKey(auth.Certificates.Node.PrivateKey)
+	files, err := CredentialFiles(auth)
 	if err != nil {
 		return err
 	}
-	for _, f := range []struct {
-		name, kind string
-		der        [][]byte
-	}{
-		{"root.pem", "CERTIFICATE", [][]byte{auth.RootCA.Raw}},
-		{"grant.pem", "CERTIFICATE", auth.Certificates.Grant},
-		{"node.pem", "CERTIFICATE", auth.Certificates.Node.Certificate},
-		{"node.key", "PRIVATE KEY", [][]byte{key}},
-	} {
-		var buf bytes.Buffer
-		for _, der := range f.der {
-			if err := pem.Encode(&buf, &pem.Block{Type: f.kind, Bytes: der}); err != nil {
-				return err
-			}
-		}
-		if err := os.WriteFile(filepath.Join(dir, f.name), buf.Bytes(), 0o600); err != nil {
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 			return err
 		}
 	}

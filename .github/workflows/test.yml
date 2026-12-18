@@ -24,6 +24,10 @@ jobs:
       - run: go test ./...
       - run: go test ./...
         working-directory: yamux
+      - name: Test DPAPI and named pipe identity
+        if: runner.os == 'Windows'
+        working-directory: client
+        run: go test -tags ci ./...
       - name: Run the public examples
         working-directory: examples
         shell: bash
@@ -43,8 +47,13 @@ jobs:
           check-latest: true
       - run: make fmt && git diff --exit-code -- '*.go'
       - run: make lint
-      - run: make tidy && git diff --exit-code -- go.mod go.sum yamux/go.mod yamux/go.sum
+      - run: make tidy && git diff --exit-code -- go.mod go.sum yamux/go.mod yamux/go.sum client/go.mod client/go.sum
       - run: make race
+      - name: Build the Fyne desktop client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev xorg-dev
+          make client-linux
       - run: go test -race -count=1 ./e2e -args -portshare
 
   gateway:
@@ -63,6 +72,7 @@ jobs:
             sudo apt-get install -y traceroute
           fi
           sudo modprobe tun
+          bash client/test-linux.sh
           sudo unshare --net bash -ec 'ip link set lo up; exec "$1"' _ "$RUNNER_TEMP/tun-demo"
           sudo bash e2e/linux/tun.sh "$RUNNER_TEMP/waysplice"
       - name: Verify IPv4 TTL and IPv6 hop limit with the deployment patch

@@ -9,5 +9,11 @@
 *.jks
 *.keystore
 *.p12
+*.waysplice
+*.vpn
 
 /.waysplice/
+/client/android/.gradle/
+/client/android/.kotlin/
+/client/android/local.properties
+/client/android/build/

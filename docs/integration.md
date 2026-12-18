@@ -3,11 +3,12 @@
 | 宿主已有的输入 | 接入方式 |
 | --- | --- |
 | 节点部署文件 `node.yml` | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
+| 内存中的 YAML 和 PEM | 用 `service.InspectProfile` 预检，`service.Options.Profile` 提供[部署快照](#内存部署)。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
 
-## 从部署文件运行
+## 通过 service 运行节点
 
-`service.Check(ctx, path, opts)` 离线预检[部署文件](serve-config.md)。`service.Start` 按 `waysplice run` 的规则加载并监听，静态入口在后台连接。通过父 context 取消服务。[临时节点示例](../examples/service/main.go)
+`service.Check(ctx, path, opts)` 离线预检[部署文件](serve-config.md)。`service.Start` 按 `waysplice run` 的规则加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[临时节点示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -30,15 +31,44 @@ return svc.Wait()
 
 `Wait` 等待资源释放并返回取消原因或运行故障。`Close` 可重复调用并等待清理完成。绑定物理网卡时，若 `service.Start` 或 `svc.Wait` 返回的错误满足 `errors.Is(err, service.ErrInterfaceUnavailable)`，待同名网卡恢复后重新调用 `service.Start`。
 
-`Reload(ctx)` 用 `ctx` 控制等待时间，重载一旦开始便由服务管理。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
+`Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
-独立的 Linux 客户端使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`，提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。连接自定义套接字或安装包中的服务时显式设置 `SocketPath`。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
+在 Linux 上，通过 Unix 套接字管理独立进程时，使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`。它提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。连接自定义套接字或安装包中的服务时显式设置 `SocketPath`。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
+
+### 内存部署
+
+下例的 `profile` 是一个 [`*service.Profile`](../service/profile.go)，含 `Config`（YAML）及 `Root`、`Node`、`Grant`、`Key`（PEM）。[`examples/vpn`](../examples/vpn/main.go) 演示如何组装和校验这些数据。ZIP 解包及本地 DNS 由客户端处理。
+
+```go
+info, err := service.InspectProfile(ctx, profile)
+if err != nil {
+    return err
+}
+log.Printf("mode=%s network=%s mtu=%d", info.Mode, info.Member.Network, info.MTU)
+svc, err := service.Start(ctx, "", service.Options{
+    Profile: func() *service.Profile { return profile },
+})
+if err != nil {
+    return err
+}
+defer svc.Close()
+return svc.Wait()
+```
+
+- `InspectProfile` 离线校验配置、身份及授权，返回的 `ProfileInfo` 包含路由、入口和指纹。编辑转发规则时可用 `info.ValidateForwards(rules)` 校验地址和端口冲突。运行时准入看 `Status` 的 `Node.Ready`。
+- `Mode` 留空时，非空 `Profile.Forwards` 先覆盖 YAML 规则，再按[配置包规则](serve-config.md#客户端配置包)选择模式。指定 `service.ModeForward` 时只使用 `Profile.Forwards`，包括空列表。指定 `service.ModeVPN` 时该列表须为空。
+- `Options.Profile` 在启动及每次重载时各读取一次，文件路径参数被忽略。宿主负责同步发布新的不可变快照。YAML 读取失败保留当前配置与凭据，解析成功后按项应用变更。切换模式或修改转发规则需重启。
 
 ### 接入宿主 VPN 接口
 
-在部署文件中设置 `interface.mode: external`，通过 `service.Options.OpenInterface` 接入平台创建的设备。回调取得已验证的双栈主地址（前缀保留主机位）、已启用的任播地址、应安装的路由以及 MTU。宿主按这些值配置系统 VPN 后返回 `io.ReadWriteCloser`。每次读写对应一个完整的 IPv4 或 IPv6 包，首字节为 IP 头。设备须支持并发写和关闭，`Close` 必须能唤醒阻塞的读写。回调成功后由服务关闭设备，回调失败时由宿主清理尚未交付的资源。
+| `service.Options` 回调 | 宿主职责 |
+| --- | --- |
+| `OpenInterface` | 文件部署选择 `external`，内存部署选择 VPN 并提供此回调。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
+| `ConfigureLink` | Linux 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
+| `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 `transport.interface` 和 `transport.socket_mark` 互斥，包括 Linux 原生 VPN 自动设置的 mark。 |
+| `DialTCP` | 覆盖外层 TCP 拨号。使用传入的拨号器保留套接字策略，域名解析也应走物理网络。 |
 
-Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥接为整包读写。平台负责 VPN 授权、路由安装及物理网络选择。全隧道部署通过 `SocketControl` 在绑定或连接前将物理 UDP、TCP 和宿主侧 OCSP、CRL（含 DNS）套接字排除在隧道外。使用该回调时，YAML 的 `transport.socket_mark` 和 `transport.interface` 留空。[接口契约](../service/service.go)
+`OpenInterface` 的每次读写传递一个以 IP 头开头的完整包。设备须支持并发写和关闭，`Close` 必须能唤醒阻塞的读写。成功返回后由服务关闭设备，失败时由宿主清理资源。Android 宿主可包装 VPN 文件描述符，并用 `VpnService.protect` 排除外层连接。[接口定义](../service/service.go)
 
 ## 从节点 API 接入
 
@@ -46,7 +76,7 @@ Android 宿主可包装 VPN 文件描述符，iOS 宿主可将 packet flow 桥�
 
 在仓库根目录执行 `go run ./examples/quickstart`。Bob 通过回环 QUIC 预连接 Alice，发送 IPv6 包并核对收包结果。加 `-hybrid` 可要求双方使用 `X25519MLKEM768`。[双节点示例](../examples/quickstart/main.go)
 
-## 节点生命周期
+### 节点生命周期
 
 以下示例假定宿主已在 `opts.Auth.TrustedEndpoints` 批准入口 `ep`。`New` 成功后节点接管传入的套接字和监听器，失败时调用方负责关闭。
 
@@ -262,7 +292,7 @@ opts.InboundCircuitLimits = waysplice.InboundCircuitLimits{
 opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 ```
 
-入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认使用零值，部署服务默认取总量的一半。[配置参考](serve-config.md#连接与带宽上限)
+入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务默认取总量的一半并向上取整。[配置参考](serve-config.md#连接与带宽上限)
 
 `BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
 
@@ -286,7 +316,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 本机防火墙是否丢包 | `ObserveTransmit` 和 `port.Stats()` | 出站拒绝报告 `waysplice.ErrFirewallDenied`。`FirewallInbound` 和 `FirewallOutbound` 分别计入对应的拒绝总数。 |
 | 远端业务是否处理了请求 | 对端应用回执 | 用请求 ID 和预期成员关联回执。传输接受一个包后，远端仍可能丢弃它。 |
 
-Linux TUN 默认按中继数扣减单播的 TTL 或 Hop Limit。原始 IP 端口默认保留跳数，可设置 `IPPortOptions{CountRelayHops: true, Deliver: receive}` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路，`RejectedOutbound` 增加。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。这类报文不计入网络收包量。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
+原生 TUN 和 `service` 的 `external` 接口默认按中继数扣减单播的 TTL 或 Hop Limit。原始 IP 端口默认保留跳数，可设置 `IPPortOptions{CountRelayHops: true, Deliver: receive}` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路，`RejectedOutbound` 增加。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。这类报文不计入网络收包量。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
 
 ### 选择接入方式
 
@@ -294,11 +324,13 @@ Linux TUN 默认按中继数扣减单播的 TTL 或 Hop Limit。原始 IP 端口
 | --- | --- |
 | 完整 IP 包 | `OpenIPPort`。关注入队与异步提交两阶段的结果。[示例](../example_test.go) |
 | Android 或 iOS 系统 VPN | `service.Options.OpenInterface`。[宿主接口](#接入宿主-vpn-接口) |
-| Linux 系统路由 | `waysplicetun.Open`，启动节点后调用 `device.Run(ctx)`。[TUN 示例](../examples/tun/main.go) |
+| Linux 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时调用 `device.Close()`。[TUN 示例](../examples/tun/main.go) |
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
 
-`Options.MaxIPSize` 默认为 65535，范围 1280 至 65535 字节。用 `RecommendedMTU` 估算指定路径的 MTU。静态网关表由 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建。
+使用原生 TUN 时，宿主负责为外层套接字保留物理路径。Linux 的 `waysplicetun.Options.PolicyMark` 非零时须指定独立的 `RouteTable`，并给外层套接字设置相同的 mark。Windows 需要管理员权限及与可执行文件同目录的 `wintun.dll`。
+
+`Options.MaxIPSize` 默认为 65535，范围 1280 至 65535 字节。用 `node.LinkMTU(0)` 取得默认接口 MTU，用 `RecommendedMTU` 估算指定路径的 MTU。静态网关表由 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建。
 
 将 `Network.DialContext` 交给标准库的 HTTP 客户端时使用具体 IP 和端口。拨号 context 只约束建连，另设请求超时。
 
@@ -320,7 +352,7 @@ defer resp.Body.Close()
 | 收发与本机资格 | `ControlStatus().Started` 表示收发已启动。`Ready` 表示凭据、成员视图和所需证据有效，启动前也可能为真。`AuthorizedUntil` 是综合授权期限，`NodeExpires` 和 `GrantExpires` 是两张叶证书的到期时刻。 |
 | 入口与容量 | `ListenerErrors` 按入口记录异常退出。`RejectedInboundHandshakes` 累计因节点建链名额耗尽而拒绝的连接。 |
 | 拨号失败 | 先看调用错误，再看 `LastError` 和累计端点拨号失败数 `DialFailures`。 |
-| 路径 | `PathCounts()` 统计邻居与路径，`Paths()` 列出已建路径，`PreferredPath(peerID)` 查询当前首选。 |
+| 路径 | `PathCounts()` 统计邻居与路径，`Paths()` 列出已建路径，`PreferredPath(peerID)` 查询当前首选。`DefaultRoutes()` 统计各默认路由的通告与已建路径。`PortStats()` 返回当前 IP 端口流量与丢弃计数。 |
 | 单包提交与丢弃 | [端口统计和回调](#ip-收发与网关) |
 
 ## gVisor 的 IPv4 网关构建

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -42,7 +43,12 @@ func (r *trustPolicy) load(c *settings) (bool, error) {
 		list.peers[peer] = true
 	}
 	for _, name := range c.Trust.DenyCertificates {
-		cert, err := readCertificate(c.resolve(name))
+		path := c.resolve(name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false, fmt.Errorf("trust.deny_certificates: %w", err)
+		}
+		cert, err := parseCertificate(path, data)
 		if err != nil {
 			return false, fmt.Errorf("trust.deny_certificates: %w", err)
 		}

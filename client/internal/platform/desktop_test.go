@@ -1,0 +1,141 @@
+//go:build (linux && !android) || windows
+
+package platform
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/service"
+
+	"github.com/stretchr/testify/require"
+)
+
+func testProfile(t *testing.T) *service.Profile {
+	t.Helper()
+	opts, err := demo.NodeOptions(demo.NewHost(2))
+	require.NoError(t, err)
+	return deploymentFixture(t, opts[0].Auth, service.ModeVPN, "{}")
+}
+
+func deploymentFixture(t *testing.T, auth waysplice.AuthOptions, mode, config string) *service.Profile {
+	t.Helper()
+	files, err := demo.CredentialFiles(auth)
+	require.NoError(t, err)
+	return &service.Profile{
+		Mode: mode, Config: []byte(config), Root: files["pki/root.pem"], Key: files["pki/node.key"],
+		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
+	}
+}
+
+func TestChaosNetworkSwitchAndReload(t *testing.T) {
+	root, issuer, err := demo.NewIssuers()
+	require.NoError(t, err)
+	host := demo.NewHost(2)
+	issue := func(group string) *service.Profile {
+		t.Helper()
+		host.Groups = []string{group}
+		opts, err := demo.NodeOptionsWithIssuers(root, issuer, host)
+		require.NoError(t, err)
+		return deploymentFixture(t, opts[0].Auth, service.ModeVPN,
+			"transport: {listen: {}}\nroutes: {advertise: [192.0.2.0/24]}")
+	}
+	var opened atomic.Int32
+	changes := make(chan struct{}, 1)
+	peer, server := net.Pipe()
+	defer peer.Close()
+	require.NoError(t, peer.SetDeadline(time.Now().Add(12*time.Second)))
+	closed := make(chan error, 1)
+	opts := service.Options{OpenInterface: func(ctx context.Context, plan service.InterfaceConfig) (io.ReadWriteCloser, error) {
+		if opened.Add(1) == 2 {
+			return nil, service.ErrInterfaceUnavailable
+		}
+		a, b := net.Pipe()
+		context.AfterFunc(ctx, func() { _ = a.Close() })
+		return b, nil
+	}}
+	session, revoke := context.WithCancel(t.Context())
+	defer revoke()
+	go func() { closed <- serveControl(session, server, opts, changes) }()
+	exchange := func(q Request) Result {
+		t.Helper()
+		require.NoError(t, send(peer, q))
+		var result Result
+		require.NoError(t, receive(peer, &result))
+		return result
+	}
+	host.CertificateRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	original := issue("Dev")
+	status := exchange(Request{Profile: original})
+	require.Empty(t, status.Error)
+	require.Equal(t, []string{"Dev"}, status.Snapshot.Node.Groups)
+	require.NotEmpty(t, exchange(Request{Node: original.Node, Grant: []byte("incomplete")}).Error)
+	require.Equal(t, []string{"Dev"}, exchange(Request{}).Snapshot.Node.Groups)
+	ops := issue("Ops")
+	status = exchange(Request{Node: ops.Node, Grant: ops.Grant})
+	require.Empty(t, status.Error)
+	require.Equal(t, []string{"Ops"}, status.Snapshot.Node.Groups)
+	require.EqualValues(t, 1, opened.Load())
+	host.CertificateRoutes = nil
+	guest := issue("Guest")
+	require.Contains(t, exchange(Request{Node: guest.Node, Grant: guest.Grant}).Error, "routes.advertise")
+	changes <- struct{}{}
+	require.Eventually(t, func() bool { return exchange(Request{}).Recovering }, time.Second, 10*time.Millisecond)
+	for range 20 {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	}
+	require.Eventually(t, func() bool { return exchange(Request{}).Snapshot.Node.Ready }, 6*time.Second, 30*time.Millisecond)
+	status = exchange(Request{IP: netip.MustParseAddr("10.13.0.3")})
+	require.Equal(t, "primary", status.Snapshot.Destination.Kind)
+	require.Equal(t, []string{"Ops"}, status.Snapshot.Node.Groups)
+	require.EqualValues(t, 3, opened.Load())
+	changes <- struct{}{}
+	require.Eventually(t, func() bool { return exchange(Request{}).Recovering }, time.Second, 10*time.Millisecond)
+	revoke()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+		require.EqualValues(t, 3, opened.Load())
+		_, err = peer.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(time.Second):
+		t.Fatal("recovery continued after VPN authorization was revoked")
+	}
+}
+
+func TestChaosDisconnectDuringStartup(t *testing.T) {
+	p := testProfile(t)
+	peer, server := net.Pipe()
+	defer peer.Close()
+	started, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = serveControl(t.Context(), server, service.Options{OpenInterface: func(ctx context.Context, _ service.InterfaceConfig) (io.ReadWriteCloser, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}, nil)
+	}()
+	require.NoError(t, send(peer, Request{Profile: p}))
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("device startup timed out")
+	}
+	require.NoError(t, peer.Close())
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("startup not canceled")
+	}
+}

@@ -1,5 +1,7 @@
 # 运行节点
 
+本页适用于 `waysplice run`。图形界面见[网络客户端](client.md)，在 Go 程序内运行见[接入指南](integration.md)。
+
 把 `node.yml` 和[节点凭据](pki.md#签发证书)放在同一部署目录。先离线检查，再启动节点。[最小配置](../examples/config/minimal.yml) · [配置参考](serve-config.md) · [命令参数](cli.md#run)
 
 ```sh
@@ -7,72 +9,13 @@ waysplice run --check -c node.yml
 waysplice run -c node.yml
 ```
 
-默认使用用户态网络，在可用地址族监听 UDP 4242。启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机当前可以收发业务。若凭据过期或仍在等待吊销证据，可通过已启用的管理接口排查。
+默认使用用户态网络，在可用地址族监听 UDP 4242。启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机通过授权检查。实际连通性还取决于邻居路径和防火墙。若凭据过期或仍在等待吊销证据，可通过已启用的管理接口排查。
 
 下文 YAML 均为配置片段。按节点角色合并到 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得[相应授权](cli.md#角色参数组合)。
 
-## 查询正在运行的节点
-
-Linux 上在 `node.yml` 写入 `management: true` 并启动服务，以服务用户运行以下命令。查询读取运行中节点的凭据、吊销策略和路径快照。
-
-```sh
-waysplice status
-waysplice status --ip 10.13.0.8
-waysplice status --ip fd13::2 --json
-```
-
-从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。服务端校验连接方的有效 UID。
-
-| 部署方式 | 默认套接字 |
-| --- | --- |
-| Linux 安装包 | `/run/waysplice/waysplice.sock`，以 root 运行 `sudo waysplice status`。 |
-| 源码构建 | 使用绝对路径 `$XDG_RUNTIME_DIR/waysplice.sock`。运行目录未设或非绝对路径时，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。 |
-| 多实例 | 每个实例使用独立路径，启动和查询时指定相同的 [`--socket`](cli.md#status)。 |
-
-### 读取状态
-
-`status` 读取本机快照。使用 [`status --ip`](cli.md#status) 查看某个地址的归属和已有路径。以下字段名对应 `--json` 输出，大小写有区别。
-
-| 要确认的事情 | 字段与含义 |
-| --- | --- |
-| 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
-| 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
-| 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
-| 主地址走哪条路径 | `destination.owner` 为已知成员。`destination.path_policy` 区分配置和生效模式。`destination.preferred_path` 为已建首选路径，其中 `Groups` 取自握手授权。 |
-| 任播或下游地址 | `destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
-| 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。排空后等待 `relay.TransitCircuits` 降到零。 |
-
-### Unix HTTP API
-
-| 方法和路径 | 含义 |
-| --- | --- |
-| `GET /status` | 节点状态、路径计数、实际转发端口、凭据及吊销检查结果。加 `?ip=10.13.0.8` 查看目的地址诊断。诊断结果见 `destination`。 |
-| `GET /paths` | 各条已建路径的传输、跃点、测量值和授权状态。 |
-| `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
-| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `false` 恢复，重启也会复位。 |
-
-成功返回 HTTP 200 和 JSON。无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
-
-以下示例使用安装包的套接字。暂停接纳后等待 `relay.TransitCircuits` 降到零。
-
-```sh
-sock=/run/waysplice/waysplice.sock
-sudo curl --unix-socket "$sock" http://localhost/paths
-sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
-  --data '{"enabled":true}' http://localhost/relay/drain
-sudo waysplice status --json
-```
-
-维护结束后恢复接纳。
-
-```sh
-sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
-  --data '{"enabled":false}' http://localhost/relay/drain
-```
-
 ## 安装 Linux 服务
 
-按目标架构选择 DEB、RPM、Arch Linux 或 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。从源码运行 `make package` 可在 `build/packages/` 生成 amd64 和 arm64 软件包。
+按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。从源码运行 `make package` 可在 `build/packages/` 生成 amd64 和 arm64 软件包。
 
 软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
@@ -98,6 +41,77 @@ sudo waysplice status
 
 升级时包管理器按各自的配置保护规则处理 `node.yml`。升级后重启服务，使用 systemd 时先执行 `sudo systemctl daemon-reload`。卸载前停止并取消开机启动，凭据和状态目录可用于恢复部署。
 
+## Windows 原生 TUN
+
+使用与系统架构一致的 [Windows 压缩包](develop/testing.md#网络客户端)，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
+
+```powershell
+.\waysplice.exe run --check -c node.yml
+.\waysplice.exe run -c node.yml
+```
+
+服务按地址族选择物理默认接口，将外层流量绑定到该接口。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，服务会报告路由冲突。更改文件后重启进程。需要按网络设置 DNS 时使用[网络客户端](client.md#vpn-dns)。
+
+## 查询正在运行的节点
+
+在 Linux 上用 `management: true` 或 [`run --socket`](cli.md#run) 开启本机管理接口。以服务用户运行以下命令。查询读取本机快照，不会主动拨号或发出探测。
+
+```sh
+waysplice status
+waysplice status --ip 10.13.0.8
+waysplice status --ip fd13::2 --json
+```
+
+从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。服务端校验连接方的有效 UID。
+
+| 部署方式 | 默认套接字 |
+| --- | --- |
+| Linux 安装包 | `/run/waysplice/waysplice.sock`，以 root 运行 `sudo waysplice status`。 |
+| 源码构建 | 使用绝对路径 `$XDG_RUNTIME_DIR/waysplice.sock`。运行目录未设或非绝对路径时，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。 |
+| 多实例 | 每个实例使用独立路径，启动和查询时指定相同的 [`--socket`](cli.md#status)。 |
+
+### 读取状态
+
+使用 [`status --ip`](cli.md#status) 查看某个地址的归属和已有路径。以下字段名对应 `--json` 输出，大小写有区别。
+
+| 要确认的事情 | 字段与含义 |
+| --- | --- |
+| 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
+| 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
+| 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
+| 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
+| 主地址走哪条路径 | `destination.owner` 为已知成员。`destination.path_policy` 区分配置和生效模式。`destination.preferred_path` 为已建首选路径，其中 `Addresses` 和 `Groups` 取自对端握手授权。 |
+| 任播或下游地址 | `destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
+| 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
+
+### Unix HTTP API
+
+| 方法和路径 | 含义 |
+| --- | --- |
+| `GET /status` | [节点状态](#读取状态)和实际转发端口。加 `?ip=10.13.0.8` 获取 `destination` 诊断结果。 |
+| `GET /paths` | 已建路径数组，包含传输、跃点、测量值和授权状态。`Active` 标记每个成员的首选路径。 |
+| `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
+| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `false` 恢复，重启也会复位。 |
+
+成功返回 HTTP 200 和 JSON。无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
+
+以下示例使用安装包的套接字。暂停接纳后等待 `relay.TransitCircuits` 降到零。
+
+```sh
+sock=/run/waysplice/waysplice.sock
+sudo curl --unix-socket "$sock" http://localhost/paths
+sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
+  --data '{"enabled":true}' http://localhost/relay/drain
+sudo waysplice status --json
+```
+
+维护结束后恢复接纳。
+
+```sh
+sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
+  --data '{"enabled":false}' http://localhost/relay/drain
+```
+
 ## 自动发现与中继
 
 在主动加入的一侧配置一个或多个可信入口。入口必须监听相应的传输协议，离线后节点会重试。
@@ -120,7 +134,7 @@ A 和 B 可以各自只连接 H。访问一个未知的成员主地址会触发�
 
 默认 `netstack` 模式可在普通用户权限下提供 TCP 和 UDP 转发。所有映射共用一个用户态栈。目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
 
-按[端口转发配置](serve-config.md#端口转发)设置监听和目标。启动后在 `waysplice status --json` 的 `forwards` 数组中查看实际绑定的 `listen`。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
+按[端口转发配置](serve-config.md#端口转发)设置监听和目标。查看启动日志中的 `forward` 行。启用管理接口后也可在 `waysplice status --json` 的 `forwards` 数组中查看实际绑定的 `listen`。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
 
 ### 通过任播地址提供 DNS
 
@@ -167,7 +181,7 @@ dig +tcp @127.0.0.1 -p 1053 example.org
 
 设置 `interface.mode: tun`。进程需要访问 `/dev/net/tun`，并持有所处网络命名空间的 `CAP_NET_ADMIN`。TUN 的双栈地址取自本机授权，成员网段取自集群 CA。进程退出时内核回收接口及其路由。[接口名、MTU 和路由表](serve-config.md#ip-接口与路由)
 
-Linux TUN 默认让每个中继消耗一跳。用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。中继只需开启转发，即使 `interface.mode` 为 `none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
+原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。中继节点设置 `relay: true` 后，即使 `interface.mode` 为 `none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
 
 ### 转发到站点 LAN
 
@@ -204,7 +218,7 @@ IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 �
 
 在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
 
-Linux TUN 只要导入任一族的默认路由就需要独立路由表。以下双栈客户端使用表 200，外层套接字使用 mark 42。
+用 Linux CLI 启动 TUN 时，导入任一族的默认路由都需要独立路由表和策略规则。[图形客户端](client.md#连接模式)会自动设置这些规则。以下 CLI 示例使用表 200，外层套接字使用 mark 42。
 
 ```yaml
 interface:
@@ -221,7 +235,7 @@ routes:
 
 `transport.interface` 可选。绑定的物理网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。恢复后需要重新建连。
 
-在客户端网络命名空间配置策略规则。表号、优先级和 mark 需与已有规则协调。示例为入口所在的物理网段保留主表路由，便于严格 IPv4 反向路径过滤通过校验。其他流量除 mark 42 外先查表 200。
+在运行节点的网络命名空间以管理员权限配置策略规则。表号、优先级和 mark 需与已有规则协调。示例为入口所在的物理网段保留主表路由，便于严格 IPv4 反向路径过滤通过校验。其他流量除 mark 42 外先查表 200。
 
 将下例地址换成实际入口和业务地址。检查入口时带 mark，确认走物理网卡。检查业务地址时省略 mark，确认走 TUN。停用后用相同参数执行 `ip rule del` 回收规则。
 
@@ -246,7 +260,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | 响应字段 | 处理方式 |
 | --- | --- |
 | `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
-| `failed` | 按错误修正后再次重载。即使 YAML 解析失败，服务仍从原路径读取凭据并复核信任策略。 |
+| `failed` | 按错误修正后再次重载。即使 YAML 解析失败，文件部署仍从原路径读取凭据并按现行名单复核。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。日志末尾的 `ready` 表示复核后的本机资格。

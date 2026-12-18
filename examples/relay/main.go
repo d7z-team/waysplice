@@ -92,7 +92,7 @@ func run() error {
 		return err
 	}
 	fmt.Printf("draining relay with %d transit circuit(s)\n", nodes[1].RelayStatus().TransitCircuits)
-	// Raw ports opt into the hop counting used by Linux TUN.
+	// Raw ports opt into the hop counting used by native TUN devices.
 	hops := make(chan waysplice.PeerID, 1)
 	port, err := nodes[0].OpenIPPort(waysplice.IPPortOptions{
 		CountRelayHops: true,

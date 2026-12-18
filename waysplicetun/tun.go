@@ -1,55 +1,94 @@
-// Package waysplicetun attaches a mesh node to a nonpersistent Linux layer 3 device.
+// Package waysplicetun attaches a mesh node to a nonpersistent native layer 3 device.
 package waysplicetun
 
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
 	"net/netip"
-	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/ipdevice"
 )
 
+// ConfigureLink installs host settings on a newly configured interface.
+// The returned cleanup runs once before the device is released, including on failure.
+type ConfigureLink func(index int, routes []netip.Prefix) (func() error, error)
+
+type nativeLink struct {
+	io.ReadWriteCloser
+	index   int
+	cleanup func() error
+}
+
+func (l *nativeLink) Close() error {
+	if l.cleanup != nil {
+		return errors.Join(l.cleanup(), l.ReadWriteCloser.Close())
+	}
+	return l.ReadWriteCloser.Close()
+}
+
 // Options describes a host interface and its downstream gateways.
 type Options struct {
-	Name string
-	MTU  uint32
+	Name      string
+	Configure ConfigureLink
+	MTU       uint32
 	// RouteTable is a Linux routing table number. Zero uses the main table.
-	RouteTable      uint32
+	RouteTable uint32
+	// PolicyMark directs traffic with any other mark to RouteTable on Linux.
+	PolicyMark      uint32
 	Routes          waysplice.RouteTable
 	ObserveTransmit func(waysplice.TransmitResult)
 }
 
 // Validate checks device settings without opening a TUN device.
 func (o Options) Validate(n *waysplice.Node) error {
-	_, err := o.validate(n)
+	_, _, err := o.validate(n)
 	return err
 }
 
-func (o Options) validate(n *waysplice.Node) (uint32, error) {
+func (o Options) validate(n *waysplice.Node) (uint32, []netip.Prefix, error) {
 	mtu, err := n.LinkMTU(o.MTU)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return mtu, o.ValidateRoutes(n.InterfacePrefixes(o.Routes))
+	routes := n.InterfacePrefixes(o.Routes)
+	return mtu, routes, o.ValidateRoutes(routes)
 }
 
-// ValidateRoutes checks interface naming and Linux routing table constraints offline.
-func (o Options) ValidateRoutes(prefixes []netip.Prefix) error {
-	if len(o.Name) > 15 || strings.ContainsAny(o.Name, "/:% \t\n\x00") || o.Name == "." || o.Name == ".." {
-		return fmt.Errorf("invalid TUN name %q", o.Name)
+// Open creates the native interface and attaches it to the node. Start the node before Run.
+func Open(n *waysplice.Node, o Options) (_ *Device, result error) {
+	mtu, routes, err := o.validate(n)
+	if err != nil {
+		return nil, err
 	}
-	if o.RouteTable == 255 || o.RouteTable == 253 {
-		return errors.New("reserved routing table")
+	link, err := o.openNative(n, mtu, routes)
+	if err != nil {
+		return nil, err
 	}
-	for _, prefix := range prefixes {
-		if prefix.Bits() == 0 && (o.RouteTable == 0 || o.RouteTable == 254) {
-			return errors.New("a default route requires an independent routing table")
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, link.Close())
+		}
+	}()
+	if o.Configure != nil {
+		link.cleanup, err = o.Configure(link.index, routes)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	var resolve func(netip.Addr, []byte) (waysplice.PeerID, error)
+	if o.Routes.Len() > 0 {
+		resolve = o.Routes.ResolveNextHop
+	}
+
+	d, err := ipdevice.Attach(n, link, waysplice.IPPortOptions{
+		CountRelayHops: true, ResolveNextHop: resolve, ObserveTransmit: o.ObserveTransmit,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &Device{device: d}, nil
 }
 
 // Device owns its nonpersistent interface, routes and node IP port.

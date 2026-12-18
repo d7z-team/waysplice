@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 100 100">
+  <title>Waysplice</title>
+  <defs>
+    <linearGradient id="teal" x1="0%" y1="0%" x2="95%" y2="100%">
+      <stop offset="0" stop-color="#038879"/>
+      <stop offset="1" stop-color="#004C4A"/>
+    </linearGradient>
+  </defs>
+  <path class="background" fill="url(#teal)" d="M26 0H74C90 0 100 10 100 26V74C100 90 90 100 74 100H26C10 100 0 90 0 74V26C0 10 10 0 26 0Z"/>
+  <path id="link" fill="#7AF6CD" d="M32.5 29a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0-13 0Z M49.7 59L51.1 56.4C53.4 52.1 59.4 52.1 61.7 56.4L64.3 61.3 77.4 26.8C80.3 19.4 91.5 23.8 88.6 31.2L73.9 69C69.7 80 59.8 80.4 54.4 70.5Z"/>
+  <path id="route" fill="#FFFFFF" d="M11.4 31.2C8.5 23.8 19.7 19.4 22.6 26.8L36.3 62.1 56 26.1C59.8 19.1 70.4 24.9 66.6 31.9L45.6 70.5C40.2 80.4 30.3 80 26.1 69Z"/>
+</svg>

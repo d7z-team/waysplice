@@ -1,0 +1,131 @@
+package org.golang.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import net.d7z.waysplice.R
+import java.lang.ref.WeakReference
+
+class ForwardService : Service() {
+    private val session by lazy { NetworkSession(this) }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int) =
+        session.start(intent, startId)
+
+    override fun onDestroy() {
+        session.destroy()
+        super.onDestroy()
+    }
+}
+
+internal class NetworkSession(private val service: Service) {
+    companion object {
+        @Volatile private var current: WeakReference<NetworkSession>? = null
+        val active get() = current?.get()
+        val tunnel get() = active?.service as? MeshVPN
+    }
+
+    private val vpn = service is VpnService
+    private val main = Handler(Looper.getMainLooper())
+    private val manager = service.getSystemService(ConnectivityManager::class.java)
+    private val networks = mutableSetOf<Network>()
+    @Volatile private var session = 0
+    @Volatile var uplink: Network? = null
+        private set
+
+    private val callback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            networks.add(network)
+            update()
+        }
+
+        override fun onLost(network: Network) {
+            networks.remove(network)
+            update()
+        }
+
+        private fun update() {
+            val next = manager.activeNetwork?.takeIf { it in networks } ?: networks.lastOrNull()
+            if (next == uplink) return
+            uplink = next
+            if (session != 0) WayspliceActivity.event(session, 2)
+        }
+    }
+
+    init {
+        uplink = manager.activeNetwork?.takeIf {
+            !vpn || manager.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+        }
+        if (vpn) {
+            uplink?.let { networks.add(it) }
+            manager.registerNetworkCallback(NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback, main)
+        } else {
+            manager.registerDefaultNetworkCallback(callback, main)
+        }
+    }
+
+    fun start(intent: Intent?, startId: Int): Int {
+        val id = intent?.getIntExtra("id", 0) ?: 0
+        if (intent?.action == "disconnect" || id == 0 || id != WayspliceActivity.pending) {
+            if (session == 0) service.stopSelf(startId) else if (intent?.action == "disconnect") stop(id)
+            return Service.START_NOT_STICKY
+        }
+        session = id
+        current = WeakReference(this)
+        val title = if (vpn) "VPN" else "端口转发"
+        val name = intent?.getStringExtra("name").orEmpty()
+        val contentTitle = if (name.isNotEmpty()) "Waysplice $title · $name" else "Waysplice $title"
+        val channel = if (vpn) "vpn" else "forward"
+        service.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(channel, title, NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(service, 0, Intent(service, WayspliceActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val close = PendingIntent.getService(service, id, Intent(service, service.javaClass)
+            .setAction("disconnect").putExtra("id", id), PendingIntent.FLAG_IMMUTABLE)
+        val notification = Notification.Builder(service, channel).setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle(contentTitle).setOngoing(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "断开", close).build()).build()
+        try {
+            service.startForeground(id, notification)
+            WayspliceActivity.event(id, 1)
+        } catch (_: RuntimeException) {
+            stop(id)
+        }
+        return Service.START_NOT_STICKY
+    }
+
+    fun stop(id: Int) {
+        if (session != id || id == 0) return
+        session = 0
+        WayspliceActivity.event(id, 0)
+        service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        service.stopSelf()
+    }
+
+    fun revoke() {
+        val id = session
+        main.post { stop(id) }
+    }
+
+    fun destroy() {
+        manager.unregisterNetworkCallback(callback)
+        if (active === this) current = null
+        val id = session
+        session = 0
+        if (id != 0) WayspliceActivity.event(id, 0)
+    }
+}

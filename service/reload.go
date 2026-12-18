@@ -84,9 +84,12 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	}
 
 	var trustChanged bool
-	next, err := readSettings(c.path)
+	next, profile, err := c.host.readSettings(c.path)
 	if err != nil {
 		record("config", false, err)
+		if c.host.Profile != nil {
+			return report
+		}
 	} else {
 		report.Restart = c.restartFields(next)
 		endpoints, parseErr := staticEndpoints(next.StaticPeers, c.cluster)
@@ -125,7 +128,11 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		record("trust", trustChanged, err)
 	}
 	// A replacement may be incomplete while an unrelated denial must take effect.
-	set, err := c.PKI.load()
+	set, err := c.PKI.load(profile)
+	if err == nil && profile != nil {
+		// A portable replacement must also be usable on the next cold start.
+		err = c.checkAdvertisements(set.identity)
+	}
 	auth := &c.opts.Auth
 	active := &auth.Certificates
 	switch {

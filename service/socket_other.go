@@ -1,7 +1,5 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package service
 
-import "syscall"
-
-func (*config) socketControl(string, string, syscall.RawConn) error { return syscall.ENOTSUP }
+func (*config) prepareUplink() error { return nil }

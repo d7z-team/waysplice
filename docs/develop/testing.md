@@ -4,7 +4,7 @@
 
 ## 运行测试
 
-以下命令覆盖根模块和独立的 `yamux/`。`make check` 运行 `go vet` 与 `go test`。根模块使用 `go.mod` 固定的 yamux 发布版。[验证约定](../../AGENTS.md#验证) · [CI 作业](../../.github/workflows/test.yml)
+在 Linux 上执行以下命令，覆盖根模块、`yamux/` 和 `client/`。客户端静态检查与测试使用 Fyne 的 `ci` 标签，窗口和平台构建另见[网络客户端](#网络客户端)。`make check` 运行 `go vet` 与 `go test`。根模块使用 `go.mod` 固定的 yamux 发布版。[验证约定](../../AGENTS.md#验证) · [CI 作业](../../.github/workflows/test.yml)
 
 ```sh
 make fmt
@@ -29,7 +29,7 @@ make race
 )
 ```
 
-发布子模块时使用 `yamux/vX.Y.Z` 形式的标签。标签可用后，在根模块执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z`，再用 `go mod tidy` 和 `go mod verify` 核对依赖。用发布版本重跑根模块测试后提交 `go.mod` 和 `go.sum`。
+发布子模块时使用 `yamux/vX.Y.Z` 形式的标签。标签可用后，在根模块执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z`，运行 `make tidy` 同步三个模块。检查依赖差异，分别在根目录、`client/` 和 `yamux/` 运行 `go mod verify`，最后在根目录执行 `make check`。
 
 ### 定位失败
 
@@ -49,11 +49,32 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 | 端口转发 | [双栈、VIP 与端口冲突](../../service/settings_test.go)、[重载期间保持业务连接](../../service/reload_test.go)、[半关闭与取消](../../portmap/portmap_test.go)。 |
 | 本机管理 | [套接字权限](../../service/internal/localsocket/socket_linux_test.go)、[双进程查询](../../cmd/waysplice/main_test.go)、[按文档签发并转发 HTTP](../../cmd/waysplice/quickstart_test.go)。 |
 
-`make build` 构建 CLI。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 打包 amd64 和 arm64 的 Linux 发行文件。[打包作业](../../.github/workflows/packages.yml)另附包含依赖的源码归档，并在空模块缓存下离线构建 CLI。
+`make build` 构建 CLI。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 打包 amd64 和 arm64 的 Linux 发行文件。[打包作业](../../.github/workflows/packages.yml)另附包含根模块依赖的源码归档，在空模块缓存下验证 CLI 离线构建。客户端由下方的独立目标构建。
 
 ## 嵌入式服务
 
-`TestExternalDeviceRecovery` 对真实认证邻居收发整包，检查物理套接字回调、设备中断、故障返回和重新启动。运行 `go test -race -count=5 -run TestExternalDeviceRecovery ./service` 可重复这一场景。另用 `go run ./examples/service` 启动临时回环部署，读取状态和分配的端口后退出。CI 针对 Android、iOS 的 arm64 目标交叉编译宿主 API。系统 VPN 的权限、路由安装和平台桥接需在目标设备验证。
+`TestExternalDeviceRecovery` 对真实认证邻居收发整包，检查物理套接字回调、设备中断、故障返回和重新启动。运行 `go test -race -count=5 -run TestExternalDeviceRecovery ./service` 可重复这一场景。另用 `go run ./examples/service` 启动临时回环部署，读取状态和分配的端口后退出。CI 的 `mobile` 作业仅为 Android、iOS 的 arm64 目标交叉编译 `service` 和 `service/localapi`。系统 VPN 的权限、路由安装和平台桥接需在目标设备验证。
+
+## 网络客户端
+
+从仓库根目录在 Linux 上构建。[模块依赖](../../client/go.mod) · [使用说明](../client.md) · [平台分工](architecture.md#网络客户端)
+
+| 命令 | 构建依赖 | 产物 |
+| --- | --- | --- |
+| `make client-linux` | C 编译器、OpenGL 和 X11 开发包，Ubuntu 可安装 `libgl1-mesa-dev xorg-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
+| `make client-windows` | LLVM-MinGW、curl、zip、unzip、sha256sum。用 `CC_AMD64`、`CC_ARM64` 指定交叉编译器 | `build/client/windows-{amd64,arm64}.zip`，含 CLI、客户端、辅助进程、Wintun DLL 和许可证 |
+| `make client-android` | JDK 21、Gradle 9.2.1、SDK 36 和 NDK 29，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` | `client/android/build/outputs/apk/debug/waysplice-debug.apk`，含 arm64-v8a 和 x86_64 |
+
+[Windows 脚本](../../client/windows.sh)会下载并校验官方 Wintun 0.14.1 归档。可将 `WINTUN_ARCHIVE` 指向已有 ZIP 的绝对路径。Android 使用系统 PATH 中的 Gradle，构建后运行 `gradle -p client/android lintDebug lintRelease`。升级 Fyne 时复核[模块缓存源码的 Lint 例外](../../client/android/lint.xml)。
+
+修改 [SVG](../../logos/waysplice.svg) 后运行 `make logos`，用 `rsvg-convert` 更新两个 512×512 PNG。Windows 使用圆角底版。Android 构建直接读取 SVG 的路径和颜色，检查[自适应和单色图标](../../client/android/src/main/res/mipmap-anydpi/waysplice.xml)以及通知图标。
+
+### 验收客户端
+
+- `go run ./examples/vpn` 和 `go run ./examples/vpn -forward` 分别生成短期 VPN 包和端口转发包，打印文件路径及根指纹。每次使用独立签发者，示例仅供导入和启动验证。检查连通性需同集群对端。用完删除含私钥的临时包。
+- `bash client/test-linux.sh` 需要 sudo、网络命名空间、iproute2 和 `/dev/net/tun`。验证双栈策略、冲突回滚和辅助进程退出。具备 systemd-resolved、resolvectl 和 dbus-daemon 时，另用私有系统总线验证切网时的 DNS 重装。
+- 桌面端检查授权取消、托盘恢复、无托盘关闭和 Windows 网卡回收。Android 检查文件导入、返回手势、通知断开、授权撤销和其他 VPN 运行时的转发。Android 14 起转发前台服务使用 `specialUse`，上架时需申报具体用途。
+- 在切网及休眠恢复后核对路径、DNS、双栈路由与吊销查询。CI 的 Linux 桌面构建和 Windows 无窗口测试覆盖范围见[工作流](../../.github/workflows/test.yml)。
 
 ## Linux 原生 TUN
 
@@ -89,7 +110,7 @@ go test -mod=vendor -race -count=1 -run '^TestNodeGVisorForwardingAndDetach$' ./
 
 ## 重放故障
 
-从根目录运行与 CI 相同的混沌测试。先以竞态检测运行根包、吊销检查、节点服务及独占端口的 `TestChaos` 用例，再用共享端口运行完整扩展场景。最后重放种子 1 至 10。[测试入口](../../Makefile) · [混沌作业](../../.github/workflows/test.yml)
+从根目录运行与 CI 相同的混沌测试。先以竞态检测运行客户端平台层、根包、吊销检查、节点服务及独占端口的 `TestChaos` 用例，再用共享端口运行完整扩展场景。最后重放种子 1 至 10。[测试入口](../../Makefile) · [混沌作业](../../.github/workflows/test.yml)
 
 ```sh
 make chaos

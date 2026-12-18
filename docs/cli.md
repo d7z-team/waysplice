@@ -22,18 +22,17 @@ waysplice pki <command> [flags]
 
 ## run
 
-运行一个节点。部署及 Linux 服务管理见[运行节点](serve.md)。
+先校验部署，再运行节点。[Linux 服务管理](serve.md#安装-linux-服务) · [管理套接字路径与权限](serve.md#查询正在运行的节点)
 
 ```sh
 waysplice run --check -c node.yml
 waysplice run -c node.yml
-waysplice run -c node.yml --socket /run/waysplice/waysplice.sock
 ```
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--config FILE`、`-c FILE` | `node.yml` | 节点配置文件。 |
-| `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。 |
+| `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
 | `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
 
 Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。
@@ -49,7 +48,7 @@ waysplice status --ip fd13::2 --json
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--socket PATH` | 当前构建的默认套接字 | 安装包使用 `/run/waysplice/waysplice.sock`。源码构建按用户运行目录选址。须与服务端一致。 |
-| `--ip IP` | 空 | 查询某个目的集群地址、VIP 或下游地址的归属和路径。 |
+| `--ip IP` | 空 | 从本机快照查询集群地址、VIP 或下游地址的归属和已有路径，不发起探测。 |
 | `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
 
 [状态解读与 JSON 字段](serve.md#查询正在运行的节点) · [本机 HTTP 接口](serve.md#unix-http-api)
@@ -64,7 +63,7 @@ waysplice version
 
 ## Shell 补全与手册
 
-`waysplice completion bash|zsh|fish|powershell` 将对应脚本写到标准输出。补全支持完整命令树、参数、算法/格式/角色枚举，以及文件和目录。帮助与补全只使用命令元数据和本地路径。
+`waysplice completion bash|zsh|fish|powershell` 将对应脚本写到标准输出。加 `--no-descriptions` 可隐藏候选项说明。补全支持命令、参数、算法、格式、角色和本地路径。
 
 | Shell | 当前会话加载 |
 | --- | --- |
@@ -102,11 +101,11 @@ waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out 
 
 ```sh
 waysplice pki inspect --in node.csr --fingerprint spki
-waysplice pki inspect --in issuer.pem --fingerprint certificate
+waysplice pki inspect --in root.pem --fingerprint certificate
 waysplice pki inspect --in node.pem --format json
 ```
 
-`spki` 输出公钥指纹，供 `--approved-key` 和 `--peer` 使用。`certificate` 仅接受证书，输出整张证书的指纹。对应的 JSON 字段为 `spki_sha256` 和 `certificate_sha256`。[指纹与身份标识](pki.md#身份标识)
+`spki` 输出公钥指纹，供 `--approved-key` 和 `--peer` 使用。`certificate` 输出整张证书的指纹，[客户端导入](client.md#导入与换证)时核对的是普通根的证书指纹。对应的 JSON 字段为 `spki_sha256` 和 `certificate_sha256`。[指纹与身份标识](pki.md#身份标识)
 
 ## pki keygen
 
@@ -152,8 +151,8 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 | `issue node` | 共同参数 | 固定主题，不接受网络参数。 |
 | `issue grant` | `--ipv4 IP --ipv6 IP` | `--name`、`--routes CIDRS`、`--anycast-ips IPS`、`--groups Ops,Web`。 |
 | `issue ca` 身份 CA | `--name TEXT` | `--path-len`、`--signature-algorithm`。 |
-| `issue ca` 集群 CA | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools`、深度和签名算法。 |
-| `issue ca` 站点 CA | `--name TEXT --permit-ips V4,V6` | 上级允许范围内的 `--permit-groups Ops,Web`、路由、服务池、深度和签名算法。 |
+| `issue ca` 集群 CA | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools`、`--path-len`、`--signature-algorithm`。 |
+| `issue ca` 站点 CA | `--name TEXT --permit-ips V4,V6` | `--permit-groups Ops,Web`、`--routes`、`--anycast-pools`、`--path-len`、`--signature-algorithm`。 |
 
 集群 CA 的 `--path-len` 默认 1，其他下级 CA 默认 0。分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。[地址分配](addressing.md#签发和分配)
 

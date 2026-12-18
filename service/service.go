@@ -1,4 +1,4 @@
-// Package service runs a mesh node from a deployment file.
+// Package service runs a mesh node from a deployment file or an in-memory profile.
 package service
 
 import (
@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"runtime"
@@ -23,11 +24,20 @@ import (
 
 // Options connects a deployment to its host. The zero value uses the system network.
 type Options struct {
-	SocketPath  string
-	Diagnostics io.Writer
-	// OpenInterface creates the device for external mode. Each Read or Write transfers
-	// one IP datagram without a link header. Close must unblock concurrent reads and
-	// writes. Ownership transfers to the service when this callback succeeds.
+	// Profile supplies an immutable, self-contained deployment at start and reload.
+	// In this mode path is unused and no paths from the deployment are opened.
+	Profile func() *Profile
+	// DialTCP overrides physical TCP dialing, including hostname resolution
+	// for revocation requests. The dialer carries the host socket policy.
+	DialTCP func(context.Context, *net.Dialer, string, string) (net.Conn, error)
+	// ConfigureLink applies host settings to a native TUN device.
+	ConfigureLink waysplicetun.ConfigureLink
+	SocketPath    string
+	Diagnostics   io.Writer
+	// OpenInterface supplies the device for external mode in a file deployment.
+	// For a VPN profile, setting this callback replaces the native TUN device.
+	// Each Read or Write transfers one IP datagram without a link header. Close
+	// must unblock concurrent I/O. The service owns the device on success.
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
 	// SocketControl runs before binding physical listeners or dialing physical TCP,
 	// CRL and OCSP endpoints, and their DNS servers. It is mutually exclusive with
@@ -68,7 +78,7 @@ func Check(ctx context.Context, path string, opts Options) error {
 	}
 	node, _, err := c.prepare(ctx, true)
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return fmt.Errorf("%s: %w", c.path, err)
 	}
 	defer node.Close()
 	if c.Interface.Mode == "tun" {
@@ -77,7 +87,7 @@ func Check(ctx context.Context, path string, opts Options) error {
 		_, err = node.LinkMTU(c.Interface.MTU)
 	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", path, err)
+		return fmt.Errorf("%s: %w", c.path, err)
 	}
 	c.logger.Printf("configuration valid for %s", node.ID())
 	return context.Cause(ctx)
@@ -96,7 +106,7 @@ func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	go func() {
 		s.err = s.run(ready)
 		if s.err != nil {
-			s.err = fmt.Errorf("%s: %w", path, s.err)
+			s.err = fmt.Errorf("%s: %w", c.path, s.err)
 		}
 		cancel(s.err)
 		close(s.done)
@@ -129,17 +139,15 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 	if err := context.Cause(ctx); err != nil {
 		return nil, nil, err
 	}
-	opts := c.host
-	if !check && c.Transport.Interface != "" {
-		link, err := c.transportInterface()
-		if err != nil {
+	if !check {
+		if c.Interface.Mode == "external" && c.host.OpenInterface == nil {
+			return nil, nil, errors.New("external mode requires OpenInterface")
+		}
+		if err := c.prepareUplink(); err != nil {
 			return nil, nil, err
 		}
-		c.interfaceIndex = link.Index
 	}
-	if !check && c.Interface.Mode == "external" && opts.OpenInterface == nil {
-		return nil, nil, errors.New("external mode requires OpenInterface")
-	}
+	opts := c.host
 	management := c.Management || opts.SocketPath != ""
 	if management && runtime.GOOS != "linux" {
 		return nil, nil, errors.New("local management requires Linux")
@@ -155,7 +163,7 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 	node, err := c.newNode(ctx, check)
 	if err != nil {
 		// A recreated link can be up before its listen addresses have returned.
-		if c.interfaceIndex != 0 && errors.Is(err, syscall.EADDRNOTAVAIL) {
+		if c.Transport.Interface != "" && errors.Is(err, syscall.EADDRNOTAVAIL) {
 			return nil, nil, fmt.Errorf("%w: %w", ErrInterfaceUnavailable, err)
 		}
 		return nil, nil, err
@@ -178,7 +186,9 @@ func (s *Service) run(ready chan struct{}) error {
 	var network *waysplicegvisor.Network
 	switch c.Interface.Mode {
 	case "tun":
-		device, err := waysplicetun.Open(node, c.tunOptions())
+		tun := c.tunOptions()
+		tun.Configure = opts.ConfigureLink
+		device, err := waysplicetun.Open(node, tun)
 		if err != nil {
 			return err
 		}
@@ -204,7 +214,7 @@ func (s *Service) run(ready chan struct{}) error {
 		if file == nil {
 			return errors.New("OpenInterface returned a nil device")
 		}
-		device, err := ipdevice.Attach(node, file, waysplice.IPPortOptions{}, s.cancel)
+		device, err := ipdevice.Attach(node, file, waysplice.IPPortOptions{CountRelayHops: true}, s.cancel)
 		if err != nil {
 			file.Close()
 			return err
@@ -271,20 +281,21 @@ func (s *Service) run(ready chan struct{}) error {
 		return err
 	}
 	close(ready)
-	if c.interfaceIndex != 0 {
+	var poll <-chan time.Time
+	if c.checkUplink != nil {
 		timer := time.NewTicker(time.Second)
 		defer timer.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+		poll = timer.C
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-poll:
+			if err := c.checkUplink(); err != nil {
+				s.cancel(err)
 				return context.Cause(ctx)
-			case <-timer.C:
-				if _, err := c.transportInterface(); err != nil {
-					return err
-				}
 			}
 		}
 	}
-	<-ctx.Done()
-	return context.Cause(ctx)
 }

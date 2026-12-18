@@ -23,15 +23,6 @@ import (
 // missing or replaced. Start a new service to acquire its current index.
 var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
 
-func (c *config) transportInterface() (*net.Interface, error) {
-	name := c.Transport.Interface
-	link, err := net.InterfaceByName(name)
-	if err != nil || link.Flags&net.FlagUp == 0 || c.interfaceIndex != 0 && link.Index != c.interfaceIndex {
-		return nil, fmt.Errorf("%w: %s", ErrInterfaceUnavailable, name)
-	}
-	return link, nil
-}
-
 type endpoints struct{ UDP, TCP []netip.AddrPort }
 
 func (e *endpoints) equal(other *endpoints) bool {
@@ -90,6 +81,9 @@ func (c *config) prepareTransport() error {
 			if !ep.Address.IsValid() || ep.Address.Addr().Is4In6() || ep.Address.Addr().IsMulticast() || seen[family] {
 				return fmt.Errorf("transport.listen: invalid or duplicate %s listener", family)
 			}
+			if c.host.Profile != nil && c.Interface.Mode != "netstack" && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
+				return errors.New("VPN listener port must be zero or at least 1024")
+			}
 			seen[family] = true
 		}
 	}
@@ -115,9 +109,6 @@ func socketNetwork(protocol string, ip netip.Addr) string {
 
 func (c *config) hostDialer() *net.Dialer {
 	d := &net.Dialer{Control: c.host.SocketControl}
-	if c.interfaceIndex != 0 || c.Transport.SocketMark != 0 {
-		d.Control = c.socketControl
-	}
 	if d.Control != nil {
 		d.Resolver = &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: d.Control}).DialContext}
 	}
@@ -136,15 +127,25 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 			resource.Close()
 		}
 	}()
-	opts.Auth.RevocationCacheDir = c.resolve(".waysplice/revocation")
+	if c.host.Profile == nil {
+		opts.Auth.RevocationCacheDir = c.resolve(".waysplice/revocation")
+	}
 	dialer := c.hostDialer()
 	lc := net.ListenConfig{Control: dialer.Control}
-	if dialer.Control != nil {
+	if c.host.DialTCP != nil {
+		opts.Transport.DialTCP = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return c.host.DialTCP(ctx, dialer, network, address)
+		}
+	} else if dialer.Control != nil {
 		opts.Transport.DialTCP = dialer.DialContext
 	}
 	listen := c.Transport.Listen
 	if listen == nil {
-		listen = &endpoints{UDP: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), 4242), netip.AddrPortFrom(netip.IPv6Unspecified(), 4242)}}
+		port := uint16(4242)
+		if c.host.Profile != nil {
+			port = 0
+		}
+		listen = &endpoints{UDP: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), port), netip.AddrPortFrom(netip.IPv6Unspecified(), port)}}
 	}
 	for _, ep := range listen.list() {
 		family := socketNetwork(ep.Network, ep.Address.Addr())

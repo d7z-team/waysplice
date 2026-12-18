@@ -10,6 +10,8 @@ import (
 
 // Snapshot contains local node diagnostics.
 type Snapshot struct {
+	Exits   []waysplice.ExitStatus `json:"exits,omitempty"`
+	Traffic waysplice.PortStats    `json:"traffic"`
 	Revocations
 	Node            waysplice.ControlStatus `json:"node"`
 	Addresses       pki.Addresses           `json:"addresses"`

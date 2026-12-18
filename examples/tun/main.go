@@ -1,4 +1,4 @@
-// Command tun connects a Linux host TCP socket to a mesh service using a TUN device.
+// Command tun connects a host TCP socket to a mesh service using a TUN device.
 package main
 
 import (

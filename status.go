@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/pki"
 )
 
 // PathStatus describes one established path to Peer. Active marks the preferred
 // general-purpose path. QUIC counters are populated for UDP paths.
 type PathStatus struct {
+	Addresses                   pki.Addresses
 	NodeSerial, LocalNodeSerial string
 	AuthorizedUntil             time.Time
 	Peer                        PeerID
@@ -120,7 +122,8 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		}
 	}
 	st := PathStatus{
-		Peer: s.peer, Instance: s.instance, Active: active,
+		Addresses: s.remoteIdentity.Addresses,
+		Peer:      s.peer, Instance: s.instance, Active: active,
 		Groups:    slices.Clone(s.remoteIdentity.Groups),
 		Transport: s.kind, Endpoint: s.remoteEndpoint(), Circuit: slices.Clone(s.path),
 		RemoteIPLimit: s.remoteIPLimit, DatagramSize: s.budget.Load(), StreamFallbacks: s.overflow.Load(),
@@ -140,6 +143,17 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		st.QUICPacketsLost, st.QUICPacketsSent, st.CongestionWindow = q.PacketsLost, q.PacketsSent, q.CongestionWindow
 	}
 	return st
+}
+
+// PortStats snapshots the attached IP port without holding the node lock during queue inspection.
+func (n *Node) PortStats() PortStats {
+	n.mu.Lock()
+	port := n.port
+	n.mu.Unlock()
+	if port == nil {
+		return PortStats{}
+	}
+	return port.Stats()
 }
 
 // ControlStatus describes local node readiness and cumulative transport activity.
@@ -213,4 +227,39 @@ func (n *Node) ControlStatus() ControlStatus {
 		LastError:                 n.lastConnectError,
 		ListenerErrors:            maps.Clone(n.listenerErrors),
 	}
+}
+
+// ExitStatus summarizes eligible advertisements for an imported default route.
+// Established counts eligible gateways with a currently usable path.
+type ExitStatus struct {
+	Prefix                  netip.Prefix
+	Advertised, Established int
+}
+
+// DefaultRoutes reports availability without probing a synthetic destination.
+func (n *Node) DefaultRoutes() []ExitStatus {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var exits []ExitStatus
+	now := time.Now()
+	for _, r := range n.policy.Load().accept {
+		if r.Prefix.Bits() != 0 {
+			continue
+		}
+		status := ExitStatus{Prefix: r.Prefix}
+		for peer, intro := range n.discovered {
+			if r.Via.IsValid() && r.Via != intro.IPv4 && r.Via != intro.IPv6 {
+				continue
+			}
+			if now.Before(intro.retryAfter) || !intro.active(n.peerPathOverrides[peer], now) || !slices.Contains(intro.RoutedPrefixes, r.Prefix) {
+				continue
+			}
+			status.Advertised++
+			if n.preferredSessionLocked(n.peers[peer], false, nil) != nil {
+				status.Established++
+			}
+		}
+		exits = append(exits, status)
+	}
+	return exits
 }
