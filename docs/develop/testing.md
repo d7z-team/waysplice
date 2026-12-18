@@ -61,7 +61,7 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 
 | 命令 | 构建依赖 | 产物 |
 | --- | --- | --- |
-| `make client-linux` | C 编译器、OpenGL 和 X11 开发包，Ubuntu 可安装 `libgl1-mesa-dev xorg-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
+| `make client-linux` | C 编译器、pkg-config、OpenGL、X11 和 Wayland 开发包。Ubuntu 安装 `libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
 | `make client-windows` | LLVM-MinGW、curl、zip、unzip、sha256sum。用 `CC_AMD64`、`CC_ARM64` 指定交叉编译器 | `build/client/windows-{amd64,arm64}.zip`，含 CLI、客户端、辅助进程、Wintun DLL 和许可证 |
 | `make client-android` | JDK 21、Gradle 9.2.1、SDK 36 和 NDK 29，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` | `client/android/build/outputs/apk/debug/waysplice-debug.apk`，含 arm64-v8a 和 x86_64 |
 

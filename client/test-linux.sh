@@ -20,22 +20,24 @@ if [[ -x /usr/lib/systemd/systemd-resolved ]] && command -v dbus-daemon >/dev/nu
     sudo unshare --net --mount --propagation private bash -es -- "$dir" <<'RESOLVED'
 mount -t tmpfs tmpfs /run
 mkdir -p /run/systemd/resolve /run/dbus
-chown systemd-resolve: /run/systemd/resolve
+chown systemd-resolve:systemd-resolve /run/systemd/resolve
 ip link set lo up
 export LC_ALL=C
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
-dbus-daemon --system --nofork --nopidfile &
-bus=$!
-trap 'kill "$bus" || true' EXIT
-for i in {1..50}; do
-    if [[ -S /run/dbus/system_bus_socket ]]; then break; fi
-    sleep .1
-done
+bus=$(dbus-daemon --system --fork --nopidfile --print-pid=1)
 SYSTEMD_LOG_LEVEL=warning /usr/lib/systemd/systemd-resolved &
 pid=$!
-trap 'kill "$pid" "$bus" || true' EXIT
-for i in {1..50}; do
-    if resolvectl status >/dev/null 2>&1; then break; fi
+trap 'kill "$pid" "$bus" 2>/dev/null || true' EXIT
+deadline=$((SECONDS + 5))
+until resolvectl status >/dev/null 2>&1; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+        echo "systemd-resolved exited during startup" >&2
+        exit 1
+    fi
+    if (( SECONDS >= deadline )); then
+        echo "Timed out waiting for systemd-resolved" >&2
+        exit 1
+    fi
     sleep .1
 done
 export WAYSPLICE_TEST_NETNS=1 WAYSPLICE_TEST_RESOLVED=1 WAYSPLICE_TEST_HELPER="$1/waysplice-vpn"
