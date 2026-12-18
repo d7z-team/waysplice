@@ -14,7 +14,7 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.16.0
-	gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.1
+	gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.2
 	gvisor.dev/gvisor v0.0.0-20261123062844-83df8eae069e
 )
 
