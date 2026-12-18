@@ -1,4 +1,5 @@
 <resources>
     <string name="forwarding">Port forwarding</string>
     <string name="disconnect">Disconnect</string>
+    <string name="settings_unavailable">System settings are unavailable.</string>
 </resources>

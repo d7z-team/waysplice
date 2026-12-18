@@ -17,62 +17,69 @@ import (
 )
 
 type credentialFiles struct {
-	RootCA string `yaml:"root_ca"`
-	Cert   string
-	Key    string
-	Grant  string
+	RootCA string `yaml:"root_ca,omitempty"`
+	Cert   string `yaml:",omitempty"`
+	Key    string `yaml:",omitempty"`
+	Grant  string `yaml:",omitempty"`
 }
 
 type trustSettings struct {
-	DenyPeers        []waysplice.PeerID `yaml:"deny_peers"`
-	DenyCertificates []string           `yaml:"deny_certificates"`
+	DenyPeers        []waysplice.PeerID `yaml:"deny_peers,omitempty"`
+	DenyCertificates []string           `yaml:"deny_certificates,omitempty"`
 }
 
 type settings struct {
-	PKI                 credentialFiles
-	Trust               trustSettings
-	Firewall            yaml.Node
-	MaxSessions         int          `yaml:"max_sessions"`
-	MaxCircuits         int          `yaml:"max_circuits"`
-	CircuitsPerNeighbor int          `yaml:"circuits_per_neighbor"`
-	BytesPerSecond      int          `yaml:"bytes_per_second"`
-	Management          bool         `yaml:"management"`
-	StaticPeers         []string     `yaml:"static_peers"`
-	Relay               bool         `yaml:"relay"`
-	PathPolicy          pathSettings `yaml:"path_policy"`
-	AnycastIPs          []netip.Addr `yaml:"anycast_ips"`
-	Broadcast           bool         `yaml:"broadcast"`
-	Multicast           struct {
-		Enabled bool
-		Groups  []netip.Addr
-	}
-	Interface struct {
-		Mode       string `yaml:"mode"`
-		Name       string `yaml:"name"`
-		MTU        uint32 `yaml:"mtu"`
-		RouteTable uint32 `yaml:"route_table"`
-	}
-	Forwards []ForwardRule `yaml:"forwards"`
-	Routes   struct {
-		Advertise []netip.Prefix
-		Accept    waysplice.ImportedRoutes
-	} `yaml:"routes"`
+	nodeFields `yaml:",inline"`
+	Firewall   yaml.Node
 	path       string
+	portable   bool
 	policyMark uint32
-	Transport  struct {
-		Listen           *endpoints
-		Advertise        endpoints
-		HideEndpoints    bool `yaml:"hide_endpoints"`
-		Interface        string
-		SocketMark       uint32 `yaml:"socket_mark"`
-		ALPN             string
-		CurvePreferences []string `yaml:"curve_preferences"`
-	}
+}
+
+// The common YAML fields have the same representation on input and output.
+// Firewall input retains raw scalars until reload can validate it independently.
+type nodeFields struct {
+	PKI                 credentialFiles `yaml:",omitempty"`
+	Trust               trustSettings   `yaml:",omitempty"`
+	MaxSessions         int             `yaml:"max_sessions,omitempty"`
+	MaxCircuits         int             `yaml:"max_circuits,omitempty"`
+	CircuitsPerNeighbor int             `yaml:"circuits_per_neighbor,omitempty"`
+	BytesPerSecond      int             `yaml:"bytes_per_second,omitempty"`
+	Management          bool            `yaml:"management,omitempty"`
+	StaticPeers         []string        `yaml:"static_peers,omitempty"`
+	Relay               bool            `yaml:"relay,omitempty"`
+	PathPolicy          pathSettings    `yaml:"path_policy,omitempty"`
+	AnycastIPs          []netip.Addr    `yaml:"anycast_ips,omitempty"`
+	Broadcast           bool            `yaml:"broadcast,omitempty"`
+	Multicast           struct {
+		Enabled bool         `yaml:",omitempty"`
+		Groups  []netip.Addr `yaml:",omitempty"`
+	} `yaml:",omitempty"`
+	Interface struct {
+		Mode       string `yaml:"mode,omitempty"`
+		Name       string `yaml:"name,omitempty"`
+		MTU        uint32 `yaml:"mtu,omitempty"`
+		RouteTable uint32 `yaml:"route_table,omitempty"`
+	} `yaml:",omitempty"`
+	Forwards []ForwardRule `yaml:"forwards,omitempty"`
+	Routes   struct {
+		Advertise []netip.Prefix           `yaml:",omitempty"`
+		Accept    waysplice.ImportedRoutes `yaml:",omitempty"`
+	} `yaml:"routes,omitempty"`
+	Transport struct {
+		Listen           *endpoints `yaml:",omitempty"`
+		Advertise        endpoints  `yaml:",omitempty"`
+		HideEndpoints    bool       `yaml:"hide_endpoints,omitempty"`
+		Interface        string     `yaml:",omitempty"`
+		SocketMark       uint32     `yaml:"socket_mark,omitempty"`
+		ALPN             string     `yaml:",omitempty"`
+		CurvePreferences []string   `yaml:"curve_preferences,omitempty"`
+	} `yaml:",omitempty"`
 	Probe struct {
-		Interval         time.Duration
-		FailureThreshold int `yaml:"failure_threshold"`
-	}
-	DialTimeout time.Duration `yaml:"dial_timeout"`
+		Interval         time.Duration `yaml:",omitempty"`
+		FailureThreshold int           `yaml:"failure_threshold,omitempty"`
+	} `yaml:",omitempty"`
+	DialTimeout time.Duration `yaml:"dial_timeout,omitempty"`
 }
 
 func (c *settings) tunOptions() waysplicetun.Options {
@@ -80,8 +87,8 @@ func (c *settings) tunOptions() waysplicetun.Options {
 }
 
 type pathSettings struct {
-	Default string
-	Peers   map[string]string
+	Default string            `yaml:",omitempty"`
+	Peers   map[string]string `yaml:",omitempty"`
 }
 
 func (p pathSettings) parse() (waysplice.PathPolicy, error) {

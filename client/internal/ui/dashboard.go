@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
@@ -21,33 +22,7 @@ import (
 )
 
 func (c *client) dashboard(content *fyne.Container, r profile.Record) {
-	status := heading("")
-	status.Wrapping = fyne.TextWrapWord
-	hint := bodyText("")
-	failure := bodyText("")
-	failure.Importance = widget.DangerImportance
-	toggle := widget.NewButton("", func() {
-		switch {
-		case c.cancel != nil && c.activeID == r.ID:
-			c.stop(nil)
-		case !time.Now().Before(minExpiry(r)):
-			c.importFile(&r)
-		default:
-			c.connectRecord(r)
-		}
-	})
-	spinner := widget.NewActivity()
-	stateIcon := widget.NewIcon(theme.LoginIcon())
-	indicator := container.NewCenter(container.NewStack(stateIcon, spinner))
-	var summary *fyne.Container
-	if c.mobile {
-		summary = container.NewVBox(container.NewBorder(nil, nil, indicator, nil, status), hint, failure, toggle)
-	} else {
-		summary = container.New(layout.NewCustomPaddedVBoxLayout(0),
-			container.NewBorder(nil, nil, indicator, container.NewCenter(toggle), status), hint, failure)
-	}
-	hero := newThemedCard(panel, 16, 16, 10, summary)
-	content.Add(hero)
+	content.Add(c.statusCard(r))
 
 	addresses := container.NewVBox()
 	for _, ip := range []netip.Addr{r.Info.Member.IPv4, r.Info.Member.IPv6} {
@@ -60,7 +35,7 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		}
 		addr := ip.String()
 		copyIP := c.newCopyButton("", func() string { return addr })
-		addresses.Add(container.NewBorder(nil, nil, widget.NewLabel(label), copyIP, monoText(addr)))
+		addresses.Add(container.NewBorder(nil, nil, nil, container.NewCenter(copyIP), centerY(container.New(&pairLayout{}, widget.NewLabel(label), monoText(addr)))))
 	}
 	content.Add(card(panel, addresses))
 
@@ -72,7 +47,7 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	if forward {
 		routeName, settingName, settingValue = c.T("network.subnets"), c.T("network.forward"), c.T("count.rules", len(r.Profile.Forwards))
 		listeners = container.NewVBox()
-		listenersCard = card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("forward.bound"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), listeners))
+		listenersCard = card(panel, listeners)
 		listenersCard.Hide()
 		content.Add(listenersCard)
 	} else if n := len(r.DNS.Servers); n > 0 {
@@ -86,7 +61,6 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	if rules := r.Info.Firewall; rules != nil {
 		fw.SetText(c.T("firewall.summary", len(rules.Inbound), len(rules.Outbound)))
 	}
-	scope := c.routeScope(r)
 	list := container.New(layout.NewCustomPaddedVBoxLayout(0))
 	for _, item := range []struct {
 		name string
@@ -94,165 +68,60 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		info *widget.Label
 		open func()
 	}{
-		{settingName, theme.SettingsIcon(), widget.NewLabel(settingValue), func() { c.settings(r) }},
+		{settingName, theme.SettingsIcon(), widget.NewLabel(settingValue), func() { c.connectionSettings(r) }},
 		{c.T("network.paths"), theme.ListIcon(), paths, func() { c.paths(r.ID) }},
-		{routeName, theme.StorageIcon(), routes, func() {
-			c.details(routeName, container.NewVBox(
-				bodyText(fmt.Sprintf("%s  ·  MTU %d", scope, r.Info.MTU)),
-				widget.NewSeparator(),
-				c.routeListView(r),
-			))
-		}},
+		{routeName, theme.StorageIcon(), routes, func() { c.routes(r, routeName) }},
 		{c.T("network.identity"), theme.AccountIcon(), valid, func() { c.identityDetails(r) }},
 		{c.T("network.firewall"), theme.ConfirmIcon(), fw, func() { c.firewall(r) }},
 	} {
 		if len(list.Objects) > 0 {
 			list.Add(widget.NewSeparator())
 		}
-		list.Add(newRow(item.name, item.icon, container.NewHBox(item.info, widget.NewIcon(theme.NavigateNextIcon())), false, item.open))
+		list.Add(newRowButton(item.name, item.icon, item.open).withLabel(item.info))
 	}
 	content.Add(card(panel, list))
 
-	lookup := widget.NewButtonWithIcon(c.T("network.lookup"), theme.SearchIcon(), func() { c.lookup(r.ID) })
+	lookup := widget.NewButtonWithIcon(c.T("network.lookup"), theme.SearchIcon(), func() { c.lookup(r.ID, netip.Addr{}) })
 	diag := widget.NewButtonWithIcon(c.T("network.diagnostics"), theme.InfoIcon(), func() { c.diagnostics(r) })
-	content.Add(container.NewGridWithColumns(2, lookup, diag))
+	content.Add(container.New(&actionLayout{equal: true}, lookup, diag))
 
-	var summaryText, stats string
-	refreshTime := func() {
-		text := summaryText
-		if c.activeID == r.ID && c.update.State == platform.Online && !c.update.Started.IsZero() {
-			text += "  ·  " + formatDuration(time.Since(c.update.Started))
-		}
-		text += stats
-		if text != hint.Text {
-			hint.SetText(text)
-		}
-	}
-	c.refreshTime = refreshTime
 	expiry := minExpiry(r)
 	c.subscribe(func() {
 		remaining := time.Until(expiry)
 		switch {
 		case remaining <= 0:
 			valid.Importance = widget.DangerImportance
-			valid.SetText(c.T("label.expired"))
+			setLabelText(valid, c.T("label.expired"))
 		case remaining <= 7*24*time.Hour:
 			valid.Importance = widget.WarningImportance
-			valid.SetText(c.T("count.days", int((remaining-1)/(24*time.Hour))+1))
+			setLabelText(valid, c.T("count.days", int((remaining-1)/(24*time.Hour))+1))
 		default:
 			valid.Importance = widget.MediumImportance
-			valid.SetText(expiry.Local().Format(time.DateOnly))
+			setLabelText(valid, expiry.Local().Format(time.DateOnly))
 		}
 		active := c.cancel != nil && c.activeID == r.ID
-		state := platform.Idle
 		var snapshot localapi.Snapshot
-		switch {
-		case active:
-			state = cmp.Or(c.update.State, platform.Connecting)
+		if active {
 			snapshot = c.update.Result.Snapshot
-		case remaining <= 0:
-			state = platform.Unauthorized
-		case c.failure != nil && c.eventsID == r.ID:
-			state = platform.Failed
 		}
-
-		if text := c.stateText(state); status.Text != text {
-			status.SetText(text)
-		}
-		bg, icon := panel, theme.LoginIcon()
-		switch state {
-		case platform.Online:
-			bg, icon = selected, theme.NewColoredResource(theme.ConfirmIcon(), theme.ColorNameSuccess)
-		case platform.Permission, platform.Connecting, platform.Waiting, platform.Recovering, platform.Stopping:
-			bg, icon = surfaceWarn, nil
-		case platform.Failed, platform.Unauthorized:
-			bg, icon = surfaceErr, theme.NewColoredResource(theme.WarningIcon(), theme.ColorNameError)
-		}
-		hero.SetBackground(bg)
-		if icon == nil {
-			stateIcon.Hide()
-			spinner.Show()
-			spinner.Start()
-		} else {
-			spinner.Stop()
-			spinner.Hide()
-			stateIcon.SetResource(icon)
-			stateIcon.Show()
-		}
-		caption, importance := c.T("action.connect"), widget.HighImportance
-		switch {
-		case state == platform.Permission || state == platform.Connecting:
-			caption, importance = c.T("action.cancel"), widget.MediumImportance
-		case active:
-			caption, importance = c.T("action.disconnect"), widget.MediumImportance
-		case remaining <= 0:
-			caption = c.T("action.replace")
-		case c.cancel != nil:
-			caption = c.T("action.switchNetwork")
-		case state == platform.Failed:
-			caption = c.T("action.retry")
-		}
-		if toggle.Text != caption || toggle.Importance != importance {
-			toggle.Importance = importance
-			toggle.SetText(caption)
-		}
-		if c.busy || c.update.State == platform.Stopping {
-			toggle.Disable()
-		} else {
-			toggle.Enable()
-		}
-
-		summaryText, stats = scope, ""
-		if forward && snapshot.Node.Started {
-			summaryText = c.T("count.ports", len(snapshot.Forwards))
-		}
-		if state == platform.Online {
-			stats = fmt.Sprintf("\n↑ %s  ·  ↓ %s", formatBytes(snapshot.Traffic.SentBytes), formatBytes(snapshot.Traffic.ReceivedBytes))
-		}
-		if forward {
-			if !slices.Equal(bound, snapshot.Forwards) {
-				bound = slices.Clone(snapshot.Forwards)
-				c.listeners(listeners, bound)
-				if len(bound) > 0 {
-					listenersCard.Show()
-				} else {
-					listenersCard.Hide()
-				}
-			}
-		} else {
-			for _, exit := range snapshot.Exits {
-				exitState := c.T("route.waiting")
-				if exit.Established > 0 {
-					exitState = c.T("route.established")
-				} else if exit.Advertised > 0 {
-					exitState = c.T("label.discovered")
-				}
-				stats += "\n" + exit.Prefix.String() + "  " + exitState
+		if forward && !slices.Equal(bound, snapshot.Forwards) {
+			bound = snapshot.Forwards
+			listeners.RemoveAll()
+			if len(bound) == 0 {
+				listenersCard.Hide()
+			} else {
+				listeners.Add(c.forwardListeners(bound))
+				listenersCard.Show()
 			}
 		}
-		refreshTime()
-
-		switch {
-		case state == platform.Failed:
-			failure.SetText(c.Explain(c.failure))
-			failure.Show()
-		case remaining <= 0:
-			failure.SetText(c.T("hint.expired"))
-			failure.Show()
-		case state == platform.Unauthorized:
-			failure.SetText(c.T("hint.unauthorized"))
-			failure.Show()
-		default:
-			failure.Hide()
-		}
-		if snapshot.Node.Started && state != platform.Stopping {
+		if snapshot.Node.Started && c.update.State != platform.Stopping {
 			lookup.Enable()
-			paths.SetText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
+			setLabelText(paths, c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
 		} else {
 			lookup.Disable()
-			paths.SetText(c.T("paths.none"))
+			setLabelText(paths, c.T("paths.none"))
 		}
-		if active || c.eventsID == r.ID {
+		if active || c.history.networkID == r.ID {
 			diag.Enable()
 		} else {
 			diag.Disable()
@@ -260,36 +129,168 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	})
 }
 
-func formatDuration(d time.Duration) string {
-	if d < 0 {
-		d = 0
+func (c *client) networkState(id string, expiry time.Time) (platform.State, bool) {
+	expired := !time.Now().Before(expiry)
+	switch {
+	case c.cancel != nil && c.activeID == id:
+		return cmp.Or(c.update.State, platform.Connecting), expired
+	case expired:
+		return platform.Unauthorized, true
+	case c.history.failure != nil && c.history.networkID == id:
+		return platform.Failed, false
+	default:
+		return platform.Idle, false
 	}
-	s := int(d.Seconds())
-	h := s / 3600
-	m := (s % 3600) / 60
-	sec := s % 60
-	if h > 0 {
-		return fmt.Sprintf("%d:%02d:%02d", h, m, sec)
-	}
-	return fmt.Sprintf("%02d:%02d", m, sec)
 }
 
-func formatBytes(b uint64) string {
-	const (
-		kib = 1024
-		mib = 1024 * kib
-		gib = 1024 * mib
-	)
-	switch {
-	case b >= gib:
-		return fmt.Sprintf("%.2f GiB", float64(b)/gib)
-	case b >= mib:
-		return fmt.Sprintf("%.1f MiB", float64(b)/mib)
-	case b >= kib:
-		return fmt.Sprintf("%.1f KiB", float64(b)/kib)
-	default:
-		return fmt.Sprintf("%d B", b)
+func (c *client) statusCard(r profile.Record) *connectionCard {
+	expiry := minExpiry(r)
+	status := heading("")
+	hint := widget.NewLabel("")
+	status.Truncation, hint.Truncation = fyne.TextTruncateEllipsis, fyne.TextTruncateEllipsis
+	action := widget.NewLabelWithStyle("", fyne.TextAlignTrailing, fyne.TextStyle{Bold: true})
+	hero := &connectionCard{status: status, action: action}
+	hero.ExtendBaseWidget(hero)
+	hero.activate = func() {
+		switch {
+		case c.cancel != nil && c.activeID == r.ID:
+			c.stop(nil)
+		case !time.Now().Before(expiry):
+			c.importFile(&r, false)
+		default:
+			c.connectRecord(r)
+		}
 	}
+	spinner := widget.NewActivity()
+	stateIcon := widget.NewIcon(theme.LoginIcon())
+	base := c.app.Settings().Theme()
+	activity := container.NewThemeOverride(spinner, actionTheme{Theme: base, foreground: theme.ColorNamePrimary})
+	indicator := container.NewCenter(container.NewStack(stateIcon, activity))
+	lines := container.New(layout.NewCustomPaddedVBoxLayout(0), status, hint)
+	row := container.NewBorder(nil, nil, indicator, centerY(action), lines)
+	hero.body = pad(16, 10, container.NewThemeOverride(row, compactTextTheme{base}))
+	refreshHint := func(state platform.State, expired bool) {
+		text := c.statusHint(r, state, expired)
+		importance := widget.MediumImportance
+		if state == platform.Failed || state == platform.Unauthorized {
+			importance = widget.DangerImportance
+		}
+		if hint.Text != text || hint.Importance != importance {
+			hint.Importance = importance
+			hint.SetText(text)
+		}
+	}
+	c.refreshTime = func() {
+		if c.activeID == r.ID && c.update.State == platform.Online {
+			refreshHint(platform.Online, false)
+		}
+	}
+	var previous platform.State
+	c.subscribe(func() {
+		state, expired := c.networkState(r.ID, expiry)
+		active := c.cancel != nil && c.activeID == r.ID
+		if state != previous {
+			previous = state
+			status.SetText(c.stateText(state))
+			icon := theme.LoginIcon()
+			switch state {
+			case platform.Online:
+				icon = theme.NewColoredResource(theme.ConfirmIcon(), theme.ColorNamePrimary)
+			case platform.Permission, platform.Connecting, platform.Waiting, platform.Recovering, platform.Stopping:
+				icon = nil
+			case platform.Failed, platform.Unauthorized:
+				icon = theme.NewColoredResource(theme.WarningIcon(), theme.ColorNameError)
+			}
+			if icon == nil {
+				stateIcon.Hide()
+				activity.Show()
+			} else {
+				spinner.Stop()
+				activity.Hide()
+				stateIcon.SetResource(icon)
+				stateIcon.Show()
+			}
+		}
+		if activity.Visible() {
+			// Fyne stops the animation when a hidden page loses its renderer.
+			spinner.Start()
+		}
+		refreshHint(state, expired)
+		caption := c.T("action.connect")
+		switch {
+		case state == platform.Permission || state == platform.Connecting:
+			caption = c.T("action.cancel")
+		case active:
+			caption = c.T("action.disconnect")
+		case expired:
+			caption = c.T("action.replace")
+		case c.cancel != nil:
+			caption = c.T("action.switchNetwork")
+		case state == platform.Failed:
+			caption = c.T("action.retry")
+		}
+		importance := widget.HighImportance
+		if c.busy || c.update.State == platform.Stopping {
+			importance = widget.LowImportance
+			hero.Disable()
+		} else {
+			hero.Enable()
+		}
+		if action.Text != caption || action.Importance != importance {
+			action.Importance = importance
+			action.SetText(caption)
+		}
+	})
+	return hero
+}
+
+func (c *client) statusHint(r profile.Record, state platform.State, expired bool) string {
+	switch state {
+	case platform.Online:
+		mode := "VPN"
+		if r.Profile.Mode == service.ModeForward {
+			mode = c.T("network.forwardBadge")
+		}
+		if c.update.Started.IsZero() {
+			return mode
+		}
+		seconds := max(0, int(time.Since(c.update.Started)/time.Second))
+		return fmt.Sprintf("%s · %02d:%02d:%02d", mode, seconds/3600, seconds/60%60, seconds%60)
+	case platform.Permission:
+		return c.T("hint.permission")
+	case platform.Waiting, platform.Recovering:
+		switch {
+		case c.vpnAffectsTraffic(r):
+			return c.T("hint.vpn")
+		case state == platform.Recovering:
+			return c.T("hint.recovering")
+		case len(r.Info.Entrypoints) == 0:
+			if r.Info.Listen != nil && len(r.Info.Listen) == 0 {
+				return c.T("hint.addEntry")
+			}
+			return c.T("identity.passive")
+		case r.Profile.Mode == service.ModeForward && len(c.update.Result.Snapshot.Forwards) > 0:
+			return c.T("forward.waiting")
+		default:
+			return c.T("paths.check")
+		}
+	case platform.Failed:
+		return cmp.Or(c.failureSummary(c.history.failure), c.T("diagnostics.open"))
+	case platform.Unauthorized:
+		if expired {
+			return c.T("hint.expired")
+		}
+		return c.T("hint.unauthorized")
+	default:
+		return c.routeScope(r)
+	}
+}
+
+func (c *client) vpnAffectsTraffic(r profile.Record) bool {
+	return r.Profile.Mode == service.ModeVPN && c.update.Result.Snapshot.Node.Started &&
+		(len(r.DNS.Servers) > 0 || slices.ContainsFunc(r.Info.Imports, func(route waysplice.ImportedRoute) bool {
+			return route.Prefix.Bits() == 0
+		}))
 }
 
 func (c *client) routeScope(r profile.Record) string {
@@ -297,7 +298,7 @@ func (c *client) routeScope(r profile.Record) string {
 		return c.T("scope.forward")
 	}
 	var families []string
-	for _, route := range r.Info.Imports {
+	for _, route := range r.Imports() {
 		if route.Prefix.Bits() == 0 {
 			if route.Prefix.Addr().Is4() {
 				families = append(families, "IPv4")

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,14 +27,12 @@ import (
 	"gopkg.d7z.net/waysplice/service"
 )
 
-const archiveLimit = 2 << 20
-
 type Record struct {
-	ID, Name string
-	Profile  service.Profile
-	DNS      DNS
-	CSR      []byte
-	Info     service.ProfileInfo `json:"-"`
+	ID, Name   string
+	Profile    service.Profile
+	DNS        DNS
+	CSR        []byte
+	Base, Info service.ProfileInfo `json:"-"`
 }
 
 type Store struct {
@@ -70,84 +70,69 @@ func NewRequest(name, algorithm string) (Record, error) {
 	}, nil
 }
 
-func readArchive(in io.Reader, files map[string]*[]byte) error {
-	raw, err := io.ReadAll(io.LimitReader(in, archiveLimit+1))
+func (r Record) RequestFingerprint() string {
+	block, _ := pem.Decode(r.CSR)
+	if block == nil {
+		return ""
+	}
+	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
-		return err
+		return ""
 	}
-	defer clear(raw)
-	if len(raw) > archiveLimit {
-		return i18n.Problem{Code: "error.archiveSize"}
+	return fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))
+}
+
+func readProfile(in io.Reader, previous *Record) (*service.Profile, error) {
+	p, err := service.ReadProfile(in)
+	switch {
+	case errors.Is(err, service.ErrProfileTooLarge):
+		return nil, i18n.Problem{Code: "error.archiveSize"}
+	case errors.Is(err, zip.ErrFormat), errors.Is(err, zip.ErrChecksum):
+		if file, ok := errors.AsType[*fs.PathError](err); ok {
+			return nil, i18n.Problem{Code: "error.archiveFile", Value: file.Path}
+		}
+		return nil, i18n.Problem{Code: "error.archive"}
+	case err != nil:
+		return nil, err
 	}
-	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
-	if err != nil {
-		return err
+	if previous == nil {
+		return p, nil
 	}
-	remaining := int64(archiveLimit)
-	if len(archive.File) > len(files)+1 {
-		return i18n.Problem{Code: "error.archiveCount"}
+	if p.Key != nil {
+		if name := p.MissingFile(); name != "" {
+			return nil, i18n.Problem{Code: "error.missing", Value: name}
+		}
+		if !bytes.Equal(p.Key, previous.Profile.Key) {
+			return nil, i18n.Problem{Code: "error.keyChanged"}
+		}
 	}
-	var directory bool
-	for _, f := range archive.File {
-		if f.Name == "pki/" && f.FileInfo().IsDir() && !directory {
-			directory = true
-			continue
-		}
-		dst := files[f.Name]
-		if dst == nil || *dst != nil || !f.Mode().IsRegular() || f.UncompressedSize64 > uint64(remaining) {
-			return i18n.Problem{Code: "error.archiveFile", Value: f.Name}
-		}
-		r, e := f.Open()
-		if e != nil {
-			return e
-		}
-		data, e := io.ReadAll(io.LimitReader(r, remaining+1))
-		_ = r.Close()
-		if e != nil {
-			return e
-		}
-		remaining -= int64(len(data))
-		if remaining < 0 || len(data) == 0 {
-			return i18n.Problem{Code: "error.archive"}
-		}
-		*dst = data
+	p.Key = previous.Profile.Key
+	if p.Root == nil {
+		p.Root = previous.Profile.Root
 	}
-	return nil
+	return p, nil
 }
 
 // Import validates a new network, a signed request or a replacement for a known member.
 func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error) {
-	var rec Record
-	p := &rec.Profile
-	files := map[string]*[]byte{
-		"node.yml": &p.Config, "pki/root.pem": &p.Root, "pki/node.key": &p.Key,
-		"pki/node.pem": &p.Node, "pki/grant.pem": &p.Grant,
-	}
-	if err := readArchive(in, files); err != nil {
+	p, err := readProfile(in, previous)
+	if err != nil {
 		return Record{}, err
 	}
-	replacing := previous != nil && len(previous.CSR) == 0
+	rec := Record{Profile: *p}
 	if previous != nil {
 		rec.ID, rec.Name = previous.ID, previous.Name
-		if len(p.Key) > 0 && !bytes.Equal(p.Key, previous.Profile.Key) {
-			return Record{}, i18n.Problem{Code: "error.keyChanged"}
-		}
-		p.Key = previous.Profile.Key
-		if replacing {
-			if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
-				return Record{}, i18n.Problem{Code: "error.configChanged"}
-			}
-			p.Config = previous.Profile.Config
-			p.Mode, p.Forwards, rec.DNS = previous.Profile.Mode, previous.Profile.Forwards, previous.DNS
-			if len(p.Root) == 0 {
-				p.Root = previous.Profile.Root
-			}
-		}
 	}
-	for name, data := range files {
-		if len(*data) == 0 {
-			return Record{}, i18n.Problem{Code: "error.missing", Value: name}
+	replacing := previous != nil && len(previous.CSR) == 0
+	if replacing {
+		if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
+			return Record{}, i18n.Problem{Code: "error.configChanged"}
 		}
+		rec.DNS, rec.Profile = previous.DNS, previous.Profile
+		rec.Profile.Node, rec.Profile.Grant, rec.Profile.Root = p.Node, p.Grant, p.Root
+	}
+	if name := rec.Profile.MissingFile(); name != "" {
+		return Record{}, i18n.Problem{Code: "error.missing", Value: name}
 	}
 	if err := rec.Inspect(ctx); err != nil {
 		return Record{}, err
@@ -155,13 +140,58 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 	if previous == nil {
 		rec.ID, rec.Name = rand.Text(), rec.Info.Member.Network
 	} else if replacing {
-		old, next := previous.Info, rec.Info
-		if old.Root != next.Root || old.Cluster != next.Cluster || old.Member.ID != next.Member.ID || old.Member.Addresses != next.Member.Addresses {
-			return Record{}, i18n.Problem{Code: "error.anchorChanged"}
+		if err := previous.checkIdentity(rec.Info); err != nil {
+			return Record{}, err
 		}
-		p.Root = previous.Profile.Root
+		rec.Profile.Root = previous.Profile.Root
 	}
 	return rec, nil
+}
+
+// Update reads a replacement deployment before the user resolves local conflicts.
+// The imported baseline is verified independently of any local overrides.
+func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
+	p, err := readProfile(in, &r)
+	if err != nil {
+		return Record{}, err
+	}
+	if len(p.Config) == 0 {
+		return Record{}, i18n.Problem{Code: "error.missing", Value: "node.yml"}
+	}
+	if p.Node == nil && p.Grant == nil {
+		p.Node, p.Grant = r.Profile.Node, r.Profile.Grant
+	} else if p.Node == nil || p.Grant == nil {
+		return Record{}, i18n.Problem{Code: "error.pair"}
+	}
+	base, err := service.InspectProfile(ctx, p)
+	if err != nil {
+		return Record{}, err
+	}
+	if err = r.checkIdentity(base); err != nil {
+		return Record{}, err
+	}
+	next := r
+	next.Base, next.Info = base, base
+	next.Profile.Config, next.Profile.Node, next.Profile.Grant = p.Config, p.Node, p.Grant
+	// Keep overrides only while they differ from both deployment baselines.
+	previous, incoming := r.Imported(), next.Imported()
+	for _, category := range categories {
+		if category == Firewall && r.Profile.DisableFirewall && r.Profile.Firewall != nil {
+			continue // Keep dormant rules available for re-enabling.
+		}
+		if !r.differs(category, &previous) || !next.differs(category, &incoming) {
+			next.Restore(category)
+		}
+	}
+	return next, nil
+}
+
+func (r Record) checkIdentity(next service.ProfileInfo) error {
+	old := r.Info
+	if old.Root != next.Root || old.Cluster != next.Cluster || old.Member.ID != next.Member.ID || old.Member.Addresses != next.Member.Addresses {
+		return i18n.Problem{Code: "error.anchorChanged"}
+	}
+	return nil
 }
 
 func (s Store) Save(rec Record) error {
@@ -170,6 +200,7 @@ func (s Store) Save(rec Record) error {
 		return i18n.Problem{Code: "error.identity"}
 	}
 	rec.Name = name
+	rec.Profile = rec.portableProfile()
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err

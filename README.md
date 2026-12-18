@@ -10,21 +10,15 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 ## Installation
 
-[Linux packages](docs/serve.md#安装-linux-服务) install the CLI and node service. [Build the graphical client](docs/develop/testing.md#网络客户端) separately. It follows the system language or lets you choose English, Simplified Chinese, Traditional Chinese, Japanese, Korean or German.
+[Linux packages](docs/serve.md#安装-linux-服务) include the CLI and node service. For source builds, see the [CLI](docs/develop/testing.md#cli-构建与打包) and [graphical client](docs/develop/testing.md#网络客户端) instructions.
 
-To build the CLI with Go 1.27.3 or later, run these commands from the repository root in a POSIX shell.
+The CLI and client can share a [complete `.waysplice` archive](docs/serve-config.md#客户端配置包). It contains a plaintext private key. Transfer it securely and stop the original node before starting the same identity elsewhere.
 
-```sh
-make build
-export PATH="$PWD/build:$PATH"
-waysplice --help
-```
-
-For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with a published commit matching your checkout. The root tags through `v0.0.3` use a different module path.
+For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with the published commit matching your checkout.
 
 ## Quick start
 
-Run two authenticated nodes on loopback with ephemeral credentials from the repository root.
+With Go 1.27.3 or later, run two authenticated nodes on loopback from the repository root. The example creates temporary credentials.
 
 ```sh
 go run ./examples/quickstart
@@ -60,16 +54,6 @@ Run `go run ./examples/<name>` from the repository root. The `tun` example requi
 | Offline issuance and verification | [pki](examples/pki) |
 
 ## Development
-
-```sh
-make fmt
-make lint
-make check
-make race
-make chaos
-```
-
-Run these checks on Linux. They cover the root module and the separate `client/` and `yamux/` modules. The root module uses the yamux release pinned in `go.mod`.
 
 [Repository conventions](AGENTS.md) · [Architecture](docs/develop/architecture.md) · [Mesh protocol](docs/develop/mesh.md) · [Testing and fault replay](docs/develop/testing.md)
 

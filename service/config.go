@@ -11,6 +11,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/keyfile"
@@ -122,7 +124,7 @@ func (c *settings) resolve(path string) string {
 }
 
 // Read the profile once so settings and credentials always come from the same
-// snapshot. A file deployment can still reload credentials if its YAML is invalid.
+// snapshot. Standalone YAML can reload separate credentials even if parsing fails.
 func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	var profile *Profile
 	var file io.Reader
@@ -131,7 +133,7 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 		if profile == nil {
 			return nil, nil, errors.New("missing profile")
 		}
-		path = "node.yml"
+		path = profileConfig
 		file = bytes.NewReader(profile.Config)
 	} else {
 		abs, err := filepath.Abs(path)
@@ -145,38 +147,67 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 		}
 		defer f.Close() //nolint:errcheck // Input only.
 		file = f
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".waysplice", ".zip":
+			profile, err = ReadProfile(f)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", path, err)
+			}
+			if name := profile.MissingFile(); name != "" {
+				return nil, nil, fmt.Errorf("%s: missing %s", path, name)
+			}
+			file = bytes.NewReader(profile.Config)
+		}
 	}
-	c := settings{path: path}
+	c, err := decodeSettings(path, file, profile)
+	if err != nil {
+		return nil, profile, err
+	}
+	if c.portable && c.Interface.Mode == "tun" {
+		switch {
+		case opts.OpenInterface != nil || runtime.GOOS != "linux" && runtime.GOOS != "windows":
+			c.Interface.Mode = "external"
+		case runtime.GOOS == "linux":
+			c.Interface.RouteTable = 31842
+			c.policyMark = 0x5753
+			c.Transport.SocketMark = c.policyMark
+		}
+	}
+	return c, profile, nil
+}
+
+func decodeSettings(path string, file io.Reader, profile *Profile) (*settings, error) {
+	c := settings{path: path, portable: profile != nil}
 	decoder := yaml.NewDecoder(file)
 	decoder.KnownFields(true)
 	if err := decoder.Decode(&c); err != nil {
-		return nil, profile, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, profile, fmt.Errorf("%s: expected a single YAML document", path)
+		return nil, fmt.Errorf("%s: expected a single YAML document", path)
+	}
+	if profile == nil {
+		c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
+	} else if err := c.configureProfile(profile); err != nil {
+		return nil, err
 	}
 	for _, credential := range []struct {
-		path *string
-		name string
+		path        *string
+		name, field string
 	}{
-		{&c.PKI.RootCA, "pki/root.pem"},
-		{&c.PKI.Cert, "pki/node.pem"},
-		{&c.PKI.Key, "pki/node.key"},
-		{&c.PKI.Grant, "pki/grant.pem"},
+		{&c.PKI.RootCA, profileRoot, "root_ca"},
+		{&c.PKI.Cert, profileNode, "cert"},
+		{&c.PKI.Key, profileKey, "key"},
+		{&c.PKI.Grant, profileGrant, "grant"},
 	} {
-		name := cmp.Or(*credential.path, credential.name)
+		*credential.path = cmp.Or(*credential.path, credential.name)
 		if profile == nil {
-			name = c.resolve(name)
-		} else if name != credential.name {
-			return nil, profile, errors.New("profiles require standard pki/ paths")
+			*credential.path = c.resolve(*credential.path)
+		} else if *credential.path != credential.name {
+			return nil, fmt.Errorf("pki.%s: expected %s in profile", credential.field, credential.name)
 		}
-		*credential.path = name
 	}
-	if profile != nil {
-		return &c, profile, c.configureProfile(profile, opts.OpenInterface != nil)
-	}
-	c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
-	return &c, nil, nil
+	return &c, nil
 }
 
 func loadConfig(path string, opts Options) (*config, error) {
@@ -207,11 +238,11 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.opts.Firewall, err = parseFirewall(c.Firewall); err != nil {
+	if c.opts.Firewall, err = profile.firewall(c.settings); err != nil {
 		return nil, err
 	}
 	c.Firewall = yaml.Node{}
-	if c.opts.PathPolicy, err = c.PathPolicy.parse(); err != nil {
+	if c.opts.PathPolicy, err = profile.pathPolicy(c.settings); err != nil {
 		return nil, fmt.Errorf("path_policy: %w", err)
 	}
 	if err := c.prepareTransport(); err != nil {

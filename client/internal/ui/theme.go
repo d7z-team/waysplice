@@ -1,8 +1,10 @@
 package ui
 
 import (
+	"cmp"
 	"image/color"
-	"time"
+
+	"gopkg.d7z.net/waysplice/client/internal/platform"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -13,91 +15,188 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-type palette struct{ fyne.Theme }
+type palette struct {
+	fyne.Theme
+	regular, bold fyne.Resource
+	display       platform.DisplayMetrics
+	appearance    platform.Appearance
+	scale         float32
+}
 
 const (
-	panel       fyne.ThemeColorName = "panel"
-	selected    fyne.ThemeColorName = "selected"
-	surfaceWarn fyne.ThemeColorName = "surfaceWarn"
-	surfaceErr  fyne.ThemeColorName = "surfaceErr"
+	panel    fyne.ThemeColorName = "panel"
+	selected fyne.ThemeColorName = "selected"
 )
 
-func (p palette) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
-	var light, dark color.NRGBA
+func (p *palette) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	s := p.appearance.Light
+	dark := variant == theme.VariantDark
+	if dark {
+		s = p.appearance.Dark
+	}
+	resolve := func(role, light, night uint32) color.NRGBA {
+		if role == 0 {
+			role = light
+			if dark {
+				role = night
+			}
+		}
+		return color.NRGBA{R: uint8(role >> 16), G: uint8(role >> 8), B: uint8(role), A: 255}
+	}
 	switch name {
 	case theme.ColorNameForeground:
-		light, dark = color.NRGBA{24, 46, 61, 255}, color.NRGBA{229, 240, 240, 255}
+		return resolve(s.OnSurface, 0x182e3d, 0xe5f0f0)
 	case theme.ColorNameForegroundOnPrimary:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{0, 55, 48, 255}
+		return resolve(s.OnPrimary, 0xffffff, 0x003730)
 	case theme.ColorNameForegroundOnError:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{56, 10, 10, 255}
+		return resolve(s.OnError, 0xffffff, 0x380a0a)
 	case theme.ColorNameForegroundOnWarning:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{48, 28, 0, 255}
+		return resolve(0, 0xffffff, 0x301c00)
 	case theme.ColorNameForegroundOnSuccess:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{0, 48, 30, 255}
+		return resolve(0, 0xffffff, 0x00301e)
 	case theme.ColorNameSeparator:
-		light, dark = color.NRGBA{222, 231, 236, 255}, color.NRGBA{55, 70, 74, 255}
-	case theme.ColorNamePrimary:
-		light, dark = color.NRGBA{0, 106, 96, 255}, color.NRGBA{107, 218, 200, 255}
+		return resolve(s.OutlineVariant, 0xdee7ec, 0x37464a)
 	case theme.ColorNameBackground:
-		light, dark = color.NRGBA{244, 246, 249, 255}, color.NRGBA{19, 27, 30, 255}
+		return resolve(s.Surface, 0xf4f6f9, 0x131b1e)
 	case theme.ColorNameDisabledButton:
-		light, dark = color.NRGBA{232, 237, 241, 255}, color.NRGBA{36, 47, 51, 255}
+		return resolve(s.Panel, 0xe8edf1, 0x242f33)
 	case theme.ColorNameDisabled:
-		light, dark = color.NRGBA{108, 124, 134, 255}, color.NRGBA{139, 158, 162, 255}
+		return resolve(s.Outline, 0x6c7c86, 0x8b9ea2)
 	case theme.ColorNamePlaceHolder:
-		light, dark = color.NRGBA{83, 101, 111, 255}, color.NRGBA{169, 190, 192, 255}
+		return resolve(s.OnSurfaceVariant, 0x53636f, 0xa9bec0)
 	case theme.ColorNameButton:
-		light, dark = color.NRGBA{231, 237, 242, 255}, color.NRGBA{42, 56, 60, 255}
-	case theme.ColorNameInputBackground:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{25, 34, 37, 255}
+		return resolve(s.Button, 0xe7edf2, 0x2a383c)
+	case theme.ColorNameInputBackground, panel:
+		return resolve(s.Panel, 0xffffff, 0x1f2a2d)
 	case theme.ColorNameInputBorder:
-		light, dark = color.NRGBA{196, 209, 216, 255}, color.NRGBA{68, 86, 92, 255}
+		return resolve(s.Outline, 0xc4d1d8, 0x44565c)
 	case theme.ColorNameOverlayBackground, theme.ColorNameMenuBackground:
-		light, dark = color.NRGBA{250, 252, 253, 255}, color.NRGBA{27, 37, 40, 255}
-	case theme.ColorNameHover:
-		light, dark = color.NRGBA{0, 106, 96, 18}, color.NRGBA{107, 218, 200, 24}
-	case theme.ColorNameFocus:
-		light, dark = color.NRGBA{0, 106, 96, 90}, color.NRGBA{107, 218, 200, 90}
-	case theme.ColorNameSelection:
-		light, dark = color.NRGBA{0, 106, 96, 48}, color.NRGBA{107, 218, 200, 56}
+		return resolve(s.Overlay, 0xf5f9f9, 0x253134)
+	case theme.ColorNamePrimary, theme.ColorNameHyperlink, theme.ColorNameHover, theme.ColorNameFocus, theme.ColorNamePressed, theme.ColorNameSelection:
+		primary := resolve(s.Primary, 0x006a60, 0x6bdac8)
+		switch name {
+		case theme.ColorNameHover:
+			primary.A = 20
+		case theme.ColorNamePressed:
+			primary.A = 40
+		case theme.ColorNameFocus:
+			primary.A = 90
+		case theme.ColorNameSelection:
+			primary.A = 52
+		}
+		return primary
 	case theme.ColorNameError:
-		light, dark = color.NRGBA{186, 26, 26, 255}, color.NRGBA{255, 138, 128, 255}
+		return resolve(s.Error, 0xba1a1a, 0xff8a80)
 	case theme.ColorNameWarning:
-		light, dark = color.NRGBA{154, 85, 0, 255}, color.NRGBA{255, 193, 94, 255}
+		return resolve(0, 0x9a5500, 0xffc15e)
 	case theme.ColorNameSuccess:
-		light, dark = color.NRGBA{0, 110, 72, 255}, color.NRGBA{98, 222, 168, 255}
-	case panel:
-		light, dark = color.NRGBA{255, 255, 255, 255}, color.NRGBA{31, 42, 45, 255}
+		return resolve(0, 0x006e48, 0x62dea8)
 	case selected:
-		light, dark = color.NRGBA{218, 244, 237, 255}, color.NRGBA{13, 72, 65, 255}
-	case surfaceWarn:
-		light, dark = color.NRGBA{254, 243, 218, 255}, color.NRGBA{64, 48, 18, 255}
-	case surfaceErr:
-		light, dark = color.NRGBA{253, 232, 232, 255}, color.NRGBA{66, 28, 30, 255}
+		return resolve(s.SecondaryContainer, 0xdaf4ed, 0x0d4841)
 	default:
 		return p.Theme.Color(name, variant)
 	}
-	if variant == theme.VariantDark {
-		return dark
-	}
-	return light
 }
 
-func (p palette) Size(name fyne.ThemeSizeName) float32 {
+func animationsEnabled() bool {
+	settings := fyne.CurrentApp().Settings()
+	p, _ := settings.Theme().(*palette)
+	return settings.ShowAnimations() && (p == nil || !p.appearance.ReducedMotion)
+}
+
+func (p *palette) Size(name fyne.ThemeSizeName) float32 {
+	size := p.Theme.Size(name)
 	switch name {
+	case "dp":
+		size = 1
 	case theme.SizeNameButtonRadius, theme.SizeNameInputRadius:
-		return 8
+		size = 8
+	case theme.SizeNameMenuRadius:
+		size = 12
 	case theme.SizeNameDialogRadius:
-		return 16
+		size = 28
+	case theme.SizeNameWindowButtonRadius:
+		return size
 	}
-	return p.Theme.Size(name)
+	if p.display.Density == 0 {
+		return size
+	}
+	switch name {
+	case theme.SizeNameText:
+		return p.display.Text / p.scale
+	case theme.SizeNameHeadingText:
+		return p.display.Heading / p.scale
+	case theme.SizeNameSubHeadingText:
+		return p.display.Subheading / p.scale
+	case theme.SizeNameCaptionText:
+		return p.display.Caption / p.scale
+	case theme.SizeNameInlineIcon:
+		size = 24
+	case theme.SizeNameInnerPadding:
+		size = 12
+	}
+	return size * (p.display.Density / p.scale)
+}
+
+type actionTheme struct {
+	fyne.Theme
+	foreground fyne.ThemeColorName
+}
+
+func (t actionTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
+	if name == theme.ColorNameForeground {
+		name = t.foreground
+	}
+	return t.Theme.Color(name, variant)
+}
+
+func (t actionTheme) Size(name fyne.ThemeSizeName) float32 {
+	if name == theme.SizeNameButtonRadius {
+		return dp(24)
+	}
+	return t.Theme.Size(name)
+}
+
+func dp(value float32) float32 {
+	return value * cmp.Or(theme.Size("dp"), 1)
+}
+
+// Fyne can set the Android canvas scale after the first view has been built.
+type displayLayout struct {
+	client *client
+	scale  float32
+}
+
+func (l *displayLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	return objects[0].MinSize()
+}
+
+func (l *displayLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	objects[0].Resize(size)
+	if scale := l.client.window.Canvas().Scale(); scale != l.scale {
+		l.scale = scale
+		fyne.Do(func() { l.client.applyPendingSettings() })
+	}
+}
+
+func (c *client) setHomeContent(content fyne.CanvasObject) {
+	if c.display.Density > 0 {
+		p := c.app.Settings().Theme().(*palette)
+		content = container.New(&displayLayout{client: c, scale: p.scale}, content)
+	}
+	c.window.SetContent(content)
 }
 
 func heading(text string) *widget.Label {
 	l := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	l.SizeName = theme.SizeNameHeadingText
 	return l
+}
+
+func setLabelText(label *widget.Label, text string) {
+	if label.Text != text {
+		label.SetText(text)
+	}
 }
 
 func bodyText(text string) *widget.Label {
@@ -113,13 +212,68 @@ func monoText(text string) *widget.Label {
 	return l
 }
 
-func kvRow(key string, value fyne.CanvasObject) fyne.CanvasObject {
-	k := widget.NewLabel(key)
+func centerY(o fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedVBoxLayout(0), layout.NewSpacer(), o, layout.NewSpacer())
+}
+
+type compactTextTheme struct{ fyne.Theme }
+
+func (t compactTextTheme) Size(name fyne.ThemeSizeName) float32 {
+	if name == theme.SizeNameInnerPadding {
+		return dp(4)
+	}
+	return t.Theme.Size(name)
+}
+
+func kvRow(key string, value *widget.Label) fyne.CanvasObject {
+	k := bodyText(key)
 	k.TextStyle.Bold = true
-	return container.NewBorder(nil, nil, k, nil, value)
+	return container.New(&pairLayout{}, k, value)
+}
+
+// Keep each value together when labels need to stack.
+type pairLayout struct {
+	trailing, stacked bool
+}
+
+func (l *pairLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	a, b := objects[0].MinSize(), objects[1].MinSize()
+	size := a.Max(b)
+	if l.stacked {
+		size.Height = a.Height + b.Height
+	}
+	return size
+}
+
+func (l *pairLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	var widths [2]float32
+	for i, o := range objects {
+		text := o.(*widget.Label)
+		style := text.Theme()
+		fontSize := style.Size(cmp.Or(text.SizeName, theme.SizeNameText))
+		widths[i] = fyne.MeasureText(text.Text, fontSize, text.TextStyle).Width + 2*style.Size(theme.SizeNameInnerPadding)
+	}
+	l.stacked = size.Width < widths[0]+widths[1]
+	if l.stacked {
+		layout.NewCustomPaddedVBoxLayout(0).Layout(objects, size)
+		return
+	}
+	if l.trailing {
+		widths[0] = size.Width - widths[1]
+	} else {
+		widths[1] = size.Width - widths[0]
+	}
+	var x float32
+	for i, o := range objects {
+		height := o.MinSize().Height
+		o.Resize(fyne.NewSize(widths[i], height))
+		o.Move(fyne.NewPos(x, (size.Height-height)/2))
+		x += widths[i]
+	}
 }
 
 func pad(x, y float32, o fyne.CanvasObject) *fyne.Container {
+	x, y = dp(x), dp(y)
 	return container.New(layout.NewCustomPaddedLayout(y, y, x, x), o)
 }
 
@@ -130,48 +284,48 @@ func action(label string, res fyne.Resource, fn func()) *widget.Button {
 	return b
 }
 
-func (c *client) newCopyButton(label string, value func() string) *widget.Button {
-	var seq uint64
-	var btn *widget.Button
-	btn = widget.NewButtonWithIcon(label, theme.ContentCopyIcon(), func() {
-		c.app.Clipboard().SetContent(value())
-		seq++
-		id := seq
-		btn.SetIcon(theme.ConfirmIcon())
-		if label != "" {
-			btn.SetText(c.T("action.copied"))
-		}
-		time.AfterFunc(1500*time.Millisecond, func() {
-			fyne.Do(func() {
-				if seq != id {
-					return
-				}
-				btn.SetIcon(theme.ContentCopyIcon())
-				if label != "" {
-					btn.SetText(label)
-				}
-			})
-		})
-	})
-	btn.Importance = widget.LowImportance
-	return btn
+// Allow a vertical scroll view to shrink below the width of two adjacent controls.
+type actionLayout struct {
+	equal, stacked bool
 }
 
-func (c *client) copyAndExport(copyLabel, exportLabel, filename string, value func() string) fyne.CanvasObject {
-	copyButton := c.newCopyButton(copyLabel, value)
-	export := widget.NewButtonWithIcon(exportLabel, theme.DocumentSaveIcon(), func() {
-		c.export(filename, []byte(value()))
-	})
-	if c.mobile {
-		return container.New(layout.NewRowWrapLayout(), copyButton, export)
+func (l *actionLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
+	a, b := objects[0].MinSize(), objects[1].MinSize()
+	if l.stacked {
+		return fyne.NewSize(max(a.Width, b.Width), a.Height+dp(8)+b.Height)
 	}
-	return container.NewGridWithColumns(2, copyButton, export)
+	return a.Max(b)
+}
+
+func (l *actionLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
+	left, right := objects[0], objects[1]
+	a, b := left.MinSize(), right.MinSize()
+	width := size.Width - dp(8)
+	if l.equal {
+		l.stacked = width < 2*max(a.Width, b.Width)
+	} else {
+		l.stacked = width < max(dp(168), a.Width)+b.Width
+	}
+	switch {
+	case l.stacked:
+		layout.NewCustomPaddedVBoxLayout(dp(8)).Layout(objects, size)
+	case l.equal:
+		left.Resize(fyne.NewSize(width/2, size.Height))
+		left.Move(fyne.NewPos(0, 0))
+		right.Resize(left.Size())
+		right.Move(fyne.NewPos(width/2+dp(8), 0))
+	default:
+		left.Resize(fyne.NewSize(width-b.Width, a.Height))
+		left.Move(fyne.NewPos(0, (size.Height-a.Height)/2))
+		right.Resize(b)
+		right.Move(fyne.NewPos(size.Width-b.Width, (size.Height-b.Height)/2))
+	}
 }
 
 func (c *client) brand(size float32) fyne.CanvasObject {
 	image := canvas.NewImageFromResource(c.app.Icon())
 	image.FillMode = canvas.ImageFillContain
-	image.SetMinSize(fyne.NewSquareSize(size))
+	image.SetMinSize(fyne.NewSquareSize(dp(size)))
 	return container.NewCenter(image)
 }
 
@@ -195,17 +349,9 @@ func newThemedCard(bg fyne.ThemeColorName, radius, padX, padY float32, body fyne
 	return c
 }
 
-func (c *themedCard) SetBackground(bg fyne.ThemeColorName) {
-	if c.bg == bg {
-		return
-	}
-	c.bg = bg
-	c.Refresh()
-}
-
 func (c *themedCard) CreateRenderer() fyne.WidgetRenderer {
 	rect := canvas.NewRectangle(theme.Color(c.bg))
-	rect.CornerRadius = c.radius
+	rect.CornerRadius = dp(c.radius)
 	content := container.NewStack(rect, pad(c.padX, c.padY, c.body))
 	return &themedCardRenderer{WidgetRenderer: widget.NewSimpleRenderer(content), card: c, rect: rect}
 }
@@ -221,30 +367,29 @@ func (r *themedCardRenderer) Refresh() {
 	r.WidgetRenderer.Refresh()
 }
 
-// Keep native button focus and keyboard handling while allowing the title to
-// use the space left by the trailing value, including for long network names.
 type rowButton struct {
 	widget.Button
-	title string
+	title   string
+	dismiss func()
 }
 
 func (b *rowButton) AccessibilityLabel() string { return b.title }
 func (b *rowButton) Cursor() desktop.Cursor     { return desktop.PointerCursor }
 
-func newRow(title string, icon fyne.Resource, trailing fyne.CanvasObject, current bool, tap func()) fyne.CanvasObject {
+func newRowButton(title string, icon fyne.Resource, tap func()) *rowButton {
 	btn := &rowButton{title: title}
 	btn.Icon, btn.Alignment, btn.Importance, btn.OnTapped = icon, widget.ButtonAlignLeading, widget.LowImportance, tap
 	btn.ExtendBaseWidget(btn)
-	label := widget.NewLabelWithStyle(title, fyne.TextAlignLeading, fyne.TextStyle{Bold: current})
-	label.Truncation = fyne.TextTruncateEllipsis
+	return btn
+}
+
+func (btn *rowButton) withLabel(value *widget.Label) fyne.CanvasObject {
+	value.Wrapping = fyne.TextWrapWord
+	text := container.New(&pairLayout{trailing: true}, bodyText(btn.title), value)
+	arrow := container.NewCenter(widget.NewIcon(theme.NavigateNextIcon()))
 	inset := theme.IconInlineSize() + theme.InnerPadding()
-	text := container.New(layout.NewCustomPaddedLayout(6, 6, inset, 8),
-		container.NewBorder(nil, nil, nil, trailing, label))
-	row := container.NewStack(btn, text)
-	if current {
-		return newThemedCard(selected, 10, 0, 0, row)
-	}
-	return row
+	content := container.New(layout.NewCustomPaddedLayout(0, 0, inset, dp(8)), container.NewBorder(nil, nil, nil, arrow, text))
+	return container.NewStack(btn, content)
 }
 
 type maxWidthLayout struct {
@@ -252,7 +397,7 @@ type maxWidthLayout struct {
 }
 
 func (l maxWidthLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
-	w := min(size.Width, l.max)
+	w := min(size.Width, dp(l.max))
 	x := (size.Width - w) / 2
 	for _, o := range objects {
 		o.Move(fyne.NewPos(x, 0))

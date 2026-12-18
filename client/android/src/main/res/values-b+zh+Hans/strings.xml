@@ -1,4 +1,5 @@
 <resources>
     <string name="forwarding">端口转发</string>
     <string name="disconnect">断开</string>
+    <string name="settings_unavailable">无法打开系统设置</string>
 </resources>

@@ -7,7 +7,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/widget"
 )
@@ -15,25 +14,57 @@ import (
 const prefCloseAction = "close_action"
 
 func (c *client) registerShortcuts() {
-	c.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyI, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
-		if c.window.Canvas().Overlays().Top() == nil {
-			c.importFile(nil)
-		}
-	})
-	c.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyN, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
-		if c.window.Canvas().Overlays().Top() == nil {
-			c.newRequest()
-		}
-	})
+	cv := c.window.Canvas()
+	for key, fn := range map[fyne.KeyName]func(){
+		fyne.KeyI: func() { c.importFile(nil, false) },
+		fyne.KeyN: c.newRequest,
+	} {
+		cv.AddShortcut(&desktop.CustomShortcut{KeyName: key, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
+			if c.nav != nil {
+				c.nav.dismiss()
+			}
+			if cv.Overlays().Top() == nil {
+				c.leave(nil, fn)
+			}
+		})
+	}
+}
+
+func (c *client) closeActionText(value string) string {
+	switch value {
+	case "tray":
+		return c.T("close.hide")
+	case "quit":
+		return c.T("close.quit")
+	default:
+		return c.T("preferences.ask")
+	}
+}
+
+func (c *client) setCloseAction(value string) {
+	if value == "" {
+		c.app.Preferences().RemoveValue(prefCloseAction)
+	} else {
+		c.app.Preferences().SetString(prefCloseAction, value)
+	}
+	if c.page != nil && c.page.refreshPreferences != nil {
+		c.page.refreshPreferences()
+	}
+	c.refreshTray()
 }
 
 func (c *client) handleClose() {
+	if c.nav != nil {
+		c.nav.dismiss()
+	}
 	if c.busy {
-		c.details(c.T("action.wait"), bodyText(c.T("close.busy")))
+		if c.window.Canvas().Overlays().Top() == nil {
+			c.details(c.T("action.wait"), bodyText(c.T("close.busy")))
+		}
 		return
 	}
 	if c.cancel == nil {
-		c.app.Quit()
+		c.leave(nil, c.app.Quit)
 		return
 	}
 	if c.closeDialogOpen {
@@ -46,7 +77,7 @@ func (c *client) handleClose() {
 			c.window.Hide()
 			return
 		case "quit":
-			c.stop(c.app.Quit)
+			c.leave(nil, func() { c.stop(c.app.Quit) })
 			return
 		}
 	}
@@ -59,31 +90,27 @@ func (c *client) handleClose() {
 		remember.Hide()
 	}
 	content := container.NewVBox(bodyText(message), remember)
-	scroll := container.NewVScroll(content)
-	d := dialog.NewCustomWithoutButtons(c.T("close.title"), scroll, c.window)
-	d.SetOnClosed(func() { c.closeDialogOpen = false })
-	buttons := []fyne.CanvasObject{widget.NewButton(c.T("action.cancel"), d.Hide)}
+	d := c.newDialog(c.T("close.title"), c.T("close.quit"), content)
+	d.onClosed = func() { c.closeDialogOpen = false }
+	d.destructive = true
+	var buttons []*widget.Button
 	if canHide {
 		buttons = append(buttons, widget.NewButton(c.T("close.hide"), func() {
 			if remember.Checked {
-				c.app.Preferences().SetString(prefCloseAction, "tray")
-				c.refreshTray()
+				c.setCloseAction("tray")
 			}
-			d.Hide()
+			d.close()
 			c.window.Hide()
 		}))
 	}
-	quit := widget.NewButton(c.T("close.quit"), func() {
+	d.submit.OnTapped = func() {
 		if remember.Checked {
-			c.app.Preferences().SetString(prefCloseAction, "quit")
+			c.setCloseAction("quit")
 		}
-		d.Hide()
-		c.stop(c.app.Quit)
-	})
-	quit.Importance = widget.DangerImportance
-	c.setDialogButtons(d, append(buttons, quit)...)
-	c.fitDialog(d, scroll)
-	c.showDialog(d)
+		d.close()
+		c.leave(nil, func() { c.stop(c.app.Quit) })
+	}
+	d.show(buttons...)
 }
 
 func (c *client) refreshTray() {
@@ -116,7 +143,7 @@ func (c *client) refreshTray() {
 	quit := fyne.NewMenuItem(c.T("action.quit"), func() {
 		fyne.Do(func() {
 			if !c.busy {
-				c.stop(c.app.Quit)
+				c.leave(nil, func() { c.stop(c.app.Quit) })
 			}
 		})
 	})
@@ -126,7 +153,7 @@ func (c *client) refreshTray() {
 		fyne.NewMenuItem(c.T("tray.open"), func() { fyne.Do(func() { c.window.Show(); c.window.RequestFocus() }) }), toggleItem)
 	if c.app.Preferences().String(prefCloseAction) != "" {
 		menu.Items = append(menu.Items, fyne.NewMenuItem(c.T("tray.ask"), func() {
-			fyne.Do(func() { c.app.Preferences().RemoveValue(prefCloseAction); c.refreshTray() })
+			fyne.Do(func() { c.setCloseAction("") })
 		}))
 	}
 	menu.Items = append(menu.Items, fyne.NewMenuItemSeparator(), quit)

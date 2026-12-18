@@ -2,7 +2,6 @@
 package main
 
 import (
-	"archive/zip"
 	"context"
 	"flag"
 	"fmt"
@@ -32,9 +31,9 @@ func run() (result error) {
 	if err != nil {
 		return err
 	}
-	files["node.yml"] = []byte("interface: {mode: tun}\n")
+	config := []byte("interface: {mode: tun}\n")
 	if *forward {
-		files["node.yml"] = []byte(`interface: {mode: netstack}
+		config = []byte(`interface: {mode: netstack}
 forwards:
   - direction: host_to_mesh
     protocol: tcp
@@ -43,13 +42,18 @@ forwards:
 `)
 	}
 	p := service.Profile{
-		Config: files["node.yml"], Root: files["pki/root.pem"], Key: files["pki/node.key"],
+		Config: config, Root: files["pki/root.pem"], Key: files["pki/node.key"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 	}
 	info, err := service.InspectProfile(context.Background(), &p)
 	if err != nil {
 		return err
 	}
+	data, err := p.ExportArchive()
+	if err != nil {
+		return err
+	}
+	defer clear(data)
 	f, err := os.CreateTemp("", "demo-*.waysplice")
 	if err != nil {
 		return err
@@ -60,17 +64,7 @@ forwards:
 			_ = os.Remove(f.Name())
 		}
 	}()
-	archive := zip.NewWriter(f)
-	for name, data := range files {
-		entry, e := archive.Create(name)
-		if e != nil {
-			return e
-		}
-		if _, e = entry.Write(data); e != nil {
-			return e
-		}
-	}
-	if err = archive.Close(); err != nil {
+	if _, err = f.Write(data); err != nil {
 		return err
 	}
 	if err = f.Close(); err != nil {

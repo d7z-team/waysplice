@@ -224,24 +224,45 @@ func lookupAndroid(ctx context.Context, _ *net.Dialer, host string) ([]netip.Add
 	}
 }
 
-var languageChange atomic.Pointer[func()]
+var windowChange atomic.Pointer[func(bool)]
 
-func OnLanguageChange(fn func()) { languageChange.Store(&fn) }
+func OnWindowChange(fn func(focused bool)) { windowChange.Store(&fn) }
 
-//export Java_org_golang_app_WayspliceActivity_languageChanged
-func Java_org_golang_app_WayspliceActivity_languageChanged(env *C.JNIEnv, activity C.jobject) {
-	if fn := languageChange.Load(); fn != nil {
-		(*fn)()
+//export Java_org_golang_app_WayspliceActivity_windowChanged
+func Java_org_golang_app_WayspliceActivity_windowChanged(env *C.JNIEnv, activity C.jobject, focused C.jboolean) {
+	if fn := windowChange.Load(); fn != nil {
+		(*fn)(focused != 0)
 	}
 }
 
-func ReadLanguages() (i18n.Preferences, error) {
-	var settings i18n.Preferences
-	raw, err := native("languages", nil)
-	if err == nil {
-		err = json.Unmarshal(raw, &settings)
+func readSetting[T any](op string) (T, error) {
+	var value T
+	raw, err := native(op, nil)
+	if err != nil {
+		return value, err
 	}
-	return settings, err
+	err = json.Unmarshal(raw, &value)
+	return value, err
+}
+
+func WatchAccent(context.Context, func(uint32)) {}
+
+func SystemBackgroundSettings() *BackgroundSettings {
+	return &BackgroundSettings{
+		Read: func() (BackgroundStatus, error) { return readSetting[BackgroundStatus]("background") },
+		Open: func(target string) error {
+			_, err := native("openBackground", []byte(target))
+			return err
+		},
+	}
+}
+
+func ReadDisplay() (DisplaySettings, error) {
+	return readSetting[DisplaySettings]("display")
+}
+
+func ReadLanguages() (i18n.Preferences, error) {
+	return readSetting[i18n.Preferences]("languages")
 }
 
 func SetLanguage(tag i18n.Language) error {

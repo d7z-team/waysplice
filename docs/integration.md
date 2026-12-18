@@ -2,13 +2,13 @@
 
 | 宿主已有的输入 | 接入方式 |
 | --- | --- |
-| 节点部署文件 `node.yml` | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
+| 独立 `node.yml` 或完整配置包 | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
 | 内存中的 YAML 和 PEM | 用 `service.InspectProfile` 预检，`service.Options.Profile` 提供[部署快照](#内存部署)。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
 
 ## 通过 service 运行节点
 
-`service.Check(ctx, path, opts)` 离线预检[部署文件](serve-config.md)。`service.Start` 按 `waysplice run` 的规则加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[临时节点示例](../examples/service/main.go)
+`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 按 [`waysplice run` 的文件类型规则](cli.md#run)加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[临时节点示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -37,7 +37,9 @@ return svc.Wait()
 
 ### 内存部署
 
-下例的 `profile` 是一个 [`*service.Profile`](../service/profile.go)，含 `Config`（YAML）及 `Root`、`Node`、`Grant`、`Key`（PEM）。[`examples/vpn`](../examples/vpn/main.go) 演示如何组装和校验这些数据。ZIP 解包及本地 DNS 由客户端处理。
+[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。可传入部分归档，独立 YAML 只设置 `Config`，并补上模式和监听默认值。超过输入或解压大小限制时返回 `service.ErrProfileTooLarge`。
+
+运行下例前，用 `profile.MissingFile()` 检查缺件。宿主负责补齐 [`*service.Profile`](../service/profile.go) 的 `Config`（YAML）及 `Root`、`Node`、`Grant`、`Key`（PEM）。`InspectProfile` 返回离线校验后的成员、指纹、路由和入口，实际准入以 `Status` 的 `Node.Ready` 为准。
 
 ```go
 info, err := service.InspectProfile(ctx, profile)
@@ -55,15 +57,21 @@ defer svc.Close()
 return svc.Wait()
 ```
 
-- `InspectProfile` 离线校验配置、身份及授权，返回的 `ProfileInfo` 包含路由、入口和指纹。编辑转发规则时可用 `info.ValidateForwards(rules)` 校验地址和端口冲突。运行时准入看 `Status` 的 `Node.Ready`。
-- `Mode` 留空时，非空 `Profile.Forwards` 先覆盖 YAML 规则，再按[配置包规则](serve-config.md#客户端配置包)选择模式。指定 `service.ModeForward` 时只使用 `Profile.Forwards`，包括空列表。指定 `service.ModeVPN` 时该列表须为空。
-- `Options.Profile` 在启动及每次重载时各读取一次，文件路径参数被忽略。宿主负责同步发布新的不可变快照。YAML 读取失败保留当前配置与凭据，解析成功后按项应用变更。切换模式或修改转发规则需重启。
+`Options.Profile` 覆盖文件路径。启动和每次重载各调用一次，宿主负责同步发布不可变快照。解析失败时保留当前部署，解析成功后[逐项应用变更](serve-config.md#配置生效范围)。
+
+| 宿主操作 | API 语义 |
+| --- | --- |
+| 选择模式 | `Mode` 留空时，非空 `Forwards` 先覆盖 YAML 规则，再按包内配置选择模式。`service.ModeForward` 只使用 `Profile.Forwards`，包括空列表。`service.ModeVPN` 要求该列表为空。 |
+| 覆盖部署 | `Entrypoints`、`Imports`、`PathPolicy` 和 `Firewall` 按类别整体替换。`nil` 表示继承，指向空列表表示清空。`&firewall.Config{}` 拒绝双向业务流量，`DisableFirewall` 优先关闭过滤。 |
+| 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
+
+导出前用 `InspectProfile` 校验完整部署。`profile.ExportYAML()` 输出合并覆盖值后的独立配置，`profile.ExportArchive()` 输出含明文私钥的完整 ZIP。由宿主限制文件访问权限并管理 DNS。[`examples/vpn`](../examples/vpn/main.go) 演示组装、校验和导出。
 
 ### 接入宿主 VPN 接口
 
 | `service.Options` 回调 | 宿主职责 |
 | --- | --- |
-| `OpenInterface` | 文件部署选择 `external`，内存部署选择 VPN 并提供此回调。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
+| `OpenInterface` | 独立 YAML 的 `external` 模式必须提供此回调。配置包或内存部署选择 VPN 时可用它替代原生 TUN。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
 | `ConfigureLink` | Linux 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
 | `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 `transport.interface` 和 `transport.socket_mark` 互斥，包括 Linux 原生 VPN 自动设置的 mark。 |
 | `DialTCP` | 覆盖外层 TCP 拨号。使用传入的拨号器保留套接字策略，域名解析也应走物理网络。 |
@@ -135,7 +143,9 @@ opts.Firewall = &firewall.Config{
 }
 ```
 
-`nil` 表示启动时关闭。`node.ApplyFirewall(cfg)` 接受 `firewall.Config` 值，校验后保存私有副本，空值拒绝双向业务。`Options.InboundPolicy` 与防火墙均须通过，包括已有流的回包。`ControlStatus().Groups` 反映本机授权，`PathStatus.Groups` 来自该路径的对端证书。
+`nil` 表示启动时关闭，`&firewall.Config{}` 拒绝双向新流量。`current.Equal(next)` 按顺序比较两个 `*firewall.Config` 的规则和分组，同一方向的空切片和 `nil` 切片等价。宿主可据此跳过重复应用，保留连接跟踪状态。
+
+`node.ApplyFirewall(cfg)` 接受 `firewall.Config` 值，校验后保存私有副本。`Options.InboundPolicy` 与防火墙均须通过，包括已有流的回包。`ControlStatus().Groups` 反映本机授权，`PathStatus.Groups` 来自该路径的对端证书。
 
 ### 只通告指定物理端点
 
@@ -256,7 +266,7 @@ if err := node.ConnectPeer(ctx, peerIP); err != nil {
 peerID, _, _ := node.PeerPathPolicyByIP(peerIP)
 if path, ok := node.PreferredPath(peerID); ok {
     next := path.Peer
-    if len(path.Circuit) > 0 {
+    if len(path.Circuit) > 1 {
         next = path.Circuit[1]
     }
     log.Printf("next=%s transport=%s circuit=%v", next, path.Transport, path.Circuit)

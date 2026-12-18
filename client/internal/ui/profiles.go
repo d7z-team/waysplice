@@ -3,13 +3,12 @@ package ui
 import (
 	"context"
 	"errors"
-	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -33,46 +32,22 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 		delLabel = c.T("network.disconnectFirst")
 	}
 
-	if !c.mobile && anchor != nil {
-		items := []*fyne.MenuItem{
-			fyne.NewMenuItem(c.T("network.rename"), func() { c.renameNetwork(rec) }),
-		}
-		if len(rec.CSR) == 0 {
-			items = append(items, fyne.NewMenuItem(c.T("action.replace"), func() { c.importFile(&rec) }))
-		}
-		delItem := fyne.NewMenuItem(delLabel, func() { c.deleteNetwork(rec) })
-		delItem.Disabled = isActive
-		items = append(items, fyne.NewMenuItemSeparator(), delItem)
-
-		pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), c.window.Canvas())
-		pop.OnDismiss = func() { pop.Hide(); c.applyPendingLanguage() }
-		pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(anchor)
-		pop.ShowAtPosition(fyne.NewPos(pos.X+anchor.Size().Width-pop.MinSize().Width, pos.Y+anchor.Size().Height+4))
-		return
+	items := []*fyne.MenuItem{
+		fyne.NewMenuItemWithIcon(c.T("network.rename"), theme.DocumentCreateIcon(), func() { c.renameNetwork(rec) }),
 	}
-
-	actions := container.NewVBox()
-	d := dialog.NewCustom(c.T("network.manage"), c.T("action.close"), actions, c.window)
-	actions.Add(action(c.T("network.rename"), theme.DocumentIcon(), func() {
-		d.Hide()
-		c.renameNetwork(rec)
-	}))
 	if len(rec.CSR) == 0 {
-		actions.Add(action(c.T("action.replace"), theme.FolderOpenIcon(), func() { d.Hide(); c.importFile(&rec) }))
+		items = append(items,
+			fyne.NewMenuItemWithIcon(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importFile(&rec, true) }),
+			fyne.NewMenuItemWithIcon(c.T("export.title"), theme.DocumentSaveIcon(), func() { c.exportProfile(rec) }),
+			fyne.NewMenuItemWithIcon(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importFile(&rec, false) }),
+		)
 	}
-	del := action(delLabel, theme.DeleteIcon(), func() {
-		d.Hide()
-		c.deleteNetwork(rec)
-	})
-	if isActive {
-		del.Disable()
-	}
-	actions.Add(del)
-	d.Resize(fyne.NewSize(min(340, c.dialogSize(0).Width), d.MinSize().Height))
-	c.showDialog(d)
+	del := fyne.NewMenuItemWithIcon(delLabel, theme.DeleteIcon(), func() { c.deleteNetwork(rec) })
+	del.Disabled = isActive
+	c.showMenu(anchor, append(items, fyne.NewMenuItemSeparator(), del), false)
 }
 
-func (c *client) validateNetworkName(name *widget.Entry, submit *widget.Button) {
+func (c *client) validateNetworkName(name *formEntry, submit *widget.Button, previous string) {
 	name.Validator = func(value string) error {
 		if !profile.ValidName(strings.TrimSpace(value)) {
 			return errors.New(c.T("error.name"))
@@ -80,7 +55,7 @@ func (c *client) validateNetworkName(name *widget.Entry, submit *widget.Button) 
 		return nil
 	}
 	name.OnChanged = func(value string) {
-		if name.Validator(value) != nil {
+		if strings.TrimSpace(value) == previous || name.Validator(value) != nil {
 			submit.Disable()
 		} else {
 			submit.Enable()
@@ -90,18 +65,19 @@ func (c *client) validateNetworkName(name *widget.Entry, submit *widget.Button) 
 }
 
 func (c *client) renameNetwork(rec profile.Record) {
-	name := widget.NewEntry()
+	name := newFormEntry()
 	name.SetText(rec.Name)
-	body := container.NewVBox(widget.NewLabel(c.T("network.name")), name)
-	d := c.newEditDialog(c.T("network.rename"), c.T("action.save"), body)
+	failure := bodyText("")
+	failure.Importance = widget.DangerImportance
+	failure.Hide()
+	body := container.NewVBox(widget.NewLabel(c.T("network.name")), name, failure)
+	d := c.newDialog(c.T("network.rename"), c.T("action.save"), body)
 	d.submit.OnTapped = func() {
 		rec.Name = strings.TrimSpace(name.Text)
-		d.Hide()
-		c.save(rec, false)
+		c.saveForm(d, failure, c.T("network.saveFailed"), func() (profile.Record, error) { return rec, nil }, name)
 	}
-	c.validateNetworkName(name, d.submit)
-	c.fitDialog(d, d.scroll)
-	c.showDialog(d)
+	c.validateNetworkName(name, d.submit, rec.Name)
+	d.show()
 	c.window.Canvas().Focus(name)
 }
 
@@ -109,9 +85,11 @@ func (c *client) deleteNetwork(rec profile.Record) {
 	if c.cancel != nil && c.activeID == rec.ID {
 		return
 	}
-	message := container.NewVScroll(bodyText(c.T("network.deleteWarning", rec.Name)))
-	d := dialog.NewCustomConfirm(c.T("network.delete"), c.T("action.delete"), c.T("action.cancel"), message, func(ok bool) {
-		if !ok || c.busy || c.activeID == rec.ID {
+	d := c.newDialog(c.T("network.delete"), c.T("action.delete"), bodyText(c.T("network.deleteWarning", rec.Name)))
+	d.destructive = true
+	d.submit.OnTapped = func() {
+		d.close()
+		if c.busy || c.activeID == rec.ID {
 			return
 		}
 		if err := c.store.Delete(rec.ID); err != nil {
@@ -127,23 +105,19 @@ func (c *client) deleteNetwork(rec profile.Record) {
 		if len(c.records) > 0 {
 			nextID = c.records[min(idx, len(c.records)-1)].ID
 		}
-		if c.eventsID == rec.ID {
-			c.failure = nil
-			c.eventsID = ""
-			c.events = nil
+		if c.history.networkID == rec.ID {
+			c.history = sessionHistory{}
 		}
 		c.selectNetwork(nextID)
-	}, c.window)
-	d.SetConfirmImportance(widget.DangerImportance)
-	c.fitDialog(d, message)
-	c.showDialog(d)
+	}
+	d.show()
 }
 
 func (c *client) newRequest() {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
-	name := widget.NewEntry()
+	name := newFormEntry()
 	name.SetPlaceHolder(c.T("network.example"))
 	algorithms := []string{"ed25519", "p256", "rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"}
 	keyOptions := slices.Clone(algorithms)
@@ -167,25 +141,24 @@ func (c *client) newRequest() {
 		key,
 		errLabel,
 	)
-	d := c.newEditDialog(c.T("request.new"), c.T("action.create"), form)
+	d := c.newDialog(c.T("request.new"), c.T("action.create"), form)
 	d.submit.OnTapped = func() {
 		index := key.SelectedIndex()
 		if index < 0 {
 			return
 		}
 		network, algorithm := name.Text, algorithms[index]
-		c.prepareRecord(d, errLabel, c.T("error.requestFailed"), func() (profile.Record, error) {
+		c.saveForm(d, errLabel, c.T("error.requestFailed"), func() (profile.Record, error) {
 			return profile.NewRequest(network, algorithm)
 		}, name, key)
 	}
-	c.validateNetworkName(name, d.submit)
-	c.fitDialog(d, d.scroll)
-	c.showDialog(d)
+	c.validateNetworkName(name, d.submit, "")
+	d.show()
 	c.window.Canvas().Focus(name)
 }
 
 // Capture form values on the UI thread before starting expensive key generation or validation.
-func (c *client) prepareRecord(d *editDialog, failure *widget.Label, message string, prepare func() (profile.Record, error), controls ...fyne.Disableable) {
+func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepare func() (profile.Record, error), controls ...fyne.Disableable) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
@@ -197,10 +170,13 @@ func (c *client) prepareRecord(d *editDialog, failure *widget.Label, message str
 	}
 	go func() {
 		rec, err := prepare()
+		if err == nil {
+			err = c.store.Save(rec)
+		}
 		fyne.Do(func() {
 			if !d.closed && err == nil {
-				d.Hide()
-				c.save(rec, false)
+				d.close()
+				c.recordSaved(rec)
 				return
 			}
 			c.setBusy(false)
@@ -212,13 +188,13 @@ func (c *client) prepareRecord(d *editDialog, failure *widget.Label, message str
 			}
 			failure.SetText(message + "\n" + c.Explain(err))
 			failure.Show()
-			c.fitDialog(d, d.scroll)
+			d.reflow()
 			d.scroll.ScrollToBottom()
 		})
 	}()
 }
 
-func (c *client) importFile(previous *profile.Record) {
+func (c *client) importFile(previous *profile.Record, update bool) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
@@ -232,7 +208,13 @@ func (c *client) importFile(previous *profile.Record) {
 		}
 		c.setBusy(true)
 		go func() {
-			rec, err := profile.Import(context.Background(), reader, previous)
+			var rec profile.Record
+			var err error
+			if update {
+				rec, err = previous.Update(context.Background(), reader)
+			} else {
+				rec, err = profile.Import(context.Background(), reader, previous)
+			}
 			_ = reader.Close()
 			fyne.Do(func() {
 				c.setBusy(false)
@@ -240,130 +222,138 @@ func (c *client) importFile(previous *profile.Record) {
 					c.details(c.T("import.failed"), bodyText(c.Explain(err)))
 					return
 				}
-				c.confirmImport(rec, previous != nil && len(previous.CSR) == 0)
+				c.confirmImport(rec, previous, update)
 			})
 		}()
 	}, c.window)
 	// Android document providers may not assign a MIME type to .waysplice files.
 	if !c.mobile {
-		picker.SetFilter(storage.NewExtensionFileFilter([]string{".waysplice", ".zip"}))
+		ext := []string{".waysplice", ".zip"}
+		if update {
+			ext = append(ext, ".yml", ".yaml")
+		}
+		picker.SetFilter(storage.NewExtensionFileFilter(ext))
 	}
 	picker.SetTitleText(c.T("network.import"))
 	picker.SetConfirmText(c.T("action.open"))
 	picker.SetDismissText(c.T("action.cancel"))
-	picker.Resize(c.dialogSize(0))
-	c.showDialog(picker)
+	c.showFileDialog(picker)
 }
 
-func (c *client) confirmImport(rec profile.Record, replacement bool) {
-	title := c.T("import.check")
-	view := container.NewVBox(bodyText(c.routeScope(rec)))
-	name := widget.NewEntry()
-	name.SetText(rec.Name)
-	if replacement {
-		title = c.T("import.replace")
-	} else {
-		view.Add(widget.NewLabel(c.T("import.name")))
-		view.Add(name)
-		view.Add(c.fingerprint(c.T("identity.root"), rec.Info.Root))
+func (c *client) saveFailed(err error) {
+	defer c.setBusy(false)
+	if e := c.page; e != nil && e.submit != nil {
+		e.scroll.Show()
+		e.cancel.Enable()
+		e.undo.Enable()
+		e.submit.Enable()
+		e.fail(c.Explain(err))
+		return
 	}
-	view.Add(c.identityFields(rec))
-	if rec.Profile.Mode == service.ModeForward {
-		for _, rule := range rec.Profile.Forwards {
-			view.Add(c.forwardLabel(rule))
-		}
-		view.Add(widget.NewLabel(c.T("network.subnets")))
-	} else {
-		view.Add(widget.NewLabel(c.T("network.routes")))
+	c.details(c.T("network.saveFailed"), bodyText(c.Explain(err)))
+}
+
+func (c *client) applyAndSave(rec profile.Record) {
+	previous, _, found := c.recordByID(rec.ID)
+	session := c.commands
+	change := profile.SaveOnly
+	if found && c.cancel != nil && rec.ID == c.activeID {
+		change = previous.ChangeTo(rec)
 	}
-	view.Add(c.routeListView(rec))
-	d := c.newEditDialog(title, c.T("import.confirm"), view)
-	d.submit.OnTapped = func() {
-		if c.busy || c.update.State == platform.Stopping {
+	var update, restore platform.Request
+	switch change {
+	case profile.ApplyFirewall:
+		update.Firewall, restore.Firewall = rec.Filter(), previous.Filter()
+	case profile.ApplyPaths:
+		update.Paths, restore.Paths = new(rec.Paths()), new(previous.Paths())
+	case profile.ReplaceCertificates:
+		update.Node, update.Grant = rec.Profile.Node, rec.Profile.Grant
+		restore.Node, restore.Grant = previous.Profile.Node, previous.Profile.Grant
+	}
+	live := change != profile.SaveOnly && change != profile.Reconnect
+	finish := func(err error) {
+		active := session != nil && session == c.commands && c.activeID == rec.ID
+		if err == nil {
+			c.recordSaved(rec)
+			if active && change == profile.Reconnect && c.update.State != platform.Stopping {
+				c.stop(func() { c.start(rec, true) })
+			}
 			return
 		}
-		rec.Name = strings.TrimSpace(name.Text)
-		d.Hide()
-		c.save(rec, replacement && c.cancel != nil && c.activeID == rec.ID)
+		if !live || !active {
+			c.saveFailed(err)
+			return
+		}
+		rollback := func(_ platform.Result, restoreErr error) {
+			if restoreErr != nil && session == c.commands {
+				c.stop(nil)
+				err = errors.Join(err, errors.New(c.T("error.restore")), restoreErr)
+			}
+			c.saveFailed(err)
+		}
+		// Disabling a newly enabled firewall requires a restart.
+		if change == profile.ApplyFirewall && restore.Firewall == nil {
+			rollback(platform.Result{}, errors.New(c.T("error.reconnect")))
+			return
+		}
+		c.send(restore, rollback)
 	}
-	if !replacement {
-		c.validateNetworkName(name, d.submit)
-	}
-	c.fitDialog(d, d.scroll)
-	c.showDialog(d)
-}
-
-func (c *client) save(rec profile.Record, reload bool) {
-	c.setBusy(true)
 	persist := func() {
 		err := c.store.Save(rec)
-		fyne.Do(func() {
-			c.setBusy(false)
-			if err != nil {
-				if reload {
-					c.stop(nil)
-				}
-				c.details(c.T("network.saveFailed"), bodyText(c.Explain(err)))
-				return
-			}
-			previous, i, found := c.recordByID(rec.ID)
-			reconnect := found && previous.RequiresReconnect(rec)
-			if found {
-				c.records[i] = rec
-				if c.eventsID == rec.ID && (reconnect || !slices.Equal(previous.Profile.Grant, rec.Profile.Grant) || !slices.Equal(previous.Profile.Node, rec.Profile.Node)) {
-					c.failure = nil
-				}
-			} else {
-				c.records = append(c.records, rec)
-			}
-			c.sortRecords()
-			if reconnect && c.cancel != nil && c.activeID == rec.ID && c.update.State != platform.Stopping {
-				c.stop(func() {
-					c.selectNetwork(rec.ID)
-					c.start(rec)
-				})
-			} else {
-				c.selectNetwork(rec.ID)
-			}
-		})
+		fyne.Do(func() { finish(err) })
 	}
-	if !reload {
+	if !live {
 		go persist()
 		return
 	}
-	c.send(platform.Request{Node: rec.Profile.Node, Grant: rec.Profile.Grant}, func(_ platform.Result, err error) {
+	c.send(update, func(_ platform.Result, err error) {
 		if err != nil {
-			c.setBusy(false)
-			c.details(c.T("import.replaceFailed"), bodyText(c.Explain(err)))
+			c.saveFailed(err)
 			return
 		}
 		go persist()
 	})
 }
 
-func (c *client) export(filename string, data []byte) {
-	d := dialog.NewFileSave(func(out fyne.URIWriteCloser, err error) {
-		if err != nil {
-			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
-			return
+func (c *client) recordSaved(rec profile.Record) {
+	if previous, i, ok := c.recordByID(rec.ID); ok {
+		c.records[i] = rec
+		if c.history.failure != nil && c.history.networkID == rec.ID && previous.ChangeTo(rec) != profile.SaveOnly {
+			c.history.failure = nil
 		}
-		if out == nil {
-			return
+	} else {
+		c.records = append(c.records, rec)
+	}
+	if c.page != nil && c.page.parent != nil && c.page.parent.onSaved != nil && rec.ID == c.viewingID {
+		parent := c.page.parent
+		c.homeDirty = true
+		c.popPages(parent)
+		for e := parent; e != nil; e = e.parent {
+			if e.onSaved != nil {
+				e.onSaved(rec)
+			}
 		}
-		n, err := out.Write(data)
-		if n != len(data) && err == nil {
-			err = io.ErrShortWrite
-		}
-		if err = errors.Join(err, out.Close()); err != nil {
-			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
-			return
-		}
-		c.details(c.T("export.success"), bodyText(c.T("export.saved", out.URI().Name())))
-	}, c.window)
-	d.SetTitleText(c.T("action.save"))
-	d.SetConfirmText(c.T("action.save"))
-	d.SetDismissText(c.T("action.cancel"))
-	d.SetFileName(filename)
-	d.Resize(c.dialogSize(0))
-	c.showDialog(d)
+		c.nav.updateCurrent(rec)
+		c.nav.scheduleExpiry(time.Now())
+		c.setBusy(false)
+	} else {
+		c.sortRecords()
+		c.popPages(nil)
+		c.setBusy(false)
+		c.selectNetwork(rec.ID)
+	}
+	c.showFeedback("action.saved")
+}
+
+func (c *client) showFeedback(key string) {
+	label := c.feedback
+	if c.page != nil {
+		label = c.page.feedback
+	}
+	if label == nil {
+		return
+	}
+	label.SetText(c.T(key))
+	label.Show()
+	time.AfterFunc(1500*time.Millisecond, func() { fyne.Do(label.Hide) })
 }

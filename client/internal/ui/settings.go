@@ -1,141 +1,129 @@
 package ui
 
 import (
-	"context"
+	"net/netip"
 	"slices"
-	"strings"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
-func (c *client) settings(rec profile.Record) {
+func (c *client) dnsFields(next *profile.Record, routes func() []netip.Prefix, changed func()) (fyne.CanvasObject, func() error) {
+	servers := &valueList{Container: container.NewVBox(), c: c, ordered: true, placeholder: c.T("dns.add"), normalize: func(s string) (string, error) {
+		return profile.DNSServer(s, routes())
+	}}
+	search := &valueList{Container: container.NewVBox(), c: c, placeholder: c.T("dns.optional"), normalize: profile.SearchDomain}
+	sync := func() {
+		next.DNS = profile.DNS{Servers: servers.values(), Search: search.values()}
+		changed()
+	}
+	servers.changed, search.changed = sync, sync
+	servers.reset(next.DNS.Servers)
+	search.reset(next.DNS.Search)
+	reset := action(c.T("dns.system"), theme.HistoryIcon(), func() { servers.reset(nil); search.reset(nil); sync() })
+	body := container.NewVBox(widget.NewLabel(c.T("dns.servers")), servers.Container, widget.NewLabel(c.T("dns.search")), search.Container, reset)
+	return body, func() error {
+		sync()
+		servers.reset(next.DNS.Servers)
+		search.reset(next.DNS.Search)
+		_, err := next.DNS.Validate(routes())
+		return err
+	}
+}
+
+func (c *client) connectionSettings(rec profile.Record) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
 	draft := rec
-	draft.Profile.Forwards = slices.Clone(rec.Profile.Forwards)
-	servers, search := widget.NewEntry(), widget.NewEntry()
-	servers.SetPlaceHolder(c.T("dns.placeholder"))
-	search.SetPlaceHolder(c.T("dns.optional"))
-	servers.SetText(strings.Join(rec.DNS.Servers, ", "))
-	search.SetText(strings.Join(rec.DNS.Search, ", "))
-	vpn := container.NewVBox(
-		widget.NewLabel(c.T("dns.servers")), servers,
-		widget.NewLabel(c.T("dns.search")), search,
-		bodyText(c.T("dns.hint")),
-	)
-
+	body := container.NewVBox()
+	e := c.edit(c.T("settings.title"), body)
+	changed := e.bindDraft(rec, &draft)
+	vpn, validate := c.dnsFields(&draft, func() []netip.Prefix { return rec.Info.Routes }, changed)
 	mode := widget.NewRadioGroup([]string{"VPN", c.T("network.forward")}, nil)
-	mode.Horizontal, mode.Required = true, true
-	if mode.MinSize().Width > c.dialogSize(0).Width-32 {
-		mode.Horizontal = false
-		mode.Refresh()
+	mode.Required = true
+	mode.Horizontal = 2*mode.MinSize().Width <= dp(288)
+	mappings := container.NewStack()
+	var renderForwards func()
+	setForwards := func(rules []service.ForwardRule) {
+		draft.Profile.Forwards = rules
+		renderForwards()
+		changed()
 	}
-	mappings := container.NewVBox()
-	add := widget.NewButtonWithIcon(c.T("forward.add"), theme.ContentAddIcon(), nil)
-	forward := container.NewVBox(add, mappings)
-	errLabel := bodyText("")
-	errLabel.Importance = widget.DangerImportance
-	errLabel.Hide()
-	d := c.newEditDialog(c.T("settings.title"), c.T("action.save"), container.NewVBox(mode, vpn, forward, errLabel))
-	updateCaption := func() {
-		caption := c.T("action.save")
-		if c.cancel != nil && c.activeID == rec.ID && rec.RequiresReconnect(draft) {
-			caption = c.T("settings.reconnect")
-		}
-		if d.submit.Text != caption {
-			d.submit.SetText(caption)
-			c.setDialogButtons(d.CustomDialog, d.cancel, d.submit)
-			c.fitDialog(d, d.scroll)
-		}
-	}
-	d.SetOnClosed(c.subscribe(updateCaption))
-
-	var render func()
-	render = func() {
-		errLabel.Hide()
-		mappings.RemoveAll()
-		if len(draft.Profile.Forwards) == 0 {
-			mappings.Add(bodyText(c.T("forward.empty")))
-		}
-		for i, rule := range draft.Profile.Forwards {
-			edit := action(c.T("action.edit"), theme.DocumentCreateIcon(), func() {
-				if c.busy {
-					return
-				}
-				c.editForward(draft, i, func(next service.ForwardRule) {
-					draft.Profile.Forwards[i] = next
-					render()
-				})
-			})
-			del := action(c.T("action.delete"), theme.DeleteIcon(), func() {
-				if c.busy {
-					return
-				}
-				draft.Profile.Forwards = slices.Delete(draft.Profile.Forwards, i, i+1)
-				render()
-			})
-			mappings.Add(card(panel, container.NewVBox(c.forwardLabel(rule), container.NewHBox(edit, del))))
-		}
-		updateCaption()
-		c.fitDialog(d, d.scroll)
-	}
-	add.OnTapped = func() {
-		c.editForward(draft, -1, func(next service.ForwardRule) {
-			draft.Profile.Forwards = append(draft.Profile.Forwards, next)
-			render()
-			d.scroll.ScrollToBottom()
+	edit := func(index int) {
+		c.editForward(draft, index, func(rule service.ForwardRule) {
+			e.undo.Hide()
+			setForwards(replaceItem(draft.Profile.Forwards, index, rule))
+			if index < 0 {
+				e.scroll.ScrollToBottom()
+			}
 		})
 	}
+	add := widget.NewButtonWithIcon(c.T("forward.add"), theme.ContentAddIcon(), func() { edit(-1) })
+	reset := e.restoreButton(&draft, profile.Forwards, func() {
+		renderForwards()
+		changed()
+	})
+	forward := container.NewVBox(add, mappings, reset)
+	renderForwards = func() {
+		rules := draft.Profile.Forwards
+		mappings.RemoveAll()
+		mappings.Add(editableRows(e, rules, c.forwardLabel, edit, setForwards))
+		if slices.Equal(draft.Base.Forwards, rules) {
+			reset.Hide()
+		} else {
+			reset.Show()
+		}
+	}
+	selectMode := func(value string) {
+		if value == service.ModeForward {
+			mode.SetSelected(mode.Options[1])
+		} else {
+			mode.SetSelected(mode.Options[0])
+		}
+	}
+	restoreMode := e.restoreButton(&draft, profile.Mode, func() { selectMode(draft.Profile.Mode) })
+	body.Add(mode)
+	body.Add(restoreMode)
+	body.Add(vpn)
+	body.Add(forward)
 	mode.OnChanged = func(value string) {
-		errLabel.Hide()
 		if value == mode.Options[0] {
 			draft.Profile.Mode = service.ModeVPN
 			forward.Hide()
 			vpn.Show()
-			updateCaption()
-			c.fitDialog(d, d.scroll)
 		} else {
 			draft.Profile.Mode = service.ModeForward
 			vpn.Hide()
-			forward.Show()
-			render()
-		}
-		d.scroll.ScrollToTop()
-	}
-	if rec.Profile.Mode == service.ModeForward {
-		mode.SetSelected(mode.Options[1])
-	} else {
-		mode.SetSelected(mode.Options[0])
-	}
-	updateDNS := func(string) {
-		errLabel.Hide()
-		draft.DNS = profile.ParseDNS(servers.Text, search.Text)
-		if dns, err := draft.DNS.Validate(rec.Info.Routes); err == nil {
-			draft.DNS = dns
-		}
-		updateCaption()
-	}
-	servers.OnChanged, search.OnChanged = updateDNS, updateDNS
-
-	d.submit.OnTapped = func() {
-		next := draft
-		if next.Profile.Mode == service.ModeForward {
-			if _, err := next.DNS.Validate(next.Info.Routes); err != nil {
-				next.DNS = rec.DNS
+			if len(mappings.Objects) == 0 {
+				renderForwards()
 			}
+			forward.Show()
 		}
-		next.Profile.Forwards = slices.Clone(draft.Profile.Forwards)
-		c.prepareRecord(d, errLabel, c.T("error.settings"), func() (profile.Record, error) {
-			err := next.Inspect(context.Background())
-			return next, err
-		}, mode, servers, search, add)
+		if draft.Base.Mode == "" || draft.Profile.Mode == draft.Base.Mode {
+			restoreMode.Hide()
+		} else {
+			restoreMode.Show()
+		}
+		changed()
+		e.scroll.ScrollToTop()
 	}
-	c.showDialog(d)
+	selectMode(rec.Profile.Mode)
+	e.submit.OnTapped = func() {
+		if err := validate(); err != nil {
+			if draft.Profile.Mode == service.ModeForward {
+				c.confirm(c.Explain(err)+"\n"+c.T("dns.discard"), c.T("action.discard"), func() { next := draft; next.DNS = rec.DNS; e.saveDraft(next) })
+				return
+			}
+			e.fail(c.Explain(err))
+			return
+		}
+		e.checkWarnings(c.defaultWarnings(rec, draft), func() { e.saveDraft(draft) })
+	}
 }

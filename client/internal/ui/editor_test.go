@@ -1,0 +1,364 @@
+package ui
+
+import (
+	"errors"
+	"net/netip"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/platform"
+	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/service"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/widget"
+	"github.com/stretchr/testify/require"
+)
+
+func editingClient(t *testing.T) *client {
+	t.Helper()
+	app := testApp(t)
+	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice")}
+	r := profile.Record{ID: strings.Repeat("A", 26), Name: "Office", Profile: service.Profile{Mode: service.ModeVPN}}
+	r.Info.Member.IPv4 = netip.MustParseAddr("10.13.0.2")
+	r.Info.Member.IPv6 = netip.MustParseAddr("fd13::2")
+	r.Info.Mode = service.ModeVPN
+	r.Info.NodeExpires = time.Now().Add(time.Hour)
+	r.Info.GrantExpires = r.Info.NodeExpires
+	r.Info.Routes = []netip.Prefix{netip.MustParsePrefix("10.13.0.0/24"), netip.MustParsePrefix("fd13::/64")}
+	r.Base = r.Info
+	c.window.Resize(fyne.NewSize(410, 700))
+	c.records = []profile.Record{r}
+	c.showHome()
+	return c
+}
+
+func TestDNSBatchAndInvalidModeSwitch(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	c.connectionSettings(rec)
+	e := c.page
+	inputs := controls[*formEntry](e.content)
+	inputs[0].SetText("10.13.0.8，fd13:0::5 10.13.0.8\n192.0.2.1")
+	inputs[0].OnSubmitted(inputs[0].Text)
+	inputs = controls[*formEntry](e.content)
+	require.Equal(t, "fd13::5", inputs[1].Text)
+	require.Equal(t, "192.0.2.1", inputs[2].Text)
+	mode := controls[*widget.RadioGroup](e.content)[0]
+	mode.SetSelected(c.T("network.forward"))
+	test.Tap(e.submit)
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.cancel")))
+	mode.SetSelected("VPN")
+	inputs = controls[*formEntry](e.content)
+	require.Equal(t, "192.0.2.1", inputs[2].Text)
+	require.Empty(t, c.records[0].DNS.Servers)
+	test.Tap(button(t, e.content, c.T("dns.system")))
+	require.False(t, e.dirty())
+}
+
+func TestRuleConditionsAndEmptyDirection(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	var got firewall.Rule
+	c.editRule(rec, "Inbound", firewall.Rule{Proto: "tcp", Port: "443", LocalCIDR: "any"}, func(r firewall.Rule) { got = r })
+	e := c.page
+	test.Tap(e.submit)
+	require.Empty(t, got.Proto)
+	controls[*widget.Select](e.content)[1].SetSelectedIndex(1)
+	fields := controls[*formEntry](e.content)
+	fields[1].SetText("442")
+	fields[3].SetText("Ops，007 Ops")
+	test.Tap(e.submit)
+	require.Empty(t, got.Proto)
+	fields[1].SetText("450")
+	fields[4].SetText("fd13::5")
+	test.Tap(e.submit)
+	require.Equal(t, firewall.Rule{Proto: "tcp", Port: "443-450", CIDR: "fd13::5/128", LocalCIDR: "any", Groups: []string{"Ops", "007"}}, got)
+	rec.Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{got}, Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+	c.firewall(rec)
+	e = c.page
+	test.Tap(button(t, e.content, c.T("action.delete")))
+	require.True(t, e.dirty())
+	test.Tap(e.submit)
+	dialog := c.window.Canvas().Overlays().Top().(*modal)
+	require.Equal(t, c.T("firewall.denyIn"), dialog.scroll.Content.(*widget.Label).Text)
+	test.Tap(dialog.cancel)
+	test.Tap(e.undo)
+	require.False(t, e.dirty())
+	require.Len(t, rec.Filter().Inbound, 1)
+	require.Len(t, rec.Filter().Outbound, 1)
+}
+
+func TestForwardDualStackAndConflict(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Profile.Forwards = []service.ForwardRule{{Direction: "mesh_to_host", Listen: "10.13.0.2:5000", Target: "127.0.0.1:8080", Protocol: "tcp"}}
+	var got service.ForwardRule
+	c.editForward(rec, -1, func(r service.ForwardRule) { got = r })
+	e := c.page
+	controls[*widget.Select](e.content)[0].SetSelectedIndex(1)
+	controls[*widget.Select](e.content)[1].SetSelected(c.T("forward.dual"))
+	automatic := controls[*widget.Check](e.content)[0]
+	require.False(t, automatic.Checked)
+	require.True(t, automatic.Disabled())
+	inputs := controls[*formEntry](e.content)
+	inputs[0].SetText("5000")
+	inputs[1].SetText("[::1]:8000")
+	test.Tap(e.submit)
+	require.Empty(t, got.Listen)
+	inputs[0].SetText("5001")
+	test.Tap(e.submit)
+	require.Equal(t, ":5001", got.Listen)
+	require.Equal(t, "[::1]:8000", got.Target)
+}
+
+func TestRoutingEditsAndNavigation(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	c.records = append(c.records, profile.Record{ID: "other", Name: "Other"})
+	c.editEntrypoints(rec)
+	test.Tap(button(t, c.page.content, c.T("action.add")))
+	fields := controls[*formEntry](c.page.content)
+	fields[0].SetText("udp://[2001:db8::4]:12345")
+	require.Equal(t, "12345", fields[1].Text)
+	test.Tap(c.page.submit)
+	require.True(t, c.page.dirty())
+	c.switchTo("other")
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.cancel")))
+	require.Equal(t, rec.ID, c.viewingID)
+	require.True(t, c.page.dirty())
+	test.Tap(c.page.cancel)
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.discard")))
+	require.Empty(t, c.records[0].Entrypoints())
+	route := waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("192.0.2.0/24")}
+	rec.Info.Routes = append(rec.Info.Routes, route.Prefix)
+	rec.Info.Imports = waysplice.ImportedRoutes{route}
+	rec.Base = rec.Info
+	rec.DNS = profile.DNS{Servers: []string{"192.0.2.4"}}
+	c.routes(rec, "Routes")
+	test.Tap(button(t, c.page.content, c.T("action.delete")))
+	require.Contains(t, c.page.message.Text, "192.0.2.4")
+	test.Tap(c.page.undo)
+	require.False(t, c.page.dirty())
+	c.popPages(nil)
+	c.pathPolicy(rec)
+	controls[*widget.Select](c.page.content)[0].SetSelectedIndex(1)
+	require.True(t, c.page.dirty())
+	test.Tap(button(t, c.page.content, c.T("action.restore", c.T("lookup.pathPolicy"))))
+	require.False(t, c.page.dirty())
+}
+
+func TestDefaultRouteStatusWhileEditing(t *testing.T) {
+	c := editingClient(t)
+	rec := &c.records[0]
+	prefix := netip.MustParsePrefix("0.0.0.0/0")
+	rec.Info.Routes = append(rec.Info.Routes, prefix)
+	rec.Info.Imports = waysplice.ImportedRoutes{{Prefix: prefix}}
+	rec.Base = rec.Info
+	c.activeID, c.cancel = rec.ID, func() {}
+	c.showHome()
+	u := platform.Update{State: platform.Waiting}
+	u.Result.Snapshot.Node.Started = true
+	u.Result.Snapshot.Exits = []waysplice.ExitStatus{{Prefix: prefix}}
+	c.showState(u)
+	require.Contains(t, labelText(c.window.Content()), c.T("hint.vpn"))
+	n := len(c.subscribers)
+	tapRow(t, c.window.Content(), c.T("network.routes"))
+	e := c.page
+	require.Contains(t, labelText(e.content), c.T("route.waiting"))
+	test.Tap(button(t, e.content, c.T("action.delete")))
+	require.Contains(t, labelText(e.content), c.T("scope.split"))
+	u.Result.Snapshot.Exits[0].Advertised = 1
+	c.showState(u)
+	require.Contains(t, labelText(e.content), c.T("label.discovered"))
+	u.Result.Snapshot.Exits[0].Established = 1
+	c.showState(u)
+	require.Contains(t, labelText(e.content), c.T("route.established"))
+	require.True(t, e.dirty())
+	test.Tap(e.undo)
+	require.Contains(t, labelText(e.content), c.T("scope.default", "IPv4"))
+	require.False(t, e.dirty())
+	test.Tap(e.cancel)
+	require.Len(t, c.subscribers, n)
+}
+
+func TestPolicyWriteFailure(t *testing.T) {
+	for _, category := range []profile.Category{profile.Firewall, profile.Paths} {
+		t.Run(string(category), func(t *testing.T) {
+			c := editingClient(t)
+			c.records[0].Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+			old := c.records[0]
+			c.commands = make(chan platform.Command, 1)
+			c.activeID = old.ID
+			stopped := false
+			c.cancel = func() { stopped = true }
+			c.store = profile.Store{Dir: t.TempDir(), Protect: func([]byte) ([]byte, error) { return nil, errors.New("disk full") }}
+			next := old
+			if category == profile.Firewall {
+				next.Profile.Firewall = &firewall.Config{}
+				c.firewall(old)
+				test.Tap(button(t, c.page.content, c.T("action.delete")))
+			} else {
+				next.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+				c.pathPolicy(old)
+				controls[*widget.Select](c.page.content)[0].SetSelectedIndex(1)
+			}
+			receive := func(want profile.Record) platform.Command {
+				t.Helper()
+				select {
+				case cmd := <-c.commands:
+					if category == profile.Firewall {
+						require.Equal(t, want.Filter(), cmd.Firewall)
+					} else {
+						require.Equal(t, want.Paths(), *cmd.Paths)
+					}
+					return cmd
+				case <-time.After(3 * time.Second):
+					t.Fatal("missing policy request")
+					return platform.Command{}
+				}
+			}
+			require.True(t, c.page.beginSave())
+			c.applyAndSave(next)
+			receive(next).Reply(platform.Result{}, nil)
+			rollback := receive(old)
+			if category == profile.Firewall {
+				rollback.Reply(platform.Result{}, nil)
+				require.False(t, stopped)
+				require.False(t, c.page.submit.Disabled())
+			} else {
+				rollback.Reply(platform.Result{}, errors.New("uplink down"))
+				require.True(t, stopped)
+				require.Contains(t, c.page.message.Text, c.T("error.restore"))
+				require.True(t, c.page.submit.Disabled())
+				c.cancel, c.activeID = nil, ""
+				c.showState(platform.Update{State: platform.Idle})
+				require.False(t, c.page.submit.Disabled())
+			}
+			require.Contains(t, c.page.message.Text, "disk full")
+			require.False(t, c.busy)
+			require.Equal(t, old, c.records[0])
+		})
+	}
+}
+
+func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
+	c := editingClient(t)
+	r := c.records[0]
+	c.activeID, c.history.networkID = r.ID, r.ID
+	u := platform.Update{State: platform.Waiting}
+	u.Result.Snapshot.Node.Started = true
+	u.Result.Snapshot.Traffic.ReceivedBytes = 12345
+	u.Result.Snapshot.Node.LastError = "dial tcp 192.0.2.3:8443: timeout"
+	u.Result.Snapshot.Node.ListenerErrors = map[string]string{"udp4": "bind 192.0.2.3:4242: address in use"}
+	c.showState(u)
+	c.showState(platform.Update{State: platform.Recovering})
+	c.activeID = ""
+	c.showState(platform.Update{State: platform.Idle})
+	c.diagnostics(r)
+	copyLog := button(t, c.page.content, c.T("diagnostics.copy"))
+	runWithFeedback(t, func() { test.Tap(copyLog) })
+	log := c.app.Clipboard().Content()
+	require.Contains(t, log, "received_bytes=12345")
+	require.Contains(t, log, "snapshot=")
+	require.Contains(t, log, "last_dial_failed=true")
+	require.Contains(t, log, "listener_errors=1")
+	require.NotContains(t, log, "192.0.2.3")
+
+	c.history = sessionHistory{networkID: "other", failure: errors.New("startup failed")}
+	c.showState(platform.Update{State: platform.Failed})
+	c.app.Clipboard().SetContent("")
+	runWithFeedback(t, func() { test.Tap(copyLog) })
+	require.Equal(t, log, c.app.Clipboard().Content())
+}
+
+func TestDeploymentConflictKeepsBothSourcesUntilConfirmed(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Profile.Config = []byte("firewall: {}")
+	rec.Base.Firewall = &firewall.Config{}
+	rec.Profile.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+	c.records[0] = rec
+
+	next := rec
+	next.Profile.Config = []byte("{}")
+	next.Base.Firewall = nil
+	c.confirmImport(next, &rec, true)
+	e := c.page
+	test.Tap(e.submit)
+	require.Equal(t, c.T("import.choose"), e.message.Text)
+	choices := controls[*widget.Select](e.content)
+	require.NotEmpty(t, choices)
+	choices[0].SetSelected(c.T("settings.inherited"))
+	test.Tap(e.submit)
+	warning := c.window.Canvas().Overlays().Top().(*modal)
+	require.Equal(t, c.T("firewall.off"), warning.scroll.Content.(*widget.Label).Text)
+	test.Tap(warning.cancel)
+	test.Tap(e.cancel)
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.discard")))
+	require.Equal(t, rec, c.records[0])
+}
+
+func TestDetailsRefreshAfterNestedSave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.records[0].Info.GrantExpires = time.Now().Add(-time.Hour)
+		c.showHome()
+		require.Contains(t, labelText(c.nav.sidebar), c.T("label.expired"))
+		original := c.records[0]
+		c.history = sessionHistory{networkID: original.ID, failure: errors.New("certificate expired")}
+		c.diagnostics(original)
+		test.Tap(button(t, c.page.content, c.T("network.identity")))
+		page := c.page
+		saved := original
+		saved.Info.GrantExpires = saved.Info.NodeExpires
+		saved.Profile.Mode, saved.Info.Mode = service.ModeForward, service.ModeForward
+		saved.Info.Entrypoints = []string{"tcp://192.0.2.1:8080"}
+		saved.Profile.Entrypoints = &saved.Info.Entrypoints
+		c.confirmImport(saved, &original, true)
+		require.True(t, c.page.beginSave())
+		c.recordSaved(saved)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Same(t, page, c.page)
+		require.Contains(t, labelText(c.nav.sidebar), c.T("network.forward"))
+		require.NotContains(t, labelText(c.nav.sidebar), c.T("label.expired"))
+		require.Contains(t, labelText(page.content), saved.Info.Entrypoints[0])
+		test.Tap(button(t, page.content, c.T("identity.peers")))
+		require.Contains(t, labelText(c.page.content), saved.Info.Entrypoints[0])
+		c.popPages(page.parent)
+		c.history.failure = errors.New("uplink unavailable")
+		c.notify()
+		require.False(t, button(t, c.page.content, c.T("action.retry")).Disabled())
+		c.popPages(nil)
+		require.Equal(t, saved, c.records[0])
+	})
+}
+
+func TestReimportRestoresLocalChanges(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Profile.Config = []byte("{}")
+	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+	c.confirmImport(rec, &rec, true)
+	e := c.page
+	require.True(t, e.submit.Disabled())
+	for _, accordion := range controls[*widget.Accordion](e.content) {
+		if accordion.Items[0].Title == c.T("settings.local") {
+			accordion.Open(0)
+		}
+	}
+	choices := controls[*widget.Select](e.content)
+	require.Len(t, choices, 1)
+	choices[0].SetSelected(c.T("settings.inherited"))
+	require.True(t, e.dirty())
+	require.False(t, e.submit.Disabled())
+	choices[0].SetSelected(c.T("settings.local"))
+	require.False(t, e.dirty())
+}

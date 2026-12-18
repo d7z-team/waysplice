@@ -2,14 +2,14 @@
 
 本页适用于 `waysplice run`。图形界面见[网络客户端](client.md)，在 Go 程序内运行见[接入指南](integration.md)。
 
-把 `node.yml` 和[节点凭据](pki.md#签发证书)放在同一部署目录。先离线检查，再启动节点。[最小配置](../examples/config/minimal.yml) · [配置参考](serve-config.md) · [命令参数](cli.md#run)
+| 部署方式 | 启动前检查 |
+| --- | --- |
+| 独立 YAML | 按[最小配置](../examples/config/minimal.yml)准备 `node.yml` 和[节点凭据](pki.md#签发证书)，默认从配置所在目录的 `pki/` 读取凭据。 |
+| 完整配置包 | [从客户端导出](client.md#导出配置)后可直接运行。包内含明文私钥，迁移时先停用原实例。 |
 
-```sh
-waysplice run --check -c node.yml
-waysplice run -c node.yml
-```
+两种输入的[默认模式、监听端口和 Linux 策略路由](serve-config.md#客户端配置包)不同。确认接口权限和路由后，用同一文件[离线校验并启动](cli.md#run)。
 
-默认使用用户态网络，在可用地址族监听 UDP 4242。启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机通过授权检查。实际连通性还取决于邻居路径和防火墙。若凭据过期或仍在等待吊销证据，可通过已启用的管理接口排查。
+启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机通过授权检查。实际连通性还取决于邻居路径和防火墙。若凭据过期或仍在等待吊销证据，可通过[本机管理接口](#查询正在运行的节点)排查。
 
 下文 YAML 均为配置片段。按节点角色合并到 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得[相应授权](cli.md#角色参数组合)。
 
@@ -54,7 +54,7 @@ sudo waysplice status
 
 ## 查询正在运行的节点
 
-在 Linux 上用 `management: true` 或 [`run --socket`](cli.md#run) 开启本机管理接口。以服务用户运行以下命令。查询读取本机快照，不会主动拨号或发出探测。
+在 Linux 上用 [`run --socket`](cli.md#run) 开启本机管理接口。独立 YAML 也可设置 `management: true`。以服务用户运行以下命令。查询读取本机快照，不会主动拨号或发出探测。
 
 ```sh
 waysplice status
@@ -77,7 +77,9 @@ waysplice status --ip fd13::2 --json
 | 要确认的事情 | 字段与含义 |
 | --- | --- |
 | 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
-| 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
+| 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。 |
+| 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
+| 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
 | 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.owner` 是主地址的已知成员。`destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
@@ -89,11 +91,13 @@ waysplice status --ip fd13::2 --json
 | 方法和路径 | 含义 |
 | --- | --- |
 | `GET /status` | [节点状态](#读取状态)和实际转发端口。加 `?ip=10.13.0.8` 获取 `destination` 诊断结果。 |
-| `GET /paths` | 已建路径数组，包含传输、跃点、测量值和授权状态。`Active` 标记每个成员的首选路径。 |
+| `GET /paths` | 已建路径数组。`Active` 标记每个成员的首选路径，`RTT`、`Jitter` 单位为纳秒。中继路径的 `Circuit` 依次列出本机、中继和对端的成员 ID。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
-| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `false` 恢复，重启也会复位。 |
+| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
 
-成功返回 HTTP 200 和 JSON。无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
+成功返回 HTTP 200 和 JSON。[状态与重载字段](../service/localapi/api.go) · [路径字段](../status.go) · [中继字段](../circuit.go)
+
+无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
 
 以下示例使用安装包的套接字。暂停接纳后等待 `relay.TransitCircuits` 降到零。
 
@@ -132,7 +136,7 @@ A 和 B 可以各自只连接 H。访问一个未知的成员主地址会触发�
 
 ## 用户态端口映射
 
-默认 `netstack` 模式可在普通用户权限下提供 TCP 和 UDP 转发。所有映射共用一个用户态栈。目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
+`netstack` 模式可在普通用户权限下提供 TCP 和 UDP 转发。所有映射共用一个用户态栈。目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
 
 按[端口转发配置](serve-config.md#端口转发)设置监听和目标。查看启动日志中的 `forward` 行。启用管理接口后也可在 `waysplice status --json` 的 `forwards` 数组中查看实际绑定的 `listen`。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
 
@@ -218,7 +222,7 @@ IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 �
 
 在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
 
-用 Linux CLI 启动 TUN 时，导入任一族的默认路由都需要独立路由表和策略规则。[图形客户端](client.md#连接模式)会自动设置这些规则。以下 CLI 示例使用表 200，外层套接字使用 mark 42。
+Linux 上，图形客户端和 CLI 运行 VPN 配置包时会自动设置[策略路由](serve-config.md#客户端配置包)。以下步骤适用于**独立 YAML**。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
 
 ```yaml
 interface:
@@ -249,7 +253,7 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-在原路径替换凭据或修改 `node.yml`，所有文件就位后触发一次重载。凭据、防火墙、路径策略与本地拒绝名单分别校验，单项失败保留该项原值，其他项仍可生效。[可重载字段](serve-config.md#配置生效范围)
+使用独立 YAML 时，可修改配置或替换原路径的凭据。使用[完整配置包](serve-config.md#客户端配置包)时，在原路径替换整个包。所有文件就位后触发一次重载。配置读取成功后，凭据、防火墙、路径策略和本地拒绝名单分别处理，某一项失败时其他项仍可生效。[可重载字段](serve-config.md#配置生效范围)
 
 需确认结果时，通过本机管理接口提交。即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
 
@@ -260,7 +264,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | 响应字段 | 处理方式 |
 | --- | --- |
 | `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
-| `failed` | 按错误修正后再次重载。即使 YAML 解析失败，文件部署仍从原路径读取凭据并按现行名单复核。 |
+| `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包读取或解析失败时，服务保留当前部署。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。日志末尾的 `ready` 表示复核后的本机资格。
@@ -273,7 +277,7 @@ reload applied=["credentials"] failed=[] restart=[] ready=true
 
 ## 证书吊销
 
-要在本机隔离一张已签发的节点证书或集群授权，将该证书的单张 PEM 文件加入配置。以下命令在验证节点的配置目录中执行，从 Alice 的授权链提取第一张证书。
+独立 YAML 可用 `trust.deny_certificates` 隔离一张已签发的节点证书或集群授权。名单中的每个文件只放一张 PEM 证书。以下命令在验证节点的配置目录中执行，从 Alice 的授权链提取第一张证书。
 
 ```sh
 mkdir -p incidents
@@ -286,8 +290,8 @@ trust:
     - incidents/alice-grant.pem
 ```
 
-若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect --fingerprint spki --in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝使用该公钥的所有证书。
+独立 YAML 和配置包都可按公钥拒绝成员。若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect --fingerprint spki --in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝使用该公钥的所有证书。
 
-保存名单后触发在线重载。每次重载都按当前生效的名单复核本机和在用会话，结果记在 `trust.policy`。复核中断后可直接再次重载。本机被吊销时显示 `ready=false`。
+保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。配置包读取失败时本次复核会跳过，修正后重新加载。本机被吊销时日志显示 `ready=false`。
 
 节点会定期复核，并在证据到期时重新检查。证据不足时相关路径停止使用，本机凭据因吊销源不可用而失去准入时会自动重试。[检查规则](pki.md#吊销检查) · [缓存](serve-config.md#吊销)

@@ -5,30 +5,12 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
-
-// The active configuration contains unique values.
-func sameSet[T comparable](active, next []T) bool {
-	if len(active) != len(next) {
-		return false
-	}
-	if slices.Equal(active, next) {
-		return true
-	}
-	remaining := make(map[T]struct{}, len(active))
-	for _, v := range active {
-		remaining[v] = struct{}{}
-	}
-	for _, v := range next {
-		delete(remaining, v)
-	}
-	return len(remaining) == 0
-}
 
 func (c *config) restartFields(next *settings) []string {
 	var fields []string
@@ -62,7 +44,7 @@ func (c *config) restartFields(next *settings) []string {
 	changed("interface.name", c.Interface.Name != next.Interface.Name)
 	changed("interface.mtu", c.Interface.MTU != next.Interface.MTU)
 	changed("interface.route_table", c.Interface.RouteTable != next.Interface.RouteTable)
-	changed("routes", !slices.Equal(c.Routes.Advertise, next.Routes.Advertise) || !sameSet(c.Routes.Accept, next.Routes.Accept))
+	changed("routes", !slices.Equal(c.Routes.Advertise, next.Routes.Advertise) || len(c.Routes.Accept) != len(next.Routes.Accept) || !sets.Equal(c.Routes.Accept, next.Routes.Accept))
 	changed("forwards", !slices.Equal(c.Forwards, next.Forwards))
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
 	changed("probe.failure_threshold", c.Probe.FailureThreshold != next.Probe.FailureThreshold)
@@ -87,7 +69,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	next, profile, err := c.host.readSettings(c.path)
 	if err != nil {
 		record("config", false, err)
-		if c.host.Profile != nil {
+		if c.portable {
 			return report
 		}
 	} else {
@@ -95,17 +77,17 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		endpoints, parseErr := staticEndpoints(next.StaticPeers, c.cluster)
 		if parseErr != nil {
 			record("static_peers", false, parseErr)
-		} else if !sameSet(c.opts.Auth.TrustedEndpoints, endpoints) {
+		} else if !sets.Equal(c.opts.Auth.TrustedEndpoints, endpoints) {
 			report.Restart = append(report.Restart, "static_peers")
 		}
-		filter, filterErr := parseFirewall(next.Firewall)
+		filter, filterErr := profile.firewall(next)
 		switch {
 		case filterErr != nil:
 			record("firewall", false, filterErr)
 		case filter == nil && c.opts.Firewall != nil:
 			report.Restart = append(report.Restart, "firewall")
 		case filter != nil:
-			changed := !reflect.DeepEqual(c.opts.Firewall, filter)
+			changed := !c.opts.Firewall.Equal(filter)
 			if changed {
 				filterErr = node.ApplyFirewall(*filter)
 				if filterErr == nil {
@@ -114,7 +96,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 			}
 			record("firewall", changed, filterErr)
 		}
-		policy, err := next.PathPolicy.parse()
+		policy, err := profile.pathPolicy(next)
 		active := &c.opts.PathPolicy
 		changed := err == nil && (active.Default != policy.Default || !maps.Equal(active.Peers, policy.Peers))
 		if changed {

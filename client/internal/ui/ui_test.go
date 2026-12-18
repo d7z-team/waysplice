@@ -2,19 +2,30 @@ package ui
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/driver/mobile"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -25,7 +36,7 @@ func testApp(t *testing.T) fyne.App {
 	t.Helper()
 	app := test.NewApp()
 	t.Cleanup(app.Quit)
-	app.Settings().SetTheme(palette{theme.DefaultTheme()})
+	app.Settings().SetTheme(&palette{Theme: theme.DefaultTheme()})
 	app.SetIcon(theme.ComputerIcon())
 	return app
 }
@@ -67,12 +78,56 @@ func button(t *testing.T, root fyne.CanvasObject, name string) *widget.Button {
 	return nil
 }
 
-func copyValues(app fyne.App, root fyne.CanvasObject) []string {
+func connectionAction(t *testing.T, root fyne.CanvasObject, name string) *connectionCard {
+	t.Helper()
+	cards := controls[*connectionCard](root)
+	require.Len(t, cards, 1)
+	require.Equal(t, name, cards[0].action.Text)
+	return cards[0]
+}
+
+func tapRow(t *testing.T, root fyne.CanvasObject, name string) {
+	t.Helper()
+	for _, row := range controls[*rowButton](root) {
+		if row.title == name {
+			test.Tap(row)
+			return
+		}
+	}
+	t.Fatalf("missing row %q", name)
+}
+
+func tapMenuItem(t *testing.T, menu *widget.PopUpMenu, label string) {
+	t.Helper()
+	for _, item := range menu.Items {
+		for _, text := range controls[*canvas.Text](item) {
+			if text.Text == label {
+				test.Tap(item.(fyne.Tappable))
+				return
+			}
+		}
+	}
+	t.Fatalf("missing menu action %q", label)
+}
+
+// Fyne's test driver runs Do on the calling goroutine. Finish delayed
+// feedback before another test can replace the app and render a new theme.
+func runWithFeedback(t *testing.T, action func()) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		action()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+	})
+}
+
+func copyValues(t *testing.T, app fyne.App, root fyne.CanvasObject) []string {
+	t.Helper()
 	var values []string
 	for _, b := range controls[*widget.Button](root) {
 		if b.Icon != nil && b.Icon.Name() == theme.ContentCopyIcon().Name() {
 			app.Clipboard().SetContent("")
-			test.Tap(b)
+			runWithFeedback(t, func() { test.Tap(b) })
 			values = append(values, app.Clipboard().Content())
 		}
 	}
@@ -92,11 +147,13 @@ func TestClientActions(t *testing.T) {
 	c.dashboard(content, r)
 	c.window.SetContent(content)
 
-	require.ElementsMatch(t, []string{"10.13.0.2", "fd13::2"}, copyValues(app, content))
+	require.ElementsMatch(t, []string{"10.13.0.2", "fd13::2"}, copyValues(t, app, content))
 	lookup := button(t, content, c.T("network.lookup"))
-	toggle := button(t, content, c.T("action.connect"))
+	toggle := connectionAction(t, content, c.T("action.connect"))
 	require.True(t, lookup.Disabled())
 
+	touch := &mobile.TouchEvent{PointEvent: fyne.PointEvent{Position: fyne.NewPos(20, 20)}}
+	toggle.TouchDown(touch)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.cancel = cancel
@@ -105,11 +162,23 @@ func TestClientActions(t *testing.T) {
 	update.Result.Snapshot.Node.Started = true
 	c.showState(update)
 	require.False(t, lookup.Disabled())
+	require.Contains(t, labelText(content), c.T("identity.passive"))
+	toggle.TouchUp(touch)
+	test.Tap(toggle)
+	require.NoError(t, ctx.Err())
+	toggle.TouchDown(touch)
+	toggle.TouchMoved(&mobile.TouchEvent{PointEvent: fyne.PointEvent{Position: fyne.NewPos(20, 55)}})
+	toggle.TouchUp(touch)
+	test.Tap(toggle)
+	require.NoError(t, ctx.Err())
+	toggle.TouchDown(touch)
+	toggle.TouchUp(touch)
 	test.Tap(toggle)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.True(t, toggle.Disabled())
 
 	r.Profile.Mode = service.ModeForward
+	r.Info.Entrypoints = []string{"tcp://192.0.2.1:443"}
 	view := container.NewVBox()
 	c.dashboard(view, r)
 	c.window.SetContent(view)
@@ -120,7 +189,82 @@ func TestClientActions(t *testing.T) {
 		Target:    netip.MustParseAddrPort("[fd13::3]:80"),
 	}}
 	c.showState(update)
-	require.Contains(t, copyValues(app, view), "127.0.0.1:44110")
+	require.Contains(t, copyValues(t, app, view), "127.0.0.1:44110")
+	require.Contains(t, labelText(view), c.T("forward.waiting"))
+	update.Result.Snapshot.Forwards = nil
+	c.showState(update)
+	require.Contains(t, labelText(view), c.T("paths.check"))
+}
+
+func TestConnectionCardActivation(t *testing.T) {
+	c := editingClient(t)
+	card := connectionAction(t, c.window.Content(), c.T("action.connect"))
+	calls := 0
+	card.activate = func() { calls++ }
+	mouse := &desktop.MouseEvent{Button: desktop.MouseButtonPrimary}
+	card.MouseDown(mouse)
+	card.MouseOut()
+	card.MouseUp(mouse)
+	test.Tap(card)
+	require.Zero(t, calls)
+
+	c.setBusy(true)
+	card.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
+	require.Zero(t, calls)
+	c.setBusy(false)
+	synctest.Test(t, func(t *testing.T) {
+		card.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+		require.Equal(t, 1, calls)
+		card.MouseDown(mouse)
+		card.MouseUp(mouse)
+		test.Tap(card)
+		require.Equal(t, 1, calls)
+		time.Sleep(time.Second)
+		card.MouseDown(mouse)
+		card.MouseUp(mouse)
+		test.Tap(card)
+		require.Equal(t, 2, calls)
+	})
+}
+
+func TestConnectionGuidance(t *testing.T) {
+	c := editingClient(t)
+	rec := &c.records[0]
+	rec.Info.Listen = []waysplice.Endpoint{}
+	c.activeID, c.history.networkID, c.cancel = rec.ID, rec.ID, func() {}
+	c.showHome()
+	u := platform.Update{State: platform.Waiting}
+	u.Result.Snapshot.Node.Started = true
+	c.showState(u)
+	require.Contains(t, labelText(c.window.Content()), c.T("hint.addEntry"))
+	rec.DNS = profile.DNS{Servers: []string{"10.13.0.8"}}
+	c.showHome()
+	require.Contains(t, labelText(c.window.Content()), c.T("hint.vpn"))
+	tapRow(t, c.window.Content(), c.T("network.paths"))
+	require.Contains(t, labelText(c.page.content), c.T("paths.vpn"))
+	require.Contains(t, labelText(c.page.content), c.T("paths.noEntry"))
+	c.popPages(nil)
+
+	u.State = platform.Recovering
+	c.showState(u)
+	require.Contains(t, labelText(c.window.Content()), c.T("hint.vpn"))
+	u.Result.Snapshot.Node.Started = false
+	c.showState(u)
+	require.Contains(t, labelText(c.window.Content()), c.T("hint.recovering"))
+
+	c.activeID, c.cancel = "", nil
+	c.history = sessionHistory{networkID: rec.ID, failure: errors.Join(i18n.Problem{Code: "error.restart"}, errors.New("device busy"))}
+	c.showState(platform.Update{State: platform.Failed})
+	require.Contains(t, labelText(c.window.Content()), c.T("error.restart"))
+	require.Contains(t, labelText(c.nav.sidebar), c.stateText(platform.Failed))
+	test.Tap(button(t, c.window.Content(), c.T("network.diagnostics")))
+	require.Contains(t, labelText(c.page.content), rec.Name+" · "+c.stateText(platform.Failed))
+	controls[*widget.Accordion](c.page.content)[0].Open(0)
+	require.Contains(t, labelText(c.page.content), "device busy")
+	c.popPages(nil)
+	c.history.failure = errors.New("unexpected EOF")
+	c.notify()
+	require.Contains(t, labelText(c.window.Content()), c.T("diagnostics.open"))
 }
 
 func TestSwitchNetworkPreservesActiveConnection(t *testing.T) {
@@ -142,34 +286,146 @@ func TestSwitchNetworkPreservesActiveConnection(t *testing.T) {
 	}
 	c.records[0].Info.NodeExpires = time.Now().Add(time.Hour)
 	c.records[1].Info.NodeExpires = c.records[0].Info.NodeExpires
-	c.eventsID = c.activeID
+	c.history.networkID = c.activeID
 
+	c.window.Resize(fyne.NewSize(924, 684))
 	c.showHome()
 	update := platform.Update{State: platform.Waiting}
 	update.Result.Snapshot.Node.Started = true
 	c.showState(update)
 	require.False(t, button(t, c.window.Content(), c.T("network.diagnostics")).Disabled())
-	for _, row := range controls[*rowButton](c.window.Content()) {
-		if row.title == "two" {
-			test.Tap(row)
-			break
-		}
-	}
+	tapRow(t, c.window.Content(), "two")
 
 	require.Equal(t, "id-2", c.viewingID)
 	require.Equal(t, "id-1", c.activeID)
+	require.Contains(t, labelText(c.nav.sidebar), c.stateText(platform.Waiting))
 	require.NoError(t, ctx.Err())
-	require.NotEmpty(t, c.events)
+	require.NotEmpty(t, c.history.events)
 	require.True(t, button(t, c.window.Content(), c.T("network.diagnostics")).Disabled())
 	require.True(t, button(t, c.window.Content(), c.T("network.lookup")).Disabled())
-	test.Tap(button(t, c.window.Content(), c.T("action.switchNetwork")))
+	test.Tap(connectionAction(t, c.window.Content(), c.T("action.switchNetwork")))
 	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.cancel")))
 	require.NoError(t, ctx.Err())
+	c.window.Resize(fyne.NewSize(440, 640))
+	tapRow(t, c.window.Content(), c.T("network.list"))
+	tapRow(t, c.window.Canvas().Overlays().Top(), "one")
+	require.Nil(t, c.window.Canvas().Overlays().Top())
+	require.Equal(t, "id-1", app.Preferences().String(prefLastNetwork))
+	require.Equal(t, c.activeID, c.viewingID)
+	require.NoError(t, ctx.Err())
+	c.switchTo("id-2")
 	c.cancel, c.activeID = nil, ""
 	c.showState(platform.Update{State: platform.Idle})
-	require.False(t, button(t, c.window.Content(), c.T("action.connect")).Disabled())
+	require.False(t, connectionAction(t, c.window.Content(), c.T("action.connect")).Disabled())
 	c.switchTo("id-1")
 	require.False(t, button(t, c.window.Content(), c.T("network.diagnostics")).Disabled())
+}
+
+func TestNetworkCredentialExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		tray := &testTray{}
+		c.tray = tray
+		other := profile.Record{ID: "other", Name: "Other"}
+		other.Info.Cluster = "other"
+		other.Info.NodeExpires = time.Now().Add(4 * time.Second)
+		c.records = append(c.records, other)
+		c.showHome()
+		original := c.records[0]
+		c.identityDetails(original)
+		saved := original
+		saved.Info.GrantExpires = time.Now().Add(2 * time.Second)
+		saved.Profile.Grant = []byte("replacement")
+		c.confirmImport(saved, &original, false)
+		require.True(t, c.page.beginSave())
+		c.recordSaved(saved)
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 1, strings.Count(labelText(c.nav.sidebar), c.T("label.expired")))
+		c.popPages(nil)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		require.Equal(t, 2, strings.Count(labelText(c.nav.sidebar), c.T("label.expired")))
+		connectionAction(t, c.window.Content(), c.T("action.replace"))
+		for _, item := range tray.menu.Items {
+			if item.Label == c.T("action.connect") {
+				require.True(t, item.Disabled)
+				return
+			}
+		}
+		t.Fatal("missing tray connection action")
+	})
+}
+
+func TestNetworkDrawerNavigation(t *testing.T) {
+	app := testApp(t)
+	c := client{
+		Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice"),
+		records: []profile.Record{{ID: "one", Name: "Office", CSR: []byte("pending")}},
+	}
+	narrow := fyne.NewSize(420, 680)
+	wide := fyne.NewSize(924, 684)
+	c.window.Resize(narrow)
+	c.showHome()
+	cv := c.window.Canvas()
+	open := func() fyne.CanvasObject {
+		t.Helper()
+		tapRow(t, c.window.Content(), c.T("network.list"))
+		require.Len(t, cv.Overlays().List(), 1)
+		return cv.Overlays().Top()
+	}
+	addMenu := func(root fyne.CanvasObject) *widget.PopUpMenu {
+		t.Helper()
+		tapRow(t, root, c.T("action.add"))
+		menus := controls[*widget.PopUpMenu](cv.Overlays().Top())
+		require.Len(t, menus, 1)
+		return menus[0]
+	}
+	open()
+	cv.FocusNext()
+	require.NotNil(t, cv.Focused())
+	cv.Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	require.Nil(t, cv.Overlays().Top())
+	require.Same(t, c.nav.menu, cv.Focused())
+
+	open()
+	c.window.Resize(wide)
+	require.Nil(t, cv.Overlays().Top())
+	tapMenuItem(t, addMenu(c.window.Content()), c.T("request.new"))
+	form := cv.Overlays().Top()
+	name := controls[*formEntry](form)[0]
+	name.SetText("Branch")
+	c.window.Resize(narrow)
+	require.Same(t, form, cv.Overlays().Top())
+	require.Equal(t, "Branch", name.Text)
+	test.Tap(button(t, form, c.T("action.cancel")))
+
+	c.mobile = true
+	open()
+	require.NotNil(t, cv.OnTypedKey())
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
+	require.Nil(t, cv.Overlays().Top())
+	require.Nil(t, cv.OnTypedKey())
+	test.TapAt(open().(fyne.Tappable), fyne.NewPos(400, 180))
+	require.Nil(t, cv.Overlays().Top())
+	drawer := open()
+	addMenu(drawer)
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
+	require.Same(t, drawer, cv.Overlays().Top())
+	menu := addMenu(drawer)
+	c.window.Resize(wide)
+	menu.Dismiss()
+	require.Nil(t, cv.Overlays().Top())
+	require.Nil(t, cv.OnTypedKey())
+	c.window.Resize(narrow)
+	tapMenuItem(t, addMenu(open()), c.T("request.new"))
+	require.Len(t, cv.Overlays().List(), 1)
+	require.NotEmpty(t, controls[*formEntry](cv.Overlays().Top()))
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.cancel")))
+	tapMenuItem(t, addMenu(open()), c.T("network.import"))
+	require.NotNil(t, cv.Overlays().Top())
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.cancel")))
+	require.Nil(t, cv.Overlays().Top())
 }
 
 func TestCloseWithUnavailableTray(t *testing.T) {
@@ -187,22 +443,87 @@ func TestCloseWithUnavailableTray(t *testing.T) {
 	require.NotNil(t, c.afterStop)
 }
 
+func TestNetworkMenuActions(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	c.mobile = true
+	c.showHome()
+	cv := c.window.Canvas()
+	open := func() *widget.PopUpMenu {
+		t.Helper()
+		tapRow(t, c.window.Content(), c.T("network.manage"))
+		menus := controls[*widget.PopUpMenu](cv.Overlays().Top())
+		require.Len(t, menus, 1)
+		return menus[0]
+	}
+	open()
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
+	require.Nil(t, cv.Overlays().Top())
+	require.Nil(t, cv.OnTypedKey())
+
+	tapMenuItem(t, open(), c.T("network.rename"))
+	require.Len(t, cv.Overlays().List(), 1)
+	form := cv.Overlays().Top()
+	name := controls[*formEntry](form)[0]
+	name.SetText("Branch")
+	test.TapAt(form.(fyne.Tappable), fyne.NewPos(0, 0))
+	require.Same(t, form, cv.Overlays().Top())
+	require.Equal(t, "Branch", name.Text)
+	cv.Focus(name)
+	cv.Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyEscape})
+	require.Nil(t, cv.Overlays().Top())
+	require.Equal(t, rec.Name, c.records[0].Name)
+
+	tapMenuItem(t, open(), c.T("network.delete"))
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.cancel")))
+	require.Equal(t, rec.ID, c.records[0].ID)
+	c.activeID, c.cancel = rec.ID, func() { t.Fatal("export cancelled the active session") }
+	tapMenuItem(t, open(), c.T("export.title"))
+	export := cv.Overlays().Top().(*modal)
+	choices := controls[*widget.RadioGroup](export)[0]
+	require.Equal(t, c.T("export.yaml"), choices.Selected)
+	choices.SetSelected(c.T("export.archive"))
+	require.Equal(t, c.T("export.withKey"), export.submit.Text)
+	test.Tap(export.cancel)
+	require.Equal(t, rec, c.records[0])
+	menu := open()
+	tapMenuItem(t, menu, c.T("network.disconnectFirst"))
+	require.Same(t, menu, controls[*widget.PopUpMenu](cv.Overlays().Top())[0])
+	menu.Dismiss()
+	require.Nil(t, cv.Overlays().Top())
+}
+
+func labelText(root fyne.CanvasObject) string {
+	var values []string
+	for _, label := range controls[*widget.Label](root) {
+		values = append(values, label.Text)
+	}
+	return strings.Join(values, "\n")
+}
+
 func TestGatewayLookup(t *testing.T) {
-	c := client{Language: "zh-Hans"}
+	c := editingClient(t)
 	d := &localapi.Destination{IP: netip.MustParseAddr("192.0.2.1"), Kind: "downstream"}
-	require.Contains(t, c.destinationText(d), c.T("lookup.unmatched"))
+	snap := localapi.Snapshot{Destination: d}
+	result := func() string { return labelText(c.destinationView(snap)) }
+	require.Contains(t, result(), c.T("lookup.unmatched"))
 	d.Route = &waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("0.0.0.0/0")}
-	require.Contains(t, c.destinationText(d), c.T("lookup.waiting"))
+	require.Contains(t, result(), c.T("lookup.waiting"))
 	d.Gateway = &waysplice.PeerID{1}
 	d.PathPolicy = &localapi.PathPolicy{Configured: "direct-only", Effective: "blocked"}
-	require.Contains(t, c.destinationText(d), c.T("lookup.policy", c.T("label.blocked")))
-
+	require.Contains(t, result(), c.T("lookup.blocked"))
+	require.Contains(t, result(), c.T("label.direct-only")+" → "+c.T("label.blocked"))
+	d.Observations = []waysplice.IPObservation{{Peer: *d.Gateway}}
+	d.Observations[0].Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
+	require.Contains(t, result(), "10.13.0.1")
 	d.PathPolicy = &localapi.PathPolicy{Configured: "auto", Effective: "relay-only"}
 	d.Path = &waysplice.PathStatus{Transport: "relay", Circuit: []waysplice.PeerID{{2}, {3}, {1}}}
 	d.Path.Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
-	out := c.destinationText(d)
-	require.Contains(t, out, d.Path.Addresses.IPv4.String())
-	require.Contains(t, out, c.T("count.hops", 1))
+	require.Contains(t, result(), d.Path.Addresses.IPv4.String())
+	require.Contains(t, result(), c.T("count.hops", 1))
+	snap.Addresses.IPv4 = c.records[0].Info.Member.IPv4
+	snap.Destination = &localapi.Destination{IP: snap.Addresses.IPv4, Kind: "primary"}
+	require.Contains(t, result(), c.T("lookup.local"))
 }
 
 func TestImportConfirmation(t *testing.T) {
@@ -210,11 +531,11 @@ func TestImportConfirmation(t *testing.T) {
 	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice")}
 	rec := profile.Record{Name: "研发内网"}
 	rec.Info.Root = strings.Repeat("12ab", 16)
-	c.confirmImport(rec, false)
-	overlay := c.window.Canvas().Overlays().Top()
+	c.confirmImport(rec, nil, false)
+	overlay := c.page.content
 	confirm := button(t, overlay, c.T("import.confirm"))
-	require.Contains(t, copyValues(app, overlay), rec.Info.Root)
-	name := controls[*widget.Entry](overlay)[0]
+	require.Contains(t, copyValues(t, app, overlay), rec.Info.Root)
+	name := controls[*formEntry](overlay)[0]
 	for _, value := range []string{"  ", strings.Repeat("名", 129)} {
 		name.SetText(value)
 		require.True(t, confirm.Disabled())
@@ -222,14 +543,13 @@ func TestImportConfirmation(t *testing.T) {
 	name.SetText("研发")
 	require.False(t, confirm.Disabled())
 	test.Tap(button(t, overlay, c.T("action.cancel")))
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.discard")))
 	require.Empty(t, c.records)
 }
 
 func TestEditForwardPreservesTargetOnDirectionSwitch(t *testing.T) {
-	app := testApp(t)
-	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice")}
-	var rec profile.Record
-	rec.Info.Member.IPv4 = netip.MustParseAddr("10.13.0.2")
+	c := editingClient(t)
+	rec := c.records[0]
 	rec.Profile.Forwards = []service.ForwardRule{{
 		Direction: "host_to_mesh",
 		Protocol:  "tcp",
@@ -239,50 +559,67 @@ func TestEditForwardPreservesTargetOnDirectionSwitch(t *testing.T) {
 	var applied service.ForwardRule
 	c.editForward(rec, 0, func(rule service.ForwardRule) { applied = rule })
 
-	overlay := c.window.Canvas().Overlays().Top()
+	overlay := c.page.content
 	sel := controls[*widget.Select](overlay)
-	entries := controls[*widget.Entry](overlay)
-	require.NotEmpty(t, sel)
-	require.GreaterOrEqual(t, len(entries), 2)
+	entries := controls[*formEntry](overlay)
 	sel[0].SetSelectedIndex(1)
-	require.Equal(t, rec.Profile.Forwards[0].Target, entries[1].Text)
+	require.Equal(t, "10.13.0.5", entries[1].Text)
+	require.Equal(t, "8080", entries[2].Text)
 	entries[1].SetText("invalid")
-	test.Tap(button(t, overlay, c.T("action.ok")))
+	test.Tap(c.page.submit)
 	require.Empty(t, applied.Target)
 	entries[1].SetText("127.0.0.1:8000")
-	test.Tap(button(t, overlay, c.T("action.ok")))
+	test.Tap(c.page.submit)
 	require.Equal(t, service.ForwardRule{Direction: "mesh_to_host", Protocol: "tcp", Listen: "10.13.0.2:0", Target: "127.0.0.1:8000"}, applied)
 }
 
 func TestCancelSettingsPreservesNetwork(t *testing.T) {
-	app := testApp(t)
-	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice"), activeID: "dev", cancel: func() {}}
-
-	rec := profile.Record{ID: "dev", DNS: profile.ParseDNS("10.13.0.3", "dev.example")}
-	rec.Profile.Mode = service.ModeVPN
-	rec.Info.Routes = []netip.Prefix{netip.MustParsePrefix("10.13.0.0/24")}
+	c := editingClient(t)
+	rec := &c.records[0]
+	c.activeID, c.cancel = rec.ID, func() { t.Fatal("cancelled the active network") }
+	rec.DNS = profile.DNS{Servers: []string{"10.13.0.3"}, Search: []string{"dev.example"}}
 	rec.Profile.Forwards = []service.ForwardRule{{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0", Target: "10.13.0.2:443"}}
-	c.settings(rec)
-	overlay := c.window.Canvas().Overlays().Top()
+	c.connectionSettings(*rec)
+	overlay := c.page.content
 	mode := controls[*widget.RadioGroup](overlay)[0]
-	dns := controls[*widget.Entry](overlay)
+	dns := controls[*formEntry](overlay)
 	dns[0].SetText("10.13.0.4")
 	mode.SetSelected(c.T("network.forward"))
+	test.Tap(button(t, overlay, c.T("action.edit")))
+	cv := c.window.Canvas()
+	child := c.page.content
+	require.NotSame(t, overlay, child)
+	controls[*formEntry](child)[1].SetText("10.13.0.6:443")
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.discard")))
+	require.Same(t, overlay, c.page.content)
+	test.Tap(button(t, overlay, c.T("action.edit")))
+	child = c.page.content
+	require.Equal(t, "10.13.0.2", controls[*formEntry](child)[1].Text)
+	test.Tap(button(t, child, c.T("action.cancel")))
+	test.Tap(button(t, overlay, c.T("action.delete")))
+	test.Tap(button(t, overlay, c.T("action.restore", c.T("settings.mode"))))
+	require.Equal(t, "VPN", mode.Selected)
+	mode.SetSelected(c.T("network.forward"))
+	test.Tap(button(t, overlay, c.T("action.undo")))
+	require.Contains(t, labelText(overlay), "10.13.0.2:443")
 	test.Tap(button(t, overlay, c.T("action.delete")))
 	mode.SetSelected("VPN")
 	require.Equal(t, "10.13.0.4", dns[0].Text)
 	test.Tap(button(t, overlay, c.T("action.cancel")))
+	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.discard")))
 	require.Equal(t, "10.13.0.2:443", rec.Profile.Forwards[0].Target)
 	require.Equal(t, []string{"10.13.0.3"}, rec.DNS.Servers)
-	require.Empty(t, c.subscribers)
+	require.Nil(t, cv.OnTypedKey())
 }
 
 func TestLookupFollowsCurrentQuery(t *testing.T) {
 	app := testApp(t)
 	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice"), activeID: "dev", cancel: func() {}, commands: make(chan platform.Command, 2)}
-	c.lookup("dev")
-	overlay := c.window.Canvas().Overlays().Top()
-	input := controls[*widget.Entry](overlay)[0]
+	c.update.Result.Snapshot.Node.Started = true
+	c.lookup("dev", netip.Addr{})
+	overlay := c.page.content
+	input := controls[*formEntry](overlay)[0]
 	query := button(t, overlay, c.T("lookup.query"))
 	input.SetText("10.13.0.5")
 	test.Tap(query)
@@ -295,37 +632,84 @@ func TestLookupFollowsCurrentQuery(t *testing.T) {
 		result.Snapshot.Destination = &localapi.Destination{IP: cmd.IP, Kind: "primary"}
 		cmd.Reply(result, nil)
 	}
-	for _, label := range controls[*widget.Label](overlay) {
-		if label.Selectable {
-			require.Contains(t, label.Text, "10.13.0.6")
-			c.showState(platform.Update{State: platform.Stopping})
-			require.Equal(t, c.T("error.ended"), label.Text)
-			return
-		}
-	}
-	t.Fatal("no lookup result")
+	require.Contains(t, labelText(overlay), "10.13.0.6")
+	c.showState(platform.Update{State: platform.Stopping})
+	require.True(t, query.Disabled())
+	require.Contains(t, labelText(overlay), c.T("lookup.previous"))
+	require.Contains(t, labelText(overlay), "10.13.0.6")
+	u := platform.Update{State: platform.Waiting}
+	u.Result.Snapshot.Node.Started = true
+	c.commands = make(chan platform.Command, 1)
+	c.showState(u)
+	require.False(t, query.Disabled())
+	input.SetText("fd13::7")
+	input.OnSubmitted(input.Text)
+	cmd := <-c.commands
+	require.Equal(t, netip.MustParseAddr("fd13::7"), cmd.IP)
+	c.popPages(nil)
+	cmd.Reply(platform.Result{}, context.Canceled)
+	require.Empty(t, c.subscribers)
 }
 
 func TestPathDetailsSurviveUpdates(t *testing.T) {
 	app := testApp(t)
 	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice"), activeID: "one"}
-	path := waysplice.PathStatus{Transport: "udp", Peer: waysplice.PeerID{1}, Endpoint: netip.MustParseAddrPort("192.0.2.1:4242"), RTT: time.Millisecond}
+	path := waysplice.PathStatus{Transport: "relay", Peer: waysplice.PeerID{1}, Circuit: []waysplice.PeerID{{3}, {2}, {1}}, RTT: time.Millisecond}
 	path.Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	path.Addresses.IPv6 = netip.MustParseAddr("fd13::1")
 	update := platform.Update{State: platform.Waiting}
 	update.Result.Paths = []waysplice.PathStatus{path}
+	c.cancel = func() {}
+	c.commands = make(chan platform.Command, 1)
+	update.Result.Snapshot.Node.Started = true
 	c.showState(update)
 	c.paths("one")
-	overlay := c.window.Canvas().Overlays().Top()
+	overlay := c.page.content
 	controls[*widget.Accordion](overlay)[0].Open(0)
-	update.Result.Paths[0].Groups = []string{"Engineering"}
+	path.Groups = []string{"Engineering"}
+	relay := waysplice.PathStatus{Transport: "udp", Peer: waysplice.PeerID{2}, Endpoint: netip.MustParseAddrPort("192.0.2.1:4242")}
+	relay.Addresses.IPv4 = netip.MustParseAddr("10.13.0.2")
+	update.Result.Paths = []waysplice.PathStatus{path, relay}
 	c.showState(update)
 	require.True(t, controls[*widget.Accordion](overlay)[0].Items[0].Open)
-	var details []string
-	for _, label := range controls[*widget.Label](overlay) {
-		details = append(details, label.Text)
-	}
-	require.Contains(t, strings.Join(details, "\n"), "Engineering")
-	test.Tap(button(t, overlay, c.T("action.close")))
+	require.Contains(t, labelText(overlay), "Engineering")
+	require.Contains(t, labelText(overlay), c.T("route.via", relay.Addresses.IPv4.String()))
+	update.Result.Paths[0].RTT = 23 * time.Millisecond
+	c.showState(update)
+	require.Contains(t, labelText(overlay), "23ms")
+	test.Tap(button(t, overlay, "IPv6"))
+	require.Len(t, c.commands, 1)
+	require.Equal(t, path.Addresses.IPv6, (<-c.commands).IP)
+	cv := c.window.Canvas()
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
+	require.Same(t, overlay, c.page.content)
+	require.True(t, controls[*widget.Accordion](overlay)[0].Items[0].Open)
+	cv.OnTypedKey()(&fyne.KeyEvent{Name: fyne.KeyEscape})
 	require.Empty(t, c.subscribers)
+}
+
+type shortExport struct {
+	fyne.URIWriteCloser
+	closed bool
+}
+
+func (s *shortExport) Write(data []byte) (int, error) { return len(data) - 1, nil }
+func (s *shortExport) Close() error                   { s.closed = true; return nil }
+
+func TestExportWrite(t *testing.T) {
+	out := new(shortExport)
+	require.ErrorIs(t, writeExport(out, []byte("yaml"), false), io.ErrShortWrite)
+	require.True(t, out.closed)
+	path := filepath.Join(t.TempDir(), "office.waysplice")
+	writer, err := storage.Writer(storage.NewFileURI(path))
+	require.NoError(t, err)
+	require.NoError(t, writeExport(writer, []byte("deployment"), true))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "deployment", string(data))
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
 }

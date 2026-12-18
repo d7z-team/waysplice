@@ -34,7 +34,9 @@ zip signed.waysplice node.yml pki/root.pem pki/node.pem pki/grant.pem
 waysplice pki inspect --in pki/root.pem --fingerprint certificate
 ```
 
-将新建的 `signed.waysplice` 交还申请人，通过独立渠道发送最后一条命令输出的根证书指纹。同钥换证时复用原 CSR 和地址，另建只含 `pki/node.pem` 和 `pki/grant.pem` 的归档。
+将 `signed.waysplice` 交还申请人，通过独立渠道发送最后一条命令输出的根证书指纹。由原设备在对应申请中导入，配对本机私钥。需要交给 CLI 运行时，从该设备[导出完整部署](client.md#导出配置)。
+
+同钥换证时复用原 CSR 和地址，另建只含 `pki/node.pem` 和 `pki/grant.pem` 的归档。
 
 ## 身份标识
 

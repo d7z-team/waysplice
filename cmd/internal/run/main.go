@@ -16,10 +16,10 @@ import (
 func NewCommand() *cobra.Command {
 	var path, socket string
 	var check bool
-	cmd := command.New("run", "Run a mesh node from YAML")
-	cmd.Long = "Run a node until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
-	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml"
-	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML configuration")
+	cmd := command.New("run", "Run a mesh node from YAML or a complete deployment archive")
+	cmd.Long = "Load standalone YAML or a complete .waysplice or .zip archive and run until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
+	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml\n  waysplice run --config node.waysplice"
+	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "standalone YAML file or complete .waysplice or .zip archive")
 	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path")
 	cmd.Flags().BoolVar(&check, "check", false, "validate credential structure and configuration offline")
 	command.Files(cmd, "config", "socket")

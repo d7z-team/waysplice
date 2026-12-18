@@ -1,4 +1,5 @@
 <resources>
     <string name="forwarding">連接埠轉送</string>
     <string name="disconnect">中斷連線</string>
+    <string name="settings_unavailable">無法開啟系統設定</string>
 </resources>

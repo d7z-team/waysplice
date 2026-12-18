@@ -10,8 +10,8 @@
 | `meshwire`、`portshare`、`internal/netlisten` | 共享套接字契约、物理监听分流、TCP 临时错误退避和 Windows 物理接口选择。 |
 | `internal/ipdevice` | 在节点 IP 端口和整包读写设备之间传递报文。 |
 | `waysplicegvisor`、`waysplicetun`、`portmap` | 用户态栈、原生接口和端口转发。`waysplicetun.Open` 统一校验并安装路由，释放网卡前回收宿主设置。 |
-| [`client/`](#网络客户端) | Fyne 界面、配置包、本地存储和各平台的网络会话。 |
-| `service` | 文件部署和[内存部署](../../service/profile.go)的校验与运行、[端口转发](../../service/forward.go)、[配置重载](../../service/reload.go)和[管理接口服务端](../../service/management.go)。 |
+| [`client/`](#网络客户端) | Fyne 界面、本地存储和各平台的网络会话。 |
+| `service` | [配置包读写](../../service/archive.go)、文件部署和[内存部署](../../service/profile.go)的校验与运行、[端口转发](../../service/forward.go)、[配置重载](../../service/reload.go)和[管理接口服务端](../../service/management.go)。 |
 | `service/localapi` | 本机管理[客户端](../../service/localapi/client.go)与[共用响应类型](../../service/localapi/api.go)。 |
 | `service/internal/localsocket` | Linux 本机管理套接字的路径、权限与监听。 |
 | `pki` | 独立身份与授权、离线签发、证书路径和 CMS 校验。 |
@@ -25,18 +25,18 @@
 
 ## 网络客户端
 
-`client/go.mod` 通过 `replace` 引用仓库根模块。客户端与 CLI 共用 `service` 的配置、校验和节点生命周期。两者各自持有服务实例，客户端的连接控制与 Linux 的 [Unix HTTP 管理接口](../serve.md#unix-http-api)相互独立。
+`client/go.mod` 通过 `replace` 引用根模块。客户端和 CLI 共用 `service` 的[配置包读写](../../service/archive.go)、[部署校验](../../service/profile.go)和[运行服务](../../service/service.go)。客户端持有自己的会话，通过平台层查询和控制。
 
 | 模块 | 维护边界 |
 | --- | --- |
-| [`ui`](../../client/internal/ui) | Fyne 线程持有视图状态。正在浏览的网络、活动连接和最近一次诊断记录分别按网络标识关联。 |
-| [`i18n`](../../client/internal/i18n) | 匹配系统和应用语言，按需加载内置译文。界面翻译状态码和客户端错误，保留系统和服务的原始诊断信息。 |
-| [`profile`](../../client/internal/profile) | 解包、核对签发结果、保存凭据及两种模式的设置。构建 VPN 部署时省略暂存的转发规则。 |
-| [`platform`](../../client/internal/platform) | 串行处理启动、查询、换证和链路恢复。转发模式在应用进程中运行。VPN 模式按平台管理设备和 DNS。 |
-| [桌面辅助进程](../../client/cmd/waysplice-vpn) | Linux 用 Polkit 和私有 Unix 套接字，Windows 用 UAC 和命名管道。双方核对进程身份后传入部署快照，在线换证只传身份链和授权链。控制连接关闭时释放设备。 |
-| [Android 宿主](../../client/android/src/main/java/org/golang/app) | `WayspliceActivity` 处理系统授权，`MeshVPN` 创建系统 VPN，`ForwardService` 维持后台转发。`NetworkSession` 管理通知和物理网络变化。 |
+| [`profile`](../../client/internal/profile) | 管理网络记录、申请和换证。[更新部署](../../client/internal/profile/profile.go)以旧部署为基准合并本机修改与新部署。[生效设置](../../client/internal/profile/settings.go)决定保存、在线应用或重连。 |
+| [`ui`](../../client/internal/ui) | Fyne 线程持有[导航](../../client/internal/ui/navigation.go)、编辑草稿和文件选择。查看的网络与运行会话独立，子页提交到父草稿。[外层保存](../../client/internal/ui/profiles.go)协调在线更新和落盘，写入失败时尝试恢复原设置。 |
+| [`platform`](../../client/internal/platform/host.go) | 串行处理启动、查询、重载和链路恢复。一次在线更新只提交证书对、防火墙或路径策略中的一项。检查重载报告，恢复失败时停止服务。转发在应用内运行，VPN 由平台管理设备和 DNS。 |
+| [桌面辅助进程](../../client/cmd/waysplice-vpn) | Linux 用 Polkit 和私有 Unix 套接字，Windows 用 UAC 和命名管道。双方核对进程身份后传入部署快照，控制连接关闭时释放设备。 |
+| [Android 宿主](../../client/android/src/main/java/org/golang/app) | `WayspliceActivity` 和 `BackgroundSettings` 对接系统授权与后台限制。`MeshVPN` 创建系统 VPN，`ForwardService` 维持后台转发。`NetworkSession` 管理通知和物理网络变化。 |
+| [`i18n`](../../client/internal/i18n) 与[主题](../../client/internal/ui/theme.go) | 匹配系统和手动语言，翻译状态码与客户端错误，保留系统和服务的原始诊断。平台提供[显示参数与配色](../../client/internal/platform/appearance.go)，[字体选择](../../client/internal/ui/font.go)按语言匹配地区字形。 |
 
-Android 13 及以上通过 `LocaleManager` 读写应用语言，其他平台用 Fyne 偏好保存手动选择。[界面切换](../../client/internal/ui/language.go)在弹窗关闭、当前操作完成后应用最后一次选择。切换只刷新视图和通知，平台会话继续运行。诊断导出使用固定状态码，界面按当前语言显示。
+[应用设置](../../client/internal/ui/preferences.go)按平台能力提供选项。权限及通知渠道状态来自系统，返回前台时刷新。切换语言和显示参数时保留编辑草稿和连接。[诊断](../../client/internal/ui/diagnostics.go)使用当前会话采样，导出日志保留固定状态码。
 
 [配置包规则](../serve-config.md#客户端配置包) · [宿主接口](../integration.md#接入宿主-vpn-接口) · [构建与平台验证](testing.md#网络客户端)
 

@@ -25,6 +25,21 @@ type Rule struct {
 	Peer, CIDR, LocalCIDR string
 }
 
+// Equal compares rule lists in order. A nil configuration disables filtering,
+// while an empty configuration denies new traffic in both directions.
+func (a *Config) Equal(b *Config) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	equal := func(x, y Rule) bool {
+		return x.Proto == y.Proto && x.Port == y.Port && x.Peer == y.Peer && x.CIDR == y.CIDR && x.LocalCIDR == y.LocalCIDR && slices.Equal(x.Groups, y.Groups)
+	}
+	return slices.EqualFunc(a.Inbound, b.Inbound, equal) && slices.EqualFunc(a.Outbound, b.Outbound, equal)
+}
+
 type matcher struct {
 	groups        []string
 	peer          pki.PeerID

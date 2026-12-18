@@ -2,9 +2,14 @@ package service
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 
 	"github.com/stretchr/testify/require"
 )
@@ -58,6 +63,10 @@ func TestProfileInterfaceSelection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ModeForward, info.Mode)
 	require.Equal(t, p.Forwards, info.Forwards)
+	p.Mode, p.Forwards = ModeVPN, nil
+	vpn, err := InspectProfile(t.Context(), p)
+	require.NoError(t, err)
+	require.Empty(t, info.StartupChanges(vpn))
 }
 
 func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
@@ -81,6 +90,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, svc.Close()) }()
 	next := issue("Ops")
+	next.Firewall = &firewall.Config{}
 	incomplete := *next
 	incomplete.Config = []byte("transport: {")
 	current = &incomplete
@@ -94,7 +104,108 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	report, err = svc.Reload(t.Context())
 	require.NoError(t, err)
 	require.Contains(t, report.Applied, "credentials")
+	require.Contains(t, report.Applied, "firewall")
 	status, err = svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, status.Node.Groups)
+	equivalent := *next
+	equivalent.Firewall = &firewall.Config{Inbound: []firewall.Rule{}}
+	current = &equivalent
+	report, err = svc.Reload(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, report.Unchanged, "firewall")
+}
+
+func TestProfileOverrides(t *testing.T) {
+	ctx := t.Context()
+	p := testProfile(t, "transport: {listen: {}}\nstatic_peers: ['tcp://192.0.2.1:443']\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}\n")
+	base, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.NotNil(t, base.Listen)
+	require.Empty(t, base.Listen)
+	p.Entrypoints = &[]string{}
+	p.Imports = &waysplice.ImportedRoutes{}
+	p.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+	p.DisableFirewall = true
+	local, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Empty(t, local.Entrypoints)
+	require.Empty(t, local.Imports)
+	require.Nil(t, local.Firewall)
+	require.Equal(t, waysplice.DirectOnly, local.PathPolicy.Default)
+	require.Empty(t, base.StartupChanges(local))
+	p.Config = append(p.Config, []byte("relay: true\n")...)
+	updated, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, []string{"relay"}, base.StartupChanges(updated))
+	p.Entrypoints = &[]string{"udp://192.0.2.1:53"}
+	_, err = InspectProfile(ctx, p)
+	require.ErrorContains(t, err, "missing UDP listener")
+	p.Entrypoints = nil
+	p.DisableFirewall = false
+	p.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "any", Groups: []string{"Ops,Dev"}}}}
+	_, err = p.ExportYAML()
+	require.ErrorContains(t, err, "firewall.inbound[0]")
+	p.Firewall = nil
+	p.PathPolicy.Default = waysplice.RelayOnly
+	_, err = p.ExportYAML()
+	require.ErrorContains(t, err, "default")
+	_, err = InspectProfile(ctx, p)
+	require.ErrorContains(t, err, "default")
+}
+
+func TestArchiveReloadAndFileDefaults(t *testing.T) {
+	ctx := t.Context()
+	p := testProfile(t, "interface: {mode: netstack}\ntransport: {listen: {}}")
+	path := filepath.Join(t.TempDir(), "office.waysplice")
+	write := func() {
+		data, err := p.ExportArchive()
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+	write()
+	require.NoError(t, Check(ctx, path, Options{}))
+	svc, err := Start(ctx, path, Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, svc.Close()) }()
+	require.NotNil(t, svc.config.Transport.Listen)
+	require.Empty(t, svc.config.Transport.Listen.list())
+	p.Firewall = &firewall.Config{}
+	write()
+	report, err := svc.Reload(ctx)
+	require.NoError(t, err)
+	require.Contains(t, report.Applied, "firewall")
+	require.NoError(t, os.WriteFile(path, []byte("PK\x03\x04"), 0o600))
+	report, err = svc.Reload(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, report.Failed)
+	status, err := svc.Status(ctx, netip.Addr{})
+	require.NoError(t, err)
+	require.NotNil(t, status.Node.Firewall)
+	standalone, err := ReadProfile(strings.NewReader("{}"))
+	require.NoError(t, err)
+	p.Config = standalone.Config
+	p.Firewall = nil
+	info, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, ModeForward, info.Mode)
+	require.Len(t, info.Listen, 2)
+	require.Equal(t, uint16(4242), info.Listen[0].Address.Port())
+}
+
+func TestProfileDenyPeersOrder(t *testing.T) {
+	ctx := t.Context()
+	p := testProfile(t, "{}")
+	first := strings.Repeat("a", 64)
+	second := strings.Repeat("b", 64)
+	read := func(ids ...string) ProfileInfo {
+		t.Helper()
+		p.Config = []byte("trust: {deny_peers: [" + strings.Join(ids, ", ") + "]}")
+		info, err := InspectProfile(ctx, p)
+		require.NoError(t, err)
+		return info
+	}
+	base := read(first, second)
+	require.Empty(t, base.StartupChanges(read(second, first, second)))
+	require.Equal(t, []string{"trust.deny_peers"}, base.StartupChanges(read(second)))
 }

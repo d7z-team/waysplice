@@ -38,7 +38,7 @@ func (m *linkManager) CallWithContext(ctx context.Context, method string, _ dbus
 }
 
 func TestChaosDNSRollback(t *testing.T) {
-	dns := profile.ParseDNS("10.13.0.200,fd13::3", "corp.example")
+	dns := profile.DNS{Servers: []string{"10.13.0.200", "fd13::3"}, Search: []string{"corp.example"}}
 	want := []string{"SetLinkDNS ia(iay)", "SetLinkDomains ia(sb)", "SetLinkDefaultRoute ib"}
 	for i, fail := range []string{"SetLinkDNS", "SetLinkDomains", "SetLinkDefaultRoute", ""} {
 		manager := &linkManager{fail: fail}
@@ -68,7 +68,7 @@ case "$*" in
  *) exit 1;;
 esac
 `), 0o700))
-	dns := profile.ParseDNS("10.13.0.200 fd13::2", "corp.example lab.example")
+	dns := profile.DNS{Servers: []string{"10.13.0.200", "fd13::2"}, Search: []string{"corp.example", "lab.example"}}
 	undo, err := installResolvconf(t.Context(), path, "waysplice0", dns)
 	require.NoError(t, err)
 	data, err := os.ReadFile(path + ".state")

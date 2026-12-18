@@ -36,7 +36,7 @@ func TestNativeHelperDisconnect(t *testing.T) {
 	require.NoError(t, conn.SetDeadline(time.Now().Add(8*time.Second)))
 	req := Request{Profile: p}
 	if os.Getenv("WAYSPLICE_TEST_RESOLVED") == "1" {
-		dns := profile.ParseDNS("10.13.0.200,fd13::2", "corp.example")
+		dns := profile.DNS{Servers: []string{"10.13.0.200", "fd13::2"}, Search: []string{"corp.example"}}
 		req.DNS = &dns
 	}
 	require.NoError(t, send(conn, req))

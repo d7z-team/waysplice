@@ -1,4 +1,4 @@
-// Package service runs a mesh node from a deployment file or an in-memory profile.
+// Package service runs a mesh node from standalone YAML, a deployment archive or an in-memory profile.
 package service
 
 import (
@@ -34,8 +34,8 @@ type Options struct {
 	ConfigureLink waysplicetun.ConfigureLink
 	SocketPath    string
 	Diagnostics   io.Writer
-	// OpenInterface supplies the device for external mode in a file deployment.
-	// For a VPN profile, setting this callback replaces the native TUN device.
+	// OpenInterface is required for external mode in standalone YAML.
+	// For an archived or in-memory VPN profile it replaces the native TUN device.
 	// Each Read or Write transfers one IP datagram without a link header. Close
 	// must unblock concurrent I/O. The service owns the device on success.
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
@@ -70,7 +70,7 @@ type Service struct {
 var errClosed = errors.New("service closed")
 
 // Check validates credential structure and deployment settings offline without
-// writing state, binding sockets or opening a device.
+// writing state, binding sockets or opening a device. It uses the same inputs as Start.
 func Check(ctx context.Context, path string, opts Options) error {
 	c, err := loadConfig(path, opts)
 	if err != nil {
@@ -93,8 +93,10 @@ func Check(ctx context.Context, path string, opts Options) error {
 	return context.Cause(ctx)
 }
 
-// Start returns when deployment resources are running. Data-plane
-// authorization is reported by Status in Snapshot.Node.Ready. Canceling ctx stops the service.
+// Start reads a complete archive for .waysplice and .zip paths or standalone YAML
+// for other paths. Options.Profile overrides path. Start returns once resources are
+// running. Check Snapshot.Node.Ready via Status for current authorization.
+// Canceling ctx stops the service.
 func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	c, err := loadConfig(path, opts)
 	if err != nil {

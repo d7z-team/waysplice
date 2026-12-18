@@ -44,6 +44,7 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 | 场景 | 验证内容 |
 | --- | --- |
 | 离线签发 | [多算法、口令与证书扩展](../../cmd/internal/pki/main_test.go)、[委派限制](../../pki/boundaries_test.go)。 |
+| 配置包与内存部署 | [独立 YAML 默认值、配置覆盖、整包重载与失败恢复](../../service/profile_test.go) |
 | 本地换证 | [重载失败与恢复](../../service/reload_test.go)、[握手并发](../../authentication_test.go)、[权限缩减](../../policy_integration_test.go)。 |
 | 吊销 | [OCSP 完整 CertID 与委托签名](../../internal/revocation/ocsp_test.go)、[CRL 并发与回退](../../internal/revocation/revocation_test.go)、[重启](../../internal/revocation/evidence_test.go)、[多源中断](../../e2e/revocation_test.go)。 |
 | 端口转发 | [双栈、VIP 与端口冲突](../../service/settings_test.go)、[重载期间保持业务连接](../../service/reload_test.go)、[半关闭与取消](../../portmap/portmap_test.go)。 |
@@ -51,7 +52,15 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 
 ## CLI 构建与打包
 
-`make build` 构建 `build/waysplice`。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 在 `build/packages/` 生成 amd64 和 arm64 的 Linux 软件包与 `SHA256SUMS`。[打包作业](../../.github/workflows/packages.yml)另附包含根模块依赖的源码归档，在空模块缓存下验证 CLI 离线构建。客户端由下方的独立目标构建。
+在仓库根目录构建 CLI，并将产物目录加入当前终端的 `PATH`。
+
+```sh
+make build
+export PATH="$PWD/build:$PATH"
+waysplice --help
+```
+
+`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 在 `build/packages/` 生成 amd64 和 arm64 的 Linux 软件包与 `SHA256SUMS`。[打包作业](../../.github/workflows/packages.yml)另附包含根模块依赖的源码归档，在空模块缓存下验证 CLI 离线构建。客户端由下方的独立目标构建。
 
 ## 嵌入式服务
 
@@ -65,21 +74,38 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 | --- | --- | --- |
 | `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
 | `make client-windows` | 面向 amd64 和 arm64 的 MinGW 交叉编译器、curl、zip、unzip、sha256sum。可用 `CC_AMD64`、`CC_ARM64` 指定编译器 | `build/client/windows-{amd64,arm64}.zip`，含 CLI、客户端、辅助进程、Wintun DLL 和许可证 |
-| `make client-android` | JDK 21、Gradle 9.2.1、SDK 36 和 NDK 29，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` | `client/android/build/outputs/apk/debug/waysplice-debug.apk`，含 arm64-v8a 和 x86_64 |
+| `make client-android` | JDK 21、Gradle 9.2.1、SDK 36 和 NDK 29，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` | `client/android/build/outputs/apk/debug/waysplice-<ABI>-debug.apk`，分别生成 `arm64-v8a` 和 `x86_64` 两个包 |
 
-[Windows 脚本](../../client/windows.sh)会下载并校验官方 Wintun 0.14.1 归档。可将 `WINTUN_ARCHIVE` 指向已有 ZIP 的绝对路径。Android 构建脚本调用 PATH 中的 Gradle 生成调试包。额外的静态检查单独运行 `gradle -p client/android lintDebug lintRelease`。升级 Fyne 时复核[模块缓存源码的 Lint 例外](../../client/android/lint.xml)。
+[Windows 脚本](../../client/windows.sh)会下载并校验官方 Wintun 0.14.1 归档。可将 `WINTUN_ARCHIVE` 指向已有 ZIP 的绝对路径。
+
+Android 调试包各含一份压缩的 `libwaysplice.so`，由系统在安装时解压。用 `adb shell getprop ro.product.cpu.abi` 确认设备架构。静态检查单独运行 `gradle -p client/android lintDebug lintRelease`。依赖已缓存时，可用 [`bash client/android/build.sh --offline lintDebug lintRelease`](../../client/android/build.sh) 离线构建并检查。升级 Fyne 时复核[模块缓存源码的 Lint 例外](../../client/android/lint.xml)。
+
+Android 14 起转发前台服务使用 `specialUse`，上架时需申报具体用途。[电池优化豁免](../../client/android/src/main/java/org/golang/app/BackgroundSettings.kt)仅在用户点击时请求，`BatteryLife` 例外限定在该处。发布到 Google Play 前，按 [Doze 豁免政策](https://developer.android.com/training/monitoring-device-state/doze-standby)核实持续联网的必要性及休眠对核心功能的影响。
 
 修改 [SVG](../../logos/waysplice.svg) 后运行 `make logos`，用 `rsvg-convert` 更新两个 512×512 PNG。Windows 使用圆角底版。Android 构建直接读取 SVG 的路径和颜色，检查[自适应和单色图标](../../client/android/src/main/res/mipmap-anydpi/waysplice.xml)以及通知图标。
 
 ### 验收客户端
 
-`make check` 包含[语言匹配、译文参数与复数](../../client/internal/i18n/i18n_test.go)和[切换语言时的草稿与会话保留](../../client/internal/ui/language_test.go)。单独运行客户端交互测试用 `(cd client && go test -tags ci ./internal/i18n ./internal/ui)`。
+`make check` 在无窗口环境验证功能，单独运行客户端用 `(cd client && go test -tags ci ./...)`。[CI](../../.github/workflows/test.yml) 另在 Windows 运行客户端测试，在 Linux 构建桌面程序。
 
-- 手动切换语言，检查窗口、托盘和 Android 前台通知。Android 13 及以上核对系统“应用语言”与客户端的双向同步。
-- `go run ./examples/vpn` 和 `go run ./examples/vpn -forward` 分别生成短期 VPN 包和端口转发包，打印文件路径及根指纹。每次使用独立签发者，示例仅供导入和启动验证。检查连通性需同集群对端。用完删除含私钥的临时包。
-- `bash client/test-linux.sh` 需要 sudo、网络命名空间、iproute2 和 `/dev/net/tun`。验证双栈策略、冲突回滚和辅助进程退出。具备 systemd-resolved、resolvectl 和 dbus-daemon 时，另用私有系统总线验证切网时的 DNS 重装。
-- 桌面端检查授权取消、托盘恢复、无托盘关闭和 Windows 网卡回收。Android 检查文件导入、返回手势、通知断开、授权撤销和其他 VPN 运行时的转发。Android 14 起转发前台服务使用 `specialUse`，上架时需申报具体用途。
-- 在切网及休眠恢复后核对路径、DNS、双栈路由与吊销查询。CI 的 Linux 桌面构建和 Windows 无窗口测试覆盖范围见[工作流](../../.github/workflows/test.yml)。
+| 验证范围 | 入口 |
+| --- | --- |
+| 配置导入、覆盖值合并、两种模式的导出和离线校验 | [网络记录](../../client/internal/profile/profile_test.go) |
+| 编辑冲突、保存回滚和父页刷新 | [编辑流程](../../client/internal/ui/editor_test.go) |
+| 网络切换、凭据到期、路径和查询结果 | [会话与导航](../../client/internal/ui/ui_test.go) |
+| 语言匹配、译文参数、切换时保留草稿和连接 | [翻译](../../client/internal/i18n/i18n_test.go) · [应用设置](../../client/internal/ui/language_test.go) |
+| 后台权限引导和系统状态刷新 | [后台运行](../../client/internal/ui/background_test.go) |
+
+`go run ./examples/vpn` 和 `go run ./examples/vpn -forward` 分别生成短期 VPN 包和端口转发包，打印文件路径及根指纹。每次使用独立签发者，适合导入和启动验证。检查连通性需同集群对端。用完删除含私钥的临时包。
+
+[`bash client/test-linux.sh`](../../client/test-linux.sh) 需要 sudo、网络命名空间、iproute2 和 `/dev/net/tun`，验证双栈策略、冲突回滚和辅助进程退出。具备 systemd-resolved、resolvectl 和 dbus-daemon 时，另用私有系统总线验证切网时的 DNS 重装。
+
+实机或截图验收关注以下场景。
+
+- **显示和交互**　在窄屏、分屏和桌面窗口下调整字号、语言及系统配色。检查中日韩字形、长文本换行、状态卡反馈、导航返回和草稿保留。
+- **连接**　验证配置更新、私钥导出提示及在线修改防火墙和路径策略。切网或唤醒后检查路径、DNS、双栈路由和吊销查询。
+- **桌面**　检查授权取消、托盘恢复、无托盘关闭和 Windows 网卡回收。
+- **Android**　检查文件导入、VPN 授权撤销、其他 VPN 运行时的转发。分别允许和拒绝通知及电池豁免，检查通知断开、返回前台后的状态、锁屏和 Doze 时的实际收发。Android 13 起核对系统应用语言同步。
 
 ## Linux 原生 TUN
 

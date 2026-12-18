@@ -160,6 +160,12 @@ func receive(r io.Reader, v any) error {
 
 func SetLanguage(i18n.Language) error { return nil }
 
-func OnLanguageChange(func()) {}
+func OnWindowChange(func(bool)) {}
+
+func SystemBackgroundSettings() *BackgroundSettings { return nil }
+
+func ReadDisplay() (DisplaySettings, error) { return DisplaySettings{}, nil }
+
+func MatchFont(i18n.Language, rune, int) (string, int) { return "", 0 }
 
 func UpdateNotificationLanguage(i18n.Language) {}

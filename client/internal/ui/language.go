@@ -38,30 +38,6 @@ func (c *client) readLanguage() i18n.Language {
 	return effective
 }
 
-func (c *client) refreshLanguage() {
-	next := c.readLanguage()
-	if next == cmp.Or(c.pendingLanguage, c.Language) {
-		return
-	}
-	platform.UpdateNotificationLanguage(next)
-	if next == c.Language {
-		c.pendingLanguage = ""
-		return
-	}
-	c.pendingLanguage = next
-	c.applyPendingLanguage()
-}
-
-// Defer system changes while an overlay owns a draft or an operation is pending.
-func (c *client) applyPendingLanguage() bool {
-	if c.pendingLanguage == "" || c.busy || c.window.Canvas().Overlays().Top() != nil {
-		return false
-	}
-	c.Language, c.pendingLanguage = c.pendingLanguage, ""
-	c.showHome()
-	return true
-}
-
 func (c *client) chooseLanguage(tag i18n.Language) {
 	if c.languageManaged {
 		if err := platform.SetLanguage(tag); err != nil {
@@ -73,44 +49,37 @@ func (c *client) chooseLanguage(tag i18n.Language) {
 	} else {
 		c.app.Preferences().SetString(prefLanguage, string(tag))
 	}
-	c.refreshLanguage()
+	c.refreshSettings()
 }
 
-func (c *client) languageButton(closeMenu func()) *widget.Button {
-	var button *widget.Button
-	button = action(c.T("language.title"), languageIcon, func() {
-		closeMenu()
-		choices := append([]i18n.Choice{{Name: c.T("language.auto")}}, i18n.Choices...)
-		if !c.mobile {
-			items := make([]*fyne.MenuItem, len(choices))
-			for i, choice := range choices {
-				item := fyne.NewMenuItem(choice.Name, func() { c.chooseLanguage(choice.Tag) })
-				item.Checked = choice.Tag == c.languagePreference
-				items[i] = item
-			}
-			menu := widget.NewPopUpMenu(fyne.NewMenu("", items...), c.window.Canvas())
-			menu.OnDismiss = func() { menu.Hide(); c.applyPendingLanguage() }
-			menu.ShowAtRelativePosition(fyne.NewPos(0, -menu.MinSize().Height), button)
-			return
-		}
-		names := make([]string, len(choices))
-		var selected string
+func (c *client) showLanguages(anchor fyne.CanvasObject) {
+	choices := append([]i18n.Choice{{Name: c.T("language.auto")}}, i18n.Choices...)
+	if !c.mobile {
+		items := make([]*fyne.MenuItem, len(choices))
 		for i, choice := range choices {
-			names[i] = choice.Name
-			if choice.Tag == c.languagePreference {
-				selected = choice.Name
-			}
+			item := fyne.NewMenuItem(choice.Name, func() { c.chooseLanguage(choice.Tag) })
+			item.Checked = choice.Tag == c.languagePreference
+			items[i] = item
 		}
-		list := widget.NewRadioGroup(names, nil)
-		list.Required = true
-		list.SetSelected(selected)
-		d := c.details(c.T("language.title"), list)
-		list.OnChanged = func(name string) {
-			if i := slices.Index(names, name); i >= 0 {
-				d.Hide()
-				c.chooseLanguage(choices[i].Tag)
-			}
+		c.showMenu(anchor, items, c.page == nil)
+		return
+	}
+	names := make([]string, len(choices))
+	var selected string
+	for i, choice := range choices {
+		names[i] = choice.Name
+		if choice.Tag == c.languagePreference {
+			selected = choice.Name
 		}
-	})
-	return button
+	}
+	list := widget.NewRadioGroup(names, nil)
+	list.Required = true
+	list.SetSelected(selected)
+	d := c.details(c.T("language.title"), list)
+	list.OnChanged = func(name string) {
+		if i := slices.Index(names, name); i >= 0 {
+			d.close()
+			c.chooseLanguage(choices[i].Tag)
+		}
+	}
 }

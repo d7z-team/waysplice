@@ -15,6 +15,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,26 @@ func deploymentFixture(t *testing.T, auth waysplice.AuthOptions, mode, config st
 	return &service.Profile{
 		Mode: mode, Config: []byte(config), Root: files["pki/root.pem"], Key: files["pki/node.key"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
+	}
+}
+
+func TestHelperRequiresDedicatedVPNStartup(t *testing.T) {
+	vpn := &service.Profile{Mode: service.ModeVPN}
+	for _, req := range []Request{
+		{Profile: &service.Profile{Mode: service.ModeForward}},
+		{Profile: vpn, IP: netip.MustParseAddr("10.13.0.1")},
+		{Profile: vpn, Paths: &waysplice.PathPolicy{}},
+	} {
+		client, server := net.Pipe()
+		require.NoError(t, client.SetDeadline(time.Now().Add(5*time.Second)))
+		done := make(chan error, 1)
+		go func() { done <- serveControl(t.Context(), server, service.Options{}, nil) }()
+		require.NoError(t, send(client, req))
+		var out Result
+		require.NoError(t, receive(client, &out))
+		require.NoError(t, client.Close())
+		require.ErrorIs(t, <-done, i18n.Problem{Code: "error.modeMismatch"})
+		require.Equal(t, &i18n.Problem{Code: "error.modeMismatch"}, out.Error)
 	}
 }
 
@@ -106,6 +127,18 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.Empty(t, status.Error)
 	require.Equal(t, []string{"Ops"}, status.Snapshot.Node.Groups)
 	require.EqualValues(t, 1, opened.Load())
+	filter := &firewall.Config{Outbound: []firewall.Rule{{Proto: "udp", Port: "53", Peer: "any"}}}
+	status = exchange(Request{Firewall: filter})
+	require.Nil(t, status.Error)
+	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
+	paths := &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+	require.Nil(t, exchange(Request{Paths: paths}).Error)
+	require.NotNil(t, exchange(Request{Firewall: filter, Paths: paths}).Error)
+	mixed := exchange(Request{Node: original.Node, Grant: original.Grant, Firewall: &firewall.Config{}})
+	require.Equal(t, &i18n.Problem{Code: "error.modeMismatch"}, mixed.Error)
+	require.NotNil(t, exchange(Request{Paths: &waysplice.PathPolicy{Default: waysplice.RelayOnly}}).Error)
+	require.NotNil(t, exchange(Request{Firewall: &firewall.Config{Inbound: []firewall.Rule{{Proto: "tcp"}}}}).Error)
+	require.EqualValues(t, 1, opened.Load())
 	host.CertificateRoutes = nil
 	guest := issue("Guest")
 	status = exchange(Request{Node: guest.Node, Grant: guest.Grant})
@@ -122,6 +155,12 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.Eventually(t, func() bool { return exchange(Request{}).Snapshot.Node.Ready }, 6*time.Second, 30*time.Millisecond)
 	status = exchange(Request{IP: netip.MustParseAddr("10.13.0.3")})
 	require.Equal(t, "primary", status.Snapshot.Destination.Kind)
+	require.Equal(t, "direct-only", status.Snapshot.Destination.PathPolicy.Configured)
+	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
+	status = exchange(Request{Firewall: &firewall.Config{}})
+	require.Nil(t, status.Error)
+	require.NotNil(t, status.Snapshot.Node.Firewall)
+	require.Zero(t, status.Snapshot.Node.Firewall.OutboundRules)
 	require.Equal(t, []string{"Ops"}, status.Snapshot.Node.Groups)
 	require.EqualValues(t, 3, opened.Load())
 	changes <- struct{}{}

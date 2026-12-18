@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service"
@@ -37,7 +36,7 @@ func TestForwardSession(t *testing.T) {
 	defer remote.Close()
 	require.NoError(t, peer.Start())
 	config := fmt.Sprintf("transport: {listen: {}}\nstatic_peers: ['tcp://%s']\nroutes: {accept: [{prefix: 0.0.0.0/0}]}\n", transport.Addr())
-	rec := profile.Record{Profile: *deploymentFixture(t, opts[0].Auth, service.ModeForward, config), DNS: profile.ParseDNS("10.13.0.200", "corp.example")}
+	rec := profile.Record{Profile: *deploymentFixture(t, opts[0].Auth, service.ModeForward, config), DNS: profile.DNS{Servers: []string{"10.13.0.200"}, Search: []string{"corp.example"}}}
 	// Exercise receive and publish paths through the same session and physical peer.
 	hostTCP, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -150,18 +149,4 @@ func TestChaosForwardBindRollback(t *testing.T) {
 			}
 		}))
 	}
-}
-
-func TestHelperRejectsForwardSession(t *testing.T) {
-	client, server := net.Pipe()
-	defer client.Close()
-	done := make(chan error, 1)
-	go func() { done <- ServeVPN(t.Context(), server) }()
-	p := testProfile(t)
-	p.Mode = service.ModeForward
-	require.NoError(t, send(client, Request{Profile: p}))
-	var out Result
-	require.NoError(t, receive(client, &out))
-	require.ErrorIs(t, <-done, i18n.Problem{Code: "error.modeMismatch"})
-	require.Equal(t, &i18n.Problem{Code: "error.modeMismatch"}, out.Error)
 }

@@ -16,7 +16,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
@@ -25,16 +24,16 @@ import (
 
 const prefLastNetwork = "last_network_id"
 
-type event struct {
-	Time  time.Time
-	State platform.State
-}
-
 type client struct {
+	homeDirty bool
 	i18n.Language
 	languagePreference i18n.Language
 	languageManaged    bool
 	pendingLanguage    i18n.Language
+	display            platform.DisplayMetrics
+	background         *platform.BackgroundSettings
+	backgroundPending  bool
+	inBackground       bool
 
 	app             fyne.App
 	window          fyne.Window
@@ -47,27 +46,33 @@ type client struct {
 	cancel          context.CancelFunc
 	commands        chan platform.Command
 	afterStop       func()
-	failure         error
-	events          []event
-	eventsID        string
+	history         sessionHistory
 	refreshTime     func()
 	busy            bool
 	mobile          bool
-	subscribers     map[uint64]func()
-	nextListener    uint64
+	subscribers     []func()
 	tickerStop      context.CancelFunc
 	closeDialogOpen bool
+	nav             *navigation
+	feedback        *widget.Label
+	main            *fyne.Container
+	page            *page
 }
 
 func New(a fyne.App) fyne.Window {
-	a.Settings().SetTheme(palette{theme.DefaultTheme()})
 	w := a.NewWindow("Waysplice")
 	c := &client{
-		app:    a,
-		window: w,
-		mobile: a.Driver().Device().IsMobile(),
+		app:        a,
+		window:     w,
+		mobile:     a.Driver().Device().IsMobile(),
+		background: platform.SystemBackgroundSettings(),
 	}
+	p := &palette{Theme: theme.DefaultTheme(), scale: w.Canvas().Scale()}
+	c.readDisplay(p)
+	p.display = c.display
 	c.Language = c.readLanguage()
+	p.setFonts(c.Language)
+	a.Settings().SetTheme(p)
 	w.SetPadded(false)
 	if !c.mobile {
 		w.Resize(fyne.NewSize(924, 684))
@@ -79,6 +84,17 @@ func New(a fyne.App) fyne.Window {
 		}
 		w.SetCloseIntercept(c.handleClose)
 		c.registerShortcuts()
+		ctx, cancel := context.WithCancel(context.Background())
+		a.Lifecycle().SetOnStopped(cancel)
+		go platform.WatchAccent(ctx, func(accent uint32) {
+			colors := platform.DesktopAppearance(accent)
+			fyne.Do(func() {
+				if ctx.Err() == nil && p.appearance != colors {
+					p.appearance = colors
+					a.Settings().SetTheme(p)
+				}
+			})
+		})
 	}
 	store, err := platform.Storage()
 	if err != nil {
@@ -104,9 +120,11 @@ func New(a fyne.App) fyne.Window {
 					c.notify()
 				})
 			})
-			refreshLanguage := func() { fyne.Do(c.refreshLanguage) }
-			a.Lifecycle().SetOnEnteredForeground(refreshLanguage)
-			platform.OnLanguageChange(refreshLanguage)
+			if c.mobile {
+				platform.OnWindowChange(c.windowChanged)
+			} else {
+				a.Lifecycle().SetOnEnteredForeground(func() { fyne.Do(c.refreshSettings) })
+			}
 			platform.UpdateNotificationLanguage(c.Language)
 			c.showHome()
 			if err != nil {
@@ -117,17 +135,85 @@ func New(a fyne.App) fyne.Window {
 	return w
 }
 
-func (c *client) subscribe(fn func()) func() {
-	if c.subscribers == nil {
-		c.subscribers = make(map[uint64]func())
+func (c *client) windowChanged(focused bool) {
+	fyne.Do(func() {
+		c.inBackground = !focused
+		if focused {
+			c.refreshSettings()
+		}
+	})
+}
+
+func (c *client) readDisplay(p *palette) bool {
+	if !c.mobile {
+		return false
 	}
-	c.nextListener++
-	id := c.nextListener
-	c.subscribers[id] = fn
+	display, err := platform.ReadDisplay()
+	if err != nil {
+		fyne.LogError("Cannot read display metrics", err)
+		return false
+	}
+	c.display = display.DisplayMetrics
+	changed := p.appearance != display.Appearance
+	p.appearance = display.Appearance
+	return changed
+}
+
+func (c *client) refreshSettings() {
+	p := c.app.Settings().Theme().(*palette)
+	if c.readDisplay(p) {
+		c.app.Settings().SetTheme(p)
+	}
+	next := c.readLanguage()
+	if next != cmp.Or(c.pendingLanguage, c.Language) {
+		platform.UpdateNotificationLanguage(next)
+		c.pendingLanguage = next
+		if next == c.Language {
+			c.pendingLanguage = ""
+		}
+	}
+	if !c.applyPendingSettings() {
+		c.notify()
+		if c.page != nil && c.page.refreshPreferences != nil {
+			c.page.refreshPreferences()
+		}
+	}
+	c.promptBackground()
+}
+
+// Keep the current view while an overlay owns a draft or an operation is pending.
+func (c *client) applyPendingSettings() bool {
+	preferences := c.page != nil && c.page.refreshPreferences != nil
+	if c.busy || c.page != nil && !preferences || c.window.Canvas().Overlays().Top() != nil {
+		return false
+	}
+	p := c.app.Settings().Theme().(*palette)
+	scale := c.window.Canvas().Scale()
+	displayChanged := c.display.Density > 0 && (p.display != c.display || p.scale != scale)
+	if !displayChanged && c.pendingLanguage == "" {
+		return false
+	}
+	if c.mobile && c.pendingLanguage != "" {
+		p.setFonts(c.pendingLanguage)
+	}
+	if displayChanged || c.mobile {
+		p.display, p.scale = c.display, scale
+		c.app.Settings().SetTheme(p)
+	}
+	c.Language, c.pendingLanguage = cmp.Or(c.pendingLanguage, c.Language), ""
+	if preferences {
+		c.removePages(nil)
+	}
+	c.showHome()
+	if preferences {
+		c.applicationSettings()
+	}
+	return true
+}
+
+func (c *client) subscribe(fn func()) {
+	c.subscribers = append(c.subscribers, fn)
 	fn()
-	return func() {
-		delete(c.subscribers, id)
-	}
 }
 
 func (c *client) notify() {
@@ -141,7 +227,7 @@ func (c *client) setBusy(busy bool) {
 		return
 	}
 	c.busy = busy
-	if c.applyPendingLanguage() {
+	if c.applyPendingSettings() {
 		return
 	}
 	c.notify()
@@ -161,9 +247,9 @@ func (c *client) recordByID(id string) (profile.Record, int, bool) {
 	if id == "" {
 		return profile.Record{}, -1, false
 	}
-	for i, rec := range c.records {
-		if rec.ID == id {
-			return rec, i, true
+	for i := range c.records {
+		if c.records[i].ID == id {
+			return c.records[i], i, true
 		}
 	}
 	return profile.Record{}, -1, false
@@ -189,36 +275,26 @@ func (c *client) activeNetworkName() string {
 }
 
 func (c *client) showHome() {
-	clear(c.subscribers)
+	c.homeDirty = false
+	c.main = nil
+	c.subscribers = nil
 	c.refreshTime = nil
-	defer c.refreshTray()
 
-	var menu *dialog.CustomDialog
-	closeMenu := func() {
-		if menu != nil {
-			menu.Hide()
-			menu = nil
+	if c.nav != nil {
+		c.nav.detach()
+		if c.nav.cancelExpiry != nil {
+			c.nav.cancelExpiry()
 		}
+		c.nav = nil
 	}
-	add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { closeMenu(); c.importFile(nil) })
-	request := action(c.T("request.new"), theme.DocumentCreateIcon(), func() { closeMenu(); c.newRequest() })
-	language := c.languageButton(closeMenu)
 	busy := widget.NewActivity()
-	c.subscribe(func() {
-		if c.busy {
-			add.Disable()
-			request.Disable()
-			busy.Show()
-			busy.Start()
-		} else {
-			add.Enable()
-			request.Enable()
-			busy.Stop()
-			busy.Hide()
-		}
-	})
 	r, ok := c.viewedRecord()
 	if !ok {
+		add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { c.importFile(nil, false) })
+		request := action(c.T("request.new"), theme.DocumentCreateIcon(), c.newRequest)
+		var language *widget.Button
+		language = action(c.T("language.title"), languageIcon, func() { c.showLanguages(language) })
+		c.bindNetworkActions(busy, add, request)
 		add.Importance = widget.HighImportance
 		add.Alignment, request.Alignment = widget.ButtonAlignCenter, widget.ButtonAlignCenter
 		guide := bodyText(c.T("network.empty"))
@@ -226,79 +302,35 @@ func (c *client) showHome() {
 		box := container.NewVBox(layout.NewSpacer(),
 			pad(0, 4, c.brand(76)), container.NewCenter(heading("Waysplice")),
 			pad(0, 8, guide), add, request, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
-		c.window.SetContent(container.NewVScroll(pad(24, 16, container.New(maxWidthLayout{max: 328}, box))))
+		c.setHomeContent(container.NewVScroll(pad(24, 16, container.New(maxWidthLayout{max: 328}, box))))
+		c.refreshTray()
 		return
 	}
 
-	networks := container.NewVBox()
-	for _, rec := range c.records {
-		var suffix string
-		icon := theme.ComputerIcon()
-		switch {
-		case len(rec.CSR) > 0:
-			icon, suffix = theme.DocumentCreateIcon(), c.T("request.pending")
-		case !time.Now().Before(minExpiry(rec)):
-			icon, suffix = theme.WarningIcon(), c.T("label.expired")
-		case rec.Profile.Mode == service.ModeForward:
-			suffix = c.T("network.forwardBadge")
-		default:
-			suffix = "VPN"
-		}
-		badge := widget.NewLabel("")
-		badge.SizeName = theme.SizeNameCaptionText
-		c.subscribe(func() {
-			text := suffix
-			if c.cancel != nil && c.activeID == rec.ID {
-				text = c.stateText(c.update.State)
-			}
-			if text != badge.Text {
-				badge.SetText(text)
-			}
-		})
-		networks.Add(newRow(rec.Name, icon, badge, rec.ID == r.ID, func() {
-			closeMenu()
-			c.switchTo(rec.ID)
-		}))
-	}
-	actions := container.NewVBox(widget.NewSeparator(), add, request, language)
-	var more *widget.Button
-	more = action("", theme.MoreVerticalIcon(), func() { c.manageNetwork(more) })
+	started := time.Now()
+	c.nav = c.newNavigation(busy)
+	var more *rowButton
+	more = newRowButton(c.T("network.manage"), theme.MoreVerticalIcon(), func() { c.manageNetwork(more) })
 	title := heading(r.Name)
+	c.feedback = widget.NewLabel("")
+	c.feedback.Importance = widget.SuccessImportance
+	c.feedback.Hide()
 	title.Truncation = fyne.TextTruncateEllipsis
 
-	var left, switcher fyne.CanvasObject
-	if c.mobile {
-		switcher = action("", theme.MenuIcon(), func() {
-			side := container.NewVBox(networks, actions)
-			menu = c.details(c.T("network.list"), side)
-		})
-	} else {
-		brand := container.NewHBox(c.brand(32), heading("Waysplice"))
-		list := container.NewVScroll(networks)
-		list.SetMinSize(fyne.NewSize(212, 48))
-		nav := container.NewBorder(container.NewVBox(brand, widget.NewLabel(c.T("network.list"))), actions, nil, nil, list)
-		left = newThemedCard(panel, 0, 12, 16, nav)
-	}
-	header := container.NewBorder(nil, nil, switcher, container.NewHBox(busy, more), title)
-	content := container.New(layout.NewCustomPaddedVBoxLayout(12))
+	header := container.NewBorder(nil, nil, c.nav.menu, container.NewHBox(centerY(c.feedback), busy, more), centerY(title))
+	content := container.New(layout.NewCustomPaddedVBoxLayout(dp(12)))
 
 	active := widget.NewLabel("")
 	active.Truncation = fyne.TextTruncateEllipsis
 	show := action(c.T("action.view"), theme.NavigateNextIcon(), func() { c.switchTo(c.activeID) })
 	stop := action(c.T("action.disconnect"), theme.LogoutIcon(), func() { c.stop(nil) })
-	var bannerContent *fyne.Container
-	if c.mobile {
-		bannerContent = container.NewVBox(active, container.NewHBox(show, stop))
-	} else {
-		bannerContent = container.NewBorder(nil, nil, nil, container.NewHBox(show, stop), active)
-	}
-	banner := card(selected, bannerContent)
+	banner := card(selected, container.New(&actionLayout{}, active, container.NewHBox(show, stop)))
 	c.subscribe(func() {
 		if c.cancel == nil || c.activeID == r.ID {
 			banner.Hide()
 			return
 		}
-		active.SetText(c.stateText(c.update.State) + " · " + c.activeNetworkName())
+		setLabelText(active, c.stateText(c.update.State)+" · "+c.activeNetworkName())
 		if c.update.State == platform.Stopping || c.busy {
 			stop.Disable()
 		} else {
@@ -308,11 +340,12 @@ func (c *client) showHome() {
 	})
 	content.Add(banner)
 	if len(r.CSR) > 0 {
-		activate := widget.NewButtonWithIcon(c.T("request.import"), theme.FolderOpenIcon(), func() { c.importFile(&r) })
+		activate := widget.NewButtonWithIcon(c.T("request.import"), theme.FolderOpenIcon(), func() { c.importFile(&r, false) })
 		activate.Importance = widget.HighImportance
 		content.Add(card(panel, container.NewVBox(
 			heading(c.T("request.waiting")),
 			bodyText(c.T("request.hint")),
+			c.fingerprint("SPKI", r.RequestFingerprint()),
 			c.copyAndExport(c.T("request.copy"), c.T("request.export"), sanitizeFilename(r.Name)+".csr", func() string { return string(r.CSR) }),
 			pad(0, 4, activate),
 		)))
@@ -329,8 +362,11 @@ func (c *client) showHome() {
 		scroll.SetMinSize(fyne.NewSize(296, 160))
 	}
 	body := container.NewBorder(pad(0, 4, header), nil, nil, nil, scroll)
-	column := container.New(maxWidthLayout{max: 760}, body)
-	c.window.SetContent(container.NewBorder(nil, nil, left, nil, pad(x, y, column)))
+	c.main = container.NewStack(body)
+	column := container.New(maxWidthLayout{max: 760}, c.main)
+	c.setHomeContent(container.New(c.nav, c.nav.dock, pad(x, y, column)))
+	c.refreshTray()
+	c.nav.scheduleExpiry(started)
 }
 
 func minExpiry(rec profile.Record) time.Time {
@@ -341,22 +377,18 @@ func minExpiry(rec profile.Record) time.Time {
 	return exp
 }
 
-func sanitizeFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "node"
-	}
-	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "-", "?", "-", "\"", "-", "<", "-", ">", "-", "|", "-")
-	return replacer.Replace(name)
-}
-
 func (c *client) showState(u platform.Update) {
+	now := time.Now()
 	stateChanged := c.update.State != u.State
 	if stateChanged {
-		c.events = append(c.events, event{Time: time.Now(), State: u.State})
-		if len(c.events) > 100 {
-			c.events = slices.Clone(c.events[len(c.events)-100:])
+		c.history.events = append(c.history.events, stateEvent{at: now, state: u.State})
+		if len(c.history.events) > 100 {
+			c.history.events = slices.Clone(c.history.events[len(c.history.events)-100:])
 		}
+	}
+	if u.Result.Snapshot.Node.Started {
+		c.history.snapshot = u.Result.Snapshot
+		c.history.sampled = now
 	}
 	c.update = u
 	c.syncTicker(u.State == platform.Online)
@@ -364,6 +396,7 @@ func (c *client) showState(u platform.Update) {
 	if stateChanged {
 		c.refreshTray()
 	}
+	c.promptBackground()
 }
 
 func (c *client) syncTicker(run bool) {
@@ -397,15 +430,15 @@ func (c *client) syncTicker(run bool) {
 	}()
 }
 
-func (c *client) start(rec profile.Record) {
+func (c *client) start(rec profile.Record, afterSave bool) {
 	if c.cancel != nil || c.busy {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	commands := make(chan platform.Command, 1)
-	c.commands, c.cancel, c.activeID, c.failure = commands, cancel, rec.ID, nil
-	c.events = nil
-	c.eventsID = rec.ID
+	c.commands, c.cancel, c.activeID = commands, cancel, rec.ID
+	c.history = sessionHistory{networkID: rec.ID}
+	c.backgroundPending = c.background != nil && !afterSave
 	state := platform.Permission
 	if rec.Profile.Mode == service.ModeForward {
 		state = platform.Connecting
@@ -431,7 +464,10 @@ func (c *client) start(rec profile.Record) {
 			state := platform.Idle
 			if ctx.Err() == nil && err != nil && !errors.Is(err, context.Canceled) {
 				state = platform.Failed
-				c.failure = err
+				c.history.failure = err
+				if afterSave && !c.history.snapshot.Node.Started {
+					c.history.failure = errors.Join(i18n.Problem{Code: "error.restart"}, err)
+				}
 			}
 			cancel()
 			c.showState(platform.Update{State: state})
@@ -468,10 +504,14 @@ func (c *client) selectNetwork(id string) {
 }
 
 func (c *client) switchTo(id string) {
-	if c.busy || id == "" || id == c.viewingID {
+	if id == "" || c.busy {
 		return
 	}
-	c.selectNetwork(id)
+	c.leave(nil, func() {
+		if id != c.viewingID {
+			c.selectNetwork(id)
+		}
+	})
 }
 
 func (c *client) connectRecord(rec profile.Record) {
@@ -482,21 +522,21 @@ func (c *client) connectRecord(rec profile.Record) {
 		return
 	}
 	if c.cancel == nil {
-		c.start(rec)
+		c.start(rec, false)
 		return
 	}
 	if c.activeID == rec.ID {
 		return
 	}
 	activeID := c.activeID
-	scroll := container.NewVScroll(bodyText(c.T("network.switch", c.activeNetworkName(), rec.Name)))
-	d := dialog.NewCustomConfirm(c.T("action.switchNetwork"), c.T("action.switch"), c.T("action.cancel"), scroll, func(ok bool) {
-		if ok && !c.busy && c.activeID == activeID && c.update.State != platform.Stopping {
-			c.stop(func() { c.start(rec) })
+	d := c.newDialog(c.T("action.switchNetwork"), c.T("action.switch"), bodyText(c.T("network.switch", c.activeNetworkName(), rec.Name)))
+	d.submit.OnTapped = func() {
+		d.close()
+		if !c.busy && c.activeID == activeID && c.update.State != platform.Stopping {
+			c.stop(func() { c.start(rec, false) })
 		}
-	}, c.window)
-	c.fitDialog(d, scroll)
-	c.showDialog(d)
+	}
+	d.show()
 }
 
 func (c *client) send(req platform.Request, reply func(platform.Result, error)) {
@@ -504,8 +544,15 @@ func (c *client) send(req platform.Request, reply func(platform.Result, error)) 
 		reply(platform.Result{}, i18n.Problem{Code: "error.ended"})
 		return
 	}
+	session := c.commands
 	command := platform.Command{Request: req, Reply: func(result platform.Result, err error) {
-		fyne.Do(func() { reply(result, err) })
+		fyne.Do(func() {
+			if session != c.commands {
+				reply(platform.Result{}, i18n.Problem{Code: "error.ended"})
+				return
+			}
+			reply(result, err)
+		})
 	}}
 	select {
 	case c.commands <- command:

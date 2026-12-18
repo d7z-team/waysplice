@@ -1,4 +1,5 @@
 <resources>
     <string name="forwarding">Portweiterleitung</string>
     <string name="disconnect">Trennen</string>
+    <string name="settings_unavailable">Systemeinstellungen nicht verfügbar.</string>
 </resources>

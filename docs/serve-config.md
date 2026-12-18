@@ -4,7 +4,7 @@
 
 ## 节点配置
 
-下表以 `waysplice run` 读取部署文件为准。[客户端配置包](#客户端配置包)另有默认值和限制。字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
+下表以 `waysplice run` 读取独立 YAML 为准。[客户端配置包](#客户端配置包)另有默认值和限制。字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
 
 ### 凭据与服务
 
@@ -49,7 +49,7 @@
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
 | `multicast.enabled`、`multicast.groups` | `false`、空列表 | 开启组播，列出本机订阅的具体组地址。普通组投递给已知订阅者，全节点组投递给已知成员。 |
 
-`external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
+独立 YAML 中的 `external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 
 ### 连接与带宽上限
 
@@ -62,23 +62,29 @@
 
 ## 客户端配置包
 
-下表说明[网络客户端](client.md#导入与换证)首次导入 `node.yml` 时的行为。空配置写作 `{}`。在 Go 中显式指定 `Profile.Mode` 或 `Profile.Forwards` 时，按[内存部署](integration.md#内存部署)的覆盖规则处理。
+完整配置包是扩展名为 `.waysplice` 或 `.zip` 的 ZIP，可用 [CLI](cli.md#run)、[网络客户端](client.md#导入与换证)或 [Go 服务](integration.md#内存部署)加载。归档根目录包含 `node.yml` 和[默认路径](#凭据与服务)下的 `pki/root.pem`、`pki/node.pem`、`pki/grant.pem`、`pki/node.key`。空配置写作 `{}`。
 
-| 配置项 | 导入行为 |
-| --- | --- |
-| `interface.mode` | `tun`、`external` 使用 VPN，`netstack` 使用端口转发。省略时有转发规则选端口转发，否则选 VPN。`none` 仅用于文件部署。 |
-| `forwards` | 仅端口转发模式可用。`tun`、`external` 与非空转发列表互斥。 |
-| `transport.listen` | 省略时使用随机 UDP 端口。VPN 模式下显式指定的物理监听端口为 0 或至少 1024。 |
-| `pki`、`trust` | 凭据使用[默认路径](#凭据与服务)。可用 `trust.deny_peers`，文件拒绝名单 `trust.deny_certificates` 留空。吊销证据仅缓存在内存中。 |
-| 宿主管理的选项 | 省略 `management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。在客户端单独配置 [VPN DNS](client.md#vpn-dns)。 |
+归档和解压后的文件总量各限 2 MiB。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时去掉外层文件夹和其他附件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
+
+| 设置 | 独立 YAML | 包内 `node.yml` |
+| --- | --- | --- |
+| 省略 `interface.mode` | `netstack` | 有转发规则时选端口转发，否则选 VPN |
+| 指定模式 | 按[接口类型](#ip-接口与路由)启动 | `netstack` 为端口转发，`tun` 和 `external` 均选择 VPN，设备由宿主决定。`forwards` 仅适用于端口转发 |
+| 省略 `transport.listen` | 可用地址族的 UDP 4242 | 可用地址族的随机 UDP 端口 |
+| 显式监听 | 仅监听列出的地址，`listen: {}` 仅向外拨 TCP | 同左。VPN 的物理监听端口须为 0 或至少 1024 |
+| Linux 原生 TUN | 导入默认路由需[配置路由表与策略规则](serve.md#配置默认路由) | 自动设置双栈策略路由，使用表 31842、优先级 11000 和外层 mark `0x5753`。冲突时启动失败，退出时清理 |
+
+包内凭据路径固定，可配置 [`trust.deny_peers`](#吊销)。省略 `trust.deny_certificates`、`management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。Linux CLI 可用 [`--socket`](cli.md#run) 开启本机管理接口。[VPN DNS](client.md#vpn-dns) 由客户端在本机设置。
+
+用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时会把省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 会明确写入模式，将自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
 
 ## 配置生效范围
 
-以下操作适用于文件部署。图形客户端的[连接设置](client.md#连接模式)按网络保存在本机。
+下表适用于 CLI 和 Go 的 `Service.Reload`。[查看重载结果](serve.md#在线重载) · [图形客户端保存与重连](client.md#编辑与生效)
 
 | 操作 | 生效方式 |
 | --- | --- |
-| 在原路径替换身份链和授权链 | 同一公钥、双栈主地址、普通根和集群 CA 时可[在线重载](serve.md#在线重载)。 |
+| 替换身份链和授权链 | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
 | 更新 `trust`、`path_policy`、新增或替换 `firewall` | 各项独立重载。防火墙两方向作为一个整体校验。 |
 | 关闭已启用的防火墙 | 省略整个 `firewall` 并重启。`firewall: {}` 表示双向拒绝，可立即重载。 |
 | 更换身份、信任锚、凭据文件路径或修改其他启动设置 | 重启。仅调整 `static_peers` 或 `routes.accept` 的顺序不影响运行。 |
@@ -164,8 +170,8 @@ path_policy:
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
 | `trust.deny_peers` | 空列表 | 按 [PeerID](pki.md#身份标识) 拒绝使用该公钥的所有证书。 |
-| `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
+| `trust.deny_certificates` | 空列表 | 仅独立 YAML 可用。每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
-证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。文件部署在配置目录下按需创建 `.waysplice/revocation` 缓存，保留签名证据、版本和已知吊销。凭据目录只需可读。
+证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。每轮策略复核共用 15 秒的网络查询时限。
 
-每轮策略复核共用 15 秒的网络查询时限。重启后可复用仍在签名有效期内的缓存。[触发复核](serve.md#在线重载) · [检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)
+独立 YAML 部署在配置目录下按需创建 `.waysplice/revocation`，保留签名证据、版本和已知吊销。凭据目录只需可读。重启后可复用仍在签名有效期内的缓存。配置包和内存部署只在本次运行中缓存证据。[触发复核](serve.md#在线重载) · [检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)

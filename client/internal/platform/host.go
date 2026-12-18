@@ -5,22 +5,25 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
-// Profile and DNS are supplied once at startup. A live replacement only
-// carries the public certificates and reuses the active private key.
+// Live updates carry one public policy or certificate pair, never a full profile.
 type Request struct {
 	Profile     *service.Profile `json:",omitempty"`
 	DNS         *profile.DNS     `json:",omitempty"`
 	Node, Grant []byte           `json:",omitempty"`
 	IP          netip.Addr
+	Firewall    *firewall.Config      `json:",omitempty"`
+	Paths       *waysplice.PathPolicy `json:",omitempty"`
 }
 
 type Result struct {
@@ -77,21 +80,51 @@ func (h *host) start(ctx context.Context) error {
 	return nil
 }
 
-// Preserve the last accepted credentials for recovery if validation fails.
-func (h *host) replaceCertificates(ctx context.Context, req Request) error {
-	if h.svc == nil {
-		return service.ErrInterfaceUnavailable
+func (h *host) apply(ctx context.Context, req Request) error {
+	if req.IP.IsValid() {
+		return i18n.Problem{Code: "error.modeMismatch"}
 	}
 	previous := h.active
 	next := *previous
-	next.Node, next.Grant = req.Node, req.Grant
-	h.active = &next
-	report, err := h.svc.Reload(ctx)
-	if err == nil && (len(report.Failed) > 0 || len(report.Restart) > 0) {
-		err = fmt.Errorf("reload failed %v, restart %v", report.Failed, report.Restart)
+	var field string
+	switch {
+	case req.Node != nil || req.Grant != nil:
+		if len(req.Node) == 0 || len(req.Grant) == 0 || req.Firewall != nil || req.Paths != nil {
+			return i18n.Problem{Code: "error.modeMismatch"}
+		}
+		field = "credentials"
+		next.Node, next.Grant = req.Node, req.Grant
+	case req.Firewall != nil && req.Paths == nil:
+		field = "firewall"
+		next.Firewall, next.DisableFirewall = req.Firewall, false
+	case req.Paths != nil && req.Firewall == nil:
+		field = "path_policy"
+		next.PathPolicy = req.Paths
+	default:
+		return i18n.Problem{Code: "error.modeMismatch"}
 	}
-	if err != nil {
-		h.active = previous
+	if h.svc == nil {
+		return service.ErrInterfaceUnavailable
+	}
+	reload := func() (localapi.Report, error) {
+		report, err := h.svc.Reload(ctx)
+		if err == nil && (len(report.Failed) > 0 || len(report.Restart) > 0) {
+			err = fmt.Errorf("reload failed %v, restart %v", report.Failed, report.Restart)
+		}
+		return report, err
+	}
+	h.active = &next
+	report, err := reload()
+	if err == nil {
+		return nil
+	}
+	h.active = previous
+	// A policy can take effect even if another part of revalidation fails.
+	if slices.Contains(report.Applied, field) {
+		if _, restoreErr := reload(); restoreErr != nil {
+			h.stop()
+			return errors.Join(err, i18n.Problem{Code: "error.restore"}, restoreErr)
+		}
 	}
 	return err
 }
@@ -147,9 +180,10 @@ func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Re
 
 func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 	var err error
+	mutating := req.Firewall != nil || req.Paths != nil || req.Node != nil || req.Grant != nil
 	switch {
 	case h.active == nil:
-		if req.Profile == nil || req.Profile.Mode != h.mode ||
+		if req.Profile == nil || req.Profile.Mode != h.mode || req.IP.IsValid() || mutating ||
 			h.mode == service.ModeVPN && len(req.Profile.Forwards) > 0 ||
 			h.mode == service.ModeForward && req.DNS != nil {
 			return Result{}, i18n.Problem{Code: "error.modeMismatch"}
@@ -161,8 +195,8 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 		err = h.start(ctx)
 	case req.Profile != nil || req.DNS != nil:
 		return Result{}, i18n.Problem{Code: "error.reconnect"}
-	case req.Node != nil || req.Grant != nil:
-		err = h.replaceCertificates(ctx, req)
+	case mutating:
+		err = h.apply(ctx, req)
 	}
 	if err != nil || h.svc == nil {
 		return Result{}, err
@@ -176,6 +210,9 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 	if errors.Is(err, service.ErrInterfaceUnavailable) {
 		h.retryUplink()
 		out, err = Result{}, nil
+	}
+	if mutating && err != nil {
+		h.stop()
 	}
 	return out, err
 }

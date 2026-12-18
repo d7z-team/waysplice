@@ -23,7 +23,15 @@ import (
 // missing or replaced. Start a new service to acquire its current index.
 var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
 
-type endpoints struct{ UDP, TCP []netip.AddrPort }
+type endpoints struct {
+	UDP, TCP []netip.AddrPort `yaml:",omitempty"`
+}
+
+const defaultUDPPort = 4242
+
+func udpListeners(port uint16) *endpoints {
+	return &endpoints{UDP: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), port), netip.AddrPortFrom(netip.IPv6Unspecified(), port)}}
+}
 
 func (e *endpoints) equal(other *endpoints) bool {
 	if e == nil || other == nil {
@@ -81,7 +89,7 @@ func (c *config) prepareTransport() error {
 			if !ep.Address.IsValid() || ep.Address.Addr().Is4In6() || ep.Address.Addr().IsMulticast() || seen[family] {
 				return fmt.Errorf("transport.listen: invalid or duplicate %s listener", family)
 			}
-			if c.host.Profile != nil && c.Interface.Mode != "netstack" && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
+			if c.portable && c.Interface.Mode != "netstack" && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
 				return errors.New("VPN listener port must be zero or at least 1024")
 			}
 			seen[family] = true
@@ -127,7 +135,7 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 			resource.Close()
 		}
 	}()
-	if c.host.Profile == nil {
+	if !c.portable {
 		opts.Auth.RevocationCacheDir = c.resolve(".waysplice/revocation")
 	}
 	dialer := c.hostDialer()
@@ -141,11 +149,11 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 	}
 	listen := c.Transport.Listen
 	if listen == nil {
-		port := uint16(4242)
-		if c.host.Profile != nil {
+		port := uint16(defaultUDPPort)
+		if c.portable {
 			port = 0
 		}
-		listen = &endpoints{UDP: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), port), netip.AddrPortFrom(netip.IPv6Unspecified(), port)}}
+		listen = udpListeners(port)
 	}
 	for _, ep := range listen.list() {
 		family := socketNetwork(ep.Network, ep.Address.Addr())

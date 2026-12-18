@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.ConnectivityManager
@@ -35,6 +36,8 @@ class ForwardService : Service() {
 
 internal class NetworkSession(private val service: Service) {
     companion object {
+        const val VPN_CHANNEL = "vpn"
+        const val FORWARD_CHANNEL = "forward"
         @Volatile private var current: WeakReference<NetworkSession>? = null
         var language = ""
             set(value) {
@@ -44,6 +47,13 @@ internal class NetworkSession(private val service: Service) {
             }
         val active get() = current?.get()
         val tunnel get() = active?.service as? MeshVPN
+
+        fun localized(context: Context): Context {
+            if (language.isEmpty()) return context
+            val config = Configuration(context.resources.configuration)
+            config.setLocale(Locale.forLanguageTag(language))
+            return context.createConfigurationContext(config)
+        }
     }
 
     private var name = ""
@@ -106,20 +116,24 @@ internal class NetworkSession(private val service: Service) {
         return Service.START_NOT_STICKY
     }
 
-    private fun refreshNotification() {
+    fun refreshNotification() {
         val id = session
         if (id == 0) return
         val notifications = service.getSystemService(NotificationManager::class.java)
-        if (notifications.areNotificationsEnabled()) notifications.notify(id, notification(id))
+        if (notifications.areNotificationsEnabled()) {
+            try {
+                notifications.notify(id, notification(id))
+            } catch (_: SecurityException) {
+                // Permission can be revoked between checking and posting.
+            }
+        }
     }
 
     private fun notification(id: Int): Notification {
-        val config = Configuration(service.resources.configuration)
-        if (language.isNotEmpty()) config.setLocale(Locale.forLanguageTag(language))
-        val context = service.createConfigurationContext(config)
+        val context = localized(service)
         val title = if (vpn) "VPN" else context.getString(R.string.forwarding)
         val contentTitle = if (name.isNotEmpty()) "Waysplice $title · $name" else "Waysplice $title"
-        val channel = if (vpn) "vpn" else "forward"
+        val channel = if (vpn) VPN_CHANNEL else FORWARD_CHANNEL
         service.getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(channel, title, NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(service, 0, Intent(service, WayspliceActivity::class.java), PendingIntent.FLAG_IMMUTABLE)

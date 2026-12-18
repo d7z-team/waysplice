@@ -29,11 +29,13 @@ waysplice run --check -c node.yml
 waysplice run -c node.yml
 ```
 
+使用完整配置包时，两条命令都改用 `-c office.waysplice`。
+
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--config FILE`、`-c FILE` | `node.yml` | 节点配置文件。 |
+| `--config FILE`、`-c FILE` | `node.yml` | 扩展名为 `.waysplice` 或 `.zip`（忽略大小写）时读取[完整配置包](serve-config.md#客户端配置包)，其余按独立 YAML 读取。 |
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
-| `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
+| `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由独立 YAML 的 `management` 决定，配置包默认关闭。 |
 
 Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。
 

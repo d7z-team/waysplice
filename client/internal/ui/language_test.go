@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,8 +47,7 @@ func TestLanguageSelection(t *testing.T) {
 	test.Tap(button(t, desktop.window.Content(), desktop.T("language.title")))
 	menus := controls[*widget.PopUpMenu](desktop.window.Canvas().Overlays().Top())
 	require.NotEmpty(t, menus)
-	menus[0].ActivateNext()
-	menus[0].TriggerLast()
+	tapMenuItem(t, menus[0], desktop.T("language.auto"))
 	require.Nil(t, desktop.window.Canvas().Overlays().Top())
 	require.Empty(t, app.Preferences().String(prefLanguage))
 	require.Equal(t, automatic, desktop.Language)
@@ -60,7 +60,7 @@ type testTray struct {
 
 func (t *testTray) SetSystemTrayMenu(menu *fyne.Menu) { t.menu = menu }
 
-func TestLanguageChangePreservesSessionAndDraft(t *testing.T) {
+func TestSettingsChangePreservesSessionAndDraft(t *testing.T) {
 	for _, mode := range []string{service.ModeVPN, service.ModeForward} {
 		t.Run(mode, func(t *testing.T) {
 			app := testApp(t)
@@ -78,7 +78,7 @@ func TestLanguageChangePreservesSessionAndDraft(t *testing.T) {
 				records:   []profile.Record{rec},
 				viewingID: rec.ID,
 				activeID:  rec.ID,
-				eventsID:  rec.ID,
+				history:   sessionHistory{networkID: rec.ID},
 				cancel:    cancel,
 				commands:  commands,
 			}
@@ -92,25 +92,35 @@ func TestLanguageChangePreservesSessionAndDraft(t *testing.T) {
 			defer c.syncTicker(false)
 			logText := func() string {
 				c.diagnostics(rec)
-				overlay := c.window.Canvas().Overlays().Top()
-				test.Tap(button(t, overlay, c.T("diagnostics.copy")))
-				test.Tap(button(t, overlay, c.T("action.close")))
-				return app.Clipboard().Content()
+				overlay := c.page.content
+				copyLog := button(t, overlay, c.T("diagnostics.copy"))
+				runWithFeedback(t, func() { test.Tap(copyLog) })
+				c.popPages(nil)
+				sampled, contents, _ := strings.Cut(app.Clipboard().Content(), "\n")
+				require.Equal(t, "snapshot="+c.history.sampled.UTC().Format(time.RFC3339), sampled)
+				return contents
 			}
 			before := logText()
 			require.Contains(t, before, "sent_bytes=512 ")
 			require.Contains(t, before, "Z  online")
 			c.renameNetwork(rec)
 			overlay := c.window.Canvas().Overlays().Top()
-			name := controls[*widget.Entry](overlay)[0]
+			name := controls[*formEntry](overlay)[0]
 			name.SetText("東京")
 			c.chooseLanguage("de")
+			p := app.Settings().Theme().(*palette)
+			p.appearance = platform.DesktopAppearance(0xff1266cc)
+			app.Settings().SetTheme(p)
 			c.showState(update)
 			c.chooseLanguage("ja")
+			c.display = platform.DisplayMetrics{Density: 1, Text: 17, Heading: 27, Subheading: 21, Caption: 13}
+			require.False(t, c.applyPendingSettings())
 			require.Equal(t, i18n.English, c.Language)
+			require.Same(t, overlay, c.window.Canvas().Overlays().Top())
 			require.Equal(t, "東京", name.Text)
 			test.Tap(button(t, overlay, c.T("action.cancel")))
 			require.Equal(t, i18n.Language("ja"), c.Language)
+			require.Equal(t, c.display, app.Settings().Theme().(*palette).display)
 			require.Equal(t, rec.Name, c.records[0].Name)
 			require.Equal(t, before, logText())
 			c.setBusy(true)
@@ -124,7 +134,7 @@ func TestLanguageChangePreservesSessionAndDraft(t *testing.T) {
 			require.Equal(t, started, c.update.Started)
 			require.NoError(t, ctx.Err())
 			if mode == service.ModeVPN {
-				test.Tap(button(t, c.window.Content(), c.T("action.disconnect")))
+				test.Tap(connectionAction(t, c.window.Content(), c.T("action.disconnect")))
 			} else {
 				for _, item := range tray.menu.Items {
 					if item.IsQuit {
@@ -138,4 +148,49 @@ func TestLanguageChangePreservesSessionAndDraft(t *testing.T) {
 			require.Contains(t, logText(), "Z  stopping\n")
 		})
 	}
+}
+
+func TestApplicationSettingsWhileConnected(t *testing.T) {
+	c := editingClient(t)
+	tray := &testTray{}
+	c.tray = tray
+	c.activeID, c.cancel = c.viewingID, func() { t.Fatal("settings disconnected the network") }
+	c.window.Resize(fyne.NewSize(924, 684))
+	c.showHome()
+	cv := c.window.Canvas()
+	c.connectionSettings(c.records[0])
+	mode := controls[*widget.RadioGroup](c.page.content)[0]
+	mode.SetSelected(c.T("network.forward"))
+	tapRow(t, c.window.Content(), c.T("preferences.title"))
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.cancel")))
+	require.True(t, c.page.dirty())
+	require.Equal(t, c.T("network.forward"), mode.Selected)
+	tapRow(t, c.window.Content(), c.T("preferences.title"))
+	test.Tap(button(t, cv.Overlays().Top(), c.T("action.discard")))
+	require.Equal(t, service.ModeVPN, c.records[0].Profile.Mode)
+	tapRow(t, c.page.content, c.T("language.title"))
+	menu := controls[*widget.PopUpMenu](cv.Overlays().Top())[0]
+	tapMenuItem(t, menu, "Deutsch")
+	require.Equal(t, i18n.Language("de"), c.Language)
+	require.Equal(t, "de", c.app.Preferences().String(prefLanguage))
+	require.NotNil(t, c.page)
+	require.Contains(t, labelText(c.page.content), "Deutsch")
+	for _, action := range []string{"", "tray", "quit"} {
+		tapRow(t, c.page.content, c.T("preferences.close"))
+		menu := controls[*widget.PopUpMenu](cv.Overlays().Top())[0]
+		tapMenuItem(t, menu, c.closeActionText(action))
+		require.Equal(t, action, c.app.Preferences().String(prefCloseAction))
+		require.Contains(t, labelText(c.page.content), c.closeActionText(action))
+	}
+	for _, item := range tray.menu.Items {
+		if item.Label == c.T("tray.ask") {
+			item.Action()
+			break
+		}
+	}
+	require.Empty(t, c.app.Preferences().String(prefCloseAction))
+	require.Contains(t, labelText(c.page.content), c.T("preferences.ask"))
+	tapRow(t, c.window.Content(), c.records[0].Name)
+	require.Nil(t, c.page)
+	require.Equal(t, c.records[0].ID, c.activeID)
 }
