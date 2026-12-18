@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/service"
 
 	"github.com/Microsoft/go-winio"
@@ -113,4 +114,9 @@ func DialUI(ctx context.Context, addr, parent string) (net.Conn, error) {
 // ServeVPN hosts only native interfaces in the privileged helper.
 func ServeVPN(ctx context.Context, conn net.Conn) error {
 	return serveControl(ctx, conn, service.Options{}, nil)
+}
+
+func ReadLanguages() (i18n.Preferences, error) {
+	tags, err := windows.GetUserPreferredUILanguages(windows.MUI_LANGUAGE_NAME)
+	return i18n.Preferences{System: tags}, err
 }

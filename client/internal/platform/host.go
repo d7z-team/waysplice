@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/service/localapi"
@@ -25,7 +26,7 @@ type Request struct {
 type Result struct {
 	Snapshot   localapi.Snapshot
 	Paths      []waysplice.PathStatus
-	Error      string
+	Error      *i18n.Problem
 	Recovering bool
 }
 
@@ -131,7 +132,8 @@ func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Re
 			out, err = h.handleRequest(ctx, req)
 		}
 		if err != nil {
-			out.Error = err.Error()
+			problem := i18n.Describe(err)
+			out.Error = &problem
 		}
 		out.Recovering = h.retry != nil
 		if e := reply(out); e != nil {
@@ -150,7 +152,7 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 		if req.Profile == nil || req.Profile.Mode != h.mode ||
 			h.mode == service.ModeVPN && len(req.Profile.Forwards) > 0 ||
 			h.mode == service.ModeForward && req.DNS != nil {
-			return Result{}, errors.New("配置与连接模式不匹配")
+			return Result{}, i18n.Problem{Code: "error.modeMismatch"}
 		}
 		h.active = req.Profile
 		if req.DNS != nil {
@@ -158,7 +160,7 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 		}
 		err = h.start(ctx)
 	case req.Profile != nil || req.DNS != nil:
-		return Result{}, errors.New("修改连接设置需要重新连接")
+		return Result{}, i18n.Problem{Code: "error.reconnect"}
 	case req.Node != nil || req.Grant != nil:
 		err = h.replaceCertificates(ctx, req)
 	}

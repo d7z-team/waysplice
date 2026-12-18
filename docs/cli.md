@@ -47,7 +47,7 @@ waysplice status --ip fd13::2 --json
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--socket PATH` | 当前构建的默认套接字 | 安装包使用 `/run/waysplice/waysplice.sock`。源码构建按用户运行目录选址。须与服务端一致。 |
+| `--socket PATH` | 当前构建的默认套接字 | 须与运行节点的[管理套接字路径](serve.md#查询正在运行的节点)一致。 |
 | `--ip IP` | 空 | 从本机快照查询集群地址、VIP 或下游地址的归属和已有路径，不发起探测。 |
 | `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
 

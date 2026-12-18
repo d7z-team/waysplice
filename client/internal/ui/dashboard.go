@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -21,7 +22,7 @@ import (
 
 func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	status := heading("")
-	status.Wrapping = fyne.TextWrapBreak
+	status.Wrapping = fyne.TextWrapWord
 	hint := bodyText("")
 	failure := bodyText("")
 	failure.Importance = widget.DangerImportance
@@ -38,8 +39,14 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	spinner := widget.NewActivity()
 	stateIcon := widget.NewIcon(theme.LoginIcon())
 	indicator := container.NewCenter(container.NewStack(stateIcon, spinner))
-	summary := container.NewBorder(nil, nil, indicator, container.NewCenter(toggle), status)
-	hero := newThemedCard(panel, 16, 16, 10, container.New(layout.NewCustomPaddedVBoxLayout(0), summary, hint, failure))
+	var summary *fyne.Container
+	if c.mobile {
+		summary = container.NewVBox(container.NewBorder(nil, nil, indicator, nil, status), hint, failure, toggle)
+	} else {
+		summary = container.New(layout.NewCustomPaddedVBoxLayout(0),
+			container.NewBorder(nil, nil, indicator, container.NewCenter(toggle), status), hint, failure)
+	}
+	hero := newThemedCard(panel, 16, 16, 10, summary)
 	content.Add(hero)
 
 	addresses := container.NewVBox()
@@ -52,34 +59,34 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 			addresses.Add(widget.NewSeparator())
 		}
 		addr := ip.String()
-		copyIP := newCopyButton(c.app, "", func() string { return addr })
+		copyIP := c.newCopyButton("", func() string { return addr })
 		addresses.Add(container.NewBorder(nil, nil, widget.NewLabel(label), copyIP, monoText(addr)))
 	}
 	content.Add(card(panel, addresses))
 
 	forward := r.Profile.Mode == service.ModeForward
-	routeName, settingName, settingValue := "路由", "VPN 与 DNS", "系统默认"
+	routeName, settingName, settingValue := c.T("network.routes"), c.T("network.vpn"), c.T("dns.system")
 	var bound []localapi.ForwardStatus
 	var listeners *fyne.Container
 	var listenersCard *themedCard
 	if forward {
-		routeName, settingName, settingValue = "可达网段", "端口转发", fmt.Sprintf("%d 条规则", len(r.Profile.Forwards))
+		routeName, settingName, settingValue = c.T("network.subnets"), c.T("network.forward"), c.T("count.rules", len(r.Profile.Forwards))
 		listeners = container.NewVBox()
-		listenersCard = card(panel, container.NewVBox(widget.NewLabelWithStyle("监听中的端口", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), listeners))
+		listenersCard = card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("forward.bound"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), listeners))
 		listenersCard.Hide()
 		content.Add(listenersCard)
 	} else if n := len(r.DNS.Servers); n > 0 {
-		settingValue = fmt.Sprintf("%d 个服务器", n)
+		settingValue = c.T("count.servers", n)
 	}
 
 	paths := widget.NewLabel("")
-	routes := widget.NewLabel(fmt.Sprintf("%d 个网段", len(r.Info.Routes)))
+	routes := widget.NewLabel(c.T("count.subnets", len(r.Info.Routes)))
 	valid := widget.NewLabel("")
-	fw := widget.NewLabel("未启用")
+	fw := widget.NewLabel(c.T("firewall.disabled"))
 	if rules := r.Info.Firewall; rules != nil {
-		fw.SetText(fmt.Sprintf("入 %d · 出 %d", len(rules.Inbound), len(rules.Outbound)))
+		fw.SetText(c.T("firewall.summary", len(rules.Inbound), len(rules.Outbound)))
 	}
-	scope := routeScope(r)
+	scope := c.routeScope(r)
 	list := container.New(layout.NewCustomPaddedVBoxLayout(0))
 	for _, item := range []struct {
 		name string
@@ -88,16 +95,16 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		open func()
 	}{
 		{settingName, theme.SettingsIcon(), widget.NewLabel(settingValue), func() { c.settings(r) }},
-		{"连接路径", theme.ListIcon(), paths, func() { c.paths(r.ID) }},
+		{c.T("network.paths"), theme.ListIcon(), paths, func() { c.paths(r.ID) }},
 		{routeName, theme.StorageIcon(), routes, func() {
 			c.details(routeName, container.NewVBox(
 				bodyText(fmt.Sprintf("%s  ·  MTU %d", scope, r.Info.MTU)),
 				widget.NewSeparator(),
-				routeListView(r),
+				c.routeListView(r),
 			))
 		}},
-		{"身份与授权", theme.AccountIcon(), valid, func() { c.identityDetails(r) }},
-		{"防火墙", theme.ConfirmIcon(), fw, func() { c.firewall(r) }},
+		{c.T("network.identity"), theme.AccountIcon(), valid, func() { c.identityDetails(r) }},
+		{c.T("network.firewall"), theme.ConfirmIcon(), fw, func() { c.firewall(r) }},
 	} {
 		if len(list.Objects) > 0 {
 			list.Add(widget.NewSeparator())
@@ -106,8 +113,8 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	}
 	content.Add(card(panel, list))
 
-	lookup := widget.NewButtonWithIcon("查询目标 IP", theme.SearchIcon(), func() { c.lookup(r.ID) })
-	diag := widget.NewButtonWithIcon("诊断", theme.InfoIcon(), func() { c.diagnostics(r) })
+	lookup := widget.NewButtonWithIcon(c.T("network.lookup"), theme.SearchIcon(), func() { c.lookup(r.ID) })
+	diag := widget.NewButtonWithIcon(c.T("network.diagnostics"), theme.InfoIcon(), func() { c.diagnostics(r) })
 	content.Add(container.NewGridWithColumns(2, lookup, diag))
 
 	var summaryText, stats string
@@ -123,15 +130,15 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	}
 	c.refreshTime = refreshTime
 	expiry := minExpiry(r)
-	refresh := func() {
+	c.subscribe(func() {
 		remaining := time.Until(expiry)
 		switch {
 		case remaining <= 0:
 			valid.Importance = widget.DangerImportance
-			valid.SetText("已过期")
+			valid.SetText(c.T("label.expired"))
 		case remaining <= 7*24*time.Hour:
 			valid.Importance = widget.WarningImportance
-			valid.SetText(fmt.Sprintf("剩余 %d 天", (remaining-1)/(24*time.Hour)+1))
+			valid.SetText(c.T("count.days", int((remaining-1)/(24*time.Hour))+1))
 		default:
 			valid.Importance = widget.MediumImportance
 			valid.SetText(expiry.Local().Format(time.DateOnly))
@@ -141,19 +148,16 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		var snapshot localapi.Snapshot
 		switch {
 		case active:
-			state = c.update.State
-			if state == "" {
-				state = platform.Connecting
-			}
+			state = cmp.Or(c.update.State, platform.Connecting)
 			snapshot = c.update.Result.Snapshot
 		case remaining <= 0:
 			state = platform.Unauthorized
-		case c.failure != "" && c.eventsID == r.ID:
+		case c.failure != nil && c.eventsID == r.ID:
 			state = platform.Failed
 		}
 
-		if status.Text != string(state) {
-			status.SetText(string(state))
+		if text := c.stateText(state); status.Text != text {
+			status.SetText(text)
 		}
 		bg, icon := panel, theme.LoginIcon()
 		switch state {
@@ -175,18 +179,18 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 			stateIcon.SetResource(icon)
 			stateIcon.Show()
 		}
-		caption, importance := "连接", widget.HighImportance
+		caption, importance := c.T("action.connect"), widget.HighImportance
 		switch {
 		case state == platform.Permission || state == platform.Connecting:
-			caption, importance = "取消", widget.MediumImportance
+			caption, importance = c.T("action.cancel"), widget.MediumImportance
 		case active:
-			caption, importance = "断开", widget.MediumImportance
+			caption, importance = c.T("action.disconnect"), widget.MediumImportance
 		case remaining <= 0:
-			caption = "替换证书"
+			caption = c.T("action.replace")
 		case c.cancel != nil:
-			caption = "切换连接"
+			caption = c.T("action.switchNetwork")
 		case state == platform.Failed:
-			caption = "重试"
+			caption = c.T("action.retry")
 		}
 		if toggle.Text != caption || toggle.Importance != importance {
 			toggle.Importance = importance
@@ -200,7 +204,7 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 
 		summaryText, stats = scope, ""
 		if forward && snapshot.Node.Started {
-			summaryText = fmt.Sprintf("端口转发  ·  已监听 %d 个端口", len(snapshot.Forwards))
+			summaryText = c.T("count.ports", len(snapshot.Forwards))
 		}
 		if state == platform.Online {
 			stats = fmt.Sprintf("\n↑ %s  ·  ↓ %s", formatBytes(snapshot.Traffic.SentBytes), formatBytes(snapshot.Traffic.ReceivedBytes))
@@ -217,11 +221,11 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 			}
 		} else {
 			for _, exit := range snapshot.Exits {
-				exitState := "等待通告"
+				exitState := c.T("route.waiting")
 				if exit.Established > 0 {
-					exitState = "路径已建立"
+					exitState = c.T("route.established")
 				} else if exit.Advertised > 0 {
-					exitState = "已发现"
+					exitState = c.T("label.discovered")
 				}
 				stats += "\n" + exit.Prefix.String() + "  " + exitState
 			}
@@ -230,32 +234,30 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 
 		switch {
 		case state == platform.Failed:
-			failure.SetText(c.failure)
+			failure.SetText(c.Explain(c.failure))
 			failure.Show()
 		case remaining <= 0:
-			failure.SetText("证书或授权已过期，请导入新的签发结果。")
+			failure.SetText(c.T("hint.expired"))
 			failure.Show()
 		case state == platform.Unauthorized:
-			failure.SetText("请在「身份与授权」中检查证书或替换授权。")
+			failure.SetText(c.T("hint.unauthorized"))
 			failure.Show()
 		default:
 			failure.Hide()
 		}
 		if snapshot.Node.Started && state != platform.Stopping {
 			lookup.Enable()
-			paths.SetText(fmt.Sprintf("直连 %d · 中继 %d", snapshot.DirectPaths, snapshot.RelayPaths))
+			paths.SetText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
 		} else {
 			lookup.Disable()
-			paths.SetText("暂无路径")
+			paths.SetText(c.T("paths.none"))
 		}
 		if active || c.eventsID == r.ID {
 			diag.Enable()
 		} else {
 			diag.Disable()
 		}
-	}
-	c.subscribe(refresh)
-	refresh()
+	})
 }
 
 func formatDuration(d time.Duration) string {
@@ -290,9 +292,9 @@ func formatBytes(b uint64) string {
 	}
 }
 
-func routeScope(r profile.Record) string {
+func (c *client) routeScope(r profile.Record) string {
 	if r.Profile.Mode == service.ModeForward {
-		return "端口转发 · 仅用户态网络"
+		return c.T("scope.forward")
 	}
 	var families []string
 	for _, route := range r.Info.Imports {
@@ -305,7 +307,7 @@ func routeScope(r profile.Record) string {
 		}
 	}
 	if len(families) == 0 {
-		return "VPN · 仅指定网段"
+		return c.T("scope.split")
 	}
-	return "VPN · " + strings.Join(families, " / ") + " 默认出口"
+	return c.T("scope.default", strings.Join(families, " / "))
 }

@@ -4,12 +4,12 @@ package platform
 
 import (
 	"context"
-	"errors"
 	"net"
 	"net/netip"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -37,7 +37,7 @@ func configureVPN(ctx context.Context, opts *service.Options, dns profile.DNS) e
 // Always dial a numeric upstream with the same socket policy as the outer transport.
 func physicalResolver(servers []netip.AddrPort) uplinkLookup {
 	return func(ctx context.Context, d *net.Dialer, host string) ([]netip.Addr, error) {
-		failure := errors.New("物理网络没有可用的 DNS 服务器")
+		var failure error = i18n.Problem{Code: "error.uplinkDNS"}
 		for _, server := range servers {
 			if err := ctx.Err(); err != nil {
 				return nil, err

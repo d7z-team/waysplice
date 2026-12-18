@@ -21,32 +21,6 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func (c *client) dialogSize(maxHeight float32) fyne.Size {
-	size := c.window.Canvas().Size()
-	w := min(560, size.Width-24)
-	h := min(504, size.Height-32)
-	if maxHeight > 0 {
-		h = min(h, maxHeight)
-	}
-	return fyne.NewSize(max(240, w), max(164, h))
-}
-
-func (c *client) fitDialog(d dialog.Dialog, scroll *container.Scroll) {
-	// Wrapped labels only report their final height once the viewport has a width.
-	size := c.dialogSize(0)
-	d.Resize(size)
-	height := scroll.Content.MinSize().Height + size.Height - scroll.Size().Height + 8
-	d.Resize(c.dialogSize(height))
-}
-
-func (c *client) details(title string, body fyne.CanvasObject) *dialog.CustomDialog {
-	scroll := container.NewVScroll(body)
-	d := dialog.NewCustom(title, "关闭", scroll, c.window)
-	c.fitDialog(d, scroll)
-	d.Show()
-	return d
-}
-
 func addressLines[T fmt.Stringer](values []T) string {
 	parts := make([]string, len(values))
 	for i, v := range values {
@@ -55,7 +29,7 @@ func addressLines[T fmt.Stringer](values []T) string {
 	return strings.Join(parts, "\n")
 }
 
-func identityFields(rec profile.Record) *fyne.Container {
+func (c *client) identityFields(rec profile.Record) *fyne.Container {
 	info := rec.Info
 	expiry := func(t time.Time) *widget.Label {
 		label := monoText(t.Local().Format(time.DateTime))
@@ -63,28 +37,28 @@ func identityFields(rec profile.Record) *fyne.Container {
 		return label
 	}
 	view := container.NewVBox(
-		kvRow("网络", bodyText(info.Member.Network)),
+		kvRow(c.T("network.title"), bodyText(info.Member.Network)),
 		kvRow("IPv4", monoText(info.Member.IPv4.String())),
 		kvRow("IPv6", monoText(info.Member.IPv6.String())),
-		kvRow("分组", bodyText(cmp.Or(strings.Join(info.Member.Groups, " · "), "无"))),
-		kvRow("节点证书至", expiry(info.NodeExpires)),
-		kvRow("成员授权至", expiry(info.GrantExpires)),
-		kvRow("入口", monoText(cmp.Or(strings.Join(info.Entrypoints, "\n"), "等待入站连接"))),
+		kvRow(c.T("identity.groups"), bodyText(cmp.Or(strings.Join(info.Member.Groups, " · "), c.T("label.none")))),
+		kvRow(c.T("identity.nodeExpiry"), expiry(info.NodeExpires)),
+		kvRow(c.T("identity.grantExpiry"), expiry(info.GrantExpires)),
+		kvRow(c.T("identity.peers"), monoText(cmp.Or(strings.Join(info.Entrypoints, "\n"), c.T("identity.passive")))),
 	)
 	if info.Relay {
-		view.Add(kvRow("中继能力", bodyText("允许转发中继流量")))
+		view.Add(kvRow(c.T("identity.relay"), bodyText(c.T("identity.relayAllowed"))))
 	}
 	if len(info.AnycastIPs) > 0 {
-		view.Add(kvRow("本机任播", monoText(addressLines(info.AnycastIPs))))
+		view.Add(kvRow(c.T("identity.anycast"), monoText(addressLines(info.AnycastIPs))))
 	}
 	if len(info.Member.RoutedPrefixes) > 0 {
-		view.Add(kvRow("可通告网段", monoText(addressLines(info.Member.RoutedPrefixes))))
+		view.Add(kvRow(c.T("identity.prefixes"), monoText(addressLines(info.Member.RoutedPrefixes))))
 	}
 	return view
 }
 
 func (c *client) fingerprint(label, digest string) fyne.CanvasObject {
-	copyValue := newCopyButton(c.app, "", func() string { return digest })
+	copyValue := c.newCopyButton("", func() string { return digest })
 	value := monoText(digest)
 	if len(digest) == 64 {
 		value.Wrapping = fyne.TextWrapWord
@@ -95,39 +69,39 @@ func (c *client) fingerprint(label, digest string) fyne.CanvasObject {
 
 func (c *client) identityDetails(rec profile.Record) {
 	info := rec.Info
-	view := identityFields(rec)
+	view := c.identityFields(rec)
 	ids := container.NewVBox(
-		c.fingerprint("根证书", info.Root), c.fingerprint("集群证书", info.Cluster),
-		widget.NewLabel("节点标识"), monoText(info.Member.ID.String()),
+		c.fingerprint(c.T("identity.root"), info.Root), c.fingerprint(c.T("identity.cluster"), info.Cluster),
+		widget.NewLabel(c.T("identity.node")), monoText(info.Member.ID.String()),
 	)
-	view.Add(widget.NewAccordion(widget.NewAccordionItem("指纹与标识", ids)))
+	view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("identity.fingerprints"), ids)))
 	var d *dialog.CustomDialog
-	replaceBtn := widget.NewButtonWithIcon("替换证书", theme.FolderOpenIcon(), func() {
+	replaceBtn := widget.NewButtonWithIcon(c.T("action.replace"), theme.FolderOpenIcon(), func() {
 		d.Hide()
 		c.importFile(&rec)
 	})
 	view.Add(pad(0, 4, replaceBtn))
-	d = c.details("身份与授权", view)
+	d = c.details(c.T("network.identity"), view)
 }
 
-func routeListView(rec profile.Record) fyne.CanvasObject {
+func (c *client) routeListView(rec profile.Record) fyne.CanvasObject {
 	gateways := make(map[netip.Prefix]string, len(rec.Info.Imports))
 	for _, route := range rec.Info.Imports {
-		name := "自动选择网关"
+		name := c.T("route.auto")
 		if route.Via.IsValid() {
-			name = "经 " + route.Via.String()
+			name = c.T("route.via", route.Via.String())
 		}
 		gateways[route.Prefix] = name
 	}
 	box := container.NewVBox()
 	for _, p := range rec.Info.Routes {
-		box.Add(monoText(p.String() + "  ·  " + cmp.Or(gateways[p], "网络")))
+		box.Add(monoText(p.String() + "  ·  " + cmp.Or(gateways[p], c.T("network.title"))))
 	}
 	for _, p := range rec.Info.Advertise {
-		box.Add(monoText(p.String() + "  ·  本机通告"))
+		box.Add(monoText(p.String() + "  ·  " + c.T("route.advertised")))
 	}
 	if len(box.Objects) == 0 {
-		box.Add(bodyText("无路由条目"))
+		box.Add(bodyText(c.T("route.empty")))
 	}
 	return box
 }
@@ -135,44 +109,44 @@ func routeListView(rec profile.Record) fyne.CanvasObject {
 func (c *client) firewall(rec profile.Record) {
 	f := rec.Info.Firewall
 	if f == nil {
-		c.details("防火墙", bodyText("未启用防火墙，默认允许成员间通信。"))
+		c.details(c.T("network.firewall"), bodyText(c.T("firewall.off")))
 		return
 	}
-	view := container.NewVBox(bodyText("默认策略：未匹配以下放行规则的流量将被拒绝。"))
+	view := container.NewVBox(bodyText(c.T("firewall.policy")))
 	for _, direction := range []struct {
 		name  string
 		rules []firewall.Rule
-	}{{"入站规则", f.Inbound}, {"出站规则", f.Outbound}} {
+	}{{c.T("firewall.inbound"), f.Inbound}, {c.T("firewall.outbound"), f.Outbound}} {
 		view.Add(pad(0, 4, heading(direction.name)))
 		if len(direction.rules) == 0 {
-			view.Add(bodyText("无放行规则"))
+			view.Add(bodyText(c.T("firewall.empty")))
 			continue
 		}
 		for _, rule := range direction.rules {
 			proto := strings.ToUpper(rule.Proto)
 			if proto == "" || proto == "ANY" {
-				proto = "全部协议"
+				proto = c.T("firewall.any")
 			}
 			if rule.Port != "" && rule.Port != "any" {
-				proto += "  ·  端口 " + rule.Port
+				proto += "  ·  " + c.T("firewall.port", rule.Port)
 			}
 			ruleBox := container.NewVBox(bodyText(proto))
 			if len(rule.Groups) > 0 {
-				ruleBox.Add(bodyText("分组：" + strings.Join(rule.Groups, " · ")))
+				ruleBox.Add(bodyText(c.T("firewall.groups", strings.Join(rule.Groups, " · "))))
 			}
 			if rule.CIDR != "" {
-				ruleBox.Add(monoText("对端：" + rule.CIDR))
+				ruleBox.Add(monoText(c.T("firewall.remote", rule.CIDR)))
 			}
 			if rule.LocalCIDR != "" {
-				ruleBox.Add(monoText("本机：" + rule.LocalCIDR))
+				ruleBox.Add(monoText(c.T("firewall.local", rule.LocalCIDR)))
 			}
 			if rule.Peer != "" && rule.Peer != "any" {
-				ruleBox.Add(widget.NewAccordion(widget.NewAccordionItem("限定节点", monoText(rule.Peer))))
+				ruleBox.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("firewall.peer"), monoText(rule.Peer))))
 			}
 			view.Add(card(panel, ruleBox))
 		}
 	}
-	c.details("防火墙", view)
+	c.details(c.T("network.firewall"), view)
 }
 
 func formatRTT(rtt time.Duration) string {
@@ -185,17 +159,17 @@ func formatRTT(rtt time.Duration) string {
 	return rtt.Round(time.Millisecond).String()
 }
 
-func pathSummary(p waysplice.PathStatus) string {
-	kind := strings.ToUpper(p.Transport) + " 直连"
+func (c *client) pathSummary(p waysplice.PathStatus) string {
+	kind := c.T("paths.direct", strings.ToUpper(p.Transport))
 	if p.Transport == "relay" {
-		kind = fmt.Sprintf("%d 跳中继", max(0, len(p.Circuit)-2))
+		kind = c.T("count.hops", max(0, len(p.Circuit)-2))
 	}
 	return fmt.Sprintf("%s  ·  %s  ·  %s", p.Addresses.IPv4, kind, formatRTT(p.RTT))
 }
 
 func (c *client) paths(id string) {
 	if c.activeID != id {
-		c.details("连接路径", bodyText("连接此网络后可查看直连和中继路径。"))
+		c.details(c.T("network.paths"), bodyText(c.T("paths.connect")))
 		return
 	}
 	type pathRow struct {
@@ -207,7 +181,7 @@ func (c *client) paths(id string) {
 	render := func() {
 		paths := c.update.Result.Paths
 		if c.activeID != id || len(paths) == 0 {
-			view.Objects = []fyne.CanvasObject{bodyText("暂无已建立的路径")}
+			view.Objects = []fyne.CanvasObject{bodyText(c.T("paths.empty"))}
 			clear(rows)
 			view.Refresh()
 			return
@@ -226,23 +200,23 @@ func (c *client) paths(id string) {
 				if i == 0 || i == len(p.Circuit)-1 {
 					continue
 				}
-				name := fmt.Sprintf("中继 %d", i)
+				name := c.T("paths.relay", i)
 				if addr := addresses[peer]; addr.IsValid() {
 					name = addr.String()
 				}
 				hops = append(hops, name)
 				ids = append(ids, name+"  "+peer.String())
 			}
-			details := fmt.Sprintf("%s\n授权至 %s\n分组 %s", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), cmp.Or(strings.Join(p.Groups, " · "), "无"))
+			details := c.T("paths.details", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), cmp.Or(strings.Join(p.Groups, " · "), c.T("label.none")))
 			if len(hops) > 0 {
-				details += "\n经 " + strings.Join(hops, " → ")
+				details += "\n" + c.T("route.via", strings.Join(hops, " → "))
 			} else if p.Endpoint.IsValid() {
-				details += "\n端点 " + p.Endpoint.String()
+				details += "\n" + c.T("paths.endpoint", p.Endpoint.String())
 			}
-			ids = append(ids, "节点 "+p.Peer.String(), "证书 "+p.NodeSerial, "授权 "+p.GrantSerial)
-			titleText := pathSummary(p)
+			ids = append(ids, c.T("paths.node", p.Peer.String()), c.T("paths.cert", p.NodeSerial), c.T("paths.grant", p.GrantSerial))
+			titleText := c.pathSummary(p)
 			if p.Active {
-				titleText = "首选 · " + titleText
+				titleText = c.T("paths.preferred", titleText)
 			}
 			idText := strings.Join(ids, "\n")
 			key := p.Transport + p.Endpoint.String() + idText
@@ -251,7 +225,7 @@ func (c *client) paths(id string) {
 				row.title = bodyText(titleText)
 				row.title.TextStyle.Bold = true
 				row.details = bodyText(details)
-				identifiers := widget.NewAccordion(widget.NewAccordionItem("路径标识", monoText(idText)))
+				identifiers := widget.NewAccordion(widget.NewAccordionItem(c.T("paths.ids"), monoText(idText)))
 				row.card = card(panel, container.NewVBox(row.title, row.details, identifiers))
 			} else {
 				if row.title.Text != titleText {
@@ -269,105 +243,86 @@ func (c *client) paths(id string) {
 			view.Refresh()
 		}
 	}
-	render()
-	d := c.details("连接路径", view)
-	d.SetOnClosed(c.subscribe(render))
+	unsubscribe := c.subscribe(render)
+	d := c.details(c.T("network.paths"), view)
+	d.SetOnClosed(unsubscribe)
 }
 
-func translateLabel(v string) string {
-	switch strings.ToLower(v) {
-	case "valid":
-		return "有效"
-	case "cached":
-		return "缓存有效"
-	case "expired":
-		return "已过期"
-	case "revoked":
-		return "已吊销"
-	case "unknown":
-		return "未知"
-	case "direct":
-		return "直连"
-	case "relay":
-		return "中继"
-	case "auto":
-		return "自动"
-	case "allow", "allowed":
-		return "放行"
-	case "deny", "denied", "drop":
-		return "拒绝"
-	default:
-		return v
+func (c *client) translateLabel(v string) string {
+	key := "label." + strings.ReplaceAll(v, " ", "_")
+	if text := c.T(key); text != key {
+		return text
 	}
+	return v
 }
 
-func destinationText(d *localapi.Destination) string {
-	kind := map[string]string{
-		"primary": "成员地址", "anycast": "任播地址", "broadcast": "广播",
-		"multicast": "组播", "downstream": "下游网络", "reserved": "保留地址",
+func (c *client) destinationText(d *localapi.Destination) string {
+	kind := c.T("kind." + d.Kind)
+	if kind == "kind."+d.Kind {
+		kind = d.Kind
 	}
-	lines := []string{d.IP.String() + "  ·  " + cmp.Or(kind[d.Kind], d.Kind)}
+	lines := []string{d.IP.String() + "  ·  " + kind}
 	if d.Route != nil {
-		lines = append(lines, "匹配路由："+d.Route.Prefix.String())
+		lines = append(lines, c.T("lookup.route", d.Route.Prefix.String()))
 		if d.Route.Via.IsValid() {
-			lines = append(lines, "指定网关："+d.Route.Via.String())
+			lines = append(lines, c.T("lookup.gateway", d.Route.Via.String()))
 		}
 		if d.Gateway == nil {
-			lines = append(lines, "状态：等待网关通告")
+			lines = append(lines, c.T("lookup.waiting"))
 		}
 	} else if d.Kind == "downstream" {
-		lines = append(lines, "状态：未匹配导入路由")
+		lines = append(lines, c.T("lookup.unmatched"))
 	}
 	if p := d.PathPolicy; p != nil {
-		lines = append(lines, "路径策略："+translateLabel(cmp.Or(p.Effective, p.Configured)))
+		lines = append(lines, c.T("lookup.policy", c.translateLabel(cmp.Or(p.Effective, p.Configured))))
 	}
 	if d.Path != nil {
-		lines = append(lines, "首选路径："+pathSummary(*d.Path))
+		lines = append(lines, c.T("lookup.path", c.pathSummary(*d.Path)))
 	} else {
-		lines = append(lines, "首选路径：暂无")
+		lines = append(lines, c.T("lookup.none"))
 	}
 	for _, o := range d.Observations {
 		lines = append(lines, fmt.Sprintf("%s  ·  %s  ·  %s  ·  %s",
-			o.Addresses.IPv4, translateLabel(o.Source), translateLabel(o.Decision), o.LastSeen.Local().Format(time.DateTime)))
+			o.Addresses.IPv4, c.translateLabel(o.Source), c.translateLabel(o.Decision), o.LastSeen.Local().Format(time.DateTime)))
 	}
 	return strings.Join(lines, "\n")
 }
 
 func (c *client) lookup(id string) {
 	input := widget.NewEntry()
-	input.SetPlaceHolder("输入 IPv4 或 IPv6 地址")
-	result := monoText("输入目标地址，查看本机路由和首选路径。")
-	queryButton := widget.NewButton("查询", nil)
+	input.SetPlaceHolder(c.T("lookup.placeholder"))
+	result := monoText(c.T("lookup.hint"))
+	queryButton := widget.NewButton(c.T("lookup.query"), nil)
 	scroll := container.NewVScroll(container.NewVBox(container.NewBorder(nil, nil, nil, queryButton, input), result))
-	d := dialog.NewCustom("查询目标 IP", "关闭", scroll, c.window)
+	d := dialog.NewCustom(c.T("network.lookup"), c.T("action.close"), scroll, c.window)
 	var query uint64
 	queryButton.OnTapped = func() {
 		query++
 		current := query
 		if c.activeID != id || c.cancel == nil {
-			result.SetText("连接已结束")
+			result.SetText(c.T("error.ended"))
 			return
 		}
 		ip, err := netip.ParseAddr(strings.TrimSpace(input.Text))
 		if err != nil || ip.Zone() != "" || ip.Is4In6() {
-			result.SetText("请输入有效的 IPv4 或 IPv6 地址")
+			result.SetText(c.T("lookup.invalid"))
 			return
 		}
-		result.SetText("查询中…")
+		result.SetText(c.T("lookup.busy"))
 		c.send(platform.Request{IP: ip}, func(r platform.Result, err error) {
 			if query != current || c.activeID != id {
 				return
 			}
 			defer c.fitDialog(d, scroll)
 			if err != nil {
-				result.SetText(err.Error())
+				result.SetText(c.T("error.lookup") + "\n" + c.Explain(err))
 				return
 			}
 			if r.Snapshot.Destination == nil {
-				result.SetText("正在恢复连接")
+				result.SetText(c.T("state.recovering"))
 				return
 			}
-			result.SetText(destinationText(r.Snapshot.Destination))
+			result.SetText(c.destinationText(r.Snapshot.Destination))
 		})
 	}
 	input.OnChanged = func(string) { query++; result.SetText("") }
@@ -377,12 +332,12 @@ func (c *client) lookup(id string) {
 			query++
 			input.Disable()
 			queryButton.Disable()
-			result.SetText("连接已结束")
+			result.SetText(c.T("error.ended"))
 		}
 	})
 	d.SetOnClosed(func() { query++; unsubscribe() })
 	c.fitDialog(d, scroll)
-	d.Show()
+	c.showDialog(d)
 	c.window.Canvas().Focus(input)
 }
 
@@ -391,36 +346,41 @@ func (c *client) diagnostics(rec profile.Record) {
 	lastError := bodyText("")
 	lastError.Importance = widget.DangerImportance
 	evidence, events := bodyText(""), monoText("")
-	checks := card(panel, container.NewVBox(widget.NewLabelWithStyle("吊销检查", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), evidence))
-	logs := card(panel, container.NewVBox(widget.NewLabelWithStyle("状态事件（最新在前）", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), events))
-	var currentLog string
-	render := func() {
+	summary.Wrapping, events.Wrapping = fyne.TextWrapWord, fyne.TextWrapWord
+	checks := card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("diagnostics.revocation"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), evidence))
+	logs := card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("diagnostics.events"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), events))
+	logs.Hide()
+	var snapshot localapi.Snapshot
+	var history []event
+	var active bool
+	unsubscribe := c.subscribe(func() {
 		if c.activeID != rec.ID && c.eventsID != rec.ID {
 			return
 		}
-		s := c.update.Result.Snapshot
-		t := s.Traffic
-		report := fmt.Sprintf("发送 %s  ·  接收 %s\n直连 %d  ·  中继 %d\n拨号失败 %d  ·  入站握手拒绝 %d\n防火墙丢弃  入 %d  ·  出 %d",
-			formatBytes(t.SentBytes), formatBytes(t.ReceivedBytes),
-			s.DirectPaths, s.RelayPaths, s.Node.DialFailures, s.Node.RejectedInboundHandshakes,
-			t.FirewallInbound, t.FirewallOutbound)
-		if c.activeID != rec.ID {
-			report = "连接已结束"
+		active = c.activeID == rec.ID
+		snapshot = c.update.Result.Snapshot
+		report := c.T("error.ended")
+		if active {
+			t := snapshot.Traffic
+			report = c.T("diagnostics.summary",
+				formatBytes(t.SentBytes), formatBytes(t.ReceivedBytes),
+				snapshot.DirectPaths, snapshot.RelayPaths, snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes,
+				t.FirewallInbound, t.FirewallOutbound)
 		}
 		if report != summary.Text {
 			summary.SetText(report)
 		}
-		if msg := cmp.Or(c.failure, s.Node.LastError); msg != "" {
-			lastError.SetText("最近错误：" + msg)
+		if msg := cmp.Or(c.Explain(c.failure), snapshot.Node.LastError); msg != "" {
+			lastError.SetText(c.T("diagnostics.error", msg))
 			lastError.Show()
 		} else {
 			lastError.Hide()
 		}
 		var status []string
-		for _, e := range s.Evidence {
-			line := e.Protocol + "  ·  " + translateLabel(e.State)
+		for _, e := range snapshot.Evidence {
+			line := e.Protocol + "  ·  " + c.translateLabel(e.State)
 			if !e.NextUpdate.IsZero() {
-				line += "  ·  下次更新 " + e.NextUpdate.Local().Format(time.DateTime)
+				line += "  ·  " + c.T("diagnostics.next", e.NextUpdate.Local().Format(time.DateTime))
 			}
 			if e.LastError != "" {
 				line += "\n" + e.LastError
@@ -433,30 +393,35 @@ func (c *client) diagnostics(rec profile.Record) {
 		} else {
 			checks.Hide()
 		}
-		if len(c.events) > 0 {
-			reversed := slices.Clone(c.events)
-			slices.Reverse(reversed)
-			if text := strings.Join(reversed, "\n"); text != events.Text {
-				events.SetText(text)
-			}
-			logs.Show()
-		} else {
+		if slices.Equal(history, c.events) {
+			return
+		}
+		history = c.events
+		if len(history) == 0 {
 			logs.Hide()
+			return
 		}
-		currentLog = report
-		if c.activeID == rec.ID {
-			currentLog += fmt.Sprintf("\n发送 %d B  ·  接收 %d B", t.SentBytes, t.ReceivedBytes)
+		reversed := make([]string, len(history))
+		for i, e := range history {
+			reversed[len(history)-1-i] = e.Time.Local().Format(time.DateTime) + "  " + c.stateText(e.State)
 		}
-		currentLog += "\n\n" + strings.Join(c.events, "\n")
+		events.SetText(strings.Join(reversed, "\n"))
+		logs.Show()
+	})
+	exportLog := func() string {
+		var log strings.Builder
+		if active {
+			t := snapshot.Traffic
+			fmt.Fprintf(&log, "sent_bytes=%d received_bytes=%d\ndirect_paths=%d relay_paths=%d\n", t.SentBytes, t.ReceivedBytes, snapshot.DirectPaths, snapshot.RelayPaths)
+			fmt.Fprintf(&log, "dial_failures=%d rejected_handshakes=%d\nfirewall_in=%d firewall_out=%d\n", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes, t.FirewallInbound, t.FirewallOutbound)
+		}
+		for _, e := range history {
+			fmt.Fprintf(&log, "%s  %s\n", e.Time.UTC().Format(time.RFC3339), e.State)
+		}
+		return log.String()
 	}
-	render()
 	view := container.NewVBox(card(panel, container.NewVBox(summary, lastError)), checks, logs,
-		container.NewGridWithColumns(2,
-			newCopyButton(c.app, "复制日志", func() string { return currentLog }),
-			widget.NewButtonWithIcon("导出日志", theme.DocumentSaveIcon(), func() {
-				c.export(sanitizeFilename(rec.Name)+".log", []byte(currentLog))
-			}),
-		))
-	d := c.details("诊断", view)
-	d.SetOnClosed(c.subscribe(render))
+		c.copyAndExport(c.T("diagnostics.copy"), c.T("diagnostics.export"), sanitizeFilename(rec.Name)+".log", exportLog))
+	d := c.details(c.T("network.diagnostics"), view)
+	d.SetOnClosed(unsubscribe)
 }

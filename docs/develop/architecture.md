@@ -1,6 +1,6 @@
 # 仓库架构与维护边界
 
-用户侧的 CLI、HTTP 和 Go API 见 [CLI 参考](../cli.md)、[本机管理](../serve.md#unix-http-api)、[证书指南](../pki.md)和[接入指南](../integration.md)。修改代码时按以下职责定位，协议字节约定见 [Mesh 协议](mesh.md)，验证入口见[测试指南](testing.md)。
+使用说明见[网络客户端](../client.md)、[CLI 参考](../cli.md)、[本机管理](../serve.md#unix-http-api)、[证书指南](../pki.md)和[接入指南](../integration.md)。修改代码时按以下职责定位，协议字节约定见 [Mesh 协议](mesh.md)，验证入口见[测试指南](testing.md)。
 
 | 范围 | 职责 |
 | --- | --- |
@@ -30,10 +30,13 @@
 | 模块 | 维护边界 |
 | --- | --- |
 | [`ui`](../../client/internal/ui) | Fyne 线程持有视图状态。正在浏览的网络、活动连接和最近一次诊断记录分别按网络标识关联。 |
+| [`i18n`](../../client/internal/i18n) | 匹配系统和应用语言，按需加载内置译文。界面翻译状态码和客户端错误，保留系统和服务的原始诊断信息。 |
 | [`profile`](../../client/internal/profile) | 解包、核对签发结果、保存凭据及两种模式的设置。构建 VPN 部署时省略暂存的转发规则。 |
 | [`platform`](../../client/internal/platform) | 串行处理启动、查询、换证和链路恢复。转发模式在应用进程中运行。VPN 模式按平台管理设备和 DNS。 |
 | [桌面辅助进程](../../client/cmd/waysplice-vpn) | Linux 用 Polkit 和私有 Unix 套接字，Windows 用 UAC 和命名管道。双方核对进程身份后传入部署快照，在线换证只传身份链和授权链。控制连接关闭时释放设备。 |
 | [Android 宿主](../../client/android/src/main/java/org/golang/app) | `WayspliceActivity` 处理系统授权，`MeshVPN` 创建系统 VPN，`ForwardService` 维持后台转发。`NetworkSession` 管理通知和物理网络变化。 |
+
+Android 13 及以上通过 `LocaleManager` 读写应用语言，其他平台用 Fyne 偏好保存手动选择。[界面切换](../../client/internal/ui/language.go)在弹窗关闭、当前操作完成后应用最后一次选择。切换只刷新视图和通知，平台会话继续运行。诊断导出使用固定状态码，界面按当前语言显示。
 
 [配置包规则](../serve-config.md#客户端配置包) · [宿主接口](../integration.md#接入宿主-vpn-接口) · [构建与平台验证](testing.md#网络客户端)
 
@@ -47,6 +50,8 @@
 
 `service` 解析配置，串行处理显式重载。`Node.ReloadCertificates` 在同一次策略复核中验证新凭据与在用会话，提交前失败则保留旧凭据。授权收窄时关闭持有更大范围的会话，复核保留有效的发现记录和物理路径观测。[重载](../../service/reload.go) · [策略提交](../../topology_update.go)
 
+[`pki/key.go`](../../pki/key.go) 处理加密的 PKCS#8 私钥。加密格式使用 PBES2、PBKDF2-HMAC-SHA256、16 字节盐和 AES-256-CBC。生成时迭代 600,000 次，读取时接受 600,000 至 2,000,000 次。
+
 身份、授权和 CMS 介绍共用 `chainDeadline`。`internal/revocation` 只查询已验证链上声明的来源，按签发者合并完整 CRL 请求，按签发者及序列号合并 OCSP 请求。[证书校验](../../identity.go) · [证据缓存](../../internal/revocation/evidence.go)
 
 ## 共享端口
@@ -59,4 +64,4 @@ TCP 和 QUIC 的 ClientHello 上限均为 64 KiB。每个 TCP 监听最多同时
 
 ## gVisor 网关补丁
 
-当前固定的 gVisor 版本在 IPv4 单播转发复制报文后继续读取借用的原包头，缓冲区复用可能使 TTL 失真。[补丁](../../patches/gvisor-ipv4-ttl.patch)从复制后的当前包头读取 TTL，保留过滤规则修改后的值。升级依赖时对照[上游实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835)，按[网关验收](testing.md#gvisor-网关)复测。[宿主构建步骤](../integration.md#gvisor-的-ipv4-网关构建)
+当前固定的 gVisor 版本在 IPv4 单播转发复制报文后继续读取借用的原包头，缓冲区复用可能使 TTL 失真。[补丁](../../patches/gvisor-ipv4-ttl.patch)从复制后的当前包头读取 TTL，保留过滤规则修改后的值。升级依赖时对照[上游实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835)，按[宿主构建与网关验收](testing.md#gvisor-网关)复测。

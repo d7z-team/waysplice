@@ -13,6 +13,8 @@ val fyneDir = providers.exec {
 android {
     namespace = "net.d7z.waysplice"
     compileSdk = 36
+    androidResources { generateLocaleConfig = true }
+    bundle { language { enableSplit = false } }
     buildFeatures { resValues = true }
     defaultConfig {
         minSdk = 26

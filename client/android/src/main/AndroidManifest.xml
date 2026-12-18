@@ -12,7 +12,7 @@
         android:icon="@mipmap/waysplice" android:roundIcon="@mipmap/waysplice"
         android:theme="@style/WayspliceTheme">
         <activity android:name="org.golang.app.WayspliceActivity" android:exported="true"
-            android:configChanges="orientation|screenSize|keyboardHidden|uiMode|screenLayout|smallestScreenSize|density"
+            android:configChanges="locale|layoutDirection|orientation|screenSize|keyboardHidden|uiMode|screenLayout|smallestScreenSize|density"
             android:windowSoftInputMode="adjustResize" android:launchMode="singleTask">
             <meta-data android:name="android.app.lib_name" android:value="waysplice" />
             <intent-filter>

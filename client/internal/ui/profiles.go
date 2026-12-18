@@ -3,7 +3,6 @@ package ui
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -29,36 +28,37 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 		return
 	}
 	isActive := c.cancel != nil && c.activeID == rec.ID
-	delLabel := "删除网络"
+	delLabel := c.T("network.delete")
 	if isActive {
-		delLabel = "断开后可删除"
+		delLabel = c.T("network.disconnectFirst")
 	}
 
 	if !c.mobile && anchor != nil {
 		items := []*fyne.MenuItem{
-			fyne.NewMenuItem("重命名", func() { c.renameNetwork(rec) }),
+			fyne.NewMenuItem(c.T("network.rename"), func() { c.renameNetwork(rec) }),
 		}
 		if len(rec.CSR) == 0 {
-			items = append(items, fyne.NewMenuItem("替换证书", func() { c.importFile(&rec) }))
+			items = append(items, fyne.NewMenuItem(c.T("action.replace"), func() { c.importFile(&rec) }))
 		}
 		delItem := fyne.NewMenuItem(delLabel, func() { c.deleteNetwork(rec) })
 		delItem.Disabled = isActive
 		items = append(items, fyne.NewMenuItemSeparator(), delItem)
 
 		pop := widget.NewPopUpMenu(fyne.NewMenu("", items...), c.window.Canvas())
+		pop.OnDismiss = func() { pop.Hide(); c.applyPendingLanguage() }
 		pos := fyne.CurrentApp().Driver().AbsolutePositionForObject(anchor)
 		pop.ShowAtPosition(fyne.NewPos(pos.X+anchor.Size().Width-pop.MinSize().Width, pos.Y+anchor.Size().Height+4))
 		return
 	}
 
 	actions := container.NewVBox()
-	d := dialog.NewCustom("网络管理", "关闭", actions, c.window)
-	actions.Add(action("重命名", theme.DocumentIcon(), func() {
+	d := dialog.NewCustom(c.T("network.manage"), c.T("action.close"), actions, c.window)
+	actions.Add(action(c.T("network.rename"), theme.DocumentIcon(), func() {
 		d.Hide()
 		c.renameNetwork(rec)
 	}))
 	if len(rec.CSR) == 0 {
-		actions.Add(action("替换证书", theme.FolderOpenIcon(), func() { d.Hide(); c.importFile(&rec) }))
+		actions.Add(action(c.T("action.replace"), theme.FolderOpenIcon(), func() { d.Hide(); c.importFile(&rec) }))
 	}
 	del := action(delLabel, theme.DeleteIcon(), func() {
 		d.Hide()
@@ -69,13 +69,13 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 	}
 	actions.Add(del)
 	d.Resize(fyne.NewSize(min(340, c.dialogSize(0).Width), d.MinSize().Height))
-	d.Show()
+	c.showDialog(d)
 }
 
-func validateNetworkName(name *widget.Entry, submit *widget.Button) {
+func (c *client) validateNetworkName(name *widget.Entry, submit *widget.Button) {
 	name.Validator = func(value string) error {
 		if !profile.ValidName(strings.TrimSpace(value)) {
-			return errors.New("请输入 1 至 128 个字符的网络名称")
+			return errors.New(c.T("error.name"))
 		}
 		return nil
 	}
@@ -92,18 +92,16 @@ func validateNetworkName(name *widget.Entry, submit *widget.Button) {
 func (c *client) renameNetwork(rec profile.Record) {
 	name := widget.NewEntry()
 	name.SetText(rec.Name)
-	scroll := container.NewVScroll(container.NewVBox(widget.NewLabel("网络名称"), name))
-	d := dialog.NewCustom("重命名", "取消", scroll, c.window)
-	save := widget.NewButton("保存", func() {
+	body := container.NewVBox(widget.NewLabel(c.T("network.name")), name)
+	d := c.newEditDialog(c.T("network.rename"), c.T("action.save"), body)
+	d.submit.OnTapped = func() {
 		rec.Name = strings.TrimSpace(name.Text)
 		d.Hide()
 		c.save(rec, false)
-	})
-	save.Importance = widget.HighImportance
-	validateNetworkName(name, save)
-	d.SetButtons([]fyne.CanvasObject{widget.NewButton("取消", d.Hide), save})
-	c.fitDialog(d, scroll)
-	d.Show()
+	}
+	c.validateNetworkName(name, d.submit)
+	c.fitDialog(d, d.scroll)
+	c.showDialog(d)
 	c.window.Canvas().Focus(name)
 }
 
@@ -111,13 +109,13 @@ func (c *client) deleteNetwork(rec profile.Record) {
 	if c.cancel != nil && c.activeID == rec.ID {
 		return
 	}
-	message := container.NewVScroll(bodyText(fmt.Sprintf("将删除「%s」的本机配置和私钥，此操作无法撤销。", rec.Name)))
-	d := dialog.NewCustomConfirm("删除网络", "删除", "取消", message, func(ok bool) {
+	message := container.NewVScroll(bodyText(c.T("network.deleteWarning", rec.Name)))
+	d := dialog.NewCustomConfirm(c.T("network.delete"), c.T("action.delete"), c.T("action.cancel"), message, func(ok bool) {
 		if !ok || c.busy || c.activeID == rec.ID {
 			return
 		}
 		if err := c.store.Delete(rec.ID); err != nil {
-			c.details("删除失败", bodyText(err.Error()))
+			c.details(c.T("network.deleteFailed"), bodyText(c.Explain(err)))
 			return
 		}
 		_, idx, found := c.recordByID(rec.ID)
@@ -130,7 +128,7 @@ func (c *client) deleteNetwork(rec profile.Record) {
 			nextID = c.records[min(idx, len(c.records)-1)].ID
 		}
 		if c.eventsID == rec.ID {
-			c.failure = ""
+			c.failure = nil
 			c.eventsID = ""
 			c.events = nil
 		}
@@ -138,7 +136,7 @@ func (c *client) deleteNetwork(rec profile.Record) {
 	}, c.window)
 	d.SetConfirmImportance(widget.DangerImportance)
 	c.fitDialog(d, message)
-	d.Show()
+	c.showDialog(d)
 }
 
 func (c *client) newRequest() {
@@ -146,14 +144,14 @@ func (c *client) newRequest() {
 		return
 	}
 	name := widget.NewEntry()
-	name.SetPlaceHolder("例如：公司内网")
-	keyOptions := []string{
-		"ed25519 (推荐)",
-		"p256",
-		"rsa",
-		"ml-dsa-44 (抗量子)",
-		"ml-dsa-65 (抗量子)",
-		"ml-dsa-87 (抗量子)",
+	name.SetPlaceHolder(c.T("network.example"))
+	algorithms := []string{"ed25519", "p256", "rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"}
+	keyOptions := slices.Clone(algorithms)
+	keyOptions[0] = c.T("request.recommended", algorithms[0])
+	for i, algorithm := range algorithms {
+		if strings.HasPrefix(algorithm, "ml-dsa-") {
+			keyOptions[i] = c.T("request.postQuantum", algorithm)
+		}
 	}
 	key := widget.NewSelect(keyOptions, nil)
 	key.SetSelected(keyOptions[0])
@@ -163,60 +161,61 @@ func (c *client) newRequest() {
 	errLabel.Hide()
 
 	form := container.NewVBox(
-		widget.NewLabel("网络名称"),
+		widget.NewLabel(c.T("network.name")),
 		name,
-		widget.NewLabel("密钥算法"),
+		widget.NewLabel(c.T("request.algorithm")),
 		key,
 		errLabel,
 	)
-	var closed bool
-	scroll := container.NewVScroll(form)
-	d := dialog.NewCustom("创建申请", "取消", scroll, c.window)
-	d.SetOnClosed(func() { closed = true })
-
-	cancelBtn := widget.NewButton("取消", d.Hide)
-	var createBtn *widget.Button
-	createBtn = widget.NewButton("创建", func() {
-		if c.busy {
+	d := c.newEditDialog(c.T("request.new"), c.T("action.create"), form)
+	d.submit.OnTapped = func() {
+		index := key.SelectedIndex()
+		if index < 0 {
 			return
 		}
-		errLabel.Hide()
-		network := name.Text
-		algorithm := strings.Fields(key.Selected)[0]
-		c.setBusy(true)
-		createBtn.Disable()
-		name.Disable()
-		key.Disable()
-		cancelBtn.Disable()
-		go func() {
-			rec, err := profile.NewRequest(network, algorithm)
-			fyne.Do(func() {
-				c.setBusy(false)
-				if closed {
-					return
-				}
-				createBtn.Enable()
-				name.Enable()
-				key.Enable()
-				cancelBtn.Enable()
-				if err != nil {
-					errLabel.SetText(err.Error())
-					errLabel.Show()
-					c.fitDialog(d, scroll)
-					scroll.ScrollToBottom()
-					return
-				}
+		network, algorithm := name.Text, algorithms[index]
+		c.prepareRecord(d, errLabel, c.T("error.requestFailed"), func() (profile.Record, error) {
+			return profile.NewRequest(network, algorithm)
+		}, name, key)
+	}
+	c.validateNetworkName(name, d.submit)
+	c.fitDialog(d, d.scroll)
+	c.showDialog(d)
+	c.window.Canvas().Focus(name)
+}
+
+// Capture form values on the UI thread before starting expensive key generation or validation.
+func (c *client) prepareRecord(d *editDialog, failure *widget.Label, message string, prepare func() (profile.Record, error), controls ...fyne.Disableable) {
+	if c.busy || c.update.State == platform.Stopping {
+		return
+	}
+	failure.Hide()
+	c.setBusy(true)
+	controls = append(controls, d.submit, d.cancel)
+	for _, control := range controls {
+		control.Disable()
+	}
+	go func() {
+		rec, err := prepare()
+		fyne.Do(func() {
+			if !d.closed && err == nil {
 				d.Hide()
 				c.save(rec, false)
-			})
-		}()
-	})
-	createBtn.Importance = widget.HighImportance
-	validateNetworkName(name, createBtn)
-	d.SetButtons([]fyne.CanvasObject{cancelBtn, createBtn})
-	c.fitDialog(d, scroll)
-	d.Show()
-	c.window.Canvas().Focus(name)
+				return
+			}
+			c.setBusy(false)
+			if d.closed {
+				return
+			}
+			for _, control := range controls {
+				control.Enable()
+			}
+			failure.SetText(message + "\n" + c.Explain(err))
+			failure.Show()
+			c.fitDialog(d, d.scroll)
+			d.scroll.ScrollToBottom()
+		})
+	}()
 }
 
 func (c *client) importFile(previous *profile.Record) {
@@ -225,7 +224,7 @@ func (c *client) importFile(previous *profile.Record) {
 	}
 	picker := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
 		if err != nil {
-			c.details("打开配置失败", bodyText(err.Error()))
+			c.details(c.T("import.openFailed"), bodyText(c.Explain(err)))
 			return
 		}
 		if reader == nil {
@@ -238,7 +237,7 @@ func (c *client) importFile(previous *profile.Record) {
 			fyne.Do(func() {
 				c.setBusy(false)
 				if err != nil {
-					c.details("导入失败", bodyText(err.Error()))
+					c.details(c.T("import.failed"), bodyText(c.Explain(err)))
 					return
 				}
 				c.confirmImport(rec, previous != nil && len(previous.CSR) == 0)
@@ -249,49 +248,49 @@ func (c *client) importFile(previous *profile.Record) {
 	if !c.mobile {
 		picker.SetFilter(storage.NewExtensionFileFilter([]string{".waysplice", ".zip"}))
 	}
+	picker.SetTitleText(c.T("network.import"))
+	picker.SetConfirmText(c.T("action.open"))
+	picker.SetDismissText(c.T("action.cancel"))
 	picker.Resize(c.dialogSize(0))
-	picker.Show()
+	c.showDialog(picker)
 }
 
 func (c *client) confirmImport(rec profile.Record, replacement bool) {
-	title := "核对网络与根指纹"
-	view := container.NewVBox(bodyText(routeScope(rec)))
+	title := c.T("import.check")
+	view := container.NewVBox(bodyText(c.routeScope(rec)))
 	name := widget.NewEntry()
 	name.SetText(rec.Name)
 	if replacement {
-		title = "核对新证书与授权"
+		title = c.T("import.replace")
 	} else {
-		view.Add(widget.NewLabel("本地显示名称"))
+		view.Add(widget.NewLabel(c.T("import.name")))
 		view.Add(name)
-		view.Add(c.fingerprint("根证书", rec.Info.Root))
+		view.Add(c.fingerprint(c.T("identity.root"), rec.Info.Root))
 	}
-	view.Add(identityFields(rec))
+	view.Add(c.identityFields(rec))
 	if rec.Profile.Mode == service.ModeForward {
 		for _, rule := range rec.Profile.Forwards {
-			view.Add(forwardLabel(rule))
+			view.Add(c.forwardLabel(rule))
 		}
-		view.Add(widget.NewLabel("可达网段"))
+		view.Add(widget.NewLabel(c.T("network.subnets")))
 	} else {
-		view.Add(widget.NewLabel("路由"))
+		view.Add(widget.NewLabel(c.T("network.routes")))
 	}
-	view.Add(routeListView(rec))
-	scroll := container.NewVScroll(view)
-	d := dialog.NewCustom(title, "取消", scroll, c.window)
-	confirm := widget.NewButton("确认导入", func() {
+	view.Add(c.routeListView(rec))
+	d := c.newEditDialog(title, c.T("import.confirm"), view)
+	d.submit.OnTapped = func() {
 		if c.busy || c.update.State == platform.Stopping {
 			return
 		}
 		rec.Name = strings.TrimSpace(name.Text)
 		d.Hide()
 		c.save(rec, replacement && c.cancel != nil && c.activeID == rec.ID)
-	})
-	confirm.Importance = widget.HighImportance
-	if !replacement {
-		validateNetworkName(name, confirm)
 	}
-	d.SetButtons([]fyne.CanvasObject{widget.NewButton("取消", d.Hide), confirm})
-	c.fitDialog(d, scroll)
-	d.Show()
+	if !replacement {
+		c.validateNetworkName(name, d.submit)
+	}
+	c.fitDialog(d, d.scroll)
+	c.showDialog(d)
 }
 
 func (c *client) save(rec profile.Record, reload bool) {
@@ -304,7 +303,7 @@ func (c *client) save(rec profile.Record, reload bool) {
 				if reload {
 					c.stop(nil)
 				}
-				c.details("保存失败", bodyText(err.Error()))
+				c.details(c.T("network.saveFailed"), bodyText(c.Explain(err)))
 				return
 			}
 			previous, i, found := c.recordByID(rec.ID)
@@ -312,7 +311,7 @@ func (c *client) save(rec profile.Record, reload bool) {
 			if found {
 				c.records[i] = rec
 				if c.eventsID == rec.ID && (reconnect || !slices.Equal(previous.Profile.Grant, rec.Profile.Grant) || !slices.Equal(previous.Profile.Node, rec.Profile.Node)) {
-					c.failure = ""
+					c.failure = nil
 				}
 			} else {
 				c.records = append(c.records, rec)
@@ -335,7 +334,7 @@ func (c *client) save(rec profile.Record, reload bool) {
 	c.send(platform.Request{Node: rec.Profile.Node, Grant: rec.Profile.Grant}, func(_ platform.Result, err error) {
 		if err != nil {
 			c.setBusy(false)
-			c.details("替换证书失败", bodyText(err.Error()))
+			c.details(c.T("import.replaceFailed"), bodyText(c.Explain(err)))
 			return
 		}
 		go persist()
@@ -345,7 +344,7 @@ func (c *client) save(rec profile.Record, reload bool) {
 func (c *client) export(filename string, data []byte) {
 	d := dialog.NewFileSave(func(out fyne.URIWriteCloser, err error) {
 		if err != nil {
-			c.details("导出失败", bodyText(err.Error()))
+			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
 			return
 		}
 		if out == nil {
@@ -356,12 +355,15 @@ func (c *client) export(filename string, data []byte) {
 			err = io.ErrShortWrite
 		}
 		if err = errors.Join(err, out.Close()); err != nil {
-			c.details("导出失败", bodyText(err.Error()))
+			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
 			return
 		}
-		c.details("导出成功", bodyText("已保存文件 "+out.URI().Name()))
+		c.details(c.T("export.success"), bodyText(c.T("export.saved", out.URI().Name())))
 	}, c.window)
+	d.SetTitleText(c.T("action.save"))
+	d.SetConfirmText(c.T("action.save"))
+	d.SetDismissText(c.T("action.cancel"))
 	d.SetFileName(filename)
 	d.Resize(c.dialogSize(0))
-	d.Show()
+	c.showDialog(d)
 }

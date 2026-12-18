@@ -15,7 +15,7 @@ waysplice run -c node.yml
 
 ## 安装 Linux 服务
 
-按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。从源码运行 `make package` 可在 `build/packages/` 生成 amd64 和 arm64 软件包。
+按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。[从源码打包](develop/testing.md#cli-构建与打包)
 
 软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
@@ -43,7 +43,7 @@ sudo waysplice status
 
 ## Windows 原生 TUN
 
-使用与系统架构一致的 [Windows 压缩包](develop/testing.md#网络客户端)，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
+按[构建说明](develop/testing.md#网络客户端)生成对应架构的 `windows-amd64.zip` 或 `windows-arm64.zip`，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
 
 ```powershell
 .\waysplice.exe run --check -c node.yml
@@ -80,8 +80,8 @@ waysplice status --ip fd13::2 --json
 | 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
 | 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
-| 主地址走哪条路径 | `destination.owner` 为已知成员。`destination.path_policy` 区分配置和生效模式。`destination.preferred_path` 为已建首选路径，其中 `Addresses` 和 `Groups` 取自对端握手授权。 |
-| 任播或下游地址 | `destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
+| 地址归属 | `destination.owner` 是主地址的已知成员。`destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
+| 成员或网关的路径 | `destination.preferred_path` 是该成员的已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
 
 ### Unix HTTP API

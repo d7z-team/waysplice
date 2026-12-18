@@ -3,9 +3,9 @@ package platform
 
 import (
 	"context"
-	"errors"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -13,15 +13,15 @@ import (
 type State string
 
 const (
-	Idle         State = "未连接"
-	Permission   State = "等待授权"
-	Connecting   State = "正在连接"
-	Waiting      State = "等待网络"
-	Online       State = "已连接"
-	Recovering   State = "正在恢复"
-	Unauthorized State = "凭据异常"
-	Stopping     State = "正在断开"
-	Failed       State = "连接失败"
+	Idle         State = "idle"
+	Permission   State = "permission"
+	Connecting   State = "connecting"
+	Waiting      State = "waiting"
+	Online       State = "online"
+	Recovering   State = "recovering"
+	Unauthorized State = "unauthorized"
+	Stopping     State = "stopping"
+	Failed       State = "failed"
 )
 
 type Update struct {
@@ -76,7 +76,7 @@ func Run(ctx context.Context, rec profile.Record, commands <-chan Command, publi
 		s.initial.DNS = &rec.DNS
 	case service.ModeForward:
 	default:
-		return errors.New("未知连接模式")
+		return i18n.Problem{Code: "error.mode"}
 	}
 	return s.run(ctx)
 }
@@ -92,8 +92,8 @@ func (s session) poll(ctx context.Context, exchange func(Request) (Result, error
 	for {
 		result, err := exchange(cmd.Request)
 		fatal := err != nil
-		if result.Error != "" {
-			err = errors.New(result.Error)
+		if err == nil && result.Error != nil {
+			err = *result.Error
 		}
 		if cmd.Reply != nil {
 			cmd.Reply(result, err)
@@ -145,7 +145,7 @@ func (s session) runLocal(parent context.Context, changes <-chan struct{}) error
 		case <-ctx.Done():
 			return Result{}, ctx.Err()
 		case <-done:
-			return Result{}, errors.New("网络服务已结束")
+			return Result{}, i18n.Problem{Code: "error.stopped"}
 		}
 	})
 }

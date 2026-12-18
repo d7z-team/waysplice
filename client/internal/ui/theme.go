@@ -102,7 +102,7 @@ func heading(text string) *widget.Label {
 
 func bodyText(text string) *widget.Label {
 	l := widget.NewLabel(text)
-	l.Wrapping = fyne.TextWrapBreak
+	l.Wrapping = fyne.TextWrapWord
 	return l
 }
 
@@ -130,16 +130,16 @@ func action(label string, res fyne.Resource, fn func()) *widget.Button {
 	return b
 }
 
-func newCopyButton(a fyne.App, label string, value func() string) *widget.Button {
+func (c *client) newCopyButton(label string, value func() string) *widget.Button {
 	var seq uint64
 	var btn *widget.Button
 	btn = widget.NewButtonWithIcon(label, theme.ContentCopyIcon(), func() {
-		a.Clipboard().SetContent(value())
+		c.app.Clipboard().SetContent(value())
 		seq++
 		id := seq
 		btn.SetIcon(theme.ConfirmIcon())
 		if label != "" {
-			btn.SetText("已复制")
+			btn.SetText(c.T("action.copied"))
 		}
 		time.AfterFunc(1500*time.Millisecond, func() {
 			fyne.Do(func() {
@@ -155,6 +155,17 @@ func newCopyButton(a fyne.App, label string, value func() string) *widget.Button
 	})
 	btn.Importance = widget.LowImportance
 	return btn
+}
+
+func (c *client) copyAndExport(copyLabel, exportLabel, filename string, value func() string) fyne.CanvasObject {
+	copyButton := c.newCopyButton(copyLabel, value)
+	export := widget.NewButtonWithIcon(exportLabel, theme.DocumentSaveIcon(), func() {
+		c.export(filename, []byte(value()))
+	})
+	if c.mobile {
+		return container.New(layout.NewRowWrapLayout(), copyButton, export)
+	}
+	return container.NewGridWithColumns(2, copyButton, export)
 }
 
 func (c *client) brand(size float32) fyne.CanvasObject {

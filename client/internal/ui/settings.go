@@ -9,9 +9,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 
-	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -23,52 +21,51 @@ func (c *client) settings(rec profile.Record) {
 	draft := rec
 	draft.Profile.Forwards = slices.Clone(rec.Profile.Forwards)
 	servers, search := widget.NewEntry(), widget.NewEntry()
-	servers.SetPlaceHolder("留空使用系统 DNS")
-	search.SetPlaceHolder("可选，例如 corp.example")
+	servers.SetPlaceHolder(c.T("dns.placeholder"))
+	search.SetPlaceHolder(c.T("dns.optional"))
 	servers.SetText(strings.Join(rec.DNS.Servers, ", "))
 	search.SetText(strings.Join(rec.DNS.Search, ", "))
 	vpn := container.NewVBox(
-		widget.NewLabel("DNS 服务器"), servers,
-		widget.NewLabel("搜索域"), search,
-		bodyText("多项用逗号分隔。DNS 地址须在 VPN 路由内。"),
+		widget.NewLabel(c.T("dns.servers")), servers,
+		widget.NewLabel(c.T("dns.search")), search,
+		bodyText(c.T("dns.hint")),
 	)
 
-	mode := widget.NewRadioGroup([]string{"VPN", "端口转发"}, nil)
+	mode := widget.NewRadioGroup([]string{"VPN", c.T("network.forward")}, nil)
 	mode.Horizontal, mode.Required = true, true
+	if mode.MinSize().Width > c.dialogSize(0).Width-32 {
+		mode.Horizontal = false
+		mode.Refresh()
+	}
 	mappings := container.NewVBox()
-	add := widget.NewButtonWithIcon("添加转发", theme.ContentAddIcon(), nil)
+	add := widget.NewButtonWithIcon(c.T("forward.add"), theme.ContentAddIcon(), nil)
 	forward := container.NewVBox(add, mappings)
 	errLabel := bodyText("")
 	errLabel.Importance = widget.DangerImportance
 	errLabel.Hide()
-	scroll := container.NewVScroll(container.NewVBox(mode, vpn, forward, errLabel))
-	d := dialog.NewCustom("连接设置", "取消", scroll, c.window)
-	cancel := widget.NewButton("取消", d.Hide)
-	save := widget.NewButton("保存", nil)
-	save.Importance = widget.HighImportance
-	d.SetButtons([]fyne.CanvasObject{cancel, save})
+	d := c.newEditDialog(c.T("settings.title"), c.T("action.save"), container.NewVBox(mode, vpn, forward, errLabel))
 	updateCaption := func() {
-		caption := "保存"
+		caption := c.T("action.save")
 		if c.cancel != nil && c.activeID == rec.ID && rec.RequiresReconnect(draft) {
-			caption = "保存并重连"
+			caption = c.T("settings.reconnect")
 		}
-		if save.Text != caption {
-			save.SetText(caption)
+		if d.submit.Text != caption {
+			d.submit.SetText(caption)
+			c.setDialogButtons(d.CustomDialog, d.cancel, d.submit)
+			c.fitDialog(d, d.scroll)
 		}
 	}
-	var closed bool
-	unsubscribe := c.subscribe(updateCaption)
-	d.SetOnClosed(func() { closed = true; unsubscribe() })
+	d.SetOnClosed(c.subscribe(updateCaption))
 
 	var render func()
 	render = func() {
 		errLabel.Hide()
 		mappings.RemoveAll()
 		if len(draft.Profile.Forwards) == 0 {
-			mappings.Add(bodyText("暂无规则。添加转发后，即可在本机与 Mesh 之间转发 TCP 或 UDP 流量。"))
+			mappings.Add(bodyText(c.T("forward.empty")))
 		}
 		for i, rule := range draft.Profile.Forwards {
-			edit := action("编辑", theme.DocumentCreateIcon(), func() {
+			edit := action(c.T("action.edit"), theme.DocumentCreateIcon(), func() {
 				if c.busy {
 					return
 				}
@@ -77,45 +74,45 @@ func (c *client) settings(rec profile.Record) {
 					render()
 				})
 			})
-			del := action("删除", theme.DeleteIcon(), func() {
+			del := action(c.T("action.delete"), theme.DeleteIcon(), func() {
 				if c.busy {
 					return
 				}
 				draft.Profile.Forwards = slices.Delete(draft.Profile.Forwards, i, i+1)
 				render()
 			})
-			mappings.Add(card(panel, container.NewVBox(forwardLabel(rule), container.NewHBox(edit, del))))
+			mappings.Add(card(panel, container.NewVBox(c.forwardLabel(rule), container.NewHBox(edit, del))))
 		}
 		updateCaption()
-		c.fitDialog(d, scroll)
+		c.fitDialog(d, d.scroll)
 	}
 	add.OnTapped = func() {
 		c.editForward(draft, -1, func(next service.ForwardRule) {
 			draft.Profile.Forwards = append(draft.Profile.Forwards, next)
 			render()
-			scroll.ScrollToBottom()
+			d.scroll.ScrollToBottom()
 		})
 	}
 	mode.OnChanged = func(value string) {
 		errLabel.Hide()
-		if value == "VPN" {
+		if value == mode.Options[0] {
 			draft.Profile.Mode = service.ModeVPN
 			forward.Hide()
 			vpn.Show()
 			updateCaption()
-			c.fitDialog(d, scroll)
+			c.fitDialog(d, d.scroll)
 		} else {
 			draft.Profile.Mode = service.ModeForward
 			vpn.Hide()
 			forward.Show()
 			render()
 		}
-		scroll.ScrollToTop()
+		d.scroll.ScrollToTop()
 	}
 	if rec.Profile.Mode == service.ModeForward {
-		mode.SetSelected("端口转发")
+		mode.SetSelected(mode.Options[1])
 	} else {
-		mode.SetSelected("VPN")
+		mode.SetSelected(mode.Options[0])
 	}
 	updateDNS := func(string) {
 		errLabel.Hide()
@@ -127,10 +124,7 @@ func (c *client) settings(rec profile.Record) {
 	}
 	servers.OnChanged, search.OnChanged = updateDNS, updateDNS
 
-	save.OnTapped = func() {
-		if c.busy || c.update.State == platform.Stopping {
-			return
-		}
+	d.submit.OnTapped = func() {
 		next := draft
 		if next.Profile.Mode == service.ModeForward {
 			if _, err := next.DNS.Validate(next.Info.Routes); err != nil {
@@ -138,33 +132,10 @@ func (c *client) settings(rec profile.Record) {
 			}
 		}
 		next.Profile.Forwards = slices.Clone(draft.Profile.Forwards)
-		errLabel.Hide()
-		c.setBusy(true)
-		controls := []fyne.Disableable{mode, servers, search, add, save, cancel}
-		for _, control := range controls {
-			control.Disable()
-		}
-		go func() {
+		c.prepareRecord(d, errLabel, c.T("error.settings"), func() (profile.Record, error) {
 			err := next.Inspect(context.Background())
-			fyne.Do(func() {
-				c.setBusy(false)
-				if closed {
-					return
-				}
-				if err != nil {
-					for _, control := range controls {
-						control.Enable()
-					}
-					errLabel.SetText(err.Error())
-					errLabel.Show()
-					c.fitDialog(d, scroll)
-					scroll.ScrollToBottom()
-					return
-				}
-				d.Hide()
-				c.save(next, false)
-			})
-		}()
+			return next, err
+		}, mode, servers, search, add)
 	}
-	d.Show()
+	c.showDialog(d)
 }

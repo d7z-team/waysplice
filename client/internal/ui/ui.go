@@ -5,11 +5,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
@@ -23,12 +23,19 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-const (
-	prefCloseAction = "close_action"
-	prefLastNetwork = "last_network_id"
-)
+const prefLastNetwork = "last_network_id"
+
+type event struct {
+	Time  time.Time
+	State platform.State
+}
 
 type client struct {
+	i18n.Language
+	languagePreference i18n.Language
+	languageManaged    bool
+	pendingLanguage    i18n.Language
+
 	app             fyne.App
 	window          fyne.Window
 	tray            desktop.App
@@ -40,8 +47,8 @@ type client struct {
 	cancel          context.CancelFunc
 	commands        chan platform.Command
 	afterStop       func()
-	failure         string
-	events          []string
+	failure         error
+	events          []event
 	eventsID        string
 	refreshTime     func()
 	busy            bool
@@ -56,11 +63,11 @@ func New(a fyne.App) fyne.Window {
 	a.Settings().SetTheme(palette{theme.DefaultTheme()})
 	w := a.NewWindow("Waysplice")
 	c := &client{
-		app:         a,
-		window:      w,
-		mobile:      a.Driver().Device().IsMobile(),
-		subscribers: make(map[uint64]func()),
+		app:    a,
+		window: w,
+		mobile: a.Driver().Device().IsMobile(),
 	}
+	c.Language = c.readLanguage()
 	w.SetPadded(false)
 	if !c.mobile {
 		w.Resize(fyne.NewSize(924, 684))
@@ -75,7 +82,7 @@ func New(a fyne.App) fyne.Window {
 	}
 	store, err := platform.Storage()
 	if err != nil {
-		w.SetContent(pad(24, 24, container.NewVScroll(bodyText(err.Error()))))
+		w.SetContent(pad(24, 24, container.NewVScroll(bodyText(c.T("error.load")+"\n"+c.Explain(err)))))
 		return w
 	}
 	c.store = store
@@ -88,14 +95,7 @@ func New(a fyne.App) fyne.Window {
 			spinner.Stop()
 			c.records = records
 			c.sortRecords()
-			if last := a.Preferences().String(prefLastNetwork); last != "" {
-				if _, _, ok := c.recordByID(last); ok {
-					c.viewingID = last
-				}
-			}
-			if c.viewingID == "" && len(c.records) > 0 {
-				c.viewingID = c.records[0].ID
-			}
+			c.viewingID = a.Preferences().String(prefLastNetwork)
 			a.Settings().AddListener(func(fyne.Settings) {
 				fyne.Do(func() {
 					if content := c.window.Content(); content != nil {
@@ -104,140 +104,17 @@ func New(a fyne.App) fyne.Window {
 					c.notify()
 				})
 			})
+			refreshLanguage := func() { fyne.Do(c.refreshLanguage) }
+			a.Lifecycle().SetOnEnteredForeground(refreshLanguage)
+			platform.OnLanguageChange(refreshLanguage)
+			platform.UpdateNotificationLanguage(c.Language)
 			c.showHome()
 			if err != nil {
-				c.details("部分网络加载失败", bodyText(err.Error()))
+				c.details(c.T("network.loadFailed"), bodyText(c.Explain(err)))
 			}
 		})
 	}()
 	return w
-}
-
-func (c *client) registerShortcuts() {
-	c.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyI, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
-		if c.window.Canvas().Overlays().Top() == nil {
-			c.importFile(nil)
-		}
-	})
-	c.window.Canvas().AddShortcut(&desktop.CustomShortcut{KeyName: fyne.KeyN, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
-		if c.window.Canvas().Overlays().Top() == nil {
-			c.newRequest()
-		}
-	})
-}
-
-func (c *client) handleClose() {
-	if c.busy {
-		dialog.ShowInformation("请稍候", "正在保存或校验配置，完成后再关闭窗口。", c.window)
-		return
-	}
-	if c.cancel == nil {
-		c.app.Quit()
-		return
-	}
-	if c.closeDialogOpen {
-		return
-	}
-	canHide := c.tray != nil && trayAvailable()
-	if canHide {
-		switch c.app.Preferences().String(prefCloseAction) {
-		case "tray":
-			c.window.Hide()
-			return
-		case "quit":
-			c.stop(c.app.Quit)
-			return
-		}
-	}
-	c.closeDialogOpen = true
-	activeName := "当前网络"
-	if rec, _, ok := c.recordByID(c.activeID); ok {
-		activeName = rec.Name
-	}
-	remember := widget.NewCheck("记住我的选择", nil)
-	message := fmt.Sprintf("网络「%s」正在运行，关闭窗口后要如何处理？", activeName)
-	if !canHide {
-		message = fmt.Sprintf("退出将断开「%s」。如需保持连接，请最小化窗口。", activeName)
-		remember.Hide()
-	}
-	content := container.NewVBox(bodyText(message), remember)
-	scroll := container.NewVScroll(content)
-	d := dialog.NewCustom("网络正在运行", "取消", scroll, c.window)
-	d.SetOnClosed(func() { c.closeDialogOpen = false })
-	buttons := []fyne.CanvasObject{widget.NewButton("取消", d.Hide)}
-	if canHide {
-		buttons = append(buttons, widget.NewButton("隐藏到托盘", func() {
-			if remember.Checked {
-				c.app.Preferences().SetString(prefCloseAction, "tray")
-				c.refreshTray()
-			}
-			d.Hide()
-			c.window.Hide()
-		}))
-	}
-	quit := widget.NewButton("断开并退出", func() {
-		if remember.Checked {
-			c.app.Preferences().SetString(prefCloseAction, "quit")
-		}
-		d.Hide()
-		c.stop(c.app.Quit)
-	})
-	quit.Importance = widget.DangerImportance
-	d.SetButtons(append(buttons, quit))
-	c.fitDialog(d, scroll)
-	d.Show()
-}
-
-func (c *client) refreshTray() {
-	if c.tray == nil {
-		return
-	}
-	statusText := "状态：未连接"
-	var toggleItem *fyne.MenuItem
-	if c.cancel != nil {
-		name := "当前网络"
-		if rec, _, ok := c.recordByID(c.activeID); ok {
-			name = rec.Name
-		}
-		state := c.update.State
-		if state == "" {
-			state = platform.Connecting
-		}
-		statusText = fmt.Sprintf("状态：%s · %s", state, name)
-		toggleItem = fyne.NewMenuItem("断开 "+name, func() { fyne.Do(func() { c.stop(nil) }) })
-		toggleItem.Disabled = c.busy || state == platform.Stopping
-	} else if rec, ok := c.viewedRecord(); ok && len(rec.CSR) == 0 && time.Now().Before(minExpiry(rec)) {
-		toggleItem = fyne.NewMenuItem("连接 "+rec.Name, func() {
-			fyne.Do(func() {
-				if current, _, ok := c.recordByID(rec.ID); ok {
-					c.connectRecord(current)
-				}
-			})
-		})
-		toggleItem.Disabled = c.busy
-	} else {
-		toggleItem = fyne.NewMenuItem("连接", nil)
-		toggleItem.Disabled = true
-	}
-	statusItem := fyne.NewMenuItem(statusText, nil)
-	statusItem.Disabled = true
-	quit := fyne.NewMenuItem("退出", func() {
-		fyne.Do(func() {
-			if !c.busy {
-				c.stop(c.app.Quit)
-			}
-		})
-	})
-	quit.Disabled = c.busy
-	menu := fyne.NewMenu("Waysplice", statusItem, fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem("打开 Waysplice", func() { fyne.Do(func() { c.window.Show(); c.window.RequestFocus() }) }), toggleItem)
-	if c.app.Preferences().String(prefCloseAction) != "" {
-		menu.Items = append(menu.Items, fyne.NewMenuItem("关闭窗口时重新询问", func() {
-			fyne.Do(func() { c.app.Preferences().RemoveValue(prefCloseAction); c.refreshTray() })
-		}))
-	}
-	menu.Items = append(menu.Items, fyne.NewMenuItemSeparator(), quit)
-	c.tray.SetSystemTrayMenu(menu)
 }
 
 func (c *client) subscribe(fn func()) func() {
@@ -247,6 +124,7 @@ func (c *client) subscribe(fn func()) func() {
 	c.nextListener++
 	id := c.nextListener
 	c.subscribers[id] = fn
+	fn()
 	return func() {
 		delete(c.subscribers, id)
 	}
@@ -259,7 +137,13 @@ func (c *client) notify() {
 }
 
 func (c *client) setBusy(busy bool) {
+	if c.busy == busy {
+		return
+	}
 	c.busy = busy
+	if c.applyPendingLanguage() {
+		return
+	}
 	c.notify()
 	c.refreshTray()
 }
@@ -289,15 +173,23 @@ func (c *client) viewedRecord() (profile.Record, bool) {
 	if rec, _, ok := c.recordByID(c.viewingID); ok {
 		return rec, true
 	}
-	if len(c.records) > 0 {
-		c.viewingID = c.records[0].ID
-		return c.records[0], true
+	if len(c.records) == 0 {
+		c.viewingID = ""
+		return profile.Record{}, false
 	}
-	return profile.Record{}, false
+	c.viewingID = c.records[0].ID
+	return c.records[0], true
+}
+
+func (c *client) activeNetworkName() string {
+	if rec, _, ok := c.recordByID(c.activeID); ok {
+		return rec.Name
+	}
+	return c.T("network.current")
 }
 
 func (c *client) showHome() {
-	c.subscribers = make(map[uint64]func())
+	clear(c.subscribers)
 	c.refreshTime = nil
 	defer c.refreshTray()
 
@@ -308,10 +200,11 @@ func (c *client) showHome() {
 			menu = nil
 		}
 	}
-	add := action("导入配置", theme.FolderOpenIcon(), func() { closeMenu(); c.importFile(nil) })
-	request := action("创建申请", theme.DocumentCreateIcon(), func() { closeMenu(); c.newRequest() })
+	add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { closeMenu(); c.importFile(nil) })
+	request := action(c.T("request.new"), theme.DocumentCreateIcon(), func() { closeMenu(); c.newRequest() })
+	language := c.languageButton(closeMenu)
 	busy := widget.NewActivity()
-	refresh := func() {
+	c.subscribe(func() {
 		if c.busy {
 			add.Disable()
 			request.Disable()
@@ -323,18 +216,16 @@ func (c *client) showHome() {
 			busy.Stop()
 			busy.Hide()
 		}
-	}
-	c.subscribe(refresh)
-	refresh()
+	})
 	r, ok := c.viewedRecord()
 	if !ok {
 		add.Importance = widget.HighImportance
 		add.Alignment, request.Alignment = widget.ButtonAlignCenter, widget.ButtonAlignCenter
-		guide := bodyText("导入 .waysplice 或 .zip 配置包，\n也可以创建证书申请，交给管理员签发。")
+		guide := bodyText(c.T("network.empty"))
 		guide.Alignment = fyne.TextAlignCenter
 		box := container.NewVBox(layout.NewSpacer(),
 			pad(0, 4, c.brand(76)), container.NewCenter(heading("Waysplice")),
-			pad(0, 8, guide), add, request, container.NewCenter(busy), layout.NewSpacer())
+			pad(0, 8, guide), add, request, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
 		c.window.SetContent(container.NewVScroll(pad(24, 16, container.New(maxWidthLayout{max: 328}, box))))
 		return
 	}
@@ -345,36 +236,31 @@ func (c *client) showHome() {
 		icon := theme.ComputerIcon()
 		switch {
 		case len(rec.CSR) > 0:
-			icon, suffix = theme.DocumentCreateIcon(), "待签发"
+			icon, suffix = theme.DocumentCreateIcon(), c.T("request.pending")
 		case !time.Now().Before(minExpiry(rec)):
-			icon, suffix = theme.WarningIcon(), "已过期"
+			icon, suffix = theme.WarningIcon(), c.T("label.expired")
 		case rec.Profile.Mode == service.ModeForward:
-			suffix = "转发"
+			suffix = c.T("network.forwardBadge")
 		default:
 			suffix = "VPN"
 		}
 		badge := widget.NewLabel("")
 		badge.SizeName = theme.SizeNameCaptionText
-		update := func() {
+		c.subscribe(func() {
 			text := suffix
 			if c.cancel != nil && c.activeID == rec.ID {
-				text = string(c.update.State)
-				if text == "" {
-					text = "运行中"
-				}
+				text = c.stateText(c.update.State)
 			}
 			if text != badge.Text {
 				badge.SetText(text)
 			}
-		}
-		c.subscribe(update)
-		update()
+		})
 		networks.Add(newRow(rec.Name, icon, badge, rec.ID == r.ID, func() {
 			closeMenu()
 			c.switchTo(rec.ID)
 		}))
 	}
-	actions := container.NewVBox(widget.NewSeparator(), add, request)
+	actions := container.NewVBox(widget.NewSeparator(), add, request, language)
 	var more *widget.Button
 	more = action("", theme.MoreVerticalIcon(), func() { c.manageNetwork(more) })
 	title := heading(r.Name)
@@ -384,16 +270,13 @@ func (c *client) showHome() {
 	if c.mobile {
 		switcher = action("", theme.MenuIcon(), func() {
 			side := container.NewVBox(networks, actions)
-			scroll := container.NewVScroll(side)
-			menu = dialog.NewCustom("网络", "关闭", scroll, c.window)
-			c.fitDialog(menu, scroll)
-			menu.Show()
+			menu = c.details(c.T("network.list"), side)
 		})
 	} else {
 		brand := container.NewHBox(c.brand(32), heading("Waysplice"))
 		list := container.NewVScroll(networks)
 		list.SetMinSize(fyne.NewSize(212, 48))
-		nav := container.NewBorder(container.NewVBox(brand, widget.NewLabel("网络")), actions, nil, nil, list)
+		nav := container.NewBorder(container.NewVBox(brand, widget.NewLabel(c.T("network.list"))), actions, nil, nil, list)
 		left = newThemedCard(panel, 0, 12, 16, nav)
 	}
 	header := container.NewBorder(nil, nil, switcher, container.NewHBox(busy, more), title)
@@ -401,39 +284,36 @@ func (c *client) showHome() {
 
 	active := widget.NewLabel("")
 	active.Truncation = fyne.TextTruncateEllipsis
-	show := action("查看", theme.NavigateNextIcon(), func() { c.switchTo(c.activeID) })
-	stop := action("断开", theme.LogoutIcon(), func() { c.stop(nil) })
-	banner := card(selected, container.NewBorder(nil, nil, nil, container.NewHBox(show, stop), active))
-	updateBanner := func() {
+	show := action(c.T("action.view"), theme.NavigateNextIcon(), func() { c.switchTo(c.activeID) })
+	stop := action(c.T("action.disconnect"), theme.LogoutIcon(), func() { c.stop(nil) })
+	var bannerContent *fyne.Container
+	if c.mobile {
+		bannerContent = container.NewVBox(active, container.NewHBox(show, stop))
+	} else {
+		bannerContent = container.NewBorder(nil, nil, nil, container.NewHBox(show, stop), active)
+	}
+	banner := card(selected, bannerContent)
+	c.subscribe(func() {
 		if c.cancel == nil || c.activeID == r.ID {
 			banner.Hide()
 			return
 		}
-		if rec, _, found := c.recordByID(c.activeID); found {
-			active.SetText(fmt.Sprintf("%s · %s", c.update.State, rec.Name))
-			if c.update.State == platform.Stopping || c.busy {
-				stop.Disable()
-			} else {
-				stop.Enable()
-			}
-			banner.Show()
+		active.SetText(c.stateText(c.update.State) + " · " + c.activeNetworkName())
+		if c.update.State == platform.Stopping || c.busy {
+			stop.Disable()
+		} else {
+			stop.Enable()
 		}
-	}
-	c.subscribe(updateBanner)
-	updateBanner()
+		banner.Show()
+	})
 	content.Add(banner)
 	if len(r.CSR) > 0 {
-		activate := widget.NewButtonWithIcon("导入签发结果", theme.FolderOpenIcon(), func() { c.importFile(&r) })
+		activate := widget.NewButtonWithIcon(c.T("request.import"), theme.FolderOpenIcon(), func() { c.importFile(&r) })
 		activate.Importance = widget.HighImportance
 		content.Add(card(panel, container.NewVBox(
-			heading("等待签发"),
-			bodyText("将 CSR 文件交给管理员签发。收到配置包后，在本机导入即可加入网络。"),
-			container.NewGridWithColumns(2,
-				newCopyButton(c.app, "复制 CSR", func() string { return string(r.CSR) }),
-				widget.NewButtonWithIcon("导出 CSR", theme.DocumentSaveIcon(), func() {
-					c.export(sanitizeFilename(r.Name)+".csr", r.CSR)
-				}),
-			),
+			heading(c.T("request.waiting")),
+			bodyText(c.T("request.hint")),
+			c.copyAndExport(c.T("request.copy"), c.T("request.export"), sanitizeFilename(r.Name)+".csr", func() string { return string(r.CSR) }),
 			pad(0, 4, activate),
 		)))
 	} else {
@@ -473,7 +353,7 @@ func sanitizeFilename(name string) string {
 func (c *client) showState(u platform.Update) {
 	stateChanged := c.update.State != u.State
 	if stateChanged {
-		c.events = append(c.events, time.Now().Format(time.DateTime)+"  "+string(u.State))
+		c.events = append(c.events, event{Time: time.Now(), State: u.State})
 		if len(c.events) > 100 {
 			c.events = slices.Clone(c.events[len(c.events)-100:])
 		}
@@ -523,7 +403,7 @@ func (c *client) start(rec profile.Record) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	commands := make(chan platform.Command, 1)
-	c.commands, c.cancel, c.activeID, c.failure = commands, cancel, rec.ID, ""
+	c.commands, c.cancel, c.activeID, c.failure = commands, cancel, rec.ID, nil
 	c.events = nil
 	c.eventsID = rec.ID
 	state := platform.Permission
@@ -545,13 +425,13 @@ func (c *client) start(rec profile.Record) {
 			c.activeID = ""
 			select {
 			case pending := <-commands:
-				pending.Reply(platform.Result{}, errors.New("连接已结束"))
+				pending.Reply(platform.Result{}, i18n.Problem{Code: "error.ended"})
 			default:
 			}
 			state := platform.Idle
 			if ctx.Err() == nil && err != nil && !errors.Is(err, context.Canceled) {
 				state = platform.Failed
-				c.failure = err.Error()
+				c.failure = err
 			}
 			cancel()
 			c.showState(platform.Update{State: state})
@@ -579,7 +459,9 @@ func (c *client) stop(after func()) {
 
 func (c *client) selectNetwork(id string) {
 	c.viewingID = id
-	if id != "" {
+	if id == "" {
+		c.app.Preferences().RemoveValue(prefLastNetwork)
+	} else {
 		c.app.Preferences().SetString(prefLastNetwork, id)
 	}
 	c.showHome()
@@ -606,24 +488,20 @@ func (c *client) connectRecord(rec profile.Record) {
 	if c.activeID == rec.ID {
 		return
 	}
-	activeName := "当前网络"
-	if activeRec, _, ok := c.recordByID(c.activeID); ok {
-		activeName = activeRec.Name
-	}
 	activeID := c.activeID
-	scroll := container.NewVScroll(bodyText(fmt.Sprintf("断开「%s」并连接「%s」？", activeName, rec.Name)))
-	d := dialog.NewCustomConfirm("切换连接", "切换", "取消", scroll, func(ok bool) {
+	scroll := container.NewVScroll(bodyText(c.T("network.switch", c.activeNetworkName(), rec.Name)))
+	d := dialog.NewCustomConfirm(c.T("action.switchNetwork"), c.T("action.switch"), c.T("action.cancel"), scroll, func(ok bool) {
 		if ok && !c.busy && c.activeID == activeID && c.update.State != platform.Stopping {
 			c.stop(func() { c.start(rec) })
 		}
 	}, c.window)
 	c.fitDialog(d, scroll)
-	d.Show()
+	c.showDialog(d)
 }
 
 func (c *client) send(req platform.Request, reply func(platform.Result, error)) {
 	if c.commands == nil || c.update.State == platform.Stopping {
-		reply(platform.Result{}, errors.New("连接已结束"))
+		reply(platform.Result{}, i18n.Problem{Code: "error.ended"})
 		return
 	}
 	command := platform.Command{Request: req, Reply: func(result platform.Result, err error) {
@@ -632,6 +510,6 @@ func (c *client) send(req platform.Request, reply func(platform.Result, error)) 
 	select {
 	case c.commands <- command:
 	default:
-		reply(platform.Result{}, errors.New("连接忙，请稍后重试"))
+		reply(platform.Result{}, i18n.Problem{Code: "error.busy"})
 	}
 }

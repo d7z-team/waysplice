@@ -2,14 +2,13 @@ package profile
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net/netip"
 	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/service"
 )
 
@@ -32,10 +31,10 @@ func (d DNS) Validate(routes []netip.Prefix) (DNS, error) {
 	for _, raw := range d.Servers {
 		ip, err := netip.ParseAddr(raw)
 		if err != nil || !ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "" {
-			return DNS{}, fmt.Errorf("DNS 服务器地址无效 %q", raw)
+			return DNS{}, i18n.Problem{Code: "error.dnsAddress", Value: raw}
 		}
 		if !slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Contains(ip) }) {
-			return DNS{}, fmt.Errorf("VPN 路由未覆盖 DNS 服务器 %s", ip)
+			return DNS{}, i18n.Problem{Code: "error.dnsRoute", Value: ip.String()}
 		}
 		addr := ip.String()
 		if !slices.Contains(out.Servers, addr) {
@@ -43,16 +42,16 @@ func (d DNS) Validate(routes []netip.Prefix) (DNS, error) {
 		}
 	}
 	if len(d.Search) > 0 && len(out.Servers) == 0 {
-		return DNS{}, errors.New("请先填写 DNS 服务器")
+		return DNS{}, i18n.Problem{Code: "error.dnsRequired"}
 	}
 	for _, raw := range d.Search {
 		name := strings.ToLower(strings.TrimSuffix(raw, "."))
 		if len(name) > 253 || strings.Trim(name, "0123456789.") == "" {
-			return DNS{}, fmt.Errorf("搜索域无效 %q", raw)
+			return DNS{}, i18n.Problem{Code: "error.domain", Value: raw}
 		}
 		for label := range strings.SplitSeq(name, ".") {
 			if !domainLabel.MatchString(label) {
-				return DNS{}, fmt.Errorf("搜索域无效 %q", raw)
+				return DNS{}, i18n.Problem{Code: "error.domain", Value: raw}
 			}
 		}
 		if !slices.Contains(out.Search, name) {

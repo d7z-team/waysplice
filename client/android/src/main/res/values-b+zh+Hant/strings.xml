@@ -1,0 +1,4 @@
+<resources>
+    <string name="forwarding">連接埠轉送</string>
+    <string name="disconnect">中斷連線</string>
+</resources>

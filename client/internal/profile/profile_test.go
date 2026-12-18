@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -86,7 +87,7 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	require.Equal(t, []string{"Ops"}, loaded[0].Info.Member.Groups)
 	files["node.yml"] = []byte("relay: true")
 	_, err = Import(t.Context(), archive(t, files), &next)
-	require.ErrorContains(t, err, "网络配置变化")
+	require.ErrorIs(t, err, i18n.Problem{Code: "error.configChanged"})
 	require.NoError(t, store.Delete(next.ID))
 	loaded, err = store.Load(t.Context())
 	require.NoError(t, err)
@@ -125,7 +126,7 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	broken.Profile.Key = rec.Profile.Key
 	require.NoError(t, store.Save(broken))
 	records, err = store.Load(t.Context())
-	require.ErrorContains(t, err, "申请与本机密钥不匹配")
+	require.ErrorIs(t, err, i18n.Problem{Code: "error.keyMismatch"})
 	require.Len(t, records, 1)
 	require.Equal(t, rec.ID, records[0].ID)
 	_, err = Import(t.Context(), archive(t, map[string][]byte{"pki/node.pem": rec.Profile.Node, "pki/grant.pem": rec.Profile.Grant}), &wrong)

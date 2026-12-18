@@ -19,6 +19,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
@@ -48,7 +49,7 @@ func ValidName(name string) bool {
 func NewRequest(name, algorithm string) (Record, error) {
 	name = strings.TrimSpace(name)
 	if !ValidName(name) {
-		return Record{}, errors.New("请输入 1 至 128 个字符的网络名称")
+		return Record{}, i18n.Problem{Code: "error.name"}
 	}
 	key, err := pki.GenerateKey(algorithm)
 	if err != nil {
@@ -76,7 +77,7 @@ func readArchive(in io.Reader, files map[string]*[]byte) error {
 	}
 	defer clear(raw)
 	if len(raw) > archiveLimit {
-		return errors.New("配置包超过 2 MiB")
+		return i18n.Problem{Code: "error.archiveSize"}
 	}
 	archive, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
@@ -84,7 +85,7 @@ func readArchive(in io.Reader, files map[string]*[]byte) error {
 	}
 	remaining := int64(archiveLimit)
 	if len(archive.File) > len(files)+1 {
-		return errors.New("配置包文件过多")
+		return i18n.Problem{Code: "error.archiveCount"}
 	}
 	var directory bool
 	for _, f := range archive.File {
@@ -94,7 +95,7 @@ func readArchive(in io.Reader, files map[string]*[]byte) error {
 		}
 		dst := files[f.Name]
 		if dst == nil || *dst != nil || !f.Mode().IsRegular() || f.UncompressedSize64 > uint64(remaining) {
-			return fmt.Errorf("无效或重复的文件 %q", f.Name)
+			return i18n.Problem{Code: "error.archiveFile", Value: f.Name}
 		}
 		r, e := f.Open()
 		if e != nil {
@@ -107,7 +108,7 @@ func readArchive(in io.Reader, files map[string]*[]byte) error {
 		}
 		remaining -= int64(len(data))
 		if remaining < 0 || len(data) == 0 {
-			return errors.New("配置包内容无效")
+			return i18n.Problem{Code: "error.archive"}
 		}
 		*dst = data
 	}
@@ -129,12 +130,12 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 	if previous != nil {
 		rec.ID, rec.Name = previous.ID, previous.Name
 		if len(p.Key) > 0 && !bytes.Equal(p.Key, previous.Profile.Key) {
-			return Record{}, errors.New("换钥请导入为新网络")
+			return Record{}, i18n.Problem{Code: "error.keyChanged"}
 		}
 		p.Key = previous.Profile.Key
 		if replacing {
 			if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
-				return Record{}, errors.New("网络配置变化，请作为新网络导入")
+				return Record{}, i18n.Problem{Code: "error.configChanged"}
 			}
 			p.Config = previous.Profile.Config
 			p.Mode, p.Forwards, rec.DNS = previous.Profile.Mode, previous.Profile.Forwards, previous.DNS
@@ -145,7 +146,7 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 	}
 	for name, data := range files {
 		if len(*data) == 0 {
-			return Record{}, fmt.Errorf("缺少 %s", name)
+			return Record{}, i18n.Problem{Code: "error.missing", Value: name}
 		}
 	}
 	if err := rec.Inspect(ctx); err != nil {
@@ -156,7 +157,7 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 	} else if replacing {
 		old, next := previous.Info, rec.Info
 		if old.Root != next.Root || old.Cluster != next.Cluster || old.Member.ID != next.Member.ID || old.Member.Addresses != next.Member.Addresses {
-			return Record{}, errors.New("信任锚或主地址变化，请作为新网络导入")
+			return Record{}, i18n.Problem{Code: "error.anchorChanged"}
 		}
 		p.Root = previous.Profile.Root
 	}
@@ -166,7 +167,7 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 func (s Store) Save(rec Record) error {
 	name := strings.TrimSpace(rec.Name)
 	if !ValidName(name) || !validID(rec.ID) {
-		return errors.New("网络名称或标识无效")
+		return i18n.Problem{Code: "error.identity"}
 	}
 	rec.Name = name
 	raw, err := json.Marshal(rec)
@@ -189,7 +190,7 @@ func validID(id string) bool {
 
 func (s Store) Delete(id string) error {
 	if !validID(id) {
-		return errors.New("无效的网络标识")
+		return i18n.Problem{Code: "error.id"}
 	}
 	return os.Remove(filepath.Join(s.Dir, id+".vpn"))
 }
@@ -203,7 +204,7 @@ func (s Store) Load(ctx context.Context) ([]Record, error) {
 		return nil, err
 	}
 	var records []Record
-	var issues error
+	var issues []error
 	for _, entry := range entries {
 		id, ok := strings.CutSuffix(entry.Name(), ".vpn")
 		if !ok || !validID(id) || !entry.Type().IsRegular() {
@@ -211,12 +212,12 @@ func (s Store) Load(ctx context.Context) ([]Record, error) {
 		}
 		rec, e := s.read(ctx, id)
 		if e != nil {
-			issues = errors.Join(issues, fmt.Errorf("%s: %w", id, e))
+			issues = append(issues, fmt.Errorf("%s: %w", id, e))
 			continue
 		}
 		records = append(records, rec)
 	}
-	return records, issues
+	return records, errors.Join(issues...)
 }
 
 func (s Store) read(ctx context.Context, id string) (Record, error) {
@@ -236,7 +237,7 @@ func (s Store) read(ctx context.Context, id string) (Record, error) {
 		return r, err
 	}
 	if r.ID != id || !ValidName(r.Name) {
-		return r, errors.New("网络名称或标识无效")
+		return r, i18n.Problem{Code: "error.identity"}
 	}
 	if len(r.CSR) == 0 {
 		err = r.Inspect(ctx)
@@ -244,11 +245,11 @@ func (s Store) read(ctx context.Context, id string) (Record, error) {
 	}
 	block, rest := pem.Decode(r.CSR)
 	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(rest) != 0 {
-		return r, errors.New("申请文件无效")
+		return r, i18n.Problem{Code: "error.request"}
 	}
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil || csr.CheckSignature() != nil {
-		return r, errors.New("申请签名无效")
+		return r, i18n.Problem{Code: "error.signature"}
 	}
 	key, err := pki.ParseKeyPEM(r.Profile.Key, "")
 	if err != nil {
@@ -256,7 +257,7 @@ func (s Store) read(ctx context.Context, id string) (Record, error) {
 	}
 	pub, err := x509.MarshalPKIXPublicKey(key.Public())
 	if err != nil || !bytes.Equal(pub, csr.RawSubjectPublicKeyInfo) {
-		return r, errors.New("申请与本机密钥不匹配")
+		return r, i18n.Problem{Code: "error.keyMismatch"}
 	}
 	return r, nil
 }

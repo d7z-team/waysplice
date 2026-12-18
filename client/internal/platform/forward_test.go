@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service"
@@ -161,6 +162,6 @@ func TestHelperRejectsForwardSession(t *testing.T) {
 	require.NoError(t, send(client, Request{Profile: p}))
 	var out Result
 	require.NoError(t, receive(client, &out))
-	require.ErrorContains(t, <-done, "模式")
-	require.NotEmpty(t, out.Error)
+	require.ErrorIs(t, <-done, i18n.Problem{Code: "error.modeMismatch"})
+	require.Equal(t, &i18n.Problem{Code: "error.modeMismatch"}, out.Error)
 }

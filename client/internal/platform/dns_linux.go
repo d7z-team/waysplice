@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 
 	"github.com/godbus/dbus/v5"
@@ -117,7 +118,7 @@ func installDNS(parent context.Context, index int, dns profile.DNS) (func() erro
 		}
 	}
 	if path == "" {
-		return nil, errors.New("自定义 DNS 需要 systemd-resolved 或 resolvconf")
+		return nil, i18n.Problem{Code: "error.dnsBackend"}
 	}
 	return installResolvconf(ctx, path, link.Name, dns)
 }

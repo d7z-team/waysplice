@@ -33,7 +33,7 @@ return svc.Wait()
 
 `Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
-在 Linux 上，通过 Unix 套接字管理独立进程时，使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`。它提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。连接自定义套接字或安装包中的服务时显式设置 `SocketPath`。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
+在 Linux 上，通过 Unix 套接字管理独立进程时，使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`。它提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。零值使用 `localapi.DefaultSocket()`。若与服务实际路径不同，将 `SocketPath` 设为该绝对路径。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
 
 ### 内存部署
 
@@ -354,14 +354,3 @@ defer resp.Body.Close()
 | 拨号失败 | 先看调用错误，再看 `LastError` 和累计端点拨号失败数 `DialFailures`。 |
 | 路径 | `PathCounts()` 统计邻居与路径，`Paths()` 列出已建路径，`PreferredPath(peerID)` 查询当前首选。`DefaultRoutes()` 统计各默认路由的通告与已建路径。`PortStats()` 返回当前 IP 端口流量与丢弃计数。 |
 | 单包提交与丢弃 | [端口统计和回调](#ip-收发与网关) |
-
-## gVisor 的 IPv4 网关构建
-
-构建使用固定 gVisor 版本 `83df8eae069e` 的 IPv4 转发网关时，先应用[网关补丁](../patches/gvisor-ipv4-ttl.patch)。在宿主应用的模块根目录执行，将补丁路径替换为实际路径。
-
-```sh
-go mod vendor
-git apply --directory=vendor/gvisor.dev/gvisor /path/to/gvisor-ipv4-ttl.patch
-go test -mod=vendor -race ./...
-go build -mod=vendor ./...
-```

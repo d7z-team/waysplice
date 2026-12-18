@@ -11,21 +11,15 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/widget"
 )
 
-const (
-	toMesh = "本机 → Mesh"
-	toHost = "Mesh → 本机"
-)
-
-func forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
-	direction, warning := toMesh, ""
+func (c *client) forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
+	direction, warning := c.T("forward.toMesh"), ""
 	if rule.Direction == "mesh_to_host" {
-		direction, warning = toHost, "向获准的 Mesh 成员开放目标服务"
+		direction, warning = c.T("forward.toHost"), c.T("forward.exposed")
 	} else if addr, err := netip.ParseAddrPort(rule.Listen); err == nil && !addr.Addr().IsLoopback() {
-		warning = "其他设备可能访问此监听端口"
+		warning = c.T("forward.public")
 	}
 	line := bodyText(strings.ToUpper(rule.Protocol) + "  ·  " + direction + "\n" + rule.Listen + " → " + rule.Target)
 	line.Selectable = true
@@ -39,10 +33,10 @@ func forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
 }
 
 func (c *client) editForward(rec profile.Record, index int, apply func(service.ForwardRule)) {
-	title := "添加转发"
+	title := c.T("forward.add")
 	rule := service.ForwardRule{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0"}
 	if index >= 0 {
-		title = "编辑转发"
+		title = c.T("forward.edit")
 		rule = rec.Profile.Forwards[index]
 	}
 	hostDefault := "127.0.0.1:0"
@@ -56,25 +50,26 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 	errLabel.Importance = widget.DangerImportance
 	errLabel.Hide()
 
-	direction := widget.NewSelect([]string{toMesh, toHost}, func(name string) {
+	direction := widget.NewSelect([]string{c.T("forward.toMesh"), c.T("forward.toHost")}, nil)
+	direction.OnChanged = func(string) {
 		errLabel.Hide()
 		cur := strings.TrimSpace(listen.Text)
-		if name == toMesh {
-			dirHint.SetText("将本机端口转发到 Mesh 内的服务。")
+		if direction.SelectedIndex() == 0 {
+			dirHint.SetText(c.T("forward.localHint"))
 			if cur == "" || cur == meshDefault {
 				listen.SetText(hostDefault)
 			}
 		} else {
-			dirHint.SetText("向获准的 Mesh 成员开放本机或局域网服务。")
+			dirHint.SetText(c.T("forward.meshHint"))
 			if cur == "" || cur == hostDefault {
 				listen.SetText(meshDefault)
 			}
 		}
-	})
+	}
 	if rule.Direction == "mesh_to_host" {
-		direction.SetSelected(toHost)
+		direction.SetSelectedIndex(1)
 	} else {
-		direction.SetSelected(toMesh)
+		direction.SetSelectedIndex(0)
 	}
 	listen.SetText(rule.Listen)
 	clearError := func(string) { errLabel.Hide() }
@@ -82,24 +77,23 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 	proto := widget.NewRadioGroup([]string{"TCP", "UDP"}, clearError)
 	proto.Required, proto.Horizontal = true, true
 	proto.SetSelected(strings.ToUpper(rule.Protocol))
-	listen.SetPlaceHolder("IP:端口，0 自动分配")
-	target.SetPlaceHolder("IP:端口")
+	listen.SetPlaceHolder(c.T("forward.auto"))
+	target.SetPlaceHolder(c.T("forward.address"))
 
 	form := container.NewVBox(
 		direction,
 		dirHint,
 		proto,
-		widget.NewLabel("监听地址（端口 0 自动分配）"),
+		widget.NewLabel(c.T("forward.listen")),
 		listen,
-		widget.NewLabel("目标地址"),
+		widget.NewLabel(c.T("forward.target")),
 		target,
 		errLabel,
 	)
-	scroll := container.NewVScroll(form)
-	d := dialog.NewCustom(title, "取消", scroll, c.window)
-	save := widget.NewButton("确定", func() {
+	d := c.newEditDialog(title, c.T("action.ok"), form)
+	d.submit.OnTapped = func() {
 		rule.Direction = "host_to_mesh"
-		if direction.Selected == toHost {
+		if direction.SelectedIndex() == 1 {
 			rule.Direction = "mesh_to_host"
 		}
 		rule.Protocol = strings.ToLower(proto.Selected)
@@ -112,22 +106,20 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 		}
 		if err := rec.Info.ValidateForwards(rules); err != nil {
 			if addr, e := netip.ParseAddrPort(rule.Target); e != nil || addr.Port() == 0 {
-				errLabel.SetText("请输入有效的目标 IP 和非零端口")
+				errLabel.SetText(c.T("forward.invalid"))
 			} else {
-				errLabel.SetText("请检查监听地址、重复端口和目标地址。\n" + err.Error())
+				errLabel.SetText(c.T("forward.check") + "\n" + c.Explain(err))
 			}
 			errLabel.Show()
-			c.fitDialog(d, scroll)
-			scroll.ScrollToBottom()
+			c.fitDialog(d, d.scroll)
+			d.scroll.ScrollToBottom()
 			return
 		}
 		d.Hide()
 		apply(rule)
-	})
-	save.Importance = widget.HighImportance
-	d.SetButtons([]fyne.CanvasObject{widget.NewButton("取消", d.Hide), save})
-	c.fitDialog(d, scroll)
-	d.Show()
+	}
+	c.fitDialog(d, d.scroll)
+	c.showDialog(d)
 }
 
 func (c *client) listeners(view *fyne.Container, bindings []localapi.ForwardStatus) {
@@ -137,7 +129,7 @@ func (c *client) listeners(view *fyne.Container, bindings []localapi.ForwardStat
 			view.Add(widget.NewSeparator())
 		}
 		rule := service.ForwardRule{Direction: f.Direction, Protocol: f.Protocol, Listen: f.Listen.String(), Target: f.Target.String()}
-		copyAddress := newCopyButton(c.app, "", func() string { return rule.Listen })
-		view.Add(container.NewBorder(nil, nil, nil, copyAddress, forwardLabel(rule)))
+		copyAddress := c.newCopyButton("", func() string { return rule.Listen })
+		view.Add(container.NewBorder(nil, nil, nil, copyAddress, c.forwardLabel(rule)))
 	}
 }

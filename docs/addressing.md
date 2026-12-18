@@ -46,7 +46,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 广播与组播按获准接收者分别交付，宿主栈处理本地回环。启用[防火墙](serve-config.md#防火墙)时，入站规则须显式允许目的广播或组播地址。每个接收方还须通过会话、源地址、订阅和宿主 `InboundPolicy` 校验。
 
-每个目的成员最多排队 64 份，每个 IP 端口最多排队 512 份，同时最多维护 512 个成员队列。组投递只要有一个接收者入队就返回成功，启用的组没有远端接收者时也可返回成功。合格队列全部已满时返回 `ErrQueueFull`。
+组投递只要有一个接收者入队就返回成功，启用的组没有远端接收者时也可返回成功。合格队列全部已满时返回 `ErrQueueFull`。
 
 ## 自动选路
 
@@ -60,7 +60,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 `Via` 指定网关的集群主地址，可与目的地址跨族。固定规则约束出站、回包和宿主显式选择的下一跳。入站仍需检查来源授权，限制入站网关另用 `Options.InboundPolicy`。
 
-自动选择时，新流优先最长匹配，等长候选按流哈希选择。活动流沿用有效绑定，回包优先经入站网关。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。每个 IP 端口最多记录 8192 个绑定，空闲五分钟后过期。表满时已有绑定继续生效。
+自动选择时，新流优先最长匹配，等长候选按流哈希选择。活动流沿用有效绑定，回包优先经入站网关。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。空闲绑定会过期，表满时已有绑定继续生效。[队列与绑定上限](develop/mesh.md#数据交付与整形)
 
 ## 下一跳与回程
 
@@ -91,7 +91,7 @@ go run ./examples/anycast
 
 ## gVisor 接入
 
-自建栈通过 `waysplicegvisor.NewEndpoint` 占用节点 IP 端口，再调用 `CreateNIC`。注册失败时调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。[IPv4 网关构建](integration.md#gvisor-的-ipv4-网关构建)
+自建栈通过 `waysplicegvisor.NewEndpoint` 占用节点 IP 端口，再调用 `CreateNIC`。注册失败时调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。
 
 - 用成员主地址和 `cluster.Subnet(ip).Bits()` 为 NIC 设置掩码，并添加相应的直连路由。IPv4 定向广播依赖 NIC 的实际前缀长度。
 - 将广播、组播及服务地址的路由指向 mesh NIC。独立 VIP 池可单独配置直连路由。广播发送端设置 `SO_BROADCAST`。组播接收端在业务栈加入相应组，并在拓扑声明接收成员。应用选择与该成员匹配的源地址。
@@ -100,6 +100,8 @@ go run ./examples/anycast
 `waysplicegvisor.NewNetwork` 先调用自定义 `ResolveNextHop`。返回 `ErrNextHopRequired` 时按静态路由表最长前缀选择，再回退到自动发现。其他错误直接返回。自建栈在 NIC 路由中填写网关 IP 时，以该地址查找成员。用 `node.RecommendedMTU(peerID, dst.Is6(), int(ep.MTU()))` 估算路径 MTU。
 
 ### 网关转发检查
+
+用 gVisor `83df8eae069e` 转发 IPv4 单播时，按[宿主构建步骤](develop/testing.md#gvisor-网关)应用网关补丁，确保 TTL 正确递减。
 
 1. 签发链、网关授权和 `Member.RoutedPrefixes` 均允许下游前缀。客户端已导入相应路由或在显式拓扑中批准并选择该网关。[签发参数](cli.md#角色参数组合)
 2. 网关的 mesh 和 LAN 两个 NIC 都有地址，使用 `SetNICForwarding` 为两端开启相应地址族的转发。

@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -16,6 +17,7 @@ import android.os.IBinder
 import android.os.Looper
 import net.d7z.waysplice.R
 import java.lang.ref.WeakReference
+import java.util.Locale
 
 class ForwardService : Service() {
     private val session by lazy { NetworkSession(this) }
@@ -34,10 +36,17 @@ class ForwardService : Service() {
 internal class NetworkSession(private val service: Service) {
     companion object {
         @Volatile private var current: WeakReference<NetworkSession>? = null
+        var language = ""
+            set(value) {
+                if (field == value) return
+                field = value
+                active?.refreshNotification()
+            }
         val active get() = current?.get()
         val tunnel get() = active?.service as? MeshVPN
     }
 
+    private var name = ""
     private val vpn = service is VpnService
     private val main = Handler(Looper.getMainLooper())
     private val manager = service.getSystemService(ConnectivityManager::class.java)
@@ -87,8 +96,28 @@ internal class NetworkSession(private val service: Service) {
         }
         session = id
         current = WeakReference(this)
-        val title = if (vpn) "VPN" else "端口转发"
-        val name = intent?.getStringExtra("name").orEmpty()
+        name = intent?.getStringExtra("name").orEmpty()
+        try {
+            service.startForeground(id, notification(id))
+            WayspliceActivity.event(id, 1)
+        } catch (_: RuntimeException) {
+            stop(id)
+        }
+        return Service.START_NOT_STICKY
+    }
+
+    private fun refreshNotification() {
+        val id = session
+        if (id == 0) return
+        val notifications = service.getSystemService(NotificationManager::class.java)
+        if (notifications.areNotificationsEnabled()) notifications.notify(id, notification(id))
+    }
+
+    private fun notification(id: Int): Notification {
+        val config = Configuration(service.resources.configuration)
+        if (language.isNotEmpty()) config.setLocale(Locale.forLanguageTag(language))
+        val context = service.createConfigurationContext(config)
+        val title = if (vpn) "VPN" else context.getString(R.string.forwarding)
         val contentTitle = if (name.isNotEmpty()) "Waysplice $title · $name" else "Waysplice $title"
         val channel = if (vpn) "vpn" else "forward"
         service.getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -96,16 +125,9 @@ internal class NetworkSession(private val service: Service) {
         val open = PendingIntent.getActivity(service, 0, Intent(service, WayspliceActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val close = PendingIntent.getService(service, id, Intent(service, service.javaClass)
             .setAction("disconnect").putExtra("id", id), PendingIntent.FLAG_IMMUTABLE)
-        val notification = Notification.Builder(service, channel).setSmallIcon(R.drawable.ic_vpn)
-            .setContentTitle(contentTitle).setOngoing(true).setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "断开", close).build()).build()
-        try {
-            service.startForeground(id, notification)
-            WayspliceActivity.event(id, 1)
-        } catch (_: RuntimeException) {
-            stop(id)
-        }
-        return Service.START_NOT_STICKY
+        return Notification.Builder(service, channel).setSmallIcon(R.drawable.ic_vpn)
+            .setContentTitle(contentTitle).setOngoing(true).setOnlyAlertOnce(true).setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, context.getString(R.string.disconnect), close).build()).build()
     }
 
     fun stop(id: Int) {

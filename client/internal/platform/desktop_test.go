@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -33,6 +35,27 @@ func deploymentFixture(t *testing.T, auth waysplice.AuthOptions, mode, config st
 		Mode: mode, Config: []byte(config), Root: files["pki/root.pem"], Key: files["pki/node.key"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 	}
+}
+
+func TestHelperReportsStartupAndRollbackErrors(t *testing.T) {
+	failure := errors.Join(i18n.Problem{Code: "error.dnsBackend"}, errors.New("link cleanup failed"))
+	peer, server := net.Pipe()
+	defer peer.Close()
+	require.NoError(t, peer.SetDeadline(time.Now().Add(5*time.Second)))
+	opts := service.Options{OpenInterface: func(context.Context, service.InterfaceConfig) (io.ReadWriteCloser, error) {
+		return nil, failure
+	}}
+	done := make(chan error, 1)
+	go func() { done <- serveControl(t.Context(), server, opts, nil) }()
+	require.NoError(t, send(peer, Request{Profile: testProfile(t)}))
+	var reply Result
+	require.NoError(t, receive(peer, &reply))
+	err := <-done
+	require.ErrorIs(t, err, failure)
+	require.NotNil(t, reply.Error)
+	require.EqualError(t, reply.Error, err.Error())
+	lang := i18n.Language("de")
+	require.Equal(t, "node.yml: "+lang.T("error.dnsBackend")+"\nlink cleanup failed", lang.Explain(reply.Error))
 }
 
 func TestChaosNetworkSwitchAndReload(t *testing.T) {
@@ -85,7 +108,9 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.EqualValues(t, 1, opened.Load())
 	host.CertificateRoutes = nil
 	guest := issue("Guest")
-	require.Contains(t, exchange(Request{Node: guest.Node, Grant: guest.Grant}).Error, "routes.advertise")
+	status = exchange(Request{Node: guest.Node, Grant: guest.Grant})
+	require.NotNil(t, status.Error)
+	require.Contains(t, status.Error.Value, "routes.advertise")
 	changes <- struct{}{}
 	require.Eventually(t, func() bool { return exchange(Request{}).Recovering }, time.Second, 10*time.Millisecond)
 	for range 20 {

@@ -1,0 +1,4 @@
+<resources>
+    <string name="forwarding">포트 전달</string>
+    <string name="disconnect">연결 해제</string>
+</resources>

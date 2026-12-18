@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -50,7 +51,7 @@ func (s session) run(ctx context.Context) error {
 			err = receive(conn, &result)
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
-			err = errors.New("VPN 服务连接已关闭")
+			err = i18n.Problem{Code: "error.vpnClosed"}
 		}
 		return result, err
 	})
@@ -85,11 +86,11 @@ func connectHelper(ctx context.Context) (net.Conn, <-chan struct{}, error) {
 	defer stop()
 	conn, err := listener.Accept()
 	if err != nil {
-		return nil, nil, errors.New("未获系统授权或 VPN 服务启动失败")
+		return nil, nil, i18n.Problem{Code: "error.vpnStart"}
 	}
 	if !verifiedHelper(conn, pid) {
 		_ = conn.Close()
-		return nil, nil, errors.New("无法验证 VPN 服务身份")
+		return nil, nil, i18n.Problem{Code: "error.vpnIdentity"}
 	}
 	return conn, done, nil
 }
@@ -156,3 +157,9 @@ func receive(r io.Reader, v any) error {
 	}
 	return json.Unmarshal(data, v)
 }
+
+func SetLanguage(i18n.Language) error { return nil }
+
+func OnLanguageChange(func()) {}
+
+func UpdateNotificationLanguage(i18n.Language) {}

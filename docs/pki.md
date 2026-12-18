@@ -15,9 +15,26 @@
 | `pki/node.pem` | 节点身份叶、可选身份中间 CA |
 | `pki/grant.pem` | 同钥授权叶、可选站点 CA、固定集群 CA |
 
-由客户端创建申请时，私钥留在申请设备。签发者交付[签发结果包](client.md#导入与换证)，通过独立渠道提供普通根的证书指纹供导入方核对。
+私钥文件为单个 PEM 块，上限 64 KiB。CA 私钥可[加密保存](cli.md#密钥口令)。
 
-私钥文件为单个 PEM 块，上限 64 KiB。CA 私钥可[加密保存](cli.md#密钥口令)。加密格式使用 PBES2、PBKDF2-HMAC-SHA256、16 字节盐和 AES-256-CBC。生成时迭代 600,000 次，读取时接受 600,000 至 2,000,000 次。
+### 为客户端打包
+
+[客户端创建申请](client.md#导入与换证)时，私钥留在申请设备。将收到的 CSR 保存为 `client.csr`，用 `waysplice pki inspect --in client.csr --fingerprint spki` 读取公钥指纹。通过独立渠道向申请人核对后，把确认的值赋给 `peer`。
+
+下面沿用[实验签发者](quickstart.md#2-创建签发者)。在签发目录准备[客户端适用的 node.yml](serve-config.md#客户端配置包)，将示例地址换成分配给该成员的空闲主地址。使用新的 `pki/` 目录和归档文件名，避免混入其他成员的材料。
+
+```sh
+mkdir pki
+cp root.pem pki/root.pem
+waysplice pki issue node --ca root.pem --ca-key root.key --in client.csr \
+  --approved-key "$peer" --out pki/node.pem
+waysplice pki issue grant --ca cluster.pem --ca-key cluster.key --in client.csr \
+  --approved-key "$peer" --ipv4 10.13.0.3 --ipv6 fd13::3 --out pki/grant.pem
+zip signed.waysplice node.yml pki/root.pem pki/node.pem pki/grant.pem
+waysplice pki inspect --in pki/root.pem --fingerprint certificate
+```
+
+将新建的 `signed.waysplice` 交还申请人，通过独立渠道发送最后一条命令输出的根证书指纹。同钥换证时复用原 CSR 和地址，另建只含 `pki/node.pem` 和 `pki/grant.pem` 的归档。
 
 ## 身份标识
 
@@ -56,28 +73,12 @@
 | --- | --- | --- |
 | 普通根 | 省略 | 自签，身份和授权链共用，省略 mesh 扩展与 IP 名称约束。 |
 | 身份中间 CA | 仅 `clientAuth`、`serverAuth` | 省略 mesh 扩展与 IP 名称约束。 |
-| 节点身份叶 | `clientAuth`、`serverAuth` 和私有节点 EKU（下述 OID 后接 `.1`） | 由普通根或身份中间 CA 签发。主体仅 `CN=mesh node`，密钥用途仅 `digitalSignature`。 |
+| 节点身份叶 | `clientAuth`、`serverAuth` 和[私有节点 EKU](develop/mesh.md#证书扩展编码) | 由普通根或身份中间 CA 签发。主体仅 `CN=mesh node`，密钥用途仅 `digitalSignature`。 |
 | 集群 CA | 仅 `codeSigning` | 普通根直接签发。`cluster` 为真，IP 名称约束恰好允许一个 IPv4 和一个 IPv6 成员网段。 |
 | 站点 CA | 仅 `codeSigning` | 从上级委派双栈范围。`cluster` 为假。 |
 | 集群授权叶 | 包含 `codeSigning` | X.509 v3，与身份叶同钥。若指定密钥用途，须包含 `digitalSignature`。 |
 
-`VerifyNode` 接受的身份叶扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识、CRL 分发点、AIA 和 `noRevAvail`。
-
-授权叶必须有两个 `iPAddress` SAN，分别为 4 字节 IPv4 和 16 字节原生 IPv6，顺序任意。mesh 扩展的 OID 为 `1.2.840.113556.1.8000.2554.26659.52563.57837.16539.38613.9490006.11144251`，关键性标志为 false。其 DER 值如下。
-
-```asn1
-MeshScope ::= SEQUENCE {
-    network UTF8String,
-    routedPrefixes SEQUENCE OF Prefix,
-    cluster BOOLEAN,
-    anycastPools SEQUENCE OF Prefix,
-    anycastIPs SEQUENCE OF OCTET STRING,
-    groups IA5String OPTIONAL
-}
-Prefix ::= SEQUENCE { address OCTET STRING, bits INTEGER }
-```
-
-网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。前缀地址按网络序编码，主机位置零。字段顺序固定，空列表编码为空序列。`groups` 按组名 ASCII 升序拼接，以半角逗号分隔，无组时省略该字段。
+授权叶必须含 IPv4 和原生 IPv6 两个主地址，网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。对接外部签发系统时核对[扩展编码与校验规则](develop/mesh.md#证书扩展编码)。
 
 ## 签名对象 API
 
@@ -98,7 +99,7 @@ Prefix ::= SEQUENCE { address OCTET STRING, bits INTEGER }
 身份链和授权链逐级检查至普通根之前，包含中间 CA。已确认吊销始终拒绝。声明了地址却没有可用证据时，依赖这条路径的准入失败。信任根由部署方直接更换。
 
 - [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) 定义 CRL 验证，[RFC 10007](https://www.rfc-editor.org/rfc/rfc10007) 明确了 `cRLSign` 的要求。节点接收直属 CA 签发的完整 DER 名单，最大 16 MiB，检查签名、用途、时间和编号。
-- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。请求使用 SHA-256 CertID，编码后 URL 最长 255 字节时使用 GET，更长时使用 POST。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
+- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
 - [RFC 9608](https://www.rfc-editor.org/rfc/rfc9608) 的 `noRevAvail` 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
 
 [本地换证](serve.md#在线重载) · [本地拒绝名单](serve-config.md#吊销)

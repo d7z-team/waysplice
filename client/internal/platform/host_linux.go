@@ -11,8 +11,10 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/service"
 
+	"github.com/jeandeaual/go-locale"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -112,4 +114,9 @@ func mainDefault(r netlink.Route) bool {
 	}
 	bits, _ := r.Dst.Mask.Size()
 	return bits == 0
+}
+
+func ReadLanguages() (i18n.Preferences, error) {
+	tags, err := locale.GetLocales()
+	return i18n.Preferences{System: tags}, err
 }

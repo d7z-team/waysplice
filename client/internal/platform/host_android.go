@@ -52,7 +52,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -65,6 +64,7 @@ import (
 	"time"
 	"unsafe"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -80,7 +80,7 @@ func native(op string, input []byte) ([]byte, error) {
 		result := C.dispatch(C.uintptr_t(android.Env), C.uintptr_t(android.Ctx), operation, unsafe.Pointer(unsafe.SliceData(input)), C.int(len(input)))
 		ptr, n := result.data, result.length
 		if n < 0 {
-			return fmt.Errorf("系统操作失败 (%s)", op)
+			return i18n.Problem{Code: "error.system", Value: op}
 		}
 		if ptr != nil {
 			defer C.free(ptr)
@@ -95,7 +95,7 @@ func native(op string, input []byte) ([]byte, error) {
 func Storage() (profile.Store, error) {
 	dir := os.Getenv("FILESDIR")
 	if dir == "" {
-		return profile.Store{}, errors.New("无法打开应用私有目录")
+		return profile.Store{}, i18n.Problem{Code: "error.storage"}
 	}
 	return profile.Store{
 		Dir:       filepath.Join(dir, "profiles"),
@@ -142,7 +142,7 @@ func (s session) run(parent context.Context) error {
 	l := &lifetime{id: generation.Add(1), ready: make(chan struct{}, 1), changes: make(chan struct{}, 1), cancel: cancel}
 	if !current.CompareAndSwap(nil, l) {
 		cancel()
-		return errors.New("已有网络正在运行")
+		return i18n.Problem{Code: "error.active"}
 	}
 	token := []byte(strconv.Itoa(int(l.id)))
 	defer func() {
@@ -161,9 +161,9 @@ func (s session) run(parent context.Context) error {
 	select {
 	case <-l.ready:
 	case <-ctx.Done():
-		return errors.New("网络服务启动已取消")
+		return i18n.Problem{Code: "error.cancelled"}
 	case <-time.After(2 * time.Minute):
-		return errors.New("等待网络服务启动超时")
+		return i18n.Problem{Code: "error.timeout"}
 	}
 	return s.runLocal(ctx, l.changes)
 }
@@ -196,7 +196,7 @@ func configureVPN(_ context.Context, opts *service.Options, dns profile.DNS) err
 		}
 		fd, err := strconv.Atoi(string(result))
 		if err != nil || fd < 0 {
-			return nil, errors.New("无法建立 VPN 接口")
+			return nil, i18n.Problem{Code: "error.vpnInterface"}
 		}
 		return os.NewFile(uintptr(fd), "vpn"), nil
 	}
@@ -222,4 +222,33 @@ func lookupAndroid(ctx context.Context, _ *net.Dialer, host string) ([]netip.Add
 		}
 		return addresses, nil
 	}
+}
+
+var languageChange atomic.Pointer[func()]
+
+func OnLanguageChange(fn func()) { languageChange.Store(&fn) }
+
+//export Java_org_golang_app_WayspliceActivity_languageChanged
+func Java_org_golang_app_WayspliceActivity_languageChanged(env *C.JNIEnv, activity C.jobject) {
+	if fn := languageChange.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
+func ReadLanguages() (i18n.Preferences, error) {
+	var settings i18n.Preferences
+	raw, err := native("languages", nil)
+	if err == nil {
+		err = json.Unmarshal(raw, &settings)
+	}
+	return settings, err
+}
+
+func SetLanguage(tag i18n.Language) error {
+	_, err := native("language", []byte(tag))
+	return err
+}
+
+func UpdateNotificationLanguage(lang i18n.Language) {
+	_, _ = native("notificationLanguage", []byte(lang))
 }

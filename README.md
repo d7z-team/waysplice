@@ -4,13 +4,15 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 | Goal | Start here |
 | --- | --- |
-| Connect a Linux, Windows or Android device | [Network client](docs/client.md) · [Build the Fyne client](docs/develop/testing.md#网络客户端) |
+| Use VPN or port forwarding on Linux, Windows or Android | [Network client](docs/client.md) |
 | Run a node or gateway | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
 | Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 
 ## Installation
 
-Use Go 1.27.3 or later. To build the CLI, run these commands from the repository root in a POSIX shell.
+[Linux packages](docs/serve.md#安装-linux-服务) install the CLI and node service. [Build the graphical client](docs/develop/testing.md#网络客户端) separately. It follows the system language or lets you choose English, Simplified Chinese, Traditional Chinese, Japanese, Korean or German.
+
+To build the CLI with Go 1.27.3 or later, run these commands from the repository root in a POSIX shell.
 
 ```sh
 make build
@@ -40,7 +42,7 @@ The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API. 
 | `waysplicegvisor`, `waysplicetun` | [User-space sockets, native TUN and host VPN interfaces](docs/integration.md#选择接入方式) |
 | `portshare`, `meshwire` | [Share TCP and UDP listeners with host services](docs/portshare.md) |
 | `portmap` | [Forward TCP and UDP between host and mesh sockets](docs/serve-config.md#端口转发) |
-| `service`, `service/localapi` | [Deploy and manage a node](docs/serve.md), [YAML reference](docs/serve-config.md) and [CLI reference](docs/cli.md) |
+| `service`, `service/localapi` | [Local HTTP API](docs/serve.md#unix-http-api), [YAML reference](docs/serve-config.md) and [CLI reference](docs/cli.md) |
 | `firewall` | [Stateful rules for groups, peers, addresses, protocols and ports](docs/serve-config.md#防火墙) |
 | `pki` | [Offline issuance, certificate verification and revocation checks](docs/pki.md) |
 

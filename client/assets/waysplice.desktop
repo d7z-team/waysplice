@@ -2,7 +2,13 @@
 Type=Application
 Name=Waysplice
 GenericName=Network Client
-GenericName[zh_CN]=网络客户端
+GenericName[zh]=网络客户端
+GenericName[zh_TW]=網路用戶端
+GenericName[zh_HK]=網路用戶端
+GenericName[zh_MO]=網路用戶端
+GenericName[ja]=ネットワーククライアント
+GenericName[ko]=네트워크 클라이언트
+GenericName[de]=Netzwerkclient
 Exec=waysplice-client
 Icon=waysplice
 Terminal=false

@@ -1,14 +1,18 @@
 package org.golang.app
 
 import android.app.Activity
+import android.app.LocaleManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
-import android.window.OnBackInvokedDispatcher
+import android.os.LocaleList
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.window.OnBackInvokedDispatcher
+import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -23,6 +27,7 @@ class WayspliceActivity : GoNativeActivity() {
             private set
         @Volatile var pendingName = ""
             private set
+        @JvmStatic external fun languageChanged()
         @JvmStatic external fun event(id: Int, code: Int)
     }
 
@@ -34,6 +39,11 @@ class WayspliceActivity : GoNativeActivity() {
                 super.onBackPressed()
             }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        languageChanged()
     }
 
     override fun finishActivity() {
@@ -73,6 +83,29 @@ class WayspliceActivity : GoNativeActivity() {
     // Invoked through Fyne's current Activity on a JVM-attached Go thread.
     fun dispatch(op: String, data: ByteArray): ByteArray {
         when (op) {
+            "languages" -> {
+                fun LocaleList.tags() = JSONArray(List(size()) { get(it).toLanguageTag() })
+                val result = JSONObject()
+                val locales = if (Build.VERSION.SDK_INT >= 33) {
+                    val manager = getSystemService(LocaleManager::class.java)
+                    result.put("App", manager.applicationLocales.tags())
+                    manager.systemLocales
+                } else {
+                    resources.configuration.locales
+                }
+                result.put("System", locales.tags())
+                return result.toString().toByteArray()
+            }
+            "language" -> {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    getSystemService(LocaleManager::class.java).applicationLocales =
+                        LocaleList.forLanguageTags(data.decodeToString())
+                }
+            }
+            "notificationLanguage" -> {
+                val tag = data.decodeToString()
+                runOnUiThread { NetworkSession.language = tag }
+            }
             "encrypt", "decrypt" -> try {
                 return vault(op == "encrypt", data)
             } finally {

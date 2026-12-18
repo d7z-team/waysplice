@@ -1,10 +1,10 @@
 # 测试与故障重放
 
-从仓库根目录运行。端到端测试在进程内创建独立的 gVisor 主机、网段和 NAT 网关。外层网络承载实际的 QUIC 或 TCP 会话。内层网络通过节点的虚拟网卡收发业务。测试同时检查物理端点、认证路径和业务回执。[虚拟网络](../../e2e/network_test.go) · [节点与业务栈](../../e2e/mesh_test.go)
+在 Linux 上使用 Go 1.27.3 或更高版本，从仓库根目录运行。端到端测试在进程内创建独立的 gVisor 主机、网段和 NAT 网关。外层网络承载实际的 QUIC 或 TCP 会话。内层网络通过节点的虚拟网卡收发业务。测试同时检查物理端点、认证路径和业务回执。[虚拟网络](../../e2e/network_test.go) · [节点与业务栈](../../e2e/mesh_test.go)
 
 ## 运行测试
 
-在 Linux 上执行以下命令，覆盖根模块、`yamux/` 和 `client/`。客户端静态检查与测试使用 Fyne 的 `ci` 标签，窗口和平台构建另见[网络客户端](#网络客户端)。`make check` 运行 `go vet` 与 `go test`。根模块使用 `go.mod` 固定的 yamux 发布版。[验证约定](../../AGENTS.md#验证) · [CI 作业](../../.github/workflows/test.yml)
+以下命令覆盖根模块、`yamux/` 和 `client/`。客户端静态检查与测试使用 Fyne 的 `ci` 标签，窗口和平台构建另见[网络客户端](#网络客户端)。`make check` 运行 `go vet` 与 `go test`。根模块使用 `go.mod` 固定的 yamux 发布版。[验证约定](../../AGENTS.md#验证) · [CI 作业](../../.github/workflows/test.yml)
 
 ```sh
 make fmt
@@ -49,7 +49,9 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 | 端口转发 | [双栈、VIP 与端口冲突](../../service/settings_test.go)、[重载期间保持业务连接](../../service/reload_test.go)、[半关闭与取消](../../portmap/portmap_test.go)。 |
 | 本机管理 | [套接字权限](../../service/internal/localsocket/socket_linux_test.go)、[双进程查询](../../cmd/waysplice/main_test.go)、[按文档签发并转发 HTTP](../../cmd/waysplice/quickstart_test.go)。 |
 
-`make build` 构建 CLI。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 打包 amd64 和 arm64 的 Linux 发行文件。[打包作业](../../.github/workflows/packages.yml)另附包含根模块依赖的源码归档，在空模块缓存下验证 CLI 离线构建。客户端由下方的独立目标构建。
+## CLI 构建与打包
+
+`make build` 构建 `build/waysplice`。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 在 `build/packages/` 生成 amd64 和 arm64 的 Linux 软件包与 `SHA256SUMS`。[打包作业](../../.github/workflows/packages.yml)另附包含根模块依赖的源码归档，在空模块缓存下验证 CLI 离线构建。客户端由下方的独立目标构建。
 
 ## 嵌入式服务
 
@@ -61,16 +63,19 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 
 | 命令 | 构建依赖 | 产物 |
 | --- | --- | --- |
-| `make client-linux` | C 编译器、pkg-config、OpenGL、X11 和 Wayland 开发包。Ubuntu 安装 `libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
-| `make client-windows` | LLVM-MinGW、curl、zip、unzip、sha256sum。用 `CC_AMD64`、`CC_ARM64` 指定交叉编译器 | `build/client/windows-{amd64,arm64}.zip`，含 CLI、客户端、辅助进程、Wintun DLL 和许可证 |
+| `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev` | `build/client/linux/` 及 `build/client/linux-<GOARCH>.tar.gz` |
+| `make client-windows` | 面向 amd64 和 arm64 的 MinGW 交叉编译器、curl、zip、unzip、sha256sum。可用 `CC_AMD64`、`CC_ARM64` 指定编译器 | `build/client/windows-{amd64,arm64}.zip`，含 CLI、客户端、辅助进程、Wintun DLL 和许可证 |
 | `make client-android` | JDK 21、Gradle 9.2.1、SDK 36 和 NDK 29，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` | `client/android/build/outputs/apk/debug/waysplice-debug.apk`，含 arm64-v8a 和 x86_64 |
 
-[Windows 脚本](../../client/windows.sh)会下载并校验官方 Wintun 0.14.1 归档。可将 `WINTUN_ARCHIVE` 指向已有 ZIP 的绝对路径。Android 使用系统 PATH 中的 Gradle，构建后运行 `gradle -p client/android lintDebug lintRelease`。升级 Fyne 时复核[模块缓存源码的 Lint 例外](../../client/android/lint.xml)。
+[Windows 脚本](../../client/windows.sh)会下载并校验官方 Wintun 0.14.1 归档。可将 `WINTUN_ARCHIVE` 指向已有 ZIP 的绝对路径。Android 构建脚本调用 PATH 中的 Gradle 生成调试包。额外的静态检查单独运行 `gradle -p client/android lintDebug lintRelease`。升级 Fyne 时复核[模块缓存源码的 Lint 例外](../../client/android/lint.xml)。
 
 修改 [SVG](../../logos/waysplice.svg) 后运行 `make logos`，用 `rsvg-convert` 更新两个 512×512 PNG。Windows 使用圆角底版。Android 构建直接读取 SVG 的路径和颜色，检查[自适应和单色图标](../../client/android/src/main/res/mipmap-anydpi/waysplice.xml)以及通知图标。
 
 ### 验收客户端
 
+`make check` 包含[语言匹配、译文参数与复数](../../client/internal/i18n/i18n_test.go)和[切换语言时的草稿与会话保留](../../client/internal/ui/language_test.go)。单独运行客户端交互测试用 `(cd client && go test -tags ci ./internal/i18n ./internal/ui)`。
+
+- 手动切换语言，检查窗口、托盘和 Android 前台通知。Android 13 及以上核对系统“应用语言”与客户端的双向同步。
 - `go run ./examples/vpn` 和 `go run ./examples/vpn -forward` 分别生成短期 VPN 包和端口转发包，打印文件路径及根指纹。每次使用独立签发者，示例仅供导入和启动验证。检查连通性需同集群对端。用完删除含私钥的临时包。
 - `bash client/test-linux.sh` 需要 sudo、网络命名空间、iproute2 和 `/dev/net/tun`。验证双栈策略、冲突回滚和辅助进程退出。具备 systemd-resolved、resolvectl 和 dbus-daemon 时，另用私有系统总线验证切网时的 DNS 重装。
 - 桌面端检查授权取消、托盘恢复、无托盘关闭和 Windows 网卡回收。Android 检查文件导入、返回手势、通知断开、授权撤销和其他 VPN 运行时的转发。Android 14 起转发前台服务使用 `specialUse`，上架时需申报具体用途。
@@ -87,7 +92,20 @@ sudo bash e2e/linux/tun.sh "$PWD/build/waysplice"
 
 ## gVisor 网关
 
-常规测试在 IPv4 转发期间持有原包头，网关用例同时确认保留逻辑实际执行。修改适配器或升级 gVisor 时，在独立工作副本执行与 CI 一致的验证。`-patched-gvisor` 关闭该测试保护，直接检查打过补丁的栈。[补丁原理](architecture.md#gvisor-网关补丁) · [网关测试](../../e2e/forwarding_test.go)
+### 宿主构建
+
+在[IPv4 网关](../addressing.md#网关转发检查)的宿主模块根目录执行，将示例路径替换为[补丁文件](../../patches/gvisor-ipv4-ttl.patch)的实际路径。
+
+```sh
+go mod vendor
+git apply --directory=vendor/gvisor.dev/gvisor /path/to/gvisor-ipv4-ttl.patch
+go test -mod=vendor -race ./...
+go build -mod=vendor ./...
+```
+
+### 仓库验收
+
+常规测试在 IPv4 转发期间持有原包头。升级 gVisor 或修改适配器时，在独立工作副本执行以下命令。`-patched-gvisor` 关闭该测试保护，直接检查打过补丁的栈。[补丁原理](architecture.md#gvisor-网关补丁) · [网关测试](../../e2e/forwarding_test.go)
 
 ```sh
 go mod vendor

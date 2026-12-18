@@ -2,9 +2,10 @@ package platform
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/netip"
+
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 )
 
 // The outer transport and revocation client must keep the physical socket
@@ -24,7 +25,7 @@ func (lookup uplinkLookup) dialTCP(ctx context.Context, d *net.Dialer, network, 
 		return nil, err
 	}
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("物理网络无法解析 %s", host)
+		return nil, i18n.Problem{Code: "error.resolve", Value: host}
 	}
 	for _, ip := range ips {
 		var conn net.Conn
