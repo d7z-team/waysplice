@@ -8,12 +8,16 @@ go run ./examples/addressing
 
 ## 签发和分配
 
-1. 在集群 CA 的 `CAProfile.PermittedIPs` 设置一个 IPv4 和一个 IPv6 成员网段，例如 `10.13.0.0/24` 和 `fd13::/64`。这些 CIDR 写入标准 X.509 IP Name Constraints，共同定义一条逻辑链路。站点 CA 在上级委派的双栈范围内签发地址。
-2. 在 `Scope.RoutedPrefixes` 设置可下放的业务路由，在 `Scope.AnycastPools` 预留服务池。服务池可在成员网段内，也可独立分配。站点签发的有效范围见 [PKI 签发范围](pki.md#签发证书)。
-3. 在拓扑条目中分别填入公钥指纹 `Member.ID` 和授权中的两个独占主地址。叶证书用 `Scope.AnycastIPs` 授权精确 VIP，用 `Scope.RoutedPrefixes` 授权下游前缀。
-4. 将信任根和固定的集群 CA 填入 `Options.Auth.RootCA` 和 `Options.Auth.ClusterCA`。启动前可用 `pki.ReadClusterCA(cert)` 和 `topology.Validate(cluster, localID)` 预检地址规划，运行中用 `node.Cluster()` 读取同一规划。[CA 签发参数与证书字段](pki.md#签发证书)
+| 配置位置 | 分配内容 |
+| --- | --- |
+| 集群 CA | `CAProfile.PermittedIPs` 包含一个 IPv4 和一个 IPv6 成员网段，如 `10.13.0.0/24` 和 `fd13::/64`。`Scope.RoutedPrefixes` 限制下游网段，`Scope.AnycastPools` 预留服务池，服务池可位于成员网段内或独立分配。 |
+| 站点 CA | 在上级委派的双栈范围内签发主地址，遵守各级 CA 对路由和服务池的限制。[签发参数](cli.md#角色参数组合) |
+| 成员授权 | 两个独占主地址写入 SAN。`Scope.AnycastIPs` 授权精确 VIP，`Scope.RoutedPrefixes` 授权下游前缀。 |
+| 宿主拓扑 | `Member.ID` 填[节点公钥指纹](pki.md#身份标识)，主地址与授权一致。用 `topology.Validate(cluster, localID)` 预检。 |
 
-`cluster.MemberPrefixes()` 返回两个成员网段。`cluster.Contains(ip)` 判断地址是否落在成员网段或任播池，包含其中的保留地址。分配主地址或 VIP 时分别用 `ValidPrimary` 或 `ValidAnycast`。用 `cluster.MemberAddresses(within)` 在集群前缀或其子网内枚举候选地址。经站点 CA 签发时，宿主还要按该签发链的 IP 名称约束选择主地址。用 `ValidateMember` 检查所选地址对符合集群规划后，在宿主分配台账中一次预留两个地址。
+用 `pki.ReadClusterCA(cert)` 读取地址规划，运行中可用 `node.Cluster()`。`MemberPrefixes()` 返回两个成员网段。`Contains(ip)` 覆盖成员网段和任播池，包括保留地址。检查具体地址可用 `ValidPrimary` 或 `ValidAnycast`。
+
+用 `cluster.MemberAddresses(within)` 在集群前缀或其子网内枚举候选地址。再按签发链的 IP 名称约束筛选，通过 `ValidateMember` 后在分配台账中同时预留两个地址。
 
 ```go
 pair := pki.Addresses{
@@ -25,7 +29,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 }
 ```
 
-枚举时跳过 VIP 池和集群 CA 排除的范围。IPv4 保留集群网段的网络地址和定向广播地址，/31 和 /32 除外。IPv6 保留集群网段的全零接口标识，/127 和 /128 除外。最终签发的授权叶将两个具体地址写入 SAN。[分配 API](../pki/cluster.go) · [RFC 3021](https://www.rfc-editor.org/rfc/rfc3021) · [RFC 6164](https://www.rfc-editor.org/rfc/rfc6164)
+枚举时跳过 VIP 池和集群 CA 排除的范围。IPv4 保留集群网段的网络地址和定向广播地址，/31 和 /32 除外。IPv6 保留集群网段的全零接口标识，/127 和 /128 除外。[分配 API](../pki/cluster.go) · [RFC 3021](https://www.rfc-editor.org/rfc/rfc3021) · [RFC 6164](https://www.rfc-editor.org/rfc/rfc6164)
 
 多个成员可以共同承载同一 VIP 或下游前缀。核对运行中观察到的主地址、VIP 或网关声明时，在相关节点调用 `InspectIP(ip)`。[排查与恢复](integration.md#排查重复地址与实例)
 
@@ -40,7 +44,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 | IPv6 接口作用域组，如 `ff01::1` | 由宿主栈在本机处理 |
 | 其余可用组播地址（含链路作用域） | 本机已知且订阅该地址的成员 |
 
-广播与组播按获准接收者分别交付。中继沿认证电路转发，宿主栈处理本地回环。接收端核对源地址、会话、组流量开关和接收资格，再调用宿主的 `InboundPolicy`。
+广播与组播按获准接收者分别交付，宿主栈处理本地回环。启用[防火墙](serve-config.md#防火墙)时，入站规则须显式允许目的广播或组播地址。每个接收方还须通过会话、源地址、订阅和宿主 `InboundPolicy` 校验。
 
 每个目的成员最多排队 64 份，每个 IP 端口最多排队 512 份，同时最多维护 512 个成员队列。组投递只要有一个接收者入队就返回成功，启用的组没有远端接收者时也可返回成功。合格队列全部已满时返回 `ErrQueueFull`。
 
@@ -75,9 +79,9 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 ## 任播服务
 
-例如成员 `10.13.0.2` 和 `10.13.0.3` 均提供 `10.13.0.200`。在两个节点的集群授权叶证书中分别列出这个 VIP，并在各自的 `Member.AnycastIPs` 中启用。两台机器以各自的节点公钥完成 TLS 认证，随后出示同钥授权，证明各自的双栈主地址及共享 VIP。实例返回的业务包可以用该 VIP 作源，接收端对回包执行同样的拓扑和证书检查。网关拥有的默认路由也须遵守成员地址和 VIP 的专属授权。
+例如 `10.13.0.2` 和 `10.13.0.3` 共同提供 `10.13.0.200`。两个节点各自取得该 VIP 的授权，再在 `Member.AnycastIPs` 中启用。回包可以用该 VIP 作源，接收端仍校验拓扑和授权。拥有默认路由的网关也须单独取得 VIP 授权。
 
-**有状态服务的排空。** 宿主在建立 TCP 连接时绑定实例的完整 `PeerID`。定向探测向这个实例的 VIP 和业务端口发起请求，检查应用响应。计划摘流时，将新连接交给其他实例，保留旧绑定和 VIP 授权直至连接结束。紧急撤权时，从本机拓扑撤回该成员的 VIP，端口会清理失权的等待包。已选实例拨号失败或失权时，宿主决定后续连接的去向。[可运行的 TCP 排空示例](../examples/anycast/main.go)
+有状态服务由宿主为每条 TCP 连接绑定服务成员的 `PeerID`。定向探测时向该成员的 VIP 和业务端口发起请求。计划排空时，新连接改选其他成员，旧连接保留绑定和 VIP 授权直至结束。紧急撤权时从显式拓扑撤回该成员的 VIP，端口会清理失权的等待包。[TCP 排空示例](../examples/anycast/main.go)
 
 ```sh
 go run ./examples/anycast

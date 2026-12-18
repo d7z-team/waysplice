@@ -5,11 +5,13 @@ import (
 	"errors"
 	"net"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	"github.com/quic-go/quic-go"
 )
 
 // ALPN is the default TLS application protocol identifier for mesh connections.
-const ALPN = "waysplice-mesh/2"
+const ALPN = protocol.DefaultALPN
 
 // ResolveALPN returns ALPN for an empty identifier. A custom identifier may
 // contain up to 255 bytes, as specified by RFC 7301.

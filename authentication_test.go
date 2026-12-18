@@ -277,7 +277,11 @@ func TestGrantDisclosure(t *testing.T) {
 			require.Eventually(t, func() bool { return b.preferredSession(a.ID(), false) != nil }, time.Second, time.Millisecond)
 			clientState := a.preferredSession(b.ID(), false).state
 			serverState := b.preferredSession(a.ID(), false).state
+			fingerprint := sha256.Sum256(f.ca.Raw)
+			tags, err := clientState.ExportKeyingMaterial("EXPORTER-waysplice-mesh-v1", fingerprint[:], 64)
+			require.NoError(t, err)
 			for _, st := range []tls.ConnectionState{clientState, serverState} {
+				require.Equal(t, "waysplice-mesh/1", st.NegotiatedProtocol)
 				require.Len(t, st.PeerCertificates, 1)
 				leaf := st.PeerCertificates[0]
 				require.Empty(t, leaf.IPAddresses)
@@ -369,6 +373,8 @@ func TestGrantDisclosure(t *testing.T) {
 					if tc.wantServer {
 						require.NoError(t, clientErr)
 						require.NoError(t, serverErr)
+						require.True(t, bytes.HasPrefix(sent.Bytes(), tags[:32]))
+						require.True(t, bytes.HasPrefix(replied.Bytes(), tags[32:]))
 					} else {
 						require.Error(t, clientErr)
 						require.Error(t, serverErr)

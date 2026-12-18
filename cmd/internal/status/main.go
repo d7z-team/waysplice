@@ -116,7 +116,7 @@ func NewCommand() *cobra.Command {
 	var asJSON bool
 	cmd := command.New("status", "Query a running node over its local management socket")
 	cmd.Example = "  waysplice status --ip fd13::2 --json"
-	cmd.Flags().StringVar(&socket, "socket", "", "local management socket (default: service runtime directory)")
+	cmd.Flags().StringVar(&socket, "socket", "", "absolute path to the local management socket")
 	cmd.Flags().StringVar(&ip, "ip", "", "inspect a destination IP")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print JSON")
 	command.Files(cmd, "socket")

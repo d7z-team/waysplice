@@ -80,11 +80,11 @@ func newIssueCommand(role, short string) *cobra.Command {
 		cmd.MarkFlagsRequiredTogether("cluster", "network")
 	}
 	if role == "root" || role == "ca" {
-		depth := 0
 		if role == "root" {
-			depth = 2
+			flags.IntVar(&o.depth, "path-len", 2, "maximum intermediate CA depth (-1 for unlimited)")
+		} else {
+			flags.IntVar(&o.depth, "path-len", 0, "maximum intermediate CA depth (defaults to 1 for cluster CAs and 0 otherwise, -1 for unlimited)")
 		}
-		flags.IntVar(&o.depth, "path-len", depth, "intermediate CA depth (cluster default: 1; other subordinate CAs: 0)")
 		names := make([]string, len(signatureAlgorithms))
 		for i, algorithm := range signatureAlgorithms {
 			names[i] = algorithm.String()

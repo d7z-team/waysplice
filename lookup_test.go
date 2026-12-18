@@ -618,6 +618,9 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
 	q.Budget = time.Second
+	digest := q.digest(origin.clusterFingerprint)
+	message := append([]byte("waysplice-mesh/1 lookup\x00"), digest[:]...)
+	require.NoError(t, origin.cred.Load().cmsSigner.Leaf.CheckSignature(x509.PureEd25519, message, q.Signature))
 	ask := func(q query) []byte {
 		var out bytes.Buffer
 		owner.handleLookup(leg, &out, q.frame())

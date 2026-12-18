@@ -17,7 +17,7 @@ func NewCommand() *cobra.Command {
 	var path, socket string
 	var check bool
 	cmd := command.New("run", "Run a mesh node from YAML")
-	cmd.Long = "Run a node until SIGINT or SIGTERM. SIGHUP reloads credentials, path policy and denial rules. --check validates offline without writing state."
+	cmd.Long = "Run a node until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
 	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml"
 	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML configuration")
 	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path")

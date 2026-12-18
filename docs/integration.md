@@ -7,7 +7,7 @@
 
 ## 从部署文件运行
 
-`service.Check(ctx, path, opts)` 离线预检[部署文件](serve-config.md)。`service.Start` 按 `waysplice run` 的规则加载并监听，静态入口在后台连接。用父 context 控制服务生命周期。[临时节点示例](../examples/service/main.go)
+`service.Check(ctx, path, opts)` 离线预检[部署文件](serve-config.md)。`service.Start` 按 `waysplice run` 的规则加载并监听，静态入口在后台连接。通过父 context 取消服务。[临时节点示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -28,7 +28,9 @@ return svc.Wait()
 
 `status.Node.Ready` 表示本机具备数据面资格。即使凭据过期或仍在等待吊销证据，宿主仍可调用管理方法。用 `Paths` 确认与其他成员的连接。
 
-`Wait` 等待资源释放并返回取消原因或运行故障。`Close` 可重复调用并等待清理完成。调用 `Reload` 后检查返回报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
+`Wait` 等待资源释放并返回取消原因或运行故障。`Close` 可重复调用并等待清理完成。绑定物理网卡时，若 `service.Start` 或 `svc.Wait` 返回的错误满足 `errors.Is(err, service.ErrInterfaceUnavailable)`，待同名网卡恢复后重新调用 `service.Start`。
+
+`Reload(ctx)` 用 `ctx` 控制等待时间，重载一旦开始便由服务管理。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
 独立的 Linux 客户端使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`，提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。连接自定义套接字或安装包中的服务时显式设置 `SocketPath`。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
 
@@ -150,7 +152,9 @@ if err := node.Revalidate(ctx); err != nil {
 
 `Transport.UDP4`、`UDP6` 用于 QUIC 监听、拨号和打洞，`TCP4`、`TCP6` 接收入站 TCP。只需出站 TCP 时可沿用默认 `net.Dialer`。自定义 `DialTCP` 返回的连接须支持设置和清除读写截止时间。[共享监听端口](portshare.md#接入与关闭)
 
-两端及分流器使用相同的 `Transport.ALPN`，默认 `waysplice-mesh/2`。`CurvePreferences` 为空时采用 Go 默认组。要求混合密钥交换可设 `opts.Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}`。中继各跳与端到端分别协商，双方没有共同组时握手失败。用 `PathStatus.TLSGroup` 核对结果。
+两端及分流器使用相同的 `Transport.ALPN`，留空采用 [`meshwire.ALPN`](../meshwire/transport.go)（`waysplice-mesh/1`）。通过 `PathStatus.ALPN` 核对协商结果。
+
+`CurvePreferences` 为空时采用 Go 默认组。要求混合密钥交换可设 `opts.Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}`。中继各跳与端到端分别协商，双方没有共同组时握手失败。用 `PathStatus.TLSGroup` 核对结果。
 
 | 已知信息 | 连接方式 |
 | --- | --- |
@@ -190,7 +194,7 @@ for _, m := range matches {
 
 ## 排查重复地址与实例
 
-`Topology.Validate` 和 `ApplyTopology` 报告重复主地址及双方 `PeerID`。运行中用 `InspectIP(ip)` 对照各观察节点的实例、双栈地址、`NodeSHA256` 和 `GrantSHA256`。
+`Topology.Validate` 和 `ApplyTopology` 报告重复主地址及双方 `PeerID`。运行中用 `InspectIP(ip)` 核对各观察节点的记录。不同 `PeerID` 声明相同主地址时查地址分配，同一 `PeerID` 出现多个 `InstanceID` 时查重复部署。用 `NodeSHA256` 和 `GrantSHA256` 对照实际证书。[标识与指纹](pki.md#身份标识)
 
 | 来源 | 含义 |
 | --- | --- |
@@ -270,7 +274,9 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 ## IP 收发与网关
 
-每个节点可附加一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和经过认证的端到端发送方 ID 交给 `receive(from, packet)`。端口回调可并发。在回调外关闭节点。`WriteIP(waysplice.PeerID{}, packet)` 能解析主地址和组地址。自动模式也可凭目的 IP 访问远端 VIP 或已导入的下游网段。宿主可传入选定成员的 ID，或用 `ResolveNextHop` 为当前包选择实例或网关。[下一跳与回程](addressing.md#下一跳与回程)
+每个节点可挂接一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和经过认证的端到端发送方 ID 交给 `receive(from, packet)`。回调可并发，在回调外关闭节点。
+
+`WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员 ID、配置 `IPPortOptions.ResolveNextHop` 回调或使用自动发现。[下一跳与回程](addressing.md#下一跳与回程)
 
 | 需要确认的结果 | 查看位置 | 能确认的事实 |
 | --- | --- | --- |
@@ -287,6 +293,7 @@ Linux TUN 默认按中继数扣减单播的 TTL 或 Hop Limit。原始 IP 端口
 | 需求 | 接入点 |
 | --- | --- |
 | 完整 IP 包 | `OpenIPPort`。关注入队与异步提交两阶段的结果。[示例](../example_test.go) |
+| Android 或 iOS 系统 VPN | `service.Options.OpenInterface`。[宿主接口](#接入宿主-vpn-接口) |
 | Linux 系统路由 | `waysplicetun.Open`，启动节点后调用 `device.Run(ctx)`。[TUN 示例](../examples/tun/main.go) |
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
@@ -314,7 +321,7 @@ defer resp.Body.Close()
 | 入口与容量 | `ListenerErrors` 按入口记录异常退出。`RejectedInboundHandshakes` 累计因节点建链名额耗尽而拒绝的连接。 |
 | 拨号失败 | 先看调用错误，再看 `LastError` 和累计端点拨号失败数 `DialFailures`。 |
 | 路径 | `PathCounts()` 统计邻居与路径，`Paths()` 列出已建路径，`PreferredPath(peerID)` 查询当前首选。 |
-| 收发 | `IPPort.Stats()` 统计排队和丢包，`ObserveTransmit` 报告出队后的提交结果。 |
+| 单包提交与丢弃 | [端口统计和回调](#ip-收发与网关) |
 
 ## gVisor 的 IPv4 网关构建
 

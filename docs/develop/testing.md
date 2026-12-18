@@ -13,6 +13,8 @@ make check
 make race
 ```
 
+### 联调与发布 yamux
+
 联调本地 `yamux/` 时，在临时模块文件中指定源码目录。流测试用虚拟时钟和 `net.Pipe` 覆盖打开超时、写入回执、窗口恢复和带数据的 FIN。[流测试](../../yamux/session_test.go)
 
 ```sh
@@ -27,7 +29,11 @@ make race
 )
 ```
 
-排查失败先定位 `--- FAIL` 下的断言或 `WARNING: DATA RACE` 下的两处访问。quic-go 的 UDP 缓冲区警告可对照 `sysctl net.core.rmem_max net.core.wmem_max`。虚拟套接字也可能不支持设置缓冲区。[缓冲区说明](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)
+发布子模块时使用 `yamux/vX.Y.Z` 形式的标签。标签可用后，在根模块执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z`，再用 `go mod tidy` 和 `go mod verify` 核对依赖。用发布版本重跑根模块测试后提交 `go.mod` 和 `go.sum`。
+
+### 定位失败
+
+先定位 `--- FAIL` 下的断言或 `WARNING: DATA RACE` 下的两处访问。quic-go 的 UDP 缓冲区警告可对照 `sysctl net.core.rmem_max net.core.wmem_max`。虚拟套接字也可能不支持设置缓冲区。[缓冲区说明](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)
 
 ## 证书与本机管理
 
@@ -43,7 +49,7 @@ go test -race ./pki ./internal/revocation ./service/... ./cmd/...
 | 端口转发 | [双栈、VIP 与端口冲突](../../service/settings_test.go)、[重载期间保持业务连接](../../service/reload_test.go)、[半关闭与取消](../../portmap/portmap_test.go)。 |
 | 本机管理 | [套接字权限](../../service/internal/localsocket/socket_linux_test.go)、[双进程查询](../../cmd/waysplice/main_test.go)、[按文档签发并转发 HTTP](../../cmd/waysplice/quickstart_test.go)。 |
 
-`make build` 构建 CLI。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 打包 amd64 和 arm64 的 Linux 发行文件。[构建入口](../../Makefile)
+`make build` 构建 CLI。`make cli-assets` 从同一命令树生成补全和压缩手册，`SOURCE_DATE_EPOCH` 控制手册日期。`make package` 打包 amd64 和 arm64 的 Linux 发行文件。[打包作业](../../.github/workflows/packages.yml)另附包含依赖的源码归档，并在空模块缓存下离线构建 CLI。
 
 ## 嵌入式服务
 
@@ -72,8 +78,8 @@ go test -mod=vendor -race -count=1 -run '^TestNodeGVisorForwardingAndDetach$' ./
 
 | 现象 | 建议入口 |
 | --- | --- |
-| 握手、授权或换证 | [授权披露与并发换证](../../authentication_test.go)、[策略复核](../../policy_integration_test.go)、[密钥协商](../../e2e/mesh_test.go) |
-| 帧或签名不互通 | [操作码、JSON 顺序及长度](../../wire_test.go)、[转发与应答](../../lookup_test.go) |
+| 握手、授权或换证 | [ALPN、集群标记与授权披露](../../authentication_test.go)、[策略复核](../../policy_integration_test.go)、[密钥协商](../../e2e/mesh_test.go) |
+| 帧或签名不互通 | [操作码、JSON 顺序及长度](../../wire_test.go)、[查询签名域、转发与应答](../../lookup_test.go) |
 | 端点已知但无法建链 | [传输回退](../../mesh_test.go)、[端点拨号](../../dial_test.go)、[探活与备线](../../interconnect_test.go) |
 | NAT、换址或路径切换 | [映射与多层网关](../../e2e/nat_test.go)、[业务连接恢复](../../e2e/chaos_test.go) |
 | 共享端口拒连或丢包 | [节点接入](../../portshare_test.go)、[UDP 分流](../../portshare/raw_test.go)。整组运行 `go test -race -count=1 ./e2e -args -portshare`。 |

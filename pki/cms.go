@@ -17,6 +17,8 @@ import (
 	"math/big"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	_ "crypto/sha512"
 )
 
@@ -142,15 +144,13 @@ func objectAlgorithm(pub crypto.PublicKey) (cmsAlgorithm, error) {
 	return cmsAlgorithm{}, errors.New("unsupported CMS key")
 }
 
-const lookupDomain = "waysplice-mesh/2 lookup\x00"
-
 // SignLookup signs the digest of a mesh lookup using the introduction's key.
 func SignLookup(key crypto.Signer, digest [sha256.Size]byte) ([]byte, error) {
 	a, err := objectAlgorithm(key.Public())
 	if err != nil {
 		return nil, err
 	}
-	return crypto.SignMessage(key, rand.Reader, append([]byte(lookupDomain), digest[:]...), a.prehash)
+	return crypto.SignMessage(key, rand.Reader, append([]byte(protocol.LookupDomain), digest[:]...), a.prehash)
 }
 
 // VerifyLookup verifies a lookup against the signer of its authenticated introduction.
@@ -159,7 +159,7 @@ func VerifyLookup(leaf *x509.Certificate, digest [sha256.Size]byte, signature []
 	if err != nil {
 		return err
 	}
-	return leaf.CheckSignature(a.signature, append([]byte(lookupDomain), digest[:]...), signature)
+	return leaf.CheckSignature(a.signature, append([]byte(protocol.LookupDomain), digest[:]...), signature)
 }
 
 func (a cmsAlgorithm) digestID() algorithm {

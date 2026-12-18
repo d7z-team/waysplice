@@ -8,7 +8,7 @@ supervisor=supervise-daemon
 respawn_delay=3
 umask=0077
 extra_started_commands="reload"
-description_reload="Reload credentials, path policy and denial rules"
+description_reload="Reload credentials, firewall rules, path policy and local trust settings"
 
 depend() {
 	after networking

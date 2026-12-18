@@ -6,18 +6,17 @@ Use raw IP packets, a gVisor user-space stack or Linux TUN. The optional [statef
 
 ## Installation
 
-Use Go 1.27.3 or later. Peers must agree on [Mesh v2](docs/develop/mesh.md) and the ALPN value, which defaults to `waysplice-mesh/2`.
+Use Go 1.27.3 or later. Build the CLI from the repository root and add it to the current shell's path.
 
 ```sh
-# Add the library to a Go module
-go get gopkg.d7z.net/waysplice
-
-# Install the CLI
-go install gopkg.d7z.net/waysplice/cmd/waysplice@latest
+make build
+export PATH="$PWD/build:$PATH"
 waysplice --help
 ```
 
-To build this checkout, run `make build` and use `./build/waysplice`. [Linux packages and service setup](docs/serve.md#安装-linux-服务) cover amd64 and arm64.
+For a Go application, run `go get gopkg.d7z.net/waysplice@<commit>` in the application's module, replacing `<commit>` with a published commit matching your checkout. The root tags through `v0.0.3` declare the old module path.
+
+Waysplice uses [Mesh v1](docs/develop/mesh.md). Peers and shared listeners must agree on the ALPN, which defaults to `waysplice-mesh/1`.
 
 ## Quick start
 
@@ -27,23 +26,21 @@ Run two authenticated nodes on loopback with ephemeral credentials from the repo
 go run ./examples/quickstart
 ```
 
-- **Embed a node** using the [Go example](examples/quickstart/main.go) and [integration guide](docs/integration.md).
-- **Run standalone nodes** with the [CLI walkthrough](docs/quickstart.md). It covers offline issuance, YAML configuration and an HTTP request through the mesh.
+To run separate processes, follow the [two-node CLI walkthrough](docs/quickstart.md). It covers offline issuance, YAML configuration and an HTTP request through the mesh.
 
-## Packages
+## Packages and guides
 
-| Package | Purpose |
+The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API.
+
+| Package | Guide |
 | --- | --- |
-| `waysplice` | Node lifecycle, authentication, discovery, routing, and IP delivery |
-| `waysplicegvisor` | User-space TCP/UDP sockets and mesh NIC integration |
-| `waysplicetun` | Linux TUN interfaces and host routes |
-| `portshare`, `meshwire` | Sharing TCP/UDP listeners with host services |
-| `portmap` | TCP/UDP forwarding between host and mesh sockets |
-| `service`, `service/localapi` | YAML deployments and local node management |
-| `firewall` | Inbound and outbound rules and per-attachment connection tracking |
-| `pki` | Offline X.509 issuance, credential validation, and CMS signatures |
-
-TUN and the local management socket require Linux. Embedded hosts can also [supply a VPN interface](docs/integration.md#接入宿主-vpn-接口) on Android or iOS.
+| `waysplice` | [Embed a node](docs/integration.md) and [configure addressing and routing](docs/addressing.md) |
+| `waysplicegvisor`, `waysplicetun` | [User-space sockets, Linux TUN and host VPN interfaces](docs/integration.md#选择接入方式) |
+| `portshare`, `meshwire` | [Share TCP and UDP listeners with host services](docs/portshare.md) |
+| `portmap` | [Forward TCP and UDP between host and mesh sockets](docs/serve-config.md#端口转发) |
+| `service`, `service/localapi` | [Deploy and manage a node](docs/serve.md), [YAML reference](docs/serve-config.md) and [CLI reference](docs/cli.md) |
+| `firewall` | [Inbound and outbound rules and connection tracking](docs/serve-config.md#防火墙) |
+| `pki` | [Offline issuance, certificate verification and revocation checks](docs/pki.md) |
 
 ## Examples
 
@@ -57,17 +54,6 @@ Run `go run ./examples/<name>` from the repository root. The `tun` example needs
 | Shared HTTPS and mesh listeners | [portshare](examples/portshare) |
 | Embedded deployments | [service](examples/service) |
 | Offline issuance and verification | [pki](examples/pki) |
-
-## Documentation
-
-Run `go doc gopkg.d7z.net/waysplice` for the Go API. Project guides are in Chinese.
-
-- [CLI command reference](docs/cli.md) and [two-node walkthrough](docs/quickstart.md)
-- [Go integration](docs/integration.md)
-- [Node deployment](docs/serve.md) and [YAML reference](docs/serve-config.md)
-- [Certificate issuance, replacement, and revocation](docs/pki.md)
-- [Addressing and routing](docs/addressing.md)
-- [Sharing listeners](docs/portshare.md)
 
 ## Development
 

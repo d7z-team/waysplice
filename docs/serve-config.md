@@ -8,13 +8,15 @@
 
 ### 凭据与服务
 
+`pki` 指定本机凭据路径，证书链顺序和密钥要求见[签发证书](pki.md#签发证书)。
+
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `pki.root_ca` | `pki/root.pem` | 一张普通根 CA |
-| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份叶和从近到远的身份中间 CA。私钥为单个未加密的 PKCS#8 PEM 块。 |
-| `pki.grant` | `pki/grant.pem` | 按顺序拼接同钥授权叶、各级站点 CA（如有）、集群 CA。服务从 `pki.root_ca` 取得普通根验证该链。 |
+| `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
+| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与节点私钥。 |
+| `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。格式为 `udp://IP:端口` 或 `tcp://[IPv6]:端口`，端口非零。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
-| `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。默认路径与 `status` 一致。也可用 `run --socket /绝对路径` 显式开启并选址。 |
+| `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
 | `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
 | `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向业务流量。 |
 | `forwards` | 空列表 | netstack 端口转发列表，见[端口转发](#端口转发)。 |
@@ -23,22 +25,22 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
-| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 发布可达的物理 IP:端口列表，物理地址位于成员网段及 VIP 池之外 |
-| `transport.hide_endpoints` | `false` | 隐藏成员介绍中的本机物理端点。直接相连的邻居仍能看到对端套接字地址 |
+| `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。与具体监听地址、NAT 观测一起通告，最多 16 项。 |
+| `transport.hide_endpoints` | `false` | 隐藏签名介绍中的所有物理端点，包括 `advertise`。直连邻居仍能看到套接字地址。 |
 | `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。同名网卡重建后 `run` 自动重开服务。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字及宿主侧 CRL、OCSP 请求的 fwmark，配合系统策略路由 |
-| `transport.alpn` | `waysplice-mesh/2` | TLS/QUIC 的 ALPN，1 至 255 字节，互联节点使用相同值 |
+| `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，以 Go 的字符串拼写为准 |
-| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时 |
-| `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数 |
+| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时。填零使用默认值。 |
+| `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数。填零使用默认值。 |
 
 ### IP 接口与路由
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `interface.mode` | `netstack` | 用户态栈 `netstack`、Linux 主机 `tun`、[宿主 VPN](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
-| `interface.name`、`interface.route_table` | `waysplice0`、主路由表 | 仅用于 Linux TUN。接口名最多 15 字节。表号 253、255 保留。任一地址族导入默认路由都须使用独立表并设置[宿主策略规则](serve.md#linux-主机与站点网关)。 |
+| `interface.name`、`interface.route_table` | `waysplice0`、`0`（主表） | 仅用于 Linux TUN。接口名最多 15 字节。表号 253、255 保留，254 为主表。任一地址族导入默认路由都须使用独立表并设置[宿主策略规则](serve.md#linux-主机与站点网关)。 |
 | `interface.mtu` | `1300` | `tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
 | `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 Linux TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
@@ -46,13 +48,13 @@
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
 | `multicast.enabled`、`multicast.groups` | `false`、空列表 | 开启组播，列出本机订阅的具体组地址。普通组投递给已知订阅者，全节点组投递给已知成员。 |
 
-`external` 需要宿主在 `service.Start` 时提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
+`external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 
 ### 连接与带宽上限
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `max_sessions` | `2048` | 直连和中继会话总上限。达到上限后可回收闲置至少一分钟的普通直连。 |
+| `max_sessions` | `2048` | 直连和中继会话总上限，零使用默认值。达到上限后可回收闲置至少一分钟的普通直连。 |
 | `max_circuits` | `512` | 本机始发、终止和中继的在建与已建电路总数，零使用默认值。 |
 | `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
 | `bytes_per_second` | `0` | 本机发送和中继的合计字节速率，零表示不限速。 |
@@ -146,7 +148,7 @@ path_policy:
 
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
-| `trust.deny_peers` | 空列表 | 按 PeerID 拒绝使用该公钥的所有证书。 |
+| `trust.deny_peers` | 空列表 | 按 [PeerID](pki.md#身份标识) 拒绝使用该公钥的所有证书。 |
 | `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
 证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。节点在配置目录下按需创建 `.waysplice/revocation` 缓存，保留签名证据、版本和已知吊销。凭据目录只需可读。

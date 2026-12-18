@@ -106,7 +106,7 @@ waysplice pki inspect --in issuer.pem --fingerprint certificate
 waysplice pki inspect --in node.pem --format json
 ```
 
-`spki` 对公钥的 DER SubjectPublicKeyInfo 取 SHA-256，得到 64 个十六进制字符。`--approved-key`、`--peer` 和 PeerID 都使用这个值。`certificate` 对整张证书取 SHA-256，仅适用于证书输入。JSON 字段分别为 `spki_sha256` 和 `certificate_sha256`。
+`spki` 输出公钥指纹，供 `--approved-key` 和 `--peer` 使用。`certificate` 仅接受证书，输出整张证书的指纹。对应的 JSON 字段为 `spki_sha256` 和 `certificate_sha256`。[指纹与身份标识](pki.md#身份标识)
 
 ## pki keygen
 
@@ -122,7 +122,7 @@ waysplice pki keygen --algorithm ed25519 --out node.key
 waysplice pki root --key root.key --name 'Identity Root' --days 365 --out root.pem
 ```
 
-创建普通自签根。`--key` 和 `--name` 必填。`--days` 默认 30，`--path-len` 默认 2。深度为零时只允许签发叶证书，`-1` 不施加本级深度限制。支持 `--out` 和 `--signature-algorithm`。
+创建普通自签根。`--key` 和 `--name` 必填。`--days` 必须为正，默认 30，`--path-len` 默认 2。深度为零时只允许签发叶证书，`-1` 不施加本级深度限制。支持 `--out` 和 `--signature-algorithm`。
 
 可选的签名算法有 `SHA256-RSA`、`SHA384-RSA`、`SHA512-RSA`、`SHA256-RSAPSS`、`SHA384-RSAPSS`、`SHA512-RSAPSS`、`ECDSA-SHA256`、`ECDSA-SHA384`、`ECDSA-SHA512`、`Ed25519`、`ML-DSA-44`、`ML-DSA-65`、`ML-DSA-87`。名称不区分大小写，须与签发密钥相符，省略时由 Go 选择。
 
@@ -136,12 +136,14 @@ waysplice pki request --key node.key --out node.csr
 
 ## pki issue
 
+`--ca`、`--ca-key` 和 `--approved-key` 必填。先将通过独立渠道确认的公钥指纹存入 `approved_key`。以下示例签发节点身份。
+
 ```sh
 waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
-  --approved-key HEX --crl-url https://pki.example/root.crl --ocsp-url http://ocsp.example --out node.pem
+  --approved-key "$approved_key" --out node.pem
 ```
 
-将 `HEX` 替换为已独立核对的申请方公钥指纹。`--ca`、`--ca-key`、`--approved-key` 必填。`--in` 和 `--out` 默认 `-`。`--days` 默认 30，有效期截到签发链最早到期时间。对子 CA、身份、授权均可重复指定 `--crl-url URI` 和 `--ocsp-url URI`，支持 HTTP 与 HTTPS，保留首次出现的顺序。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的部署链。
+`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI` 和 `--ocsp-url URI`，支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。
 
 ### 角色参数组合
 
@@ -153,7 +155,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 | `issue ca` 集群 CA | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools`、深度和签名算法。 |
 | `issue ca` 站点 CA | `--name TEXT --permit-ips V4,V6` | 上级允许范围内的 `--permit-groups Ops,Web`、路由、服务池、深度和签名算法。 |
 
-分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。集群 CA 深度默认 1，其他下级 CA 默认 0。身份和授权可任意顺序签发。节点使用时要求同钥。网段及路由参数为逗号列表，路由与服务池默认空。签发前在外部台账核对主地址的唯一性。
+集群 CA 的 `--path-len` 默认 1，其他下级 CA 默认 0。分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。[地址分配](addressing.md#签发和分配)
 
 ## pki inspect
 
@@ -163,7 +165,9 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 ```sh
 waysplice pki verify --root root.pem --in node.pem
-waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem --peer HEX --in grant.pem
+peer=$(waysplice pki inspect --in node.pem --fingerprint spki)
+waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem \
+  --peer "$peer" --in grant.pem
 ```
 
-`--root` 必填。默认 `--role node` 检查身份链的客户端和服务端用途。`--role grant` 还须用 `--cluster-ca` 指定集群 CA。`--peer` 可选，提供时严格匹配公钥指纹。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。
+`--root` 必填。默认 `--role node` 检查身份链的客户端和服务端用途。`--role grant` 还须用 `--cluster-ca` 指定集群 CA。`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。

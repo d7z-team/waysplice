@@ -1,13 +1,15 @@
 # 运行节点
 
-先将 `node.yml` 和节点的 `pki/` 目录放到同一部署目录。默认布局需要 `root.pem`、`node.pem`、`node.key` 和 `grant.pem` 四个文件。[签发与部署](pki.md#签发证书) · [最小配置](../examples/config/minimal.yml) · [配置参考](serve-config.md)
+把 `node.yml` 和[节点凭据](pki.md#签发证书)放在同一部署目录。先离线检查，再启动节点。[最小配置](../examples/config/minimal.yml) · [配置参考](serve-config.md) · [命令参数](cli.md#run)
 
 ```sh
 waysplice run --check -c node.yml
 waysplice run -c node.yml
 ```
 
-`--check` 检查配置和凭据结构。启动后，日志中的 `ready` 表示资源已经就绪，`authorized` 表示当时的本机数据面资格。即使凭据过期或仍在等待吊销证据，已启用的管理接口也可以用于检查和恢复。默认使用用户态网络，监听可用地址族的 UDP 4242。[命令参数](cli.md#run) · [配置入口与中继](#自动发现与中继)
+默认使用用户态网络，在可用地址族监听 UDP 4242。启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机当前可以收发业务。若凭据过期或仍在等待吊销证据，可通过已启用的管理接口排查。
+
+下文 YAML 均为配置片段。按节点角色合并到 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得[相应授权](cli.md#角色参数组合)。
 
 ## 查询正在运行的节点
 
@@ -33,6 +35,7 @@ waysplice status --ip fd13::2 --json
 
 | 要确认的事情 | 字段与含义 |
 | --- | --- |
+| 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
 | 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
 | 主地址走哪条路径 | `destination.owner` 为已知成员。`destination.path_policy` 区分配置和生效模式。`destination.preferred_path` 为已建首选路径，其中 `Groups` 取自握手授权。 |
@@ -45,23 +48,31 @@ waysplice status --ip fd13::2 --json
 | --- | --- |
 | `GET /status` | 节点状态、路径计数、实际转发端口、凭据及吊销检查结果。加 `?ip=10.13.0.8` 查看目的地址诊断。诊断结果见 `destination`。 |
 | `GET /paths` | 各条已建路径的传输、跃点、测量值和授权状态。 |
-| `POST /reload` | 与 SIGHUP 共用重载流程。JSON 结果列出已应用、未变、失败和需要重启的字段。单项失败也会返回已完成的其他操作。重载时复核在用证书链。 |
-| `PUT /relay/drain` | 请求体 `{"enabled":true}` 排空中继，已有电路可继续使用。发送 `{"enabled":false}` 恢复新电路准入。重启后恢复默认值。 |
+| `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
+| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `false` 恢复，重启也会复位。 |
 
-成功返回 HTTP 200 和 JSON。`POST /reload` 的 `failed` 仍可能包含单项错误。无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
+成功返回 HTTP 200 和 JSON。无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
 
-以下命令使用安装包的套接字路径。最后一条会暂停接纳新中转电路。
+以下示例使用安装包的套接字。暂停接纳后等待 `relay.TransitCircuits` 降到零。
 
 ```sh
 sock=/run/waysplice/waysplice.sock
 sudo curl --unix-socket "$sock" http://localhost/paths
-sudo curl --unix-socket "$sock" -X POST http://localhost/reload
-sudo curl --unix-socket "$sock" -X PUT --json '{"enabled":true}' http://localhost/relay/drain
+sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
+  --data '{"enabled":true}' http://localhost/relay/drain
+sudo waysplice status --json
+```
+
+维护结束后恢复接纳。
+
+```sh
+sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
+  --data '{"enabled":false}' http://localhost/relay/drain
 ```
 
 ## 安装 Linux 服务
 
-按目标架构下载对应的 DEB、RPM、Arch Linux 或 APK 包，核对发布校验和后用系统包管理器安装。
+按目标架构选择 DEB、RPM、Arch Linux 或 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。从源码运行 `make package` 可在 `build/packages/` 生成 amd64 和 arm64 软件包。
 
 软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
@@ -74,7 +85,6 @@ sudo waysplice run --check -c /etc/waysplice/node.yml
 ```sh
 sudo systemctl enable --now waysplice.service
 sudo waysplice status
-sudo systemctl reload waysplice.service
 sudo journalctl -u waysplice.service
 ```
 
@@ -84,14 +94,11 @@ sudo journalctl -u waysplice.service
 sudo rc-service waysplice start
 sudo rc-update add waysplice default
 sudo waysplice status
-sudo rc-service waysplice reload
 ```
 
 升级时包管理器按各自的配置保护规则处理 `node.yml`。升级后重启服务，使用 systemd 时先执行 `sudo systemctl daemon-reload`。卸载前停止并取消开机启动，凭据和状态目录可用于恢复部署。
 
 ## 自动发现与中继
-
-下文 YAML 均为配置片段。按节点角色合并到同一份 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得相应授权。[角色参数](cli.md#角色参数组合)
 
 在主动加入的一侧配置一个或多个可信入口。入口必须监听相应的传输协议，离线后节点会重试。
 
@@ -158,11 +165,13 @@ dig +tcp @127.0.0.1 -p 1053 example.org
 
 ## Linux 主机与站点网关
 
-仅接入主机时设置 `interface.mode` 为 `tun`。进程需要可访问的 `/dev/net/tun` 和所在网络命名空间的 `CAP_NET_ADMIN`。默认接口名为 `waysplice0`，双栈地址取自本机授权，成员网段取自集群 CA。默认 MTU 为 1300，受节点收包上限约束。可用 `interface.mtu` 调整，双栈下限为 1280。网卡为进程所有，关闭时内核回收接口及其路由。
+设置 `interface.mode: tun`。进程需要访问 `/dev/net/tun`，并持有所处网络命名空间的 `CAP_NET_ADMIN`。TUN 的双栈地址取自本机授权，成员网段取自集群 CA。进程退出时内核回收接口及其路由。[接口名、MTU 和路由表](serve-config.md#ip-接口与路由)
 
 Linux TUN 默认让每个中继消耗一跳。用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。中继只需开启转发，即使 `interface.mode` 为 `none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
 
-向站点 LAN 转发时，先在 CA 和网关授权中许可下游前缀，再由站点网关通告这些网段。
+### 转发到站点 LAN
+
+先在 CA 和网关授权中许可下游前缀，再由站点网关通告这些网段。
 
 ```yaml
 interface:
@@ -191,7 +200,9 @@ IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 �
 
 网关须开启 Linux IP 转发，放行对应流量。LAN 主机需有经网关返回成员网段的路由，或在网关配置 SNAT。
 
-配置默认出口时，在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
+### 配置默认路由
+
+在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
 
 Linux TUN 只要导入任一族的默认路由就需要独立路由表。以下双栈客户端使用表 200，外层套接字使用 mark 42。
 
@@ -208,9 +219,11 @@ routes:
     - prefix: "::/0"
 ```
 
-`transport.interface` 可选，使用 Linux 的 `SO_BINDTOIFINDEX` 固定物理网卡，可与 `socket_mark` 一起使用。网卡停用、消失或索引变化时，`run` 关闭本轮节点，每秒按名称重试并重新加载部署。恢复后已有连接需要重新建立。嵌入式宿主可在 `service.Start` 或 `Service.Wait` 返回 `service.ErrInterfaceUnavailable` 时重启服务，使用 `errors.Is` 判断。
+`transport.interface` 可选。绑定的物理网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。恢复后需要重新建连。
 
-在客户端的网络命名空间配置策略规则。表号、优先级和 mark 需与已有规则协调。以下配置让未标记流量查表 200，外层连接继续走宿主管理的物理路由。若物理接口启用了严格 IPv4 反向路径过滤，也要让来自入口的包通过宿主反向路由校验，例如为物理网段保留主表规则。用实际入口 IP 检查选路。查询入口时带上外层 mark。另用不带 mark 的 `ip route get` 检查业务目的是否经 TUN。停用部署后用相同参数执行 `ip rule del` 回收宿主规则。
+在客户端网络命名空间配置策略规则。表号、优先级和 mark 需与已有规则协调。示例为入口所在的物理网段保留主表路由，便于严格 IPv4 反向路径过滤通过校验。其他流量除 mark 42 外先查表 200。
+
+将下例地址换成实际入口和业务地址。检查入口时带 mark，确认走物理网卡。检查业务地址时省略 mark，确认走 TUN。停用后用相同参数执行 `ip rule del` 回收规则。
 
 ```sh
 ip -4 rule add pref 90 to 192.0.2.0/24 lookup main
@@ -222,22 +235,27 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-将需要更换的身份链或授权链放到当前配置指定的原路径。所有文件就位后再重载。[可重载字段与重启条件](serve-config.md#配置生效范围)
+在原路径替换凭据或修改 `node.yml`，所有文件就位后触发一次重载。凭据、防火墙、路径策略与本地拒绝名单分别校验，单项失败保留该项原值，其他项仍可生效。[可重载字段](serve-config.md#配置生效范围)
+
+需确认结果时，通过本机管理接口提交。即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
 
 ```sh
-sudo systemctl reload waysplice
-sudo waysplice status
+sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/reload
 ```
 
-前台进程可用 `kill -HUP PID`，本机管理接口可用 `POST /reload`。凭据整组验证成功才切换。失败时继续使用仍有效的旧凭据，修正文件后再次重载。[防火墙](serve-config.md#防火墙)、路径策略与本地禁用名单各自独立生效。
+| 响应字段 | 处理方式 |
+| --- | --- |
+| `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
+| `failed` | 按错误修正后再次重载。即使 YAML 解析失败，服务仍从原路径读取凭据并复核信任策略。 |
+| `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
 
-同一公钥和双栈主地址换证时，新握手和签名使用新凭据，现有会话仍按握手时的证书复核。收窄授权后，超出新范围的会话关闭，后续流量重新建链。增添分组要在新握手后才能使用。要让验证方立即拒绝仍在有效期内的旧授权，需[吊销或在验证方禁用旧证书](#证书吊销)。更换公钥、主地址、普通根或集群 CA 时重启节点。
+也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。日志末尾的 `ready` 表示复核后的本机资格。
 
 ```text
 reload applied=["credentials"] failed=[] restart=[] ready=true
 ```
 
-日志中的 `ready` 报告复核后的本机资格。HTTP 报告用 `applied`、`unchanged`、`failed` 和 `restart_required` 分别列出已应用、未变、失败和待重启项，空列表省略。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示授权链中的集群 CA 变化。两者都是重启原因。即使配置解析失败，服务仍会从原路径读取凭据并复核信任策略。
+同钥换证并保留双栈主地址和信任锚时，新握手和签名使用新凭据。已有会话仍按握手时的证书复核，超出新授权范围的会话关闭。新增分组在重新握手后生效。要立即拒绝仍在有效期内的旧授权，需[吊销或在验证方禁用旧证书](#证书吊销)。
 
 ## 证书吊销
 

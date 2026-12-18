@@ -24,6 +24,7 @@ func (s *Service) checkManagementContext(ctx context.Context) error {
 }
 
 // Reload serializes credential, firewall, path policy and local trust updates.
+// The context bounds the wait to start. An active reload runs under the service context.
 // Inspect Failed and Restart in the report for per-setting outcomes.
 func (s *Service) Reload(ctx context.Context) (localapi.Report, error) {
 	select {

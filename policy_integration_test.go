@@ -321,7 +321,7 @@ func TestTLSAdmissionAndPeerIdentity(t *testing.T) {
 	t.Run("alpn", func(t *testing.T) {
 		_, err := f.nodes[2].ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
 		require.Error(t, err)
-		for _, protos := range [][]string{{"waysplice-mesh"}, {"waysplice-mesh/1"}, {a.o.Transport.ALPN, "h2"}, {a.o.Transport.ALPN, a.o.Transport.ALPN}} {
+		for _, protos := range [][]string{nil, {a.o.Transport.ALPN, "h2"}, {a.o.Transport.ALPN, a.o.Transport.ALPN}} {
 			cfg := a.tlsConfig(b.id, true, a.cred.Load())
 			cfg.NextProtos = protos
 			conn, err := tls.Dial("tcp", f.opts[1].Transport.TCP4.Addr().String(), cfg)

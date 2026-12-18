@@ -12,7 +12,7 @@ go run ./examples/portshare -port 8443 -alpn acme-mesh
 
 ## 接入与关闭
 
-以下示例使用默认 ALPN。宿主先在同一地址和端口绑定 `listener`、`socket`，并准备好节点的 `opts`、网站证书和处理器。
+以下示例使用 [Mesh v1](develop/mesh.md) 的默认标识 `meshwire.ALPN`。宿主先在同一地址和端口绑定 `listener`、`socket`，并准备好节点的 `opts`、网站证书和处理器。
 
 ```go
 tcp := portshare.NewTCP(listener)

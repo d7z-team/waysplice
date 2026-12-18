@@ -10,7 +10,7 @@ curl → Bob 的 127.0.0.1:28080 → mesh → Alice → 127.0.0.1:18080
 
 ## 1. 准备实验目录
 
-按 [README](../README.md#installation) 安装 `waysplice` 并加入 `PATH`。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
+按 [README](../README.md#installation) 构建 `waysplice`。确保每个终端的 `PATH` 都包含同一个 `build/` 目录的绝对路径。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
 
 ```sh
 waysplice version

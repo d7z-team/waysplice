@@ -6,10 +6,12 @@
 | --- | --- |
 | 根包 `waysplice` | 节点认证、发现、路径、拓扑与 IP 收发。 |
 | `firewall`、`internal/packet` | 双向规则、连接跟踪和选路共用的内层 IP 解析。 |
+| [`internal/protocol`](../../internal/protocol/mesh.go) | 统一定义 Mesh 默认 ALPN、集群标记的 TLS 导出标签和查询签名域。 |
 | `meshwire`、`portshare`、`internal/netlisten` | 共享套接字契约、物理监听分流和 TCP 临时错误退避。 |
 | `internal/ipdevice` | 在节点 IP 端口和整包读写设备之间传递报文。 |
 | `waysplicegvisor`、`waysplicetun`、`portmap` | 用户态栈、Linux TUN 与 socket 转发。 |
-| `service`、`service/localapi` | 部署资源生命周期、[端口转发](../../service/forward.go)、换证、重载和本机管理 API。 |
+| `service` | 部署资源生命周期、[端口转发](../../service/forward.go)、[配置重载](../../service/reload.go)和[管理接口服务端](../../service/management.go)。 |
+| `service/localapi` | 本机管理[客户端](../../service/localapi/client.go)与[共用响应类型](../../service/localapi/api.go)。 |
 | `service/internal/localsocket` | Linux 本机管理套接字的路径、权限与监听。 |
 | `pki` | 独立身份与授权、离线签发、证书路径和 CMS 校验。 |
 | `internal/revocation`、`internal/atomicfile`、`internal/keyfile` | OCSP 与完整 CRL 校验、证据持久化、私钥读取。 |
@@ -17,7 +19,7 @@
 | `cmd/internal/{pki,run,status,command}` | 解析参数，共享命令元数据，调用签发、部署及本机管理 API。 |
 | `cmd/internal/gendocs` | 构建时生成补全和手册。 |
 
-`yamux/` 为 TCP 会话和中继内层提供流复用，独立维护和测试。根模块使用 `go.mod` 固定的发布版本，源码联调见[测试指南](testing.md#运行测试)。
+`yamux/` 为 TCP 会话和中继内层提供流复用，独立维护和测试。根模块使用 `go.mod` 固定的发布版本。[本地联调和发布](testing.md#联调与发布-yamux)。
 
 ## 拓扑与选路
 
