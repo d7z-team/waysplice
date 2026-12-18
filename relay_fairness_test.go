@@ -123,11 +123,16 @@ func TestRelayFairness(t *testing.T) {
 				return a, lightFlow.received.Load()
 			}
 			require.Eventually(t, func() bool { a, _ := totals(); return a > 256<<10 }, 4*time.Second, 10*time.Millisecond)
-			first, _ := totals()
-			baselineStart := time.Now()
-			time.Sleep(time.Second)
-			last, _ := totals()
-			baseline := float64(last-first) / time.Since(baselineStart).Seconds()
+			// Eight flows can buffer 512 KiB. Sample five such windows so a
+			// burst at either boundary cannot dominate the throughput comparison.
+			measureA := func() float64 {
+				first, _ := totals()
+				start := time.Now()
+				time.Sleep(2500 * time.Millisecond)
+				last, _ := totals()
+				return float64(last-first) / time.Since(start).Seconds()
+			}
+			baseline := measureA()
 			close(startB)
 			require.Eventually(t, func() bool { return lightFlow.received.Load() > 128<<10 }, 5*time.Second, 10*time.Millisecond)
 			a0, b0 := totals()
@@ -149,15 +154,9 @@ func TestRelayFairness(t *testing.T) {
 			require.InDelta(t, 1/(1+float64(tc.weightA)), share, 0.10)
 			close(stopB)
 			require.Eventually(t, func() bool { return len(lightFlow.inflight) == 0 }, 3*time.Second, 10*time.Millisecond)
-			a0, _ = totals()
-			at := time.Now()
-			time.Sleep(1500 * time.Millisecond)
-			a1, _ = totals()
-			utilization := float64(a1-a0) / time.Since(at).Seconds() / rate
-			t.Logf("single remaining source %.1f%% of configured rate", 100*utilization)
-			// Buffered deliveries may straddle the baseline window. Sustained
-			// throughput is also capped by the configured token rate.
-			require.Greater(t, utilization*rate, 0.80*min(baseline, float64(rate)))
+			recovered := measureA()
+			t.Logf("single-source utilization before/after competition: %.1f%%/%.1f%%", 100*baseline/rate, 100*recovered/rate)
+			require.Greater(t, recovered, 0.80*min(baseline, float64(rate)))
 			require.Greater(t, baseline, 0.70*rate)
 		})
 	}

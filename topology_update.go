@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/revocation"
 )
 
 // ApplyTopology installs a private copy of the complete host-approved view.
@@ -16,45 +18,38 @@ func (n *Node) ApplyTopology(ctx context.Context, t Topology) error {
 	if err != nil {
 		return err
 	}
-	return n.updatePolicy(ctx, p)
+	return n.updatePolicy(ctx, p, nil)
 }
 
 // Revalidate reapplies the host's current chain decisions to local credentials,
-// sessions and instance conflict claims. It clears cached introductions on commit.
+// sessions and instance conflict claims. It also rechecks cached introductions.
 // New admissions fail with ErrPolicyUpdating during review. Cancellation before
 // commit leaves this review unapplied.
 // After commit it waits for grant frames admitted under the previous policy to
 // finish writing or reach their handshake deadline, even if ctx is canceled.
 // ControlStatus, Paths and InspectIP report the outcome.
 func (n *Node) Revalidate(ctx context.Context) error {
-	n.crls.Recheck()
-	return n.updatePolicy(ctx, nil)
+	n.revocations.Recheck()
+	return n.updatePolicy(ctx, nil, nil)
 }
 
-func (n *Node) beginPolicyUpdate(parent context.Context) (context.Context, func(), error) {
+func (n *Node) updatePolicy(ctx context.Context, next *topologyView, replacement *credentials) error {
 	select {
-	case <-parent.Done():
-		return nil, nil, parent.Err()
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-n.ctx.Done():
-		return nil, nil, ErrNodeClosed
+		return ErrNodeClosed
 	case n.policyWriter <- struct{}{}:
 	}
-	ctx, cancel := context.WithCancel(parent)
+	defer func() { <-n.policyWriter }()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stop := context.AfterFunc(n.ctx, cancel)
-	return ctx, func() {
-		stop()
-		cancel()
-		<-n.policyWriter
-	}, nil
-}
-
-func (n *Node) updatePolicy(ctx context.Context, next *topologyView) error {
-	ctx, finish, err := n.beginPolicyUpdate(ctx)
-	if err != nil {
-		return err
+	defer stop()
+	if replacement != nil {
+		n.revocations.Recheck()
 	}
-	defer finish()
-	pendingGrants, err := n.reviewAndCommitPolicy(ctx, next)
+	pendingGrants, err := n.reviewAndCommitPolicy(ctx, next, replacement)
 	if err != nil {
 		return err
 	}
@@ -67,11 +62,15 @@ func (n *Node) updatePolicy(ctx context.Context, next *topologyView) error {
 
 // The admission gate covers the snapshot through commit. Waiting for old
 // grant writes happens after it opens so new-policy handshakes can proceed.
-func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView) ([]chan struct{}, error) {
+func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, replacement *credentials) ([]chan struct{}, error) {
 	n.mu.Lock()
 	n.reviewing.Store(true)
 	defer n.reviewing.Store(false)
 	old, creds := n.policy.Load(), n.cred.Load()
+	var introductions map[PeerID]learnedIntroduction
+	if next == nil {
+		introductions = maps.Clone(n.discovered)
+	}
 	conflicts := maps.Clone(n.conflicts)
 	sessions := n.sessionListLocked()
 	n.mu.Unlock()
@@ -83,7 +82,17 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView) ([
 	}
 	// A valid view may withdraw the local member. A zero deadline marks
 	// current credentials unusable while the new topology takes effect.
-	end, _ := n.credentialDeadline(ctx, p, creds)
+	if replacement != nil {
+		creds = replacement
+		if err := n.checkLocalIntroductionBudget(p, creds); err != nil {
+			return nil, err
+		}
+	}
+	ctx = revocation.WithReviewBudget(ctx)
+	end, err := n.credentialDeadline(ctx, p, creds)
+	if replacement != nil && err != nil {
+		return nil, err
+	}
 	if after, local := p.members[n.id]; next != nil && local {
 		before, existed := old.members[n.id]
 		if !existed || next.automatic != old.automatic || next.multicast != old.multicast ||
@@ -96,10 +105,21 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView) ([
 	}
 	deadlines := make(map[*session]time.Time, len(sessions))
 	for _, s := range sessions {
+		if !creds.coversGrant(s.localIdentity) {
+			continue
+		}
 		d, err := s.authorizationDeadline(ctx, p)
 		if err == nil && p.acceptsIdentity(s.remoteIdentity) {
 			deadlines[s] = d
 		}
+	}
+	for id, old := range introductions {
+		_, checked, err := n.verifyIntroduction(ctx, p, old.record, nil)
+		if err != nil {
+			delete(introductions, id)
+			continue
+		}
+		introductions[id] = checked
 	}
 	n.verifyConflictClaims(ctx, p, conflicts)
 	n.mu.Lock()
@@ -109,6 +129,9 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView) ([
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if replacement != nil && !time.Now().Before(end) {
+		return nil, ErrPathPolicy
 	}
 	n.applyConflictClaimsLocked(p, conflicts)
 	for _, paths := range n.peers {
@@ -123,13 +146,26 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView) ([
 	updated.until = end
 	n.cred.Store(&updated)
 	n.policy.Store(p)
-	clear(n.routeCursors)
-	clear(n.introduced)
-	clear(n.discovered)
-	clear(n.discoveredOwners)
-	clear(n.observations)
 	if next != nil {
+		clear(n.routeCursors)
+		clear(n.introduced)
+		clear(n.discovered)
+		clear(n.discoveredOwners)
+		clear(n.observations)
 		n.shaper.setRate(n.ctx, p.members[n.id].BytesPerSecond)
+	} else {
+		for id, old := range n.discovered {
+			checked, ok := introductions[id]
+			if !ok || !slices.Equal(old.record, checked.record) {
+				n.forgetIntroductionLocked(id, old)
+				continue
+			}
+			old.authorizedUntil = checked.authorizedUntil
+			n.discovered[id] = old
+			for _, ep := range old.Endpoints {
+				n.introduced[ep][id] = old.authorizedUntil
+			}
+		}
 	}
 	return slices.Collect(maps.Keys(n.grantWrites)), nil
 }

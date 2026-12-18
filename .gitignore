@@ -2,9 +2,12 @@
 **/cover.out
 /cpu.pprof
 /build
-**.crt
-**.key
-**.pem
-**.pub
+*.crt
+*.key
+*.pem
+*.pub
+*.jks
+*.keystore
+*.p12
 
 /.waysplice/

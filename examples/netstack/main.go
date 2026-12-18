@@ -13,6 +13,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/portmap"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 )
@@ -26,7 +27,14 @@ func main() {
 func run() (result error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	nodes, err := demo.NewNodes(ctx, "udp", demo.NewHost(1), demo.NewHost(2))
+	caller := demo.NewHost(1)
+	caller.Groups = []string{"Clients"}
+	options, err := demo.NodeOptions(caller, demo.NewHost(2))
+	if err != nil {
+		return err
+	}
+	options[1].Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "udp", Port: "8053", Groups: []string{"Clients"}}}}
+	nodes, err := demo.Listen(ctx, "udp", options)
 	if err != nil {
 		return err
 	}

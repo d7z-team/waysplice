@@ -20,6 +20,7 @@ import (
 type Host struct {
 	waysplice.Member
 	key               ed25519.PrivateKey
+	Groups            []string
 	CertificateRoutes []netip.Prefix
 }
 
@@ -50,7 +51,7 @@ func NodeOptions(hosts ...Host) ([]waysplice.Options, error) {
 	return NodeOptionsWithIssuers(root, issuer, hosts...)
 }
 
-// NodeOptionsWithIssuers uses the supplied demo authorities for issuance and renewal.
+// NodeOptionsWithIssuers uses the supplied demo authorities for offline issuance.
 func NodeOptionsWithIssuers(root, issuer pki.Issuer, hosts ...Host) ([]waysplice.Options, error) {
 	options := make([]waysplice.Options, len(hosts))
 	for i, host := range hosts {
@@ -60,6 +61,7 @@ func NodeOptionsWithIssuers(root, issuer pki.Issuer, hosts ...Host) ([]waysplice
 			return nil, err
 		}
 		enrollment.AnycastIPs = host.AnycastIPs
+		enrollment.Groups = host.Groups
 		csr, err := pki.CreateCSR(key, pkix.Name{})
 		if err != nil {
 			return nil, err
@@ -74,8 +76,7 @@ func NodeOptionsWithIssuers(root, issuer pki.Issuer, hosts ...Host) ([]waysplice
 		}
 		o := &options[i]
 		o.Auth = waysplice.AuthOptions{
-			AllowUnknownRevocation: true,
-			RootCA:                 root.Chain[0], ClusterCA: issuer.Chain[0],
+			RootCA: root.Chain[0], ClusterCA: issuer.Chain[0],
 			Certificates: waysplice.LocalCertificates{Node: tls.Certificate{Certificate: [][]byte{node.Raw}, PrivateKey: key}, Grant: [][]byte{cert.Raw, issuer.Chain[0].Raw}},
 		}
 		o.Topology = waysplice.Topology{Members: make([]waysplice.Member, len(hosts))}

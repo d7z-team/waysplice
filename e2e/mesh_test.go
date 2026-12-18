@@ -115,7 +115,7 @@ func (l *lab) host(segment, physical, via, transport string, publish bool) *host
 	require.NoError(l.t, err)
 	member := waysplice.Member{ID: id, IPv4: ip, IPv6: netip.MustParseAddr(fmt.Sprintf("fd42::%x", number))}
 	h := &host{key: key, index: len(l.hosts), ip: ip, options: waysplice.Options{
-		Auth:                waysplice.AuthOptions{AllowUnknownRevocation: true, RootCA: l.root.Chain[0], ClusterCA: l.issuer.Chain[0]},
+		Auth:                waysplice.AuthOptions{RootCA: l.root.Chain[0], ClusterCA: l.issuer.Chain[0]},
 		MaintenanceInterval: 140 * time.Millisecond,
 		DialTimeout:         650 * time.Millisecond,
 	}}
@@ -303,6 +303,7 @@ func TestMixedTLSCredentials(t *testing.T) {
 				key, err := pki.GenerateKey(tc.keys[i])
 				require.NoError(t, err)
 				h.key = key
+				l.top.Members[h.index].RoutedPrefixes = []netip.Prefix{netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, 0, byte(i + 1)}), 32)}
 				l.top.Members[h.index].ID, err = pki.NewPeerID(key.Public())
 				require.NoError(t, err)
 			}
@@ -323,6 +324,12 @@ func TestMixedTLSCredentials(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, matches, 1)
 				require.Equal(t, pair[1].node.ID(), matches[0].Peer)
+				// Force a signed round trip even if the handshake already populated the cache.
+				dst := l.top.Members[pair[1].index].RoutedPrefixes[0].Addr()
+				fresh, err := pair[0].node.RefreshIP(t.Context(), dst)
+				require.NoError(t, err)
+				require.Len(t, fresh, 1)
+				require.Equal(t, pair[1].node.ID(), fresh[0].Peer)
 			}
 		})
 	}

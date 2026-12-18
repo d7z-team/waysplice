@@ -130,7 +130,7 @@ func newFixture(t testing.TB, transports ...string) *fixture {
 		id := labPeer(a)
 		cert := f.issue(a, pki.Scope{})
 		o := Options{
-			Auth:                AuthOptions{AllowUnknownRevocation: true, RootCA: anchor, ClusterCA: ca, Certificates: cert},
+			Auth:                AuthOptions{RootCA: anchor, ClusterCA: ca, Certificates: cert},
 			MaintenanceInterval: 120 * time.Millisecond,
 			DialTimeout:         700 * time.Millisecond,
 		}
@@ -250,6 +250,16 @@ func testIPv4(src, dst netip.Addr, payload string) []byte {
 	copy(b[12:16], src.AsSlice())
 	copy(b[16:20], dst.AsSlice())
 	copy(b[20:], payload)
+	return b
+}
+
+func testUDP4(src, dst netip.Addr, sport, dport uint16) []byte {
+	var udp [8]byte
+	binary.BigEndian.PutUint16(udp[:2], sport)
+	binary.BigEndian.PutUint16(udp[2:4], dport)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(len(udp)))
+	b := testIPv4(src, dst, string(udp[:]))
+	b[9] = 17
 	return b
 }
 
@@ -568,11 +578,20 @@ func BenchmarkPathStatus(b *testing.B) {
 			for _, peer := range f.ips[1:] {
 				require.NoError(b, node.ConnectPeer(b.Context(), peer))
 			}
-			for b.Loop() {
-				if got := len(node.Paths()); got != count {
-					b.Fatalf("got %d sessions, want %d", got, count)
+			b.Run("Paths", func(b *testing.B) {
+				for b.Loop() {
+					if got := len(node.Paths()); got != count {
+						b.Fatalf("got %d sessions, want %d", got, count)
+					}
 				}
-			}
+			})
+			b.Run("InspectIP", func(b *testing.B) {
+				for b.Loop() {
+					if rows := node.InspectIP(f.ips[1]); len(rows) == 0 {
+						b.Fatal("missing peer")
+					}
+				}
+			})
 		})
 	}
 }
@@ -599,6 +618,7 @@ func TestNodeOptionLimits(t *testing.T) {
 		{"Probe.FailureThreshold", Options{Probe: ProbeOptions{FailureThreshold: -1}}},
 		{"DialTimeout", Options{DialTimeout: -time.Second}},
 		{"MaxInboundHandshakes", Options{MaxInboundHandshakes: -1}},
+		{"MaxSessions", Options{MaxSessions: -1}},
 		{"MaxCircuits", Options{MaxCircuits: -1}},
 		{"ALPN", Options{Transport: TransportOptions{ALPN: strings.Repeat("a", 256)}}},
 	} {

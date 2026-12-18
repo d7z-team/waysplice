@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"fmt"
+	"errors"
 	"io"
 	"log"
 	"math"
@@ -18,78 +18,52 @@ import (
 // Session is used to wrap a reliable ordered connection and to
 // multiplex it into multiple streams.
 type Session struct {
-	// remoteGoAway indicates the remote side does
-	// not want futher connections. Must be first for alignment.
-	remoteGoAway int32
+	remoteGoAway atomic.Bool
+	localGoAway  atomic.Bool
 
-	// localGoAway indicates that we should stop
-	// accepting futher connections. Must be first for alignment.
-	localGoAway int32
+	config      *Config
+	logger      Logger
+	conn        io.ReadWriteCloser
+	bufRead     *bufio.Reader
+	recvScratch []byte // Owned by the receive loop.
+	timers      sync.Pool
 
-	// nextStreamID is the next stream we should
-	// send. This depends if we are a client/server.
-	nextStreamID uint32
-
-	// config holds our configuration
-	config *Config
-
-	// logger is used for our logs
-	logger Logger
-
-	// conn is the underlying connection
-	conn io.ReadWriteCloser
-
-	// bufRead is a buffered reader
-	bufRead *bufio.Reader
-
-	// pings is used to track inflight pings
 	pings    map[uint32]chan struct{}
 	pingID   uint32
 	pingLock sync.Mutex
 
-	// streams maps a stream id to a stream, and inflight has an entry
-	// for any outgoing stream that has not yet been established. Both are
-	// protected by streamLock.
-	streams    map[uint32]*Stream
-	inflight   map[uint32]struct{}
-	streamLock sync.Mutex
+	streamLock   sync.Mutex
+	nextStreamID uint32
+	streams      map[uint32]*Stream
+	// A pending open owns one synCh slot, even if its timer is disabled.
+	inflight map[uint32]*time.Timer
 
-	// synCh acts like a semaphore. It is sized to the AcceptBacklog which
-	// is assumed to be symmetric between the client and server. This allows
-	// the client to avoid exceeding the backlog and instead blocks the open.
-	synCh chan struct{}
-
-	// acceptCh is used to pass ready streams to the client
+	synCh    chan struct{}
 	acceptCh chan *Stream
+	sendCh   chan *outboundFrame
 
-	// sendCh is used to mark a stream as ready to send,
-	// or to send a header out directly.
-	sendCh chan *sendReady
-
-	// recvDoneCh is closed when recv() exits to avoid a race
-	// between stream registration and stream shutdown
 	recvDoneCh chan struct{}
 	sendDoneCh chan struct{}
 
-	// shutdown is used to safely close a session
-	shutdown        bool
-	shutdownErr     error
-	shutdownCh      chan struct{}
-	shutdownLock    sync.Mutex
-	shutdownErrLock sync.Mutex
+	shutdownOnce sync.Once
+	shutdownErr  error
+	shutdownCh   chan struct{}
 }
 
-// sendReady is used to either mark a stream as ready
-// or to directly send a header
-type sendReady struct {
-	Hdr  []byte
-	mu   sync.Mutex // Protects Body from unsafe reads.
-	Body []byte
-	Err  chan error
+type outboundFrame struct {
+	hdr  header
+	done chan error
+	mu   sync.Mutex // Protects the caller's buffer if a queued write times out.
+	body []byte
 }
 
-// newSession is used to construct a new session
-func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
+func newSession(config *Config, conn io.ReadWriteCloser, client bool) (*Session, error) {
+	if config == nil {
+		config = DefaultConfig()
+	}
+	if err := VerifyConfig(config); err != nil {
+		return nil, err
+	}
 	logger := config.Logger
 	if logger == nil {
 		logger = log.New(config.LogOutput, "", log.LstdFlags)
@@ -102,10 +76,10 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 		bufRead:    bufio.NewReader(conn),
 		pings:      make(map[uint32]chan struct{}),
 		streams:    make(map[uint32]*Stream),
-		inflight:   make(map[uint32]struct{}),
+		inflight:   make(map[uint32]*time.Timer),
 		synCh:      make(chan struct{}, config.AcceptBacklog),
 		acceptCh:   make(chan *Stream, config.AcceptBacklog),
-		sendCh:     make(chan *sendReady, 64),
+		sendCh:     make(chan *outboundFrame, 64),
 		recvDoneCh: make(chan struct{}),
 		sendDoneCh: make(chan struct{}),
 		shutdownCh: make(chan struct{}),
@@ -115,12 +89,20 @@ func newSession(config *Config, conn io.ReadWriteCloser, client bool) *Session {
 	} else {
 		s.nextStreamID = 2
 	}
-	go s.recv()
-	go s.send()
+	// Close each completion channel before shutdown waits for both loops.
+	run := func(loop func() error, done chan struct{}) {
+		err := loop()
+		close(done)
+		if err != nil {
+			s.shutdown(err)
+		}
+	}
+	go run(s.recvLoop, s.recvDoneCh)
+	go run(s.sendLoop, s.sendDoneCh)
 	if config.EnableKeepAlive {
 		go s.keepalive()
 	}
-	return s
+	return s, nil
 }
 
 // IsClosed does a safe check to see if we have shutdown
@@ -156,74 +138,60 @@ func (s *Session) Open() (net.Conn, error) {
 	return conn, nil
 }
 
-// OpenStream is used to create a new stream
+// OpenStream reserves a backlog slot until the peer acknowledges the stream.
 func (s *Session) OpenStream() (*Stream, error) {
 	if s.IsClosed() {
 		return nil, ErrSessionShutdown
 	}
-	if atomic.LoadInt32(&s.remoteGoAway) == 1 {
+	if s.remoteGoAway.Load() {
 		return nil, ErrRemoteGoAway
 	}
-
-	// Block if we have too many inflight SYNs
 	select {
 	case s.synCh <- struct{}{}:
 	case <-s.shutdownCh:
 		return nil, ErrSessionShutdown
 	}
 
-GET_ID:
-	// Get an ID, and check for stream exhaustion
-	id := atomic.LoadUint32(&s.nextStreamID)
-	if id >= math.MaxUint32-1 {
-		return nil, ErrStreamsExhausted
-	}
-	if !atomic.CompareAndSwapUint32(&s.nextStreamID, id, id+2) {
-		goto GET_ID
-	}
-
-	// Register the stream
-	stream := newStream(s, id, streamInit)
 	s.streamLock.Lock()
+	id := s.nextStreamID
+	var err error
+	switch {
+	case s.IsClosed():
+		err = ErrSessionShutdown
+	case s.remoteGoAway.Load():
+		err = ErrRemoteGoAway
+	case id >= math.MaxUint32-1:
+		err = ErrStreamsExhausted
+	}
+	if err != nil {
+		s.streamLock.Unlock()
+		<-s.synCh
+		return nil, err
+	}
+	s.nextStreamID += 2
+	stream := newStream(s, id)
 	s.streams[id] = stream
-	s.inflight[id] = struct{}{}
+	var timer *time.Timer
+	if timeout := s.config.StreamOpenTimeout; timeout > 0 {
+		timer = time.AfterFunc(timeout, func() {
+			s.streamLock.Lock()
+			_, pending := s.inflight[id]
+			s.streamLock.Unlock()
+			if pending {
+				s.logger.Printf("[ERR] yamux: stream %d open timed out (destination=%s)", id, s.RemoteAddr())
+				s.Close()
+			}
+		})
+	}
+	s.inflight[id] = timer
 	s.streamLock.Unlock()
 
-	if s.config.StreamOpenTimeout > 0 {
-		go s.setOpenTimeout(stream)
-	}
-
-	// Send the window update to create
-	if err := stream.sendWindowUpdate(); err != nil {
-		select {
-		case <-s.synCh:
-		default:
-			s.logger.Printf("[ERR] yamux: aborted stream open without inflight syn semaphore")
-		}
+	if err := stream.sendWindowUpdate(flagSYN); err != nil {
+		s.closeStream(id)
+		stream.forceClose()
 		return nil, err
 	}
 	return stream, nil
-}
-
-// setOpenTimeout implements a timeout for streams that are opened but not established.
-// If the StreamOpenTimeout is exceeded we assume the peer is unable to ACK,
-// and close the session.
-// The number of running timers is bounded by the capacity of the synCh.
-func (s *Session) setOpenTimeout(stream *Stream) {
-	timer := time.NewTimer(s.config.StreamOpenTimeout)
-	defer timer.Stop()
-
-	select {
-	case <-stream.establishCh:
-		return
-	case <-s.shutdownCh:
-		return
-	case <-timer.C:
-		// Timeout reached while waiting for ACK.
-		// Close the session to force connection re-establishment.
-		s.logger.Printf("[ERR] yamux: aborted stream open (destination=%s): %v", s.RemoteAddr().String(), ErrTimeout.err)
-		s.Close()
-	}
 }
 
 // Accept is used to block until the next available stream
@@ -233,31 +201,23 @@ func (s *Session) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return conn, err
+	return conn, nil
 }
 
-// AcceptStream is used to block until the next available stream
-// is ready to be accepted.
+// AcceptStream waits for the next stream.
 func (s *Session) AcceptStream() (*Stream, error) {
-	select {
-	case stream := <-s.acceptCh:
-		if err := stream.sendWindowUpdate(); err != nil {
-			return nil, err
-		}
-		return stream, nil
-	case <-s.shutdownCh:
-		return nil, s.shutdownErr
-	}
+	return s.AcceptStreamWithContext(context.Background())
 }
 
-// AcceptStream is used to block until the next available stream
-// is ready to be accepted.
+// AcceptStreamWithContext waits for a stream or context cancellation.
 func (s *Session) AcceptStreamWithContext(ctx context.Context) (*Stream, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case stream := <-s.acceptCh:
-		if err := stream.sendWindowUpdate(); err != nil {
+		if err := stream.sendWindowUpdate(flagACK); err != nil {
+			s.closeStream(stream.id)
+			stream.forceClose()
 			return nil, err
 		}
 		return stream, nil
@@ -266,96 +226,75 @@ func (s *Session) AcceptStreamWithContext(ctx context.Context) (*Stream, error) 
 	}
 }
 
-// Close is used to close the session and all streams.
-// Attempts to send a GoAway before closing the connection.
+// Close shuts down the connection and all streams.
 func (s *Session) Close() error {
-	s.shutdownLock.Lock()
-	defer s.shutdownLock.Unlock()
-
-	if s.shutdown {
-		return nil
-	}
-	s.shutdown = true
-
-	s.shutdownErrLock.Lock()
-	if s.shutdownErr == nil {
-		s.shutdownErr = ErrSessionShutdown
-	}
-	s.shutdownErrLock.Unlock()
-
-	close(s.shutdownCh)
-
-	s.conn.Close()
-	<-s.recvDoneCh
-
-	s.streamLock.Lock()
-	defer s.streamLock.Unlock()
-	for _, stream := range s.streams {
-		stream.forceClose()
-	}
-	<-s.sendDoneCh
+	s.shutdown(ErrSessionShutdown)
 	return nil
 }
 
-// exitErr is used to handle an error that is causing the
-// session to terminate.
-func (s *Session) exitErr(err error) {
-	s.shutdownErrLock.Lock()
-	if s.shutdownErr == nil {
+func (s *Session) shutdown(err error) {
+	s.shutdownOnce.Do(func() {
 		s.shutdownErr = err
-	}
-	s.shutdownErrLock.Unlock()
-	s.Close()
+		close(s.shutdownCh)
+		s.conn.Close()
+		<-s.recvDoneCh
+
+		s.streamLock.Lock()
+		streams := s.streams
+		s.streams = nil
+		for id := range s.inflight {
+			s.finishOpenLocked(id)
+		}
+		s.streamLock.Unlock()
+		for _, stream := range streams {
+			stream.forceClose()
+		}
+		<-s.sendDoneCh
+	})
 }
 
 // GoAway can be used to prevent accepting further
 // connections. It does not close the underlying conn.
 func (s *Session) GoAway() error {
-	return s.waitForSend(s.goAway(goAwayNormal), nil)
+	return s.sendControl(s.goAway(goAwayNormal), true)
 }
 
 // goAway is used to send a goAway message
 func (s *Session) goAway(reason uint32) header {
-	atomic.SwapInt32(&s.localGoAway, 1)
-	hdr := header(make([]byte, headerSize))
+	s.localGoAway.Store(true)
+	hdr := make(header, headerSize)
 	hdr.encode(typeGoAway, 0, 0, reason)
 	return hdr
 }
 
-// Ping is used to measure the RTT response time
+// Ping measures the round-trip time to the peer.
 func (s *Session) Ping() (time.Duration, error) {
-	// Get a channel for the ping
 	ch := make(chan struct{})
-
-	// Get a new ping id, mark as pending
 	s.pingLock.Lock()
 	id := s.pingID
 	s.pingID++
 	s.pings[id] = ch
 	s.pingLock.Unlock()
+	defer func() {
+		s.pingLock.Lock()
+		delete(s.pings, id)
+		s.pingLock.Unlock()
+	}()
 
-	// Send the ping request
-	hdr := header(make([]byte, headerSize))
+	hdr := make(header, headerSize)
 	hdr.encode(typePing, flagSYN, 0, id)
-	if err := s.waitForSend(hdr, nil); err != nil {
+	if err := s.sendControl(hdr, true); err != nil {
 		return 0, err
 	}
-
-	// Wait for a response
 	start := time.Now()
 	select {
 	case <-ch:
+		return time.Since(start), nil
 	case <-time.After(s.config.ConnectionWriteTimeout):
-		s.pingLock.Lock()
-		delete(s.pings, id) // Ignore it if a response comes later.
-		s.pingLock.Unlock()
 		return 0, ErrTimeout
 	case <-s.shutdownCh:
 		return 0, ErrSessionShutdown
 	}
-
-	// Compute the RTT
-	return time.Since(start), nil
 }
 
 // keepalive is a long running goroutine that periodically does
@@ -368,7 +307,7 @@ func (s *Session) keepalive() {
 			if err != nil {
 				if err != ErrSessionShutdown {
 					s.logger.Printf("[ERR] yamux: keepalive failed: %v", err)
-					s.exitErr(ErrKeepAliveTimeout)
+					s.shutdown(ErrKeepAliveTimeout)
 				}
 				return
 			}
@@ -378,175 +317,85 @@ func (s *Session) keepalive() {
 	}
 }
 
-// waitForSendErr waits to send a header, checking for a potential shutdown
-func (s *Session) waitForSend(hdr header, body []byte) error {
-	errCh := make(chan error, 1)
-	return s.waitForSendErr(hdr, body, errCh)
+func (s *Session) sendControl(hdr header, wait bool) error {
+	frame := &outboundFrame{hdr: hdr}
+	if wait {
+		frame.done = make(chan error, 1)
+	}
+	_, err := s.sendFrame(frame)
+	return err
 }
 
-// waitForSendErr waits to send a header with optional data, checking for a
-// potential shutdown. Since there's the expectation that sends can happen
-// in a timely manner, we enforce the connection write timeout here.
-func (s *Session) waitForSendErr(hdr header, body []byte, errCh chan error) error {
-	t := timerPool.Get()
-	timer := t.(*time.Timer)
-	timer.Reset(s.config.ConnectionWriteTimeout)
+// sendFrame shares one deadline across queueing and writing. A queued frame
+// consumes flow-control credit even if its completion arrives after timeout.
+func (s *Session) sendFrame(frame *outboundFrame) (queued bool, err error) {
+	timer, _ := s.timers.Get().(*time.Timer)
+	if timer == nil {
+		timer = time.NewTimer(s.config.ConnectionWriteTimeout)
+	} else {
+		timer.Reset(s.config.ConnectionWriteTimeout)
+	}
 	defer func() {
 		timer.Stop()
-		select {
-		case <-timer.C:
-		default:
-		}
-		timerPool.Put(t)
-	}()
-
-	ready := &sendReady{Hdr: hdr, Body: body, Err: errCh}
-	select {
-	case s.sendCh <- ready:
-	case <-s.shutdownCh:
-		return ErrSessionShutdown
-	case <-timer.C:
-		return ErrConnectionWriteTimeout
-	}
-
-	bodyCopy := func() {
-		if body == nil {
-			return // A nil body is ignored.
-		}
-
-		// In the event of session shutdown or connection write timeout,
-		// we need to prevent `send` from reading the body buffer after
-		// returning from this function since the caller may re-use the
-		// underlying array.
-		ready.mu.Lock()
-		defer ready.mu.Unlock()
-
-		if ready.Body == nil {
-			return // Body was already copied in `send`.
-		}
-		newBody := make([]byte, len(body))
-		copy(newBody, body)
-		ready.Body = newBody
-	}
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-s.shutdownCh:
-		bodyCopy()
-		return ErrSessionShutdown
-	case <-timer.C:
-		bodyCopy()
-		return ErrConnectionWriteTimeout
-	}
-}
-
-// sendNoWait does a send without waiting. Since there's the expectation that
-// the send happens right here, we enforce the connection write timeout if we
-// can't queue the header to be sent.
-func (s *Session) sendNoWait(hdr header) error {
-	t := timerPool.Get()
-	timer := t.(*time.Timer)
-	timer.Reset(s.config.ConnectionWriteTimeout)
-	defer func() {
-		timer.Stop()
-		select {
-		case <-timer.C:
-		default:
-		}
-		timerPool.Put(t)
+		s.timers.Put(timer)
 	}()
 
 	select {
-	case s.sendCh <- &sendReady{Hdr: hdr}:
-		return nil
+	case s.sendCh <- frame:
 	case <-s.shutdownCh:
-		return ErrSessionShutdown
+		return false, ErrSessionShutdown
 	case <-timer.C:
-		return ErrConnectionWriteTimeout
+		return false, ErrConnectionWriteTimeout
 	}
-}
+	if frame.done == nil {
+		return true, nil
+	}
 
-// send is a long running goroutine that sends data
-func (s *Session) send() {
-	if err := s.sendLoop(); err != nil {
-		s.exitErr(err)
+	select {
+	case err = <-frame.done:
+		return true, err
+	case <-s.shutdownCh:
+		err = ErrSessionShutdown
+	case <-timer.C:
+		err = ErrConnectionWriteTimeout
 	}
+	frame.mu.Lock()
+	frame.body = bytes.Clone(frame.body)
+	frame.mu.Unlock()
+	return true, err
 }
 
 func (s *Session) sendLoop() error {
-	defer close(s.sendDoneCh)
-	var bodyBuf bytes.Buffer
+	var buf []byte
 	for {
-		bodyBuf.Reset()
-
 		select {
-		case ready := <-s.sendCh:
-			// Send a header if ready
-			if ready.Hdr != nil {
-				_, err := s.conn.Write(ready.Hdr)
-				if err != nil {
-					s.logger.Printf("[ERR] yamux: Failed to write header: %v", err)
-					asyncSendErr(ready.Err, err)
-					return err
+		case frame := <-s.sendCh:
+			_, err := s.conn.Write(frame.hdr)
+			if err == nil {
+				frame.mu.Lock()
+				buf = append(buf[:0], frame.body...)
+				frame.body = nil
+				frame.mu.Unlock()
+				if len(buf) != 0 {
+					_, err = s.conn.Write(buf)
 				}
 			}
-
-			ready.mu.Lock()
-			if ready.Body != nil {
-				// Copy the body into the buffer to avoid
-				// holding a mutex lock during the write.
-				_, err := bodyBuf.Write(ready.Body)
-				if err != nil {
-					ready.Body = nil
-					ready.mu.Unlock()
-					s.logger.Printf("[ERR] yamux: Failed to copy body into buffer: %v", err)
-					asyncSendErr(ready.Err, err)
-					return err
-				}
-				ready.Body = nil
+			if frame.done != nil {
+				frame.done <- err
 			}
-			ready.mu.Unlock()
-
-			if bodyBuf.Len() > 0 {
-				// Send data from a body if given
-				_, err := s.conn.Write(bodyBuf.Bytes())
-				if err != nil {
-					s.logger.Printf("[ERR] yamux: Failed to write body: %v", err)
-					asyncSendErr(ready.Err, err)
-					return err
-				}
+			if err != nil {
+				s.logger.Printf("[ERR] yamux: failed to write frame: %v", err)
+				return err
 			}
-
-			// No error, successful send
-			asyncSendErr(ready.Err, nil)
 		case <-s.shutdownCh:
 			return nil
 		}
 	}
 }
 
-// recv is a long running goroutine that accepts new data
-func (s *Session) recv() {
-	if err := s.recvLoop(); err != nil {
-		s.exitErr(err)
-	}
-}
-
-// Ensure that the index of the handler (typeData/typeWindowUpdate/etc) matches the message type
-var (
-	handlers = []func(*Session, header) error{
-		typeData:         (*Session).handleStreamMessage,
-		typeWindowUpdate: (*Session).handleStreamMessage,
-		typePing:         (*Session).handlePing,
-		typeGoAway:       (*Session).handleGoAway,
-	}
-)
-
 // recvLoop continues to receive data until a fatal error is encountered
 func (s *Session) recvLoop() error {
-	defer close(s.recvDoneCh)
-	hdr := header(make([]byte, headerSize))
+	hdr := make(header, headerSize)
 	for {
 		// Read the header
 		if _, err := io.ReadFull(s.bufRead, hdr); err != nil {
@@ -562,12 +411,18 @@ func (s *Session) recvLoop() error {
 			return ErrInvalidVersion
 		}
 
-		mt := hdr.MsgType()
-		if mt < typeData || mt > typeGoAway {
+		var err error
+		switch hdr.MsgType() {
+		case typeData, typeWindowUpdate:
+			err = s.handleStreamMessage(hdr)
+		case typePing:
+			s.handlePing(hdr)
+		case typeGoAway:
+			err = s.handleGoAway(hdr)
+		default:
 			return ErrInvalidMsgType
 		}
-
-		if err := handlers[mt](s, hdr); err != nil {
+		if err != nil {
 			return err
 		}
 	}
@@ -575,16 +430,13 @@ func (s *Session) recvLoop() error {
 
 // handleStreamMessage handles either a data or window update frame
 func (s *Session) handleStreamMessage(hdr header) error {
-	// Check for a new stream creation
 	id := hdr.StreamID()
-	flags := hdr.Flags()
-	if flags&flagSYN == flagSYN {
+	if hdr.Flags()&flagSYN != 0 {
 		if err := s.incomingStream(id); err != nil {
 			return err
 		}
 	}
 
-	// Get the stream
 	s.streamLock.Lock()
 	stream := s.streams[id]
 	s.streamLock.Unlock()
@@ -595,8 +447,7 @@ func (s *Session) handleStreamMessage(hdr header) error {
 		if hdr.MsgType() == typeData && hdr.Length() > 0 {
 			s.logger.Printf("[WARN] yamux: Discarding data for stream: %d", id)
 			if _, err := io.CopyN(io.Discard, s.bufRead, int64(hdr.Length())); err != nil {
-				s.logger.Printf("[ERR] yamux: Failed to discard data: %v", err)
-				return nil
+				return err
 			}
 		} else {
 			s.logger.Printf("[WARN] yamux: frame for missing stream: %v", hdr)
@@ -604,71 +455,70 @@ func (s *Session) handleStreamMessage(hdr header) error {
 		return nil
 	}
 
-	// Check if this is a window update
-	if hdr.MsgType() == typeWindowUpdate {
-		if err := stream.incrSendWindow(hdr, flags); err != nil {
-			if sendErr := s.sendNoWait(s.goAway(goAwayProtoErr)); sendErr != nil {
-				s.logger.Printf("[WARN] yamux: failed to send go away: %v", sendErr)
-			}
+	var data []byte
+	if length := hdr.Length(); hdr.MsgType() == typeData && length != 0 {
+		stream.stateLock.Lock()
+		window := stream.recvWindow
+		stream.stateLock.Unlock()
+		if length > window {
+			_ = s.sendControl(s.goAway(goAwayProtoErr), false)
+			return ErrRecvWindowExceeded
+		}
+		// Only the receive loop consumes window credit. Do not block stream
+		// reads or deadline changes on the underlying connection.
+		if uint64(cap(s.recvScratch)) < uint64(length) {
+			s.recvScratch = make([]byte, length)
+		}
+		data = s.recvScratch[:length]
+		if _, err := io.ReadFull(s.bufRead, data); err != nil {
 			return err
 		}
-		return nil
 	}
-
-	// Read the new data
-	if err := stream.readData(hdr, flags, s.bufRead); err != nil {
-		if sendErr := s.sendNoWait(s.goAway(goAwayProtoErr)); sendErr != nil {
+	err := stream.receive(hdr, data)
+	if err != nil {
+		if sendErr := s.sendControl(s.goAway(goAwayProtoErr), false); sendErr != nil {
 			s.logger.Printf("[WARN] yamux: failed to send go away: %v", sendErr)
 		}
-		return err
 	}
-	return nil
+	return err
 }
 
-// handlePing is invokde for a typePing frame
-func (s *Session) handlePing(hdr header) error {
-	flags := hdr.Flags()
-	pingID := hdr.Length()
-
-	// Check if this is a query, respond back in a separate context so we
-	// don't interfere with the receiving thread blocking for the write.
-	if flags&flagSYN == flagSYN {
+func (s *Session) handlePing(hdr header) {
+	id := hdr.Length()
+	if hdr.Flags()&flagSYN != 0 {
+		// A full send queue must not block reading the peer's frames.
 		go func() {
-			hdr := header(make([]byte, headerSize))
-			hdr.encode(typePing, flagACK, 0, pingID)
-			if err := s.sendNoWait(hdr); err != nil {
+			reply := make(header, headerSize)
+			reply.encode(typePing, flagACK, 0, id)
+			if err := s.sendControl(reply, false); err != nil {
 				s.logger.Printf("[WARN] yamux: failed to send ping reply: %v", err)
 			}
 		}()
-		return nil
+		return
 	}
-
-	// Handle a response
 	s.pingLock.Lock()
-	ch := s.pings[pingID]
-	if ch != nil {
-		delete(s.pings, pingID)
+	if ch := s.pings[id]; ch != nil {
+		delete(s.pings, id)
 		close(ch)
 	}
 	s.pingLock.Unlock()
-	return nil
 }
 
-// handleGoAway is invokde for a typeGoAway frame
+// handleGoAway is invoked for a typeGoAway frame
 func (s *Session) handleGoAway(hdr header) error {
 	code := hdr.Length()
 	switch code {
 	case goAwayNormal:
-		atomic.SwapInt32(&s.remoteGoAway, 1)
+		s.remoteGoAway.Store(true)
 	case goAwayProtoErr:
 		s.logger.Printf("[ERR] yamux: received protocol error go away")
-		return fmt.Errorf("yamux protocol error")
+		return errors.New("yamux protocol error")
 	case goAwayInternalErr:
 		s.logger.Printf("[ERR] yamux: received internal error go away")
-		return fmt.Errorf("remote yamux internal error")
+		return errors.New("remote yamux internal error")
 	default:
 		s.logger.Printf("[ERR] yamux: received unexpected go away")
-		return fmt.Errorf("unexpected go away received")
+		return errors.New("unexpected go away received")
 	}
 	return nil
 }
@@ -676,31 +526,27 @@ func (s *Session) handleGoAway(hdr header) error {
 // incomingStream is used to create a new incoming stream
 func (s *Session) incomingStream(id uint32) error {
 	// Reject immediately if we are doing a go away
-	if atomic.LoadInt32(&s.localGoAway) == 1 {
-		hdr := header(make([]byte, headerSize))
+	if s.localGoAway.Load() {
+		hdr := make(header, headerSize)
 		hdr.encode(typeWindowUpdate, flagRST, id, 0)
-		return s.sendNoWait(hdr)
+		return s.sendControl(hdr, false)
 	}
 
-	// Allocate a new stream
-	stream := newStream(s, id, streamSYNReceived)
+	stream := newStream(s, id)
 
 	s.streamLock.Lock()
 	defer s.streamLock.Unlock()
 
-	// Check if stream already exists
 	if _, ok := s.streams[id]; ok {
 		s.logger.Printf("[ERR] yamux: duplicate stream declared")
-		if sendErr := s.sendNoWait(s.goAway(goAwayProtoErr)); sendErr != nil {
+		if sendErr := s.sendControl(s.goAway(goAwayProtoErr), false); sendErr != nil {
 			s.logger.Printf("[WARN] yamux: failed to send go away: %v", sendErr)
 		}
 		return ErrDuplicateStream
 	}
 
-	// Register the stream
 	s.streams[id] = stream
 
-	// Check if we've exceeded the backlog
 	select {
 	case s.acceptCh <- stream:
 		return nil
@@ -708,41 +554,28 @@ func (s *Session) incomingStream(id uint32) error {
 		// Backlog exceeded! RST the stream
 		s.logger.Printf("[WARN] yamux: backlog exceeded, forcing connection reset")
 		delete(s.streams, id)
-		hdr := header(make([]byte, headerSize))
+		hdr := make(header, headerSize)
 		hdr.encode(typeWindowUpdate, flagRST, id, 0)
-		return s.sendNoWait(hdr)
+		return s.sendControl(hdr, false)
 	}
 }
 
-// closeStream is used to close a stream once both sides have
-// issued a close. If there was an in-flight SYN and the stream
-// was not yet established, then this will give the credit back.
+// finishOpenLocked returns the backlog slot exactly once, on ACK or close.
+func (s *Session) finishOpenLocked(id uint32) {
+	timer, pending := s.inflight[id]
+	if !pending {
+		return
+	}
+	if timer != nil {
+		timer.Stop()
+	}
+	delete(s.inflight, id)
+	<-s.synCh
+}
+
 func (s *Session) closeStream(id uint32) {
 	s.streamLock.Lock()
-	if _, ok := s.inflight[id]; ok {
-		select {
-		case <-s.synCh:
-		default:
-			s.logger.Printf("[ERR] yamux: SYN tracking out of sync")
-		}
-	}
+	s.finishOpenLocked(id)
 	delete(s.streams, id)
-	s.streamLock.Unlock()
-}
-
-// establishStream is used to mark a stream that was in the
-// SYN Sent state as established.
-func (s *Session) establishStream(id uint32) {
-	s.streamLock.Lock()
-	if _, ok := s.inflight[id]; ok {
-		delete(s.inflight, id)
-	} else {
-		s.logger.Printf("[ERR] yamux: established stream without inflight SYN (no tracking entry)")
-	}
-	select {
-	case <-s.synCh:
-	default:
-		s.logger.Printf("[ERR] yamux: established stream without inflight SYN (didn't have semaphore)")
-	}
 	s.streamLock.Unlock()
 }

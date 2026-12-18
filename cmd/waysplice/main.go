@@ -1,4 +1,4 @@
-// Command waysplice runs mesh nodes and certificate services.
+// Command waysplice runs and queries mesh nodes and issues credentials offline.
 package main
 
 import (

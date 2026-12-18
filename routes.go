@@ -37,7 +37,7 @@ func (routes ImportedRoutes) Prefixes() []netip.Prefix {
 }
 
 func (s *topologyView) importRoute(dst netip.Addr) ImportedRoute {
-	if !s.cluster.Contains(dst) && isTunnelUnicast(dst) {
+	if len(s.accept) > 0 && !s.cluster.Contains(dst) && isTunnelUnicast(dst) {
 		for _, r := range s.accept {
 			if r.Prefix.Contains(dst) {
 				return r
@@ -77,6 +77,9 @@ func NewRouteTable(cluster pki.Cluster, routes []Route) (RouteTable, error) {
 }
 
 func validateDownstreamPrefixes(cluster pki.Cluster, prefixes []netip.Prefix) error {
+	if len(prefixes) == 0 {
+		return nil
+	}
 	v4, v6 := cluster.MemberPrefixes()
 	reserved := append(cluster.AnycastPools(), v4, v6)
 	seen := make(map[netip.Prefix]bool, len(prefixes))

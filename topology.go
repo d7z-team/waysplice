@@ -163,13 +163,22 @@ func (c Topology) compile(cluster pki.Cluster, local PeerID) (*topologyView, err
 		return nil, err
 	}
 	s := &topologyView{
-		automatic: c.Automatic, accept: slices.Clone(c.AcceptRoutes),
-		cluster: cluster, broadcast: c.EnableBroadcast, multicast: c.EnableMulticast,
-		directedBroadcast: pki.Broadcast(v4), allMembers: make([]PeerID, 0, len(c.Members)),
-		instances: make(map[netip.Addr][]PeerID), groups: make(map[netip.Addr][]PeerID), members: make(map[PeerID]Member, len(c.Members)),
-		owners: make(map[netip.Addr]PeerID), endpointOwners: make(map[Endpoint][]PeerID),
+		cluster:           cluster,
+		automatic:         c.Automatic,
+		accept:            slices.Clone(c.AcceptRoutes),
+		broadcast:         c.EnableBroadcast,
+		multicast:         c.EnableMulticast,
+		directedBroadcast: pki.Broadcast(v4),
+		allMembers:        make([]PeerID, 0, len(c.Members)),
+		members:           make(map[PeerID]Member, len(c.Members)),
+		owners:            make(map[netip.Addr]PeerID, 2*len(c.Members)),
+		instances:         make(map[netip.Addr][]PeerID),
+		groups:            make(map[netip.Addr][]PeerID),
+		endpointOwners:    make(map[Endpoint][]PeerID),
 	}
+	linkCount := 0
 	for _, m := range c.Members {
+		linkCount += len(m.Links)
 		if err := s.indexMember(m); err != nil {
 			return nil, err
 		}
@@ -180,18 +189,48 @@ func (c Topology) compile(cluster pki.Cluster, local PeerID) (*topologyView, err
 		}
 	}
 	slices.SortFunc(s.accept, func(a, b ImportedRoute) int { return b.Prefix.Bits() - a.Prefix.Bits() })
-	for a, m := range s.members {
-		for i, b := range m.Links {
-			if a == b || slices.Contains(m.Links[:i], b) || !slices.Contains(s.members[b].Links, a) {
-				return nil, fmt.Errorf("invalid adjacency %s to %s", a, b)
-			}
-		}
+	if err := c.validateLinks(linkCount); err != nil {
+		return nil, err
 	}
 	for _, peers := range s.groups {
 		slices.SortFunc(peers, comparePeer)
 	}
 	slices.SortFunc(s.allMembers, comparePeer)
 	return s, nil
+}
+
+func (c Topology) validateLinks(linkCount int) error {
+	if linkCount == 0 {
+		return nil
+	}
+	index := make(map[PeerID]int, len(c.Members))
+	for i := range c.Members {
+		index[c.Members[i].ID] = i
+	}
+	// Sort only temporary indexes. The original link order controls route selection.
+	neighbors := make([][]int, len(c.Members))
+	links := make([]int, 0, linkCount)
+	for i, m := range c.Members {
+		start := len(links)
+		for _, peer := range m.Links {
+			j, known := index[peer]
+			if !known || i == j {
+				return fmt.Errorf("invalid adjacency %s to %s", m.ID, peer)
+			}
+			links = append(links, j)
+		}
+		neighbors[i] = links[start:]
+		slices.Sort(neighbors[i])
+	}
+	for i, peers := range neighbors {
+		for k, j := range peers {
+			_, reciprocal := slices.BinarySearch(neighbors[j], i)
+			if !reciprocal || k > 0 && peers[k-1] == j {
+				return fmt.Errorf("invalid adjacency %s to %s", c.Members[i].ID, c.Members[j].ID)
+			}
+		}
+	}
+	return nil
 }
 
 func (s *topologyView) indexMember(m Member) error {

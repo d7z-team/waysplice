@@ -65,14 +65,6 @@ func Files(cmd *cobra.Command, names ...string) {
 	}
 }
 
-func Directories(cmd *cobra.Command, names ...string) {
-	for _, name := range names {
-		if err := cmd.MarkFlagDirname(name); err != nil {
-			panic(err)
-		}
-	}
-}
-
 func Required(cmd *cobra.Command, names ...string) {
 	for _, name := range names {
 		if err := cmd.MarkFlagRequired(name); err != nil {

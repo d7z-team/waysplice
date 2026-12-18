@@ -4,4 +4,4 @@ package service
 
 import "syscall"
 
-func socketControl(uint32) func(string, string, syscall.RawConn) error { return nil }
+func (*config) socketControl(string, string, syscall.RawConn) error { return syscall.ENOTSUP }

@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 // PathStatus describes one established path to Peer. Active marks the preferred
@@ -24,6 +26,7 @@ type PathStatus struct {
 	TLSGroup                      tls.CurveID
 	TLSVersion                    uint16
 	GrantSerial, LocalGrantSerial string
+	Groups                        []string `json:",omitempty"`
 	GrantExpires                  time.Time
 	// Endpoint is the physical peer address for a direct path. It is zero for a relay.
 	Endpoint netip.AddrPort
@@ -45,7 +48,7 @@ type PathStatus struct {
 // Paths returns a snapshot ordered by peer, preferred path first, then transport.
 func (n *Node) Paths() []PathStatus {
 	n.mu.Lock()
-	out := make([]PathStatus, 0, len(n.peers))
+	out := make([]PathStatus, 0, n.sessionCount)
 	for _, paths := range n.peers {
 		active := n.preferredSessionLocked(paths, false, nil)
 		for _, s := range paths.sessions {
@@ -101,14 +104,30 @@ func (n *Node) PreferredPath(peer PeerID) (PathStatus, bool) {
 	return s.pathStatusLocked(true), true
 }
 
+type pathSerials struct {
+	node, localNode, grant, localGrant string
+}
+
 // The caller holds Node.mu while reading the session's authorization and path.
 func (s *session) pathStatusLocked(active bool) PathStatus {
-	leaf := s.remoteGrant[0]
+	// The handshake chains are immutable for the lifetime of a session.
+	if s.serials.node == "" {
+		s.serials = pathSerials{
+			node:       s.state.PeerCertificates[0].SerialNumber.String(),
+			localNode:  s.localNode[0].SerialNumber.String(),
+			grant:      s.remoteGrant[0].SerialNumber.String(),
+			localGrant: s.localGrant[0].SerialNumber.String(),
+		}
+	}
 	st := PathStatus{
-		Peer: s.peer, Instance: s.instance, Transport: s.kind, Endpoint: s.remoteEndpoint(), RemoteIPLimit: s.remoteIPLimit, Circuit: slices.Clone(s.path),
-		AuthorizedUntil: s.until, ALPN: s.state.NegotiatedProtocol, TLSGroup: s.state.CurveID, TLSVersion: s.state.Version,
-		NodeSerial: s.state.PeerCertificates[0].SerialNumber.String(), LocalNodeSerial: s.localNode[0].SerialNumber.String(), LocalGrantSerial: s.localGrant[0].SerialNumber.String(), GrantSerial: leaf.SerialNumber.String(), GrantExpires: leaf.NotAfter, Active: active,
-		DatagramSize: s.budget.Load(), StreamFallbacks: s.overflow.Load(),
+		Peer: s.peer, Instance: s.instance, Active: active,
+		Groups:    slices.Clone(s.remoteIdentity.Groups),
+		Transport: s.kind, Endpoint: s.remoteEndpoint(), Circuit: slices.Clone(s.path),
+		RemoteIPLimit: s.remoteIPLimit, DatagramSize: s.budget.Load(), StreamFallbacks: s.overflow.Load(),
+		ALPN: s.state.NegotiatedProtocol, TLSGroup: s.state.CurveID, TLSVersion: s.state.Version,
+		AuthorizedUntil: s.until, GrantExpires: s.remoteGrant[0].NotAfter,
+		NodeSerial: s.serials.node, LocalNodeSerial: s.serials.localNode,
+		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
 	}
 	s.healthMu.Lock()
 	st.RTT, st.Jitter, st.Failures = s.rtt, s.jitter, s.failures
@@ -125,7 +144,9 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 
 // ControlStatus describes local node readiness and cumulative transport activity.
 type ControlStatus struct {
-	Peer PeerID
+	Groups   []string         `json:",omitempty"`
+	Firewall *firewall.Status `json:",omitempty"`
+	Peer     PeerID
 	// Instance identifies this Node for its lifetime.
 	Instance     InstanceID
 	NodeExpires  time.Time
@@ -159,7 +180,22 @@ func (n *Node) ControlStatus() ControlStatus {
 	defer n.mu.Unlock()
 	credentials := n.cred.Load()
 	leaf := credentials.cmsSigner.Leaf
+	var filter *firewall.Status
+	if n.filter != nil {
+		var tracker *firewall.Tracker
+		if n.port != nil {
+			tracker = &n.port.tracker
+		}
+		stats := n.filter.Status(tracker)
+		if n.port != nil {
+			stats.DroppedInbound = n.port.deniedInbound.Load()
+			stats.DroppedOutbound = n.port.deniedOutbound.Load()
+		}
+		filter = &stats
+	}
 	return ControlStatus{
+		Groups:                    slices.Clone(credentials.identity.Groups),
+		Firewall:                  filter,
 		Peer:                      n.id,
 		Instance:                  n.instance,
 		NodeExpires:               credentials.Node.Leaf.NotAfter,

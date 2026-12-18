@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"slices"
@@ -96,6 +97,9 @@ func verifyGrantIdentity(chain []*x509.Certificate, roots *x509.CertPool, cluste
 	}
 	var accepted [][]*x509.Certificate
 	for _, path := range paths {
+		if slices.ContainsFunc(path, func(cert *x509.Certificate) bool { return !validRevocationProfile(cert) }) {
+			continue
+		}
 		// The pinned cluster CA must be the direct child of the ordinary root.
 		if len(path) < 3 || string(path[len(path)-2].Raw) != cluster.certificate || ValidateRoot(path[len(path)-1]) != nil {
 			continue
@@ -133,22 +137,6 @@ func GenerateKey(algorithm string) (crypto.Signer, error) {
 	}
 }
 
-func ParseKeyPEM(b []byte) (crypto.Signer, error) {
-	block, rest := pem.Decode(b)
-	if block == nil || block.Type != "PRIVATE KEY" || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, errors.New("expected PKCS#8 PRIVATE KEY")
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, err
-	}
-	signer, ok := key.(crypto.Signer)
-	if !ok {
-		return nil, errors.New("signing key required")
-	}
-	return signer, nil
-}
-
 func MatchesKey(key crypto.PrivateKey, c *x509.Certificate) bool {
 	signer, ok := key.(crypto.Signer)
 	if !ok || c == nil {
@@ -160,11 +148,53 @@ func MatchesKey(key crypto.PrivateKey, c *x509.Certificate) bool {
 
 const nodeCommonName = "mesh node"
 
+var (
+	noRevAvail          = asn1.ObjectIdentifier{2, 5, 29, 56}
+	authorityInfoAccess = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 1, 1}
+)
+
+// RFC 9608 forbids noRevAvail on CAs and alongside a revocation pointer.
+func validRevocationProfile(cert *x509.Certificate) bool {
+	for _, ext := range cert.Extensions {
+		switch {
+		case ext.Id.Equal(noRevAvail):
+			if cert.IsCA || ext.Critical || !bytes.Equal(ext.Value, asn1.NullBytes) ||
+				len(cert.CRLDistributionPoints)+len(cert.OCSPServer) > 0 {
+				return false
+			}
+		case ext.Id.Equal(authorityInfoAccess) && len(cert.OCSPServer) == 0:
+			// crypto/x509 skips non-URI access locations. An OCSP method
+			// with no usable location must not silently disable the check.
+			var descriptions []struct {
+				Method   asn1.ObjectIdentifier
+				Location asn1.RawValue
+			}
+			if rest, err := asn1.Unmarshal(ext.Value, &descriptions); err != nil || len(rest) != 0 {
+				return false
+			}
+			for _, description := range descriptions {
+				if description.Method.Equal(asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 48, 1}) {
+					return false
+				}
+			}
+		case ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 46}):
+			if len(cert.CRLDistributionPoints)+len(cert.OCSPServer) == 0 {
+				return false
+			}
+		case ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 31}):
+			if len(cert.CRLDistributionPoints) == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 var nodeUsage = append(slices.Clone(meshOID), 1)
 
 // ValidateRoot checks the ordinary, self-signed trust anchor for identity and grant chains.
 func ValidateRoot(root *x509.Certificate) error {
-	if root == nil || !root.IsCA || root.CheckSignatureFrom(root) != nil || !bytes.Equal(root.RawSubject, root.RawIssuer) || len(root.PermittedIPRanges)+len(root.ExcludedIPRanges) != 0 {
+	if root == nil || !validRevocationProfile(root) || !root.IsCA || root.CheckSignatureFrom(root) != nil || !bytes.Equal(root.RawSubject, root.RawIssuer) || len(root.PermittedIPRanges)+len(root.ExcludedIPRanges) != 0 {
 		return errors.New("ordinary self-signed root required")
 	}
 	if _, present, err := CertificateScope(root); err != nil || present || !hasExactEKUs(root) {
@@ -187,7 +217,7 @@ func hasExactEKUs(c *x509.Certificate, usages ...x509.ExtKeyUsage) bool {
 
 func isIdentityCA(ca *x509.Certificate) bool {
 	_, scoped, err := CertificateScope(ca)
-	return ca.IsCA && err == nil && !scoped && len(ca.PermittedIPRanges)+len(ca.ExcludedIPRanges) == 0 &&
+	return ca.IsCA && validRevocationProfile(ca) && err == nil && !scoped && len(ca.PermittedIPRanges)+len(ca.ExcludedIPRanges) == 0 &&
 		hasExactEKUs(ca, x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth)
 }
 
@@ -212,7 +242,7 @@ func VerifyNode(chain []*x509.Certificate, root *x509.Certificate, usage x509.Ex
 	if err := ValidateRoot(root); err != nil {
 		return PeerID{}, nil, err
 	}
-	if leaf == nil || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
+	if leaf == nil || !validRevocationProfile(leaf) || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
 		leaf.Subject.CommonName != nodeCommonName || len(leaf.Subject.Names) != 1 ||
 		len(leaf.UnknownExtKeyUsage) != 1 || !leaf.UnknownExtKeyUsage[0].Equal(nodeUsage) ||
 		len(leaf.ExtKeyUsage) != 2 || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
@@ -222,6 +252,9 @@ func VerifyNode(chain []*x509.Certificate, root *x509.Certificate, usage x509.Ex
 	// Keep the wire leaf free of SANs and mesh authorization extensions.
 	for _, e := range leaf.Extensions {
 		oid := e.Id
+		if oid.Equal(authorityInfoAccess) || oid.Equal(noRevAvail) {
+			continue
+		}
 		if len(oid) == 4 && oid[0] == 2 && oid[1] == 5 && oid[2] == 29 {
 			switch oid[3] {
 			case 14, 15, 19, 31, 35, 37:

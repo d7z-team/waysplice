@@ -87,7 +87,7 @@ func (c Client) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
 	return result, err
 }
 
-// Reload rereads path policy, credentials and manual revocations and reports settings that require a restart.
+// Reload requests a configuration reload. Check Report.Failed and Report.Restart even on success.
 func (c Client) Reload(ctx context.Context) (Report, error) {
 	var result Report
 	err := c.request(ctx, http.MethodPost, "/reload", "", &result)

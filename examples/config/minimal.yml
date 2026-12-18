@@ -1,3 +1,2 @@
-revocation: {required: false}
 interface:
   mode: netstack

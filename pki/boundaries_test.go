@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,6 +230,10 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 		require.True(t, present)
 		require.ElementsMatch(t, tc.want, actual.RoutedPrefixes)
 	}
+	restricted.Groups = []string{"Ops"}
+	_, err = regional.IssueCA(req, profile, approved)
+	require.ErrorContains(t, err, "delegate group")
+	restricted.Groups = nil
 	beyondRegion := profile
 	beyondRegion.PermittedIPs = []netip.Prefix{prefix("10.1.0.0/16"), prefix("fd42::/120")}
 	_, err = regional.IssueCA(req, beyondRegion, approved)
@@ -280,6 +285,20 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = VerifyGrant(chain, roots, cluster, id, now)
 	require.NoError(t, err)
+	enrollment.Groups = []string{"Ops"}
+	_, err = delegated.IssueGrant(req, enrollment)
+	require.ErrorContains(t, err, "delegate group")
+	ext, err = enrollment.extension()
+	require.NoError(t, err)
+	template.ExtraExtensions = []pkix.Extension{ext}
+	der, err = x509.CreateCertificate(rand.Reader, &template, inter, leafKey.Public(), key)
+	require.NoError(t, err)
+	chain[0], err = x509.ParseCertificate(der)
+	require.NoError(t, err)
+	_, err = VerifyGrant(chain, roots, cluster, id, now)
+	require.Error(t, err)
+	chain[0] = cert
+	enrollment.Groups = nil
 	for name, ips := range map[string][]net.IP{
 		"missing-v6": {enrollment.IPv4.AsSlice()}, "missing-v4": {enrollment.IPv6.AsSlice()},
 		"third-address": {enrollment.IPv4.AsSlice(), enrollment.IPv6.AsSlice(), net.ParseIP("fd42::8")},
@@ -369,7 +388,7 @@ func TestNodeAndGrantProof(t *testing.T) {
 	wire, err := SignObject("private", "introduction", []byte("ready"), tls.Certificate{Certificate: [][]byte{grant.Raw, ca.Raw, node.Raw}, PrivateKey: nodeKey})
 	require.NoError(t, err)
 	// A relay can re-encode the unsigned CMS certificate bag. Even a valid
-	// renewal for the same key must not replace the identity used at signing.
+	// replacement for the same key must not replace the identity used at signing.
 	cms, err := parseCMS(wire)
 	require.NoError(t, err)
 	for i, c := range cms.Certificates {
@@ -531,6 +550,92 @@ func TestFullCRLSizeBoundary(t *testing.T) {
 	require.NoError(t, err)
 	_, err = ParseFullCRL(pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: exact}), ca)
 	require.NoError(t, err)
-	_, err = ParseCRLUpdate(append(exact, 0), ca, nil)
+	_, err = ParseFullCRL(append(exact, 0), ca)
 	require.ErrorIs(t, err, ErrCRLTooLarge)
+}
+
+func TestRevocationExtensions(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	key, err := GenerateKey("ed25519")
+	require.NoError(t, err)
+	root, err := CreateRoot(key, CAProfile{
+		Subject: pkix.Name{CommonName: "root"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+	})
+	require.NoError(t, err)
+	issuer := Issuer{Chain: []*x509.Certificate{root}, Signer: key}
+	signer, err := GenerateKey("p256")
+	require.NoError(t, err)
+	csr, err := CreateCSR(signer, pkix.Name{})
+	require.NoError(t, err)
+	approved := sha256.Sum256(csr.RawSubjectPublicKeyInfo)
+	leaf, err := issuer.IssueNode(csr, approved, now, root.NotAfter)
+	require.NoError(t, err)
+	var marker pkix.Extension
+	for _, ext := range leaf.Extensions {
+		if ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 56}) {
+			marker = ext
+		}
+	}
+	require.Equal(t, asn1.NullBytes, marker.Value)
+	require.False(t, marker.Critical)
+	directory, err := asn1.Marshal([]struct {
+		Method   asn1.ObjectIdentifier
+		Location asn1.RawValue
+	}{{asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 48, 1}, asn1.RawValue{Class: 2, Tag: 2, Bytes: []byte("ocsp.example.org")}}})
+	require.NoError(t, err)
+	for _, extra := range []pkix.Extension{
+		{Id: authorityInfoAccess, Value: directory},
+		{Id: asn1.ObjectIdentifier{2, 5, 29, 46}, Value: []byte{0x30, 0}},
+	} {
+		template := *leaf
+		template.ExtraExtensions = []pkix.Extension{marker, extra}
+		raw, err := x509.CreateCertificate(rand.Reader, &template, root, signer.Public(), key)
+		require.NoError(t, err)
+		cert, err := x509.ParseCertificate(raw)
+		require.NoError(t, err)
+		_, _, err = VerifyNode([]*x509.Certificate{cert}, root, x509.ExtKeyUsageServerAuth, now)
+		require.Error(t, err)
+	}
+	issuer.OCSPURLs = []string{"http://ocsp.example.org/status", "https://[2001:db8::1]/ocsp"}
+	issuer.CRLURLs = []string{"http://ca.example.org/list.crl", "http://ca.example.org/list.crl"}
+	leaf, err = issuer.IssueNode(csr, approved, now, root.NotAfter)
+	require.NoError(t, err)
+	require.Equal(t, issuer.OCSPURLs, leaf.OCSPServer)
+	require.Equal(t, issuer.CRLURLs[:1], leaf.CRLDistributionPoints)
+	leaf.ExtraExtensions = []pkix.Extension{marker}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, root, signer.Public(), key)
+	require.NoError(t, err)
+	conflict, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	_, _, err = VerifyNode([]*x509.Certificate{conflict}, root, x509.ExtKeyUsageServerAuth, now)
+	require.Error(t, err)
+	for _, point := range []string{"ftp://ca.example/list", "http://a:b@ca.example/", "https://ca.example/a#fragment", "http://ca.example:70000/"} {
+		issuer.OCSPURLs = []string{point}
+		_, err = issuer.IssueNode(csr, approved, now, root.NotAfter)
+		require.Error(t, err, point)
+	}
+}
+
+func TestGroupEncoding(t *testing.T) {
+	names := []string{"ops", "Ops", "007", strings.Repeat("x", 32)}
+	scope := Scope{Network: "mesh", Groups: names}
+	ext, err := scope.extension()
+	require.NoError(t, err)
+	require.Equal(t, "ops", names[0])
+	cert := &x509.Certificate{Extensions: []pkix.Extension{ext}}
+	got, present, err := CertificateScope(cert)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, []string{"007", "Ops", "ops", names[3]}, got.Groups)
+	for _, raw := range []string{"a,A", "a,,b", "x,x", "space ", "a-b", "a_b", strings.Repeat("x", 33), "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q"} {
+		cert.Extensions[0].Value, err = asn1.Marshal(scopeDER{Network: "mesh", Groups: raw})
+		require.NoError(t, err)
+		_, _, err = CertificateScope(cert)
+		require.Error(t, err, raw)
+	}
+	_, err = CanonicalGroups([]string{"中文"})
+	require.Error(t, err)
+	scope.Cluster = true
+	_, err = scope.extension()
+	require.Error(t, err)
 }

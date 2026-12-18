@@ -142,7 +142,7 @@ func TestHealthSwitchesTransportAndRecovers(t *testing.T) {
 	}), "TCP fallback should still be healthy after UDP becomes preferred")
 }
 
-func TestChaosFailoverAndRenewal(t *testing.T) {
+func TestChaosFailoverAndReload(t *testing.T) {
 	extended(t)
 	l := newLab(t)
 	a := l.host("wan", "192.0.2.1", "", "both", true)
@@ -155,7 +155,7 @@ func TestChaosFailoverAndRenewal(t *testing.T) {
 	fresh := l.issueCredentials(b, l.issuer)
 	require.NoError(t, b.node.ReloadCertificates(t.Context(), fresh))
 	require.Equal(t, old.GrantSerial, waitPath(t, a, b, "udp").GrantSerial)
-	// Isolate one direction after renewal. A TCP standby must authenticate
+	// Isolate one direction after reload. A TCP standby must authenticate
 	// with the new leaf before it can carry the original inner stream.
 	var lost atomic.Int64
 	l.net.disturb(func(d datagram) disturbance {
@@ -679,7 +679,7 @@ func TestSeededChaos(t *testing.T) {
 	rng := rand.New(rand.NewSource(*chaosSeed))
 	for step := range 8 {
 		action := rng.Intn(5)
-		t.Logf("seed=%d step=%d action=%s", *chaosSeed, step, []string{"delay and reorder", "UDP outage", "renew credentials", "withdraw and restore", "burst loss"}[action])
+		t.Logf("seed=%d step=%d action=%s", *chaosSeed, step, []string{"delay and reorder", "UDP outage", "reload credentials", "withdraw and restore", "burst loss"}[action])
 		var affected atomic.Int32
 		switch action {
 		case 0, 4:

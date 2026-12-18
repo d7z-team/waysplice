@@ -2,6 +2,7 @@ package yamux
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 )
 
@@ -27,55 +28,55 @@ func (e *NetError) Temporary() bool {
 var (
 	// ErrInvalidVersion means we received a frame with an
 	// invalid version
-	ErrInvalidVersion = fmt.Errorf("invalid protocol version")
+	ErrInvalidVersion = errors.New("invalid protocol version")
 
 	// ErrInvalidMsgType means we received a frame with an
 	// invalid message type
-	ErrInvalidMsgType = fmt.Errorf("invalid msg type")
+	ErrInvalidMsgType = errors.New("invalid msg type")
 
 	// ErrSessionShutdown is used if there is a shutdown during
 	// an operation
-	ErrSessionShutdown = fmt.Errorf("session shutdown")
+	ErrSessionShutdown = errors.New("session shutdown")
 
 	// ErrStreamsExhausted is returned if we have no more
 	// stream ids to issue
-	ErrStreamsExhausted = fmt.Errorf("streams exhausted")
+	ErrStreamsExhausted = errors.New("streams exhausted")
 
 	// ErrDuplicateStream is used if a duplicate stream is
 	// opened inbound
-	ErrDuplicateStream = fmt.Errorf("duplicate stream initiated")
+	ErrDuplicateStream = errors.New("duplicate stream initiated")
 
-	// ErrReceiveWindowExceeded indicates the window was exceeded
-	ErrRecvWindowExceeded = fmt.Errorf("recv window exceeded")
+	// ErrRecvWindowExceeded indicates the window was exceeded
+	ErrRecvWindowExceeded = errors.New("recv window exceeded")
 
 	// ErrTimeout is used when we reach an IO deadline
 	ErrTimeout = &NetError{
-		err: fmt.Errorf("i/o deadline reached"),
+		err: errors.New("i/o deadline reached"),
 
-		// Error should meet net.Error interface for timeouts for compatability
+		// Error should meet net.Error interface for timeouts for compatibility
 		// with standard library expectations, such as http servers.
 		timeout: true,
 	}
 
 	// ErrStreamClosed is returned when using a closed stream
-	ErrStreamClosed = fmt.Errorf("stream closed")
+	ErrStreamClosed = errors.New("stream closed")
 
 	// ErrUnexpectedFlag is set when we get an unexpected flag
-	ErrUnexpectedFlag = fmt.Errorf("unexpected flag")
+	ErrUnexpectedFlag = errors.New("unexpected flag")
 
 	// ErrRemoteGoAway is used when we get a go away from the other side
-	ErrRemoteGoAway = fmt.Errorf("remote end is not accepting connections")
+	ErrRemoteGoAway = errors.New("remote end is not accepting connections")
 
 	// ErrConnectionReset is sent if a stream is reset. This can happen
 	// if the backlog is exceeded, or if there was a remote GoAway.
-	ErrConnectionReset = fmt.Errorf("connection reset")
+	ErrConnectionReset = errors.New("connection reset")
 
 	// ErrConnectionWriteTimeout indicates that we hit the "safety valve"
 	// timeout writing to the underlying stream connection.
-	ErrConnectionWriteTimeout = fmt.Errorf("connection write timeout")
+	ErrConnectionWriteTimeout = errors.New("connection write timeout")
 
 	// ErrKeepAliveTimeout is sent if a missed keepalive caused the stream close
-	ErrKeepAliveTimeout = fmt.Errorf("keepalive timeout")
+	ErrKeepAliveTimeout = errors.New("keepalive timeout")
 )
 
 const (

@@ -19,12 +19,14 @@ import (
 	"syscall"
 	"time"
 
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/netlisten"
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
+	"gopkg.d7z.net/waysplice/internal/revocation"
 	"gopkg.d7z.net/waysplice/meshwire"
 	"gopkg.d7z.net/waysplice/pki"
 
 	quic "github.com/quic-go/quic-go"
+	"golang.org/x/time/rate"
 )
 
 var (
@@ -35,7 +37,9 @@ var (
 	ErrPeerUnavailable    = errors.New("peer unavailable")
 	// ErrPolicyUpdating indicates that a handshake may be retried after a policy review.
 	ErrPolicyUpdating      = errors.New("policy review in progress")
+	ErrFirewallDenied      = errors.New("firewall denied packet")
 	ErrPathPolicy          = errors.New("path denied")
+	ErrHopLimitExceeded    = errors.New("relay hop limit exceeded")
 	ErrPacketTooLarge      = errors.New("packet exceeds receive limit")
 	ErrQueueFull           = errors.New("queue full")
 	ErrPortClosed          = errors.New("IP port closed")
@@ -52,6 +56,9 @@ type Options struct {
 	Probe     ProbeOptions
 	// PathPolicy limits direct and relayed paths to certified member addresses.
 	PathPolicy PathPolicy
+	// Firewall filters authenticated inner packets. Nil disables filtering;
+	// an empty configuration denies new traffic in both directions.
+	Firewall *firewall.Config
 	// MaintenanceInterval sets the cadence of neighbor retries and expiry cleanup. Zero selects two seconds.
 	MaintenanceInterval time.Duration
 	// DialTimeout is the base timeout for dialing, handshakes, control exchanges
@@ -62,6 +69,9 @@ type Options struct {
 	// both address families. TCP reserves a slot before TLS, QUIC after TLS.
 	// The slot is released when setup finishes. Zero selects 256.
 	MaxInboundHandshakes int
+	// MaxSessions caps registered direct and relayed paths. At capacity, a new
+	// path can replace an idle direct path. Zero selects 2048.
+	MaxSessions int
 	// MaxCircuits limits concurrent relay circuits originating, terminating or
 	// forwarding at this node, including circuits under construction. Zero selects 512.
 	MaxCircuits int
@@ -90,17 +100,8 @@ type ProbeOptions struct {
 
 // AuthOptions sets the node's trust anchors, local credentials and chain policy.
 type AuthOptions struct {
-	// DialMeshTCP connects certificate HTTP requests through the authenticated mesh only.
-	// The host must never fall back to physical networking. Nil disables mesh HTTP.
-	DialMeshTCP func(context.Context, netip.AddrPort) (net.Conn, error)
-	// AllowUnknownRevocation permits a verified certificate when its CRL is unavailable.
-	AllowUnknownRevocation bool
-	// CRLs supplies explicitly provisioned signed revocation lists.
-	CRLs [][]byte
-	// CRLCacheDir persists accepted versions and known withdrawals. Empty disables disk caching.
-	CRLCacheDir string
-	// ServiceRoots overrides system HTTPS trust for certificate services.
-	ServiceRoots *x509.CertPool
+	// RevocationCacheDir persists signed evidence and withdrawals. Empty uses memory only.
+	RevocationCacheDir string
 	// TrustedEntrypoints identifies approved first contacts in this cluster by public key.
 	TrustedEntrypoints []PeerID
 	// TrustedEndpoints permits disclosure of the local grant on explicit outbound
@@ -177,7 +178,7 @@ type TransportOptions struct {
 
 // Node manages the transports and peer sessions for one mesh identity.
 type Node struct {
-	crls                   *pkihttp.Verifier
+	revocations            *revocation.Verifier
 	clusterFingerprint     [sha256.Size]byte
 	roots                  *x509.CertPool
 	o                      Options
@@ -200,8 +201,10 @@ type Node struct {
 	introCache             cachedIntroduction
 	transports             map[bool]*udpTransport
 	peers                  map[PeerID]*peerPaths
+	sessionCount           int
 	peerPathOverrides      map[PeerID]PathMode
 	pathPolicy             PathPolicy
+	filter                 *firewall.Policy
 	discovered             map[PeerID]learnedIntroduction
 	discoveredOwners       map[netip.Addr]PeerID
 	attempts               map[PeerID]*peerAttempt
@@ -210,7 +213,7 @@ type Node struct {
 	introduced             map[Endpoint]map[PeerID]time.Time
 	deniedUDP              map[netip.AddrPort]deniedEndpoint
 	resolutions            map[netip.Addr]*ipResolution
-	queries                map[string]seenQuery
+	queries                map[queryKey]seenQuery
 	alternateProbeSlots    chan struct{}
 	neighborDialSlots      chan struct{}
 	sharedAddressDialSlots chan struct{}
@@ -223,6 +226,8 @@ type Node struct {
 	routeCursors           map[PeerID]*routeCursor
 	probes                 probeBatch
 	circuits               map[*circuitLease]struct{}
+	circuitProbeSlots      chan struct{}
+	circuitProbeRate       *rate.Limiter
 	relay                  RelayStatus
 	shaper                 fairShaper
 	dialFailures           atomic.Uint64
@@ -271,6 +276,10 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 		return errors.New("negative MaxInboundHandshakes")
 	}
 	o.MaxInboundHandshakes = cmp.Or(o.MaxInboundHandshakes, 256)
+	if o.MaxSessions < 0 {
+		return errors.New("negative MaxSessions")
+	}
+	o.MaxSessions = cmp.Or(o.MaxSessions, 2048)
 	if o.MaxCircuits < 0 {
 		return errors.New("negative MaxCircuits")
 	}
@@ -301,12 +310,22 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.Transport.DialTCP == nil {
 		o.Transport.DialTCP = (&net.Dialer{}).DialContext
 	}
-	for _, ep := range o.Transport.AdvertiseEndpoints {
-		if !view.physicalEndpoint(ep) {
-			return fmt.Errorf("invalid advertised physical endpoint %v", ep)
+	for _, field := range []struct {
+		name      string
+		endpoints []Endpoint
+	}{
+		{"trusted", o.Auth.TrustedEndpoints},
+		{"advertised physical", o.Transport.AdvertiseEndpoints},
+	} {
+		for _, ep := range field.endpoints {
+			if !view.physicalEndpoint(ep) {
+				return fmt.Errorf("invalid %s endpoint %v", field.name, ep)
+			}
 		}
 	}
 	o.Transport.AdvertiseEndpoints = slices.Clone(o.Transport.AdvertiseEndpoints)
+	o.Auth.TrustedEndpoints = slices.Clone(o.Auth.TrustedEndpoints)
+	o.Auth.TrustedEntrypoints = slices.Clone(o.Auth.TrustedEntrypoints)
 	return nil
 }
 
@@ -352,17 +371,15 @@ func New(parent context.Context, o Options) (*Node, error) {
 	if err := o.PathPolicy.Validate(cluster, c.identity.Addresses); err != nil {
 		return nil, fmt.Errorf("path_policy: %w", err)
 	}
+	filter, err := firewall.Compile(o.Firewall)
+	if err != nil {
+		return nil, err
+	}
+	o.Firewall = nil
 	pathPolicy := o.PathPolicy
 	pathPolicy.Peers = maps.Clone(pathPolicy.Peers)
 	o.PathPolicy = PathPolicy{}
 	o.Topology = Topology{}
-	o.Auth.TrustedEndpoints = slices.Clone(o.Auth.TrustedEndpoints)
-	for _, ep := range o.Auth.TrustedEndpoints {
-		if !view.physicalEndpoint(ep) {
-			return nil, fmt.Errorf("invalid trusted endpoint %v", ep)
-		}
-	}
-	o.Auth.TrustedEntrypoints = slices.Clone(o.Auth.TrustedEntrypoints)
 	o.Auth.Certificates = LocalCertificates{}
 	if err := o.prepareRuntime(view); err != nil {
 		return nil, err
@@ -379,6 +396,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		conflicts:              make(map[PeerID]instanceConflict),
 		peerPathOverrides:      make(map[PeerID]PathMode),
 		pathPolicy:             pathPolicy,
+		filter:                 filter,
 		attempts:               make(map[PeerID]*peerAttempt),
 		directDials:            make(map[endpointDialKey]*endpointAttempt),
 		deniedUDP:              make(map[netip.AddrPort]deniedEndpoint),
@@ -386,12 +404,14 @@ func New(parent context.Context, o Options) (*Node, error) {
 		relay:                  RelayStatus{InboundCircuits: make(map[PeerID]int)},
 		routeCursors:           make(map[PeerID]*routeCursor),
 		circuits:               make(map[*circuitLease]struct{}),
+		circuitProbeSlots:      make(chan struct{}, 32),
+		circuitProbeRate:       rate.NewLimiter(64, 64),
 		discovered:             make(map[PeerID]learnedIntroduction),
 		discoveredOwners:       make(map[netip.Addr]PeerID),
 		introduced:             make(map[Endpoint]map[PeerID]time.Time),
 		observations:           make(map[observer]observation),
 		resolutions:            make(map[netip.Addr]*ipResolution),
-		queries:                make(map[string]seenQuery),
+		queries:                make(map[queryKey]seenQuery),
 		handshakeSlots:         make(chan struct{}, o.MaxInboundHandshakes),
 		policyWriter:           make(chan struct{}, 1),
 		grantWrites:            make(map[chan struct{}]struct{}),
@@ -415,21 +435,15 @@ func New(parent context.Context, o Options) (*Node, error) {
 		cancel()
 		return nil, err
 	}
-	if !o.Auth.AllowUnknownRevocation || len(o.Auth.CRLs) > 0 {
-		c.until = time.Time{}
-	}
+	// New remains offline. Start obtains declared evidence before enabling admission.
 	for _, chain := range [][]*x509.Certificate{c.nodeChain, c.grantChain} {
 		for _, cert := range chain {
-			if len(pkihttp.DistributionPoints(cert)) > 0 {
+			if len(cert.OCSPServer)+len(cert.CRLDistributionPoints) > 0 && !cert.Equal(o.Auth.RootCA) {
 				c.until = time.Time{}
 			}
 		}
 	}
-	n.crls = pkihttp.NewVerifier(pkihttp.NewClient(pkihttp.ClientOptions{HostDial: o.Transport.DialTCP, MeshDial: n.DialCertificateTCP, Roots: o.Auth.ServiceRoots}))
-	if err := n.crls.Configure(o.Auth.CRLs, o.Auth.CRLCacheDir); err != nil {
-		cancel()
-		return nil, err
-	}
+	n.revocations = revocation.NewVerifier(revocation.NewClient(o.Transport.DialTCP), o.Auth.RevocationCacheDir)
 	n.cred.Store(c)
 	n.policy.Store(view)
 	n.shaper.setRate(n.ctx, view.members[n.id].BytesPerSecond)
@@ -608,7 +622,7 @@ func (n *Node) Close() error {
 		p.Close()
 	}
 	n.wg.Wait()
-	n.crls.Client.CloseIdleConnections()
+	n.revocations.Client.CloseIdleConnections()
 	close(n.done)
 	return nil
 }
@@ -669,7 +683,7 @@ func (n *Node) ID() PeerID { return n.id }
 func (n *Node) MaxIPSize() int { return n.o.MaxIPSize }
 
 func (n *Node) sessionListLocked() []*session {
-	ss := make([]*session, 0, len(n.peers))
+	ss := make([]*session, 0, n.sessionCount)
 	for _, peer := range n.peers {
 		ss = append(ss, peer.sessions...)
 	}

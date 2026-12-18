@@ -2,13 +2,14 @@ package waysplice
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -92,7 +93,19 @@ func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 		}
 		f.opts[e[0]].Auth.TrustedEndpoints = []Endpoint{ep}
 	}
+	// Pause a verified hop reply while the transit permission is withdrawn.
+	checking, resume := make(chan struct{}), make(chan struct{})
+	var first atomic.Bool
+	f.opts[0].InboundPolicy = func(_ PeerID, _, _ netip.Addr) bool {
+		if first.CompareAndSwap(false, true) {
+			close(checking)
+			<-resume
+		}
+		return true
+	}
 	f.start()
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
 	for _, e := range edges {
 		entry := f.opts[e[0]].Auth.TrustedEndpoints[0]
 		id, err := f.nodes[e[0]].ConnectEndpoint(t.Context(), entry)
@@ -105,14 +118,46 @@ func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 	path, ok := a.PreferredPath(b.ID())
 	require.True(t, ok)
 	require.Equal(t, []PeerID{a.ID(), f.nodes[1].ID(), f.nodes[3].ID(), b.ID()}, path.Circuit)
+	reports, delivered := make(chan []byte, 4), make(chan []byte, 4)
+	port, err := a.OpenIPPort(IPPortOptions{CountRelayHops: true, Deliver: func(_ PeerID, b []byte) { reports <- b }})
+	require.NoError(t, err)
+	_, err = b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { delivered <- b }})
+	require.NoError(t, err)
+	probe := testIPv6(a.Addresses().IPv6, b.Addresses().IPv6, 56)
+	probe[6], probe[7] = 17, 2
+	require.NoError(t, port.WriteIP(PeerID{}, probe))
+	select {
+	case <-checking:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second relay did not answer")
+	}
+	data := testIPv6(a.Addresses().IPv6, b.Addresses().IPv6, 64)
+	data[6], data[7] = 17, 12
+	require.NoError(t, port.WriteIP(PeerID{}, data))
+	select {
+	case packet := <-delivered:
+		require.EqualValues(t, 10, packet[7])
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe blocked the data queue")
+	}
 	view := f.opts[1].Topology
 	view.Members[0].Transit = false
 	require.NoError(t, f.nodes[1].ApplyTopology(t.Context(), view))
 	require.Eventually(t, func() bool { _, ok := a.PreferredPath(b.ID()); return !ok }, 2*time.Second, time.Millisecond)
+	release()
+	require.Eventually(t, func() bool { return len(a.circuitProbeSlots) == 0 }, time.Second, time.Millisecond)
+	require.Empty(t, reports)
 	require.Error(t, a.ConnectPeerID(t.Context(), b.ID()))
 	view.Members[0].Transit = true
 	require.NoError(t, f.nodes[1].ApplyTopology(t.Context(), view))
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.ID()))
+	require.NoError(t, port.WriteIP(PeerID{}, probe))
+	select {
+	case reply := <-reports:
+		require.Equal(t, f.nodes[3].Addresses().IPv6.AsSlice(), reply[8:24])
+	case <-time.After(3 * time.Second):
+		t.Fatal("restored path did not answer")
+	}
 }
 
 func TestAutomaticRoutingAndServiceWithdrawal(t *testing.T) {
@@ -138,6 +183,10 @@ func TestAutomaticRoutingAndServiceWithdrawal(t *testing.T) {
 		f.opts[i].Topology = Topology{Network: "lab", Members: []Member{m}, Automatic: true, EnableMulticast: true, EnableBroadcast: true}
 	}
 	site := f.cfg.Members[2].ID
+	f.opts[0].Firewall = &firewall.Config{
+		Inbound:  []firewall.Rule{{Proto: "any", Peer: site.String()}, {Proto: "udp", Port: "53", CIDR: lan.String()}},
+		Outbound: []firewall.Rule{{Proto: "any", Peer: "any"}},
+	}
 	f.opts[0].Auth.CheckChain = func(_ context.Context, check ChainCheck) (time.Time, error) {
 		if revoked.Load() && check.Member == site && check.Purpose == ClusterGrant {
 			return time.Time{}, errors.New("site withdrawn")
@@ -195,21 +244,17 @@ func TestAutomaticRoutingAndServiceWithdrawal(t *testing.T) {
 		send(ip)
 		require.ElementsMatch(t, []PeerID{site, f.nodes[1].id}, []PeerID{next().peer, next().peer})
 	}
-	// A reply to a UDP request from the default gateway must use that
-	// gateway even though the site advertises a more specific route.
-	datagram := func(src, dst netip.Addr, sport, dport uint16) []byte {
-		var udp [8]byte
-		binary.BigEndian.PutUint16(udp[:2], sport)
-		binary.BigEndian.PutUint16(udp[2:4], dport)
-		binary.BigEndian.PutUint16(udp[4:6], uint16(len(udp)))
-		b := testIPv4(src, dst, string(udp[:]))
-		b[9] = 17
-		return b
-	}
-	incoming := datagram(dst, a.Addresses().IPv4, 50500, 53)
+	// Denied traffic must not steer replies to the default gateway.
+	rejected := testUDP4(dst, a.Addresses().IPv4, 50500, 54)
+	require.NoError(t, ports[1].WriteIP(PeerID{}, rejected))
+	require.Eventually(t, func() bool { return ports[0].Stats().FirewallInbound == 1 }, time.Second, time.Millisecond)
+	require.NoError(t, ports[0].WriteIP(PeerID{}, testUDP4(a.Addresses().IPv4, dst, 54, 50500)))
+	require.Equal(t, delivery{site, dst}, next())
+	// A permitted request pins the return path despite the more specific site route.
+	incoming := testUDP4(dst, a.Addresses().IPv4, 50500, 53)
 	require.NoError(t, ports[1].WriteIP(PeerID{}, incoming))
 	require.Equal(t, a.ID(), next().peer)
-	response := datagram(a.Addresses().IPv4, dst, 53, 50500)
+	response := testUDP4(a.Addresses().IPv4, dst, 53, 50500)
 	require.NoError(t, ports[0].WriteIP(PeerID{}, response))
 	require.Equal(t, delivery{f.nodes[1].id, dst}, next())
 	revoked.Store(true)

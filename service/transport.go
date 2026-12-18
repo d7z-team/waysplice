@@ -12,12 +12,25 @@ import (
 	"net/netip"
 	"runtime"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/deploycfg"
 )
+
+// ErrInterfaceUnavailable indicates that a bound physical interface is down,
+// missing or replaced. Start a new service to acquire its current index.
+var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
+
+func (c *config) transportInterface() (*net.Interface, error) {
+	name := c.Transport.Interface
+	link, err := net.InterfaceByName(name)
+	if err != nil || link.Flags&net.FlagUp == 0 || c.interfaceIndex != 0 && link.Index != c.interfaceIndex {
+		return nil, fmt.Errorf("%w: %s", ErrInterfaceUnavailable, name)
+	}
+	return link, nil
+}
 
 type endpoints struct{ UDP, TCP []netip.AddrPort }
 
@@ -29,7 +42,10 @@ func (e *endpoints) equal(other *endpoints) bool {
 }
 
 func (e endpoints) list() []waysplice.Endpoint {
-	var all []waysplice.Endpoint
+	if len(e.UDP)+len(e.TCP) == 0 {
+		return nil
+	}
+	all := make([]waysplice.Endpoint, 0, len(e.UDP)+len(e.TCP))
 	for _, ap := range e.UDP {
 		all = append(all, waysplice.Endpoint{Network: "udp", Address: ap})
 	}
@@ -55,8 +71,17 @@ func (c *config) prepareTransport() error {
 		}
 		t.CurvePreferences = append(t.CurvePreferences, groups[i])
 	}
-	if c.Transport.SocketMark != 0 && runtime.GOOS != "linux" {
-		return errors.New("transport.socket_mark requires Linux")
+	name := c.Transport.Interface
+	if name != "" || c.Transport.SocketMark != 0 {
+		if runtime.GOOS != "linux" {
+			return errors.New("transport.interface and transport.socket_mark require Linux")
+		}
+		if c.host.SocketControl != nil {
+			return errors.New("SocketControl conflicts with transport.interface and transport.socket_mark")
+		}
+		if len(name) > 15 || name == "." || name == ".." || strings.ContainsAny(name, "/: \t\n\r\x00") {
+			return errors.New("transport.interface: invalid Linux interface name")
+		}
 	}
 	if c.Transport.Listen != nil {
 		seen := map[string]bool{}
@@ -68,7 +93,7 @@ func (c *config) prepareTransport() error {
 			seen[family] = true
 		}
 	}
-	peers, err := deploycfg.StaticEndpoints(c.StaticPeers, c.cluster)
+	peers, err := staticEndpoints(c.StaticPeers, c.cluster)
 	if err != nil {
 		return err
 	}
@@ -90,8 +115,8 @@ func socketNetwork(protocol string, ip netip.Addr) string {
 
 func (c *config) hostDialer() *net.Dialer {
 	d := &net.Dialer{Control: c.host.SocketControl}
-	if c.Transport.SocketMark != 0 {
-		d.Control = socketControl(c.Transport.SocketMark)
+	if c.interfaceIndex != 0 || c.Transport.SocketMark != 0 {
+		d.Control = c.socketControl
 	}
 	if d.Control != nil {
 		d.Resolver = &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: d.Control}).DialContext}
@@ -103,7 +128,6 @@ func (c *config) hostDialer() *net.Dialer {
 func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, error) {
 	opts := c.opts
 	if check {
-		opts.Auth.CRLCacheDir = ""
 		return waysplice.New(ctx, opts)
 	}
 	var owned []io.Closer
@@ -112,6 +136,7 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 			resource.Close()
 		}
 	}()
+	opts.Auth.RevocationCacheDir = c.resolve(".waysplice/revocation")
 	dialer := c.hostDialer()
 	lc := net.ListenConfig{Control: dialer.Control}
 	if dialer.Control != nil {

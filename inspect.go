@@ -107,31 +107,34 @@ func (n *Node) InspectIP(ip netip.Addr) []IPObservation {
 		if match == "routed" {
 			return longestPrefix(ip, routes)
 		}
-		if ip == pair.IPv4 || ip == pair.IPv6 || slices.Contains(cfg.members[id].AnycastIPs, ip) {
+		if ip == pair.IPv4 || ip == pair.IPv6 || match == "anycast" && slices.Contains(cfg.members[id].AnycastIPs, ip) {
 			return host
 		}
 		return netip.Prefix{}
 	}
 	var rows []IPObservation
 	add := func(o IPObservation, prefix netip.Prefix) {
-		if prefix.IsValid() {
-			o.Match, o.Prefix = match, prefix
-			o.Circuit = slices.Clone(o.Circuit)
-			o.Advertised = slices.Clone(o.Advertised)
-			rows = append(rows, o)
-		}
+		o.Match, o.Prefix = match, prefix
+		o.Circuit = slices.Clone(o.Circuit)
+		o.Advertised = slices.Clone(o.Advertised)
+		rows = append(rows, o)
 	}
 	for id, m := range cfg.members {
+		prefix := prefixFor(id, m.addresses(), m.RoutedPrefixes)
+		if !prefix.IsValid() {
+			continue
+		}
 		o := IPObservation{Addresses: m.addresses(), Peer: id, Source: "topology", Decision: "configured"}
 		if id == n.id {
 			o.Instance = n.instance
 		}
-		add(o, prefixFor(id, o.Addresses, m.RoutedPrefixes))
+		add(o, prefix)
 	}
 	for peer, paths := range n.peers {
 		for _, s := range paths.sessions {
-			if !s.closed.Load() && n.sessionAllowedLocked(s) {
-				add(s.observation("accepted"), prefixFor(peer, s.remoteIdentity.Addresses, cfg.members[peer].RoutedPrefixes))
+			prefix := prefixFor(peer, s.remoteIdentity.Addresses, cfg.members[peer].RoutedPrefixes)
+			if prefix.IsValid() && !s.closed.Load() && n.sessionAllowedLocked(s) {
+				add(s.observation("accepted"), prefix)
 			}
 		}
 	}
@@ -150,7 +153,9 @@ func (n *Node) InspectIP(ip netip.Addr) []IPObservation {
 			if e.Source == "introduction" {
 				routes = e.routes
 			}
-			add(e.IPObservation, prefixFor(e.Peer, e.Addresses, routes))
+			if prefix := prefixFor(e.Peer, e.Addresses, routes); prefix.IsValid() {
+				add(e.IPObservation, prefix)
+			}
 		}
 	}
 	for peer, c := range n.conflicts {
@@ -158,6 +163,10 @@ func (n *Node) InspectIP(ip netip.Addr) []IPObservation {
 			continue
 		}
 		for _, w := range c.claims {
+			prefix := prefixFor(peer, w.addresses, cfg.members[peer].RoutedPrefixes)
+			if !prefix.IsValid() {
+				continue
+			}
 			decision := "held out"
 			if w.instance == c.keep {
 				decision = "retained"
@@ -167,7 +176,7 @@ func (n *Node) InspectIP(ip netip.Addr) []IPObservation {
 			}
 			o := w.observation(peer, "conflict", decision)
 			o.FirstSeen, o.LastSeen = c.since, c.confirmedAt
-			add(o, prefixFor(peer, w.addresses, cfg.members[peer].RoutedPrefixes))
+			add(o, prefix)
 		}
 	}
 	n.mu.Unlock()

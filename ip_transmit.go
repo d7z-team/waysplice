@@ -34,7 +34,7 @@ func (p *IPPort) drain(peer PeerID, q *ipQueue) {
 		q.packets = q.packets[1:]
 		p.stats.Queued--
 		p.mu.Unlock()
-		session, err := n.transmitIP(packetCtx, peer, q)
+		session, err := p.transmitIP(packetCtx, peer, q)
 		p.mu.Lock()
 		cause := context.Cause(packetCtx)
 		stop(nil)
@@ -42,13 +42,20 @@ func (p *IPPort) drain(peer PeerID, q *ipQueue) {
 		if err == nil {
 			p.stats.SentPackets++
 			p.stats.SentBytes += uint64(len(b.data))
+			if b.pinAfterSend && !p.closed {
+				p.rememberFlowLocked(packetFlow(b.innerPacket, b.data), peer, time.Now())
+			}
 		} else {
 			if cause != nil {
 				err = cause
 			}
 			p.stats.RejectedOutbound++
 			p.stats.LastDrop = err.Error()
-			keepQueued := errors.Is(err, errNoOutboundPath) || errors.Is(err, ErrAddressUnauthorized) || errors.Is(err, ErrPacketTooLarge) ||
+			if errors.Is(err, ErrFirewallDenied) {
+				p.deniedOutbound.Add(1)
+			}
+			keepQueued := errors.Is(err, ErrFirewallDenied) || errors.Is(err, ErrHopLimitExceeded) || errors.Is(err, errNoOutboundPath) ||
+				errors.Is(err, ErrAddressUnauthorized) || errors.Is(err, ErrPacketTooLarge) ||
 				session != nil && errors.Is(err, ErrPathPolicy)
 			if !keepQueued && cause == nil && p.queues[peer] == q {
 				p.stats.RejectedOutbound += uint64(p.discardQueueLocked(peer, err))
@@ -69,7 +76,8 @@ func (p *IPPort) drain(peer PeerID, q *ipQueue) {
 
 // transmitIP keeps the selected end-to-end peer through dialing and shaping.
 // It returns the session used for submission, including on a transport error.
-func (n *Node) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*session, error) {
+func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*session, error) {
+	n := p.node
 	packet := q.current.outboundPacket
 	s, err := n.outboundSession(peer, q, false)
 	if err == errNoOutboundPath {
@@ -94,10 +102,18 @@ func (n *Node) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*sessio
 	if err != nil {
 		return s, err
 	}
+	if p.opts.CountRelayHops && len(s.path) > 2 {
+		// Group recipients share the same packet buffer across queues.
+		if _, group, _ := n.policy.Load().groupRecipients(packet.destination); !group {
+			if err := p.applyRelayHops(ctx, s, packet); err != nil {
+				return s, err
+			}
+		}
+	}
 	err = s.sendIP(ctx, packet)
 	if err != nil {
 		// A concurrent withdrawal can also surface as a stream or socket error.
-		if reason := s.checkIPSubmission(ctx, packet); reason != nil {
+		if reason := s.checkIPSubmission(ctx, packet, false); reason != nil {
 			return s, reason
 		}
 	}
@@ -136,20 +152,26 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 	if len(packet.data) > s.remoteIPLimit {
 		return s, ErrPacketTooLarge
 	}
-	if submitting && s == preferred {
-		paths.active = s
+	if !s.firewallAllowsLocked(packet.innerPacket, packet.data, false, false) {
+		return s, ErrFirewallDenied
+	}
+	if submitting {
+		s.lastTraffic = time.Now()
+		if s == preferred {
+			paths.active = s
+		}
 	}
 	packet.path = s
 	return s, nil
 }
 
-func (s *session) checkIPSubmission(ctx context.Context, packet *outboundPacket) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (s *session) checkIPSubmission(ctx context.Context, packet *outboundPacket, commit bool) error {
 	n := s.n
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !n.usableLocked(s) {
 		if !s.transportAllowedLocked() || len(s.path) > 0 && !n.circuitAllowedLocked(s.path) {
 			return ErrPathPolicy
@@ -162,23 +184,30 @@ func (s *session) checkIPSubmission(ctx context.Context, packet *outboundPacket)
 	if !packet.authorizedOn(n, s.localIdentity, s.remoteIdentity) {
 		return ErrAddressUnauthorized
 	}
+	if !s.firewallAllowsLocked(packet.innerPacket, packet.data, false, commit) {
+		return ErrFirewallDenied
+	}
 	return nil
 }
 
 func (s *session) sendIP(ctx context.Context, packet *outboundPacket) error {
 	if s.q != nil {
-		if err := s.checkIPSubmission(ctx, packet); err != nil {
-			return err
+		// An oversized packet will use the stream. Commit only on that path,
+		// particularly for a reset that consumes a TCP return allowance.
+		if limit := s.budget.Load(); limit <= 0 || int64(len(packet.data)) <= limit {
+			if err := s.checkIPSubmission(ctx, packet, true); err != nil {
+				return err
+			}
+			err := s.q.SendDatagram(packet.data)
+			if err == nil {
+				return nil
+			}
+			size, ok := errors.AsType[*quic.DatagramTooLargeError](err)
+			if !ok {
+				return err
+			}
+			s.budget.Store(size.MaxDatagramPayloadSize)
 		}
-		err := s.q.SendDatagram(packet.data)
-		if err == nil {
-			return nil
-		}
-		size, ok := errors.AsType[*quic.DatagramTooLargeError](err)
-		if !ok {
-			return err
-		}
-		s.budget.Store(size.MaxDatagramPayloadSize)
 		s.overflow.Add(1)
 	}
 	s.dataMu.Lock()
@@ -199,7 +228,7 @@ func (s *session) sendIP(ctx context.Context, packet *outboundPacket) error {
 		}
 		s.data = c
 	}
-	if err := s.checkIPSubmission(ctx, packet); err != nil {
+	if err := s.checkIPSubmission(ctx, packet, true); err != nil {
 		return err
 	}
 	err := s.data.SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout))
@@ -238,6 +267,8 @@ func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
 				current.stop(ErrAddressUnauthorized)
 			case current.path != nil && !n.sessionAllowedLocked(current.path):
 				current.stop(ErrPathPolicy)
+			case current.path != nil && !current.path.firewallAllowsLocked(current.innerPacket, current.data, false, false):
+				current.stop(ErrFirewallDenied)
 			}
 		}
 		before := len(q.packets)

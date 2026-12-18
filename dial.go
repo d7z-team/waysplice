@@ -217,7 +217,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 	}
 	var last error
 	tried := make(map[Endpoint]bool)
-	for pass := 0; pass < 2; pass++ {
+	for pass := range 2 {
 		var udp, tcp []Endpoint
 		for _, e := range eps {
 			if tried[e] {

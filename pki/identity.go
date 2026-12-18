@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 )
 
 // PeerID identifies a node public key by its canonical SPKI SHA-256 digest.
@@ -49,7 +50,7 @@ type Addresses struct {
 var meshOID = asn1.ObjectIdentifier{1, 2, 840, 113556, 1, 8000, 2554, 0x6823, 0xcd53, 0xe1ed, 0x409b, 0x96d5, 0x90ce56, 0xaa0c3b}
 
 // Scope is a leaf's routed authority or a CA's delegation ceiling.
-// A CA without the extension inherits its ancestors' restrictions.
+// A site CA without the extension inherits address limits but delegates no groups.
 type Scope struct {
 	Network string
 	// An empty list delegates no routes.
@@ -59,6 +60,26 @@ type Scope struct {
 	// AnycastPools delegates ranges to issuers; AnycastIPs grants exact addresses to leaves.
 	AnycastPools []netip.Prefix
 	AnycastIPs   []netip.Addr
+	// Groups lists member groups or a site CA's delegation ceiling.
+	Groups []string
+}
+
+// CanonicalGroups validates and sorts a private copy of the group names.
+func CanonicalGroups(names []string) ([]string, error) {
+	if len(names) > 16 {
+		return nil, errors.New("at most 16 groups allowed")
+	}
+	groups := slices.Clone(names)
+	slices.Sort(groups)
+	for i, g := range groups {
+		if len(g) < 1 || len(g) > 32 || strings.Trim(g, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "" {
+			return nil, fmt.Errorf("invalid group %q: expected 1 to 32 ASCII letters or digits", g)
+		}
+		if i > 0 && g == groups[i-1] {
+			return nil, fmt.Errorf("duplicate group %q", g)
+		}
+	}
+	return groups, nil
 }
 
 // AllowsRoute reports whether the scope delegates all of p.
@@ -70,6 +91,7 @@ type scopeDER struct {
 	Cluster  bool
 	Pools    []prefixDER
 	VIPs     [][]byte
+	Groups   string `asn1:"optional,ia5"`
 }
 
 type prefixDER struct {
@@ -78,7 +100,14 @@ type prefixDER struct {
 }
 
 func (s Scope) extension() (pkix.Extension, error) {
-	d := scopeDER{Network: s.Network}
+	groups, err := CanonicalGroups(s.Groups)
+	if err != nil {
+		return pkix.Extension{}, err
+	}
+	if s.Cluster && len(groups) != 0 {
+		return pkix.Extension{}, errors.New("cluster CA cannot specify groups")
+	}
+	d := scopeDER{Network: s.Network, Groups: strings.Join(groups, ",")}
 	if !ValidName(s.Network) {
 		return pkix.Extension{}, errors.New("invalid mesh network")
 	}
@@ -123,6 +152,9 @@ func CertificateScope(c *x509.Certificate) (Scope, bool, error) {
 		if c.IsCA && len(d.VIPs) > 0 || !c.IsCA && (d.Cluster || len(d.Pools) > 0) {
 			return Scope{}, true, errors.New("mesh extension has invalid certificate role")
 		}
+		if d.Groups != "" {
+			s.Groups = strings.Split(d.Groups, ",")
+		}
 		s.RoutedPrefixes = decodePrefixes(d.Prefixes)
 		s.AnycastPools = decodePrefixes(d.Pools)
 		for _, v := range d.VIPs {
@@ -139,10 +171,13 @@ func CertificateScope(c *x509.Certificate) (Scope, bool, error) {
 }
 
 func decodePrefixes(encoded []prefixDER) []netip.Prefix {
-	var prefixes []netip.Prefix
-	for _, p := range encoded {
+	if len(encoded) == 0 {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, len(encoded))
+	for i, p := range encoded {
 		addr, _ := netip.AddrFromSlice(p.Address)
-		prefixes = append(prefixes, netip.PrefixFrom(addr, p.Bits))
+		prefixes[i] = netip.PrefixFrom(addr, p.Bits)
 	}
 	return prefixes
 }
@@ -188,6 +223,15 @@ func checkDelegation(child *Scope, ancestors []*x509.Certificate) (*x509.Certifi
 		s, ok, err := CertificateScope(c)
 		if err != nil {
 			return nil, err
+		}
+		// Only the cluster authority can originate a group. Even an issuer
+		// without a mesh extension must not widen its own group ceiling.
+		if child != nil && !s.Cluster {
+			for _, group := range child.Groups {
+				if !slices.Contains(s.Groups, group) {
+					return nil, fmt.Errorf("issuer does not delegate group %q", group)
+				}
+			}
 		}
 		if !ok {
 			continue

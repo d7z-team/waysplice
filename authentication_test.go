@@ -35,8 +35,8 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 	_, ok := receiver.learnIntroduction(t.Context(), ad.Record, nil)
 	require.True(t, ok)
 	set := f.opts[0].Auth.Certificates
-	renewed := f.issue(sender.Addresses().IPv4, pki.Scope{})
-	for _, next := range []LocalCertificates{{Node: renewed.Node, Grant: set.Grant}, renewed} {
+	reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
+	for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, reissued} {
 		ack, _ := receiver.advert(&session{peer: sender.id})
 		to.acknowledgedIntro.Store(ack.Seen)
 		ad, _ = sender.advert(to)
@@ -234,9 +234,9 @@ func TestReloadDuringTLSHandshake(t *testing.T) {
 func TestReloadRejectsExpiredHostDecision(t *testing.T) {
 	f := newFixture(t, "tcp")
 	var cut time.Time
-	var renew atomic.Bool
+	var expireDecision atomic.Bool
 	f.opts[0].Auth.CheckChain = func(ctx context.Context, c ChainCheck) (time.Time, error) {
-		if !renew.Load() {
+		if !expireDecision.Load() {
 			return time.Time{}, nil
 		}
 		if c.Usage == x509.ExtKeyUsageClientAuth {
@@ -256,7 +256,7 @@ func TestReloadRejectsExpiredHostDecision(t *testing.T) {
 	n := f.nodes[0]
 	before := n.ControlStatus()
 	cert := f.issue(n.Addresses().IPv4, pki.Scope{})
-	renew.Store(true)
+	expireDecision.Store(true)
 	err := n.ReloadCertificates(t.Context(), cert)
 	require.ErrorIs(t, err, ErrPathPolicy)
 	require.Equal(t, before.GrantSerial, n.ControlStatus().GrantSerial)

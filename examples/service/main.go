@@ -38,7 +38,7 @@ func run(ctx context.Context, path string) (result error) {
 			return err
 		}
 		path = filepath.Join(dir, "node.yml")
-		const deployment = `revocation: {required: false}
+		const deployment = `max_sessions: 512
 max_circuits: 1024
 circuits_per_neighbor: 256
 transport:

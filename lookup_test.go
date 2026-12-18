@@ -3,6 +3,7 @@ package waysplice
 import (
 	"bytes"
 	"context"
+	"crypto"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
@@ -63,12 +64,10 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	require.NoError(t, forwarder.ConnectPeerID(t.Context(), owner.ID()))
 	s := forwarder.preferredSession(requester, false)
 	require.NotNil(t, s)
-	q := query{
-		ID: "0123456789abcdef0123456789abcdef", Target: &owner.id,
-		Origin: x.localIntroduction(x.policy.Load()).record, Visited: []PeerID{requester}, Budget: forwarder.o.DialTimeout,
-	}
-	body, err := json.Marshal(q)
+	q, err := x.newQuery(netip.Addr{}, &owner.id, false)
 	require.NoError(t, err)
+	q.Budget = forwarder.o.DialTimeout
+	body := q.frame()
 	var reply bytes.Buffer
 	forwarder.handleLookup(s, &reply, body)
 	require.False(t, forwarder.usable(s))
@@ -180,7 +179,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	// Report a NAT mapping on the actual QUIC adjacency and inspect H's signed reply.
 	s := relay.preferredSession(target, true)
-	raw, err := s.request(t.Context(), opHello, []byte(`{"observed":"198.51.100.8:45001"}`), maxControlFrame)
+	raw, err := s.request(t.Context(), opHello, []byte(`{"observed":"198.51.100.8:45001","record":null}`), maxControlFrame)
 	require.NoError(t, err)
 	var hello advert
 	require.NoError(t, json.Unmarshal(raw, &hello))
@@ -534,10 +533,10 @@ func TestColdPrimaryDiscovery(t *testing.T) {
 	hub := f.nodes[1]
 	now := time.Now()
 	for i := range maxRecentQueries / 2 {
-		require.True(t, hub.admitLookup(server.ID(), fmt.Sprintf("%032x", i), now))
+		require.True(t, hub.admitLookup(server.ID(), queryKey{server.ID(), fmt.Sprintf("%032x", i)}, now))
 	}
-	require.False(t, hub.admitLookup(server.ID(), "overflow", now))
-	require.False(t, hub.admitLookup(client.ID(), fmt.Sprintf("%032x", 0), now))
+	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), "overflow"}, now))
+	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), fmt.Sprintf("%032x", 0)}, now))
 	dst := server.Addresses().IPv4
 	_, known := client.LookupPeer(dst)
 	require.False(t, known)
@@ -606,4 +605,49 @@ func TestPinnedContactChecksPeerBeforeDisclosure(t *testing.T) {
 	require.ErrorIs(t, client.ConnectPeerEndpoint(t.Context(), f.nodes[2].ID(), ep), ErrPathPolicy)
 	require.Empty(t, server.Paths())
 	require.NoError(t, client.ConnectPeerEndpoint(t.Context(), server.ID(), ep))
+}
+
+func TestForwardedLookupAuthentication(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp", "tcp")
+	f.start()
+	origin, hop, owner := f.nodes[0], f.nodes[1], f.nodes[2]
+	require.NoError(t, owner.ConnectPeerID(t.Context(), hop.ID()))
+	leg := owner.preferredSession(hop.ID(), true)
+	require.NotNil(t, leg)
+	q, err := origin.newQuery(owner.Addresses().IPv4, nil, false)
+	require.NoError(t, err)
+	q.Visited = append(q.Visited, hop.ID())
+	q.Budget = time.Second
+	ask := func(q query) []byte {
+		var out bytes.Buffer
+		owner.handleLookup(leg, &out, q.frame())
+		return out.Bytes()
+	}
+	for _, change := range []func(*query){
+		func(r *query) { r.ID = "00000000000000000000000000000000" },
+		func(r *query) { r.IP = owner.Addresses().IPv6 },
+		func(r *query) { r.IP = netip.Addr{}; r.Target = &owner.id },
+		func(r *query) { r.Expires-- },
+		func(r *query) { r.Signature = nil },
+		func(r *query) { r.Visited = []PeerID{hop.ID()} },
+		func(r *query) { r.Visited = append(r.Visited, hop.ID()) },
+		func(r *query) {
+			r.Origin = hop.localIntroduction(hop.policy.Load()).record
+			r.Visited = []PeerID{hop.ID()}
+		},
+	} {
+		modified := q
+		change(&modified)
+		require.Empty(t, ask(modified))
+	}
+	for _, duration := range []time.Duration{-time.Second, 2*lookupLifetime - introductionRefreshLead} {
+		stale := q
+		stale.Expires = time.Now().Add(duration).UnixNano()
+		stale.Signature, err = pki.SignLookup(origin.cred.Load().Node.PrivateKey.(crypto.Signer), stale.digest(origin.clusterFingerprint))
+		require.NoError(t, err)
+		require.Empty(t, ask(stale))
+	}
+	require.NotEmpty(t, ask(q))
+	q.Budget /= 2
+	require.Empty(t, ask(q))
 }

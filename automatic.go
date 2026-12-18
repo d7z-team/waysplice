@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	ippacket "gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -111,29 +112,12 @@ type flowKey struct {
 }
 
 func packetFlow(ip innerPacket, b []byte) flowKey {
-	key := flowKey{source: ip.source, destination: ip.destination}
-	offset := 40
-	if ip.source.Is4() {
-		offset = int(b[0]&15) * 4
-		key.protocol = b[9]
-		if binary.BigEndian.Uint16(b[6:8])&0x3fff != 0 {
-			return key
-		}
-	} else {
-		key.protocol = b[6]
-		// Skip the standard length-encoded IPv6 extension headers. Fragments
-		// share an address/protocol binding, including the first fragment.
-		for key.protocol == 0 || key.protocol == 43 || key.protocol == 60 {
-			if len(b) < offset+2 {
-				return key
-			}
-			next, length := b[offset], (int(b[offset+1])+1)*8
-			offset += length
-			key.protocol = next
-		}
-	}
-	if (key.protocol == 6 || key.protocol == 17) && len(b) >= offset+4 {
-		key.ports = binary.BigEndian.Uint32(b[offset:])
+	payload := ippacket.Transport(b)
+	key := flowKey{source: ip.source, destination: ip.destination, protocol: payload.Proto}
+	if payload.Fragment {
+		key.protocol = payload.FragmentProto
+	} else if (key.protocol == 6 || key.protocol == 17) && len(payload.Data) >= 4 {
+		key.ports = binary.BigEndian.Uint32(payload.Data)
 	}
 	return key
 }
@@ -173,34 +157,36 @@ type flowBinding struct {
 
 // Called with both port and node locks. A miss starts one bounded lookup per
 // destination. After that lookup, the best available covering prefix is usable.
-func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete bool) (PeerID, error) {
+func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete bool) (peer PeerID, pinAfterSend bool, err error) {
 	n := p.node
 	cfg := n.policy.Load()
 	rule := cfg.importRoute(ip.destination)
 	vip := cfg.cluster.ValidAnycast(ip.destination)
 	downstream := rule.Prefix.IsValid()
 	if !cfg.automatic || !vip && !downstream {
-		return PeerID{}, ErrNextHopRequired
+		return PeerID{}, false, ErrNextHopRequired
 	}
 	if rule.Via.IsValid() {
 		if peer := n.pinnedGatewayLocked(rule.Via, ip.destination); peer != (PeerID{}) {
-			return peer, nil
+			return peer, false, nil
 		}
-		return PeerID{}, ErrPeerUnavailable
+		return PeerID{}, false, ErrPeerUnavailable
 	}
 	key := packetFlow(ip, b)
 	now := time.Now()
 	if pin := p.flows[key]; now.Before(pin.until) {
 		intro := n.discovered[pin.peer]
 		if !now.Before(intro.retryAfter) && intro.importedPrefix(cfg, ip.destination, n.peerPathOverrides[pin.peer], now).IsValid() {
-			pin.until = now.Add(flowIdleTimeout)
-			p.flows[key] = pin
-			return pin.peer, nil
+			if n.filter == nil {
+				pin.until = now.Add(flowIdleTimeout)
+				p.flows[key] = pin
+			}
+			return pin.peer, n.filter != nil, nil
 		}
 	}
 	peer, bits := n.selectGatewayLocked(ip.destination, key)
 	if peer == (PeerID{}) {
-		return PeerID{}, ErrPeerUnavailable
+		return PeerID{}, false, ErrPeerUnavailable
 	}
 	if lookupComplete {
 		if p.lookupUntil == nil {
@@ -210,10 +196,13 @@ func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete b
 			p.lookupUntil[ip.destination] = now.Add(introductionLifetime)
 		}
 	} else if !now.Before(p.lookupUntil[ip.destination]) && (vip || bits < rule.Prefix.Bits() || bits == 0) {
-		return PeerID{}, ErrPeerUnavailable
+		return PeerID{}, false, ErrPeerUnavailable
 	}
-	p.rememberFlowLocked(key, peer, now)
-	return peer, nil
+	// With filtering enabled, commit the route pin only after submission.
+	if n.filter == nil {
+		p.rememberFlowLocked(key, peer, now)
+	}
+	return peer, n.filter != nil, nil
 }
 
 // Both outgoing selections and replies arriving through a gateway use the same

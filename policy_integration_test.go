@@ -320,7 +320,16 @@ func TestTLSAdmissionAndPeerIdentity(t *testing.T) {
 	a, b := f.nodes[0], f.nodes[1]
 	t.Run("alpn", func(t *testing.T) {
 		_, err := f.nodes[2].ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
-		require.ErrorContains(t, err, "application protocol")
+		require.Error(t, err)
+		for _, protos := range [][]string{{"waysplice-mesh"}, {"waysplice-mesh/1"}, {a.o.Transport.ALPN, "h2"}, {a.o.Transport.ALPN, a.o.Transport.ALPN}} {
+			cfg := a.tlsConfig(b.id, true, a.cred.Load())
+			cfg.NextProtos = protos
+			conn, err := tls.Dial("tcp", f.opts[1].Transport.TCP4.Addr().String(), cfg)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			require.Error(t, err)
+		}
 	})
 	t.Run("group", func(t *testing.T) {
 		_, err := f.nodes[3].ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
@@ -436,4 +445,28 @@ func TestGatewaySessionCertificateCeiling(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("new session did not acquire wider authority")
 	}
+}
+
+func TestGrantReductionRebuildsSession(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	ip := f.ips[1]
+	routes := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	f.cfg.Members[1].RoutedPrefixes = routes
+	f.opts[1].Auth.Certificates = f.issue(ip, pki.Scope{RoutedPrefixes: routes})
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeer(t.Context(), ip))
+	require.Eventually(t, func() bool { return b.preferredSession(a.id, false) != nil }, time.Second, time.Millisecond)
+	existing := b.preferredSession(a.id, false)
+	require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(ip, pki.Scope{RoutedPrefixes: routes})))
+	require.Same(t, existing, b.preferredSession(a.id, false))
+	restricted := f.issue(ip, pki.Scope{})
+	require.NoError(t, b.ReloadCertificates(t.Context(), restricted))
+	require.Nil(t, b.preferredSession(a.id, false))
+	require.Eventually(t, func() bool { return a.preferredSession(b.id, false) == nil }, time.Second, time.Millisecond)
+	require.NoError(t, a.ConnectPeer(t.Context(), ip))
+	s := a.preferredSession(b.id, false)
+	require.NotNil(t, s)
+	require.False(t, s.remoteIdentity.AllowsRoute(routes[0]))
+	require.Equal(t, grantLeaf(t, restricted).SerialNumber, s.remoteGrant[0].SerialNumber)
 }

@@ -1,43 +1,46 @@
 # 仓库架构与维护边界
 
-用户侧的 CLI、HTTP 和 Go API 见 [CLI 参考](../cli.md)、[证书指南](../pki.md)和[接入指南](../integration.md)。修改代码时按以下职责定位，协议字节约定见 [Mesh 协议](mesh.md)，验证入口见[测试指南](testing.md)。
+用户侧的 CLI、HTTP 和 Go API 见 [CLI 参考](../cli.md)、[本机管理](../serve.md#unix-http-api)、[证书指南](../pki.md)和[接入指南](../integration.md)。修改代码时按以下职责定位，协议字节约定见 [Mesh 协议](mesh.md)，验证入口见[测试指南](testing.md)。
 
 | 范围 | 职责 |
 | --- | --- |
 | 根包 `waysplice` | 节点认证、发现、路径、拓扑与 IP 收发。 |
-| `meshwire`、`portshare` | 共享套接字契约和物理监听分流。 |
+| `firewall`、`internal/packet` | 双向规则、连接跟踪和选路共用的内层 IP 解析。 |
+| `meshwire`、`portshare`、`internal/netlisten` | 共享套接字契约、物理监听分流和 TCP 临时错误退避。 |
+| `internal/ipdevice` | 在节点 IP 端口和整包读写设备之间传递报文。 |
 | `waysplicegvisor`、`waysplicetun`、`portmap` | 用户态栈、Linux TUN 与 socket 转发。 |
-| `service`、`service/localapi` | 部署资源生命周期、换证、重载和本机管理 API。 |
-| `pki`、`pki/issuer`、`pki/renewal`、`pki/issuerhttp` | 证书规范、本地单 CA 事务、续约证明、HTTP 发布。 |
-| `internal/deploycfg`、`internal/pkihttp`、`internal/atomicfile` | 部署解析、节点证书服务传输与缓存、持久替换。 |
+| `service`、`service/localapi` | 部署资源生命周期、[端口转发](../../service/forward.go)、换证、重载和本机管理 API。 |
+| `service/internal/localsocket` | Linux 本机管理套接字的路径、权限与监听。 |
+| `pki` | 独立身份与授权、离线签发、证书路径和 CMS 校验。 |
+| `internal/revocation`、`internal/atomicfile`、`internal/keyfile` | OCSP 与完整 CRL 校验、证据持久化、私钥读取。 |
 | `cmd/waysplice`、`cmd/internal/cli` | 进程入口、退出码、信号上下文与根命令树。 |
-| `cmd/internal/{pki,serve,status,command}` | 子命令参数与共享元数据；调用签发、部署及本机管理 API。 |
+| `cmd/internal/{pki,run,status,command}` | 解析参数，共享命令元数据，调用签发、部署及本机管理 API。 |
 | `cmd/internal/gendocs` | 构建时生成补全和手册。 |
 
-`yamux/` 独立维护和测试，根模块使用 `go.mod` 固定的发布版本。修改本地模块不会自动改变根模块行为。
+`yamux/` 为 TCP 会话和中继内层提供流复用，独立维护和测试。根模块使用 `go.mod` 固定的发布版本，源码联调见[测试指南](testing.md#运行测试)。
 
-## 签发状态与持久化
+## 拓扑与选路
 
-`pki/issuer` 将一份状态绑定到完整公开 CA 链和外部私钥。`.lock` 串行化进程间写者，同进程门控也响应 context；获得锁后重新读取提交。`ca.pem` 保存初始绑定链，重绑定链随日志重放生效；`records/` 保存带前项摘要的 JSON 操作记录，`head.json` 确定已提交前缀。签名 DER 保留在记录中，内存保留查询索引、证书与 CRL，以及回执摘要。[状态索引](../../pki/issuer/store.go) · [日志事务](../../pki/issuer/journal.go)
+`Topology.compile` 复制成员和路由。双向邻接检查只排序临时编号，选路仍使用宿主指定的邻居顺序。会话通过授权和实例检查后，在节点锁内选择复用或替换的路径，解锁后关闭淘汰的连接。[拓扑](../../topology.go) · [会话注册](../../session.go) · [路径选择](../../paths.go)
 
-事务先写 `intent.json`，再保存签名 `result.json`，最后更新记录和 head。意图落盘前可取消，之后完成可恢复提交；故障恢复遇到已签名结果时复用它。CRL 编号先预留，崩溃后不复用。历史损坏、CA 不匹配或已提交记录缺失必须报错。
+路径快照按会话缓存握手证书的序列号，授权期限和路径质量每次读取。`InspectIP` 按地址或路由前缀筛选候选项，再生成证书指纹。返回的切片由调用方持有。[路径状态](../../status.go) · [地址查询](../../inspect.go)
 
-`ReadStatus` 只使用公开链验证已提交记录，允许 CA 已过期，保留 pending 文件供签发端恢复。写路径打开状态时执行恢复。新增字段和索引须同时检查恢复、历史重放和撤权后继。[历史读取](../../pki/issuer/status.go) · [状态测试](../../pki/issuer/state_test.go)
+## 凭据与授权
 
-每张目标最多一个持久后继，绑定证明和本地状态决定续约资格；补取已有结果不受旧叶到期限制。新旧叶自然重叠至各自到期。单证书、后继和公钥撤权范围显式指定，撤权记录与 CRL 原子提交。撤权历史独立于在线 CRL，清理到期条目不丢历史。[签发](../../pki/issuer/issuance.go) · [撤权](../../pki/issuer/crl.go)
+`service` 解析配置，串行处理显式重载。`Node.ReloadCertificates` 在同一次策略复核中验证新凭据与在用会话，提交前失败则保留旧凭据。授权收窄时关闭持有更大范围的会话，复核保留有效的发现记录和物理路径观测。[重载](../../service/reload.go) · [策略提交](../../topology_update.go)
 
-节点每角色独立续约，候选验证后先原子持久化，再尝试完整准入。结构有效但过期的初始凭据允许管理和恢复运行，数据面保持未授权。磁盘发生人工改动时不覆盖，原子替换后的同步不确定性停止进程。[候选管理](../../service/renewal.go)
-
-HTTP 层发布续约与 CRL；续约 CSR 只绑定版本、用途、直属 CA 和目标摘要。发布使用不可变签名快照和预计算 ETag。使用方缓存按 URL 保留新鲜度，按签发者统一保存版本和已知撤权，重启保留原始新鲜度，淘汰后从本地来源恢复；写盘故障保留已观察版本与撤权事实。[HTTP](../../pki/issuerhttp) · [证据](../../internal/pkihttp/evidence.go)
+身份、授权和 CMS 介绍共用 `chainDeadline`。`internal/revocation` 只查询已验证链上声明的来源，按签发者合并完整 CRL 请求，按签发者及序列号合并 OCSP 请求。[证书校验](../../identity.go) · [证据缓存](../../internal/revocation/evidence.go)
 
 ## 共享端口
 
-TCP 跨 TLS record 提取首个 ClientHello，只有 ALPN 列表恰含 mesh 标识时进入 mesh；交给接收方的流保留原始字节。QUIC v1 Initial 使用公开 Initial 密钥提取 CRYPTO 帧，按源地址与初始目标 CID 重组并识别 ALPN，随后重放原始数据报。已知 mesh CID 和活动复位 token 直接进入 mesh，最终认证与解密由 QUIC 完成。[TCP](../../portshare/tcp.go) · [UDP](../../portshare/udp.go)
+TCP 跨 TLS record 提取首个 ClientHello，只有 ALPN 列表恰含 mesh 标识时进入 mesh。交给接收方的流保留原始字节。QUIC v1 Initial 使用公开 Initial 密钥提取 CRYPTO 帧，按源地址与初始目标 CID 重组并识别 ALPN，随后重放原始数据报。已知 mesh CID 和活动复位 token 直接进入 mesh，最终认证与解密由 QUIC 完成。[TCP](../../portshare/tcp.go) · [UDP](../../portshare/udp.go)
 
-每个物理 UDP 套接字最多重组 128 个 ClientHello，每个保留最多 48 个数据报、96 KiB，2 秒过期；初始 CID 归属另缓存 4096 条、各 5 秒。两个逻辑分支各有独立的 256 数据报队列。分支关闭释放自己的积压，连接事件结束时清理复位 token。调整边界时核对共享端口故障场景与内存释放。[分支实现](../../portshare/packet_conn.go) · [共享端口验收](testing.md#按问题选择测试)
+TCP 和 QUIC 的 ClientHello 上限均为 64 KiB。每个 TCP 监听最多同时分类 128 个连接，分类和交付共用 2 秒时限。
+
+每个物理 UDP 套接字最多重组 128 个 ClientHello，每个保留最多 48 个数据报、96 KiB，2 秒过期。初始 CID 归属另缓存 4096 条、各 5 秒。两个逻辑分支各有独立的 256 数据报队列。分支关闭释放自己的积压，连接事件结束时清理复位 token。调整边界时核对共享端口故障场景与内存释放。[分支实现](../../portshare/packet_conn.go) · [共享端口验收](testing.md#按问题选择测试)
 
 ## gVisor 网关补丁
 
-固定版本 `83df8eae069e` 的 IPv4 单播转发在复制报文后继续读取借用的原包头，缓冲池复用会使旧视图失效。普通转发测试可能未触发；通过让复制后的包继续持有有效 TTL、复用原缓冲，能够观察旧视图与当前视图不同。
+固定版本 `83df8eae069e` 的 IPv4 单播转发在复制报文后继续读取借用的原包头，缓冲池复用会使旧视图失效。普通转发测试可能未触发。通过让复制后的包继续持有有效 TTL、复用原缓冲，能够观察旧视图与当前视图不同。
 
-`patches/gvisor-ipv4-ttl.patch` 在复制后重新获取包头再读 TTL，保持过滤规则修改后的语义。升级依赖时先核对上游，再用应用补丁的独立 vendor 副本运行网关竞态测试。用户必须执行的构建步骤留在[网关接入](../integration.md#gvisor-的-ipv4-网关构建)。[上游实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835) · [补丁](../../patches/gvisor-ipv4-ttl.patch)
+`patches/gvisor-ipv4-ttl.patch` 在复制后重新读取当前包头的 TTL，保留过滤规则修改后的语义。升级依赖时核对上游并按[网关验收](testing.md#gvisor-网关)复测。宿主应用按[网关接入](../integration.md#gvisor-的-ipv4-网关构建)构建。[上游实现](https://github.com/google/gvisor/blob/83df8eae069e6c607672f779f63f3538815cc037/pkg/tcpip/network/ipv4/ipv4.go#L788-L835) · [补丁](../../patches/gvisor-ipv4-ttl.patch)

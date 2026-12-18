@@ -13,8 +13,9 @@ fi
 export XDG_RUNTIME_DIR=/run/waysplice
 lab=$(mktemp -d)
 cd "$lab"
+nodes=(a b site exit relay target)
 cleanup() {
-  for ns in a b site exit lan wan; do
+  for ns in "${nodes[@]}" lan wan; do
     for pid in $(ip netns pids "$ns" 2>/dev/null); do kill "$pid" 2>/dev/null || true; done
   done
   wait || true
@@ -27,7 +28,7 @@ trap 'echo "Failed at line $LINENO: $BASH_COMMAND" >&2' ERR
 ip link add br0 type bridge
 ip link set br0 up
 ip addr add 192.0.2.254/24 dev br0
-for ns in a b site exit lan wan; do
+for ns in "${nodes[@]}" lan wan; do
   ip netns add "$ns"
   ip -n "$ns" link set lo up
 done
@@ -36,11 +37,9 @@ pki keygen --out root.key
 pki root --name "Test Root" --key root.key --path-len 2 --out root.pem
 pki keygen --out ca.key
 pki request --key ca.key --out ca.csr
-pki issue ca --crl-url http://10.13.0.2:8082/root.crl --crl-url https://192.0.2.2:8081/root.crl --name "Test Cluster" --cluster --network lab --path-len 1 --permit-ips '10.13.0.0/24,fd13::/64' --routes '0.0.0.0/0,::/0' --anycast-pools '10.13.0.192/27' --ca root.pem --ca-key root.key --in ca.csr --approved-key "$(pki inspect --in ca.key --fingerprint spki)" --out cluster.pem
-cat cluster.pem root.pem > cluster-chain.pem
-pki init --ca cluster-chain.pem --key ca.key --first
+pki issue ca --crl-url http://192.0.2.2:8082/root.crl --crl-url https://192.0.2.2:8081/root.crl --name "Test Cluster" --cluster --network lab --path-len 1 --permit-ips '10.13.0.0/24,fd13::/64' --routes '0.0.0.0/0,::/0' --anycast-pools '10.13.0.192/27' --ca root.pem --ca-key root.key --in ca.csr --approved-key "$(pki inspect --in ca.key --fingerprint spki)" --out cluster.pem
 i=0
-for ns in a b site exit; do
+for ns in "${nodes[@]}"; do
   i=$((i+1))
   ip link add "v-$ns" type veth peer name eth0 netns "$ns"
   ip link set "v-$ns" master br0
@@ -60,10 +59,27 @@ wait_log() {
 mkdir public
 publish() {
   local issuer=$1 key=root.key chain=root.pem
-  if [[ $issuer == cluster ]]; then key=ca.key; chain=cluster-chain.pem; fi
-  local refresh=()
-  if [[ -f public/$issuer.crl ]]; then refresh=(--refresh); fi
-  pki crl --ca "$chain" --key "$key" "${refresh[@]}" > list.der
+  if [[ $issuer == cluster ]]; then key=ca.key; chain=cluster.pem; fi
+  if [[ ! -e $issuer.number ]]; then
+    echo 01 > "$issuer.number"
+    : > "$issuer.index"
+  fi
+  cat > "$issuer.cnf" <<CONF
+[ca]
+default_ca = issuer
+[issuer]
+database = $issuer.index
+certificate = $chain
+private_key = $key
+crlnumber = $issuer.number
+default_crl_days = 1
+default_md = default
+crl_extensions = extensions
+[extensions]
+authorityKeyIdentifier = keyid:always
+CONF
+  openssl ca -config "$issuer.cnf" -gencrl -out list.pem
+  openssl crl -in list.pem -outform DER -out list.der
   mv list.der "public/$issuer.crl"
 }
 publish root
@@ -108,7 +124,7 @@ PY
 ip netns exec b python3 -u crl-server.py 192.0.2.2 8081 tls > crl-http.log 2>&1 &
 wait_log crl-http '^ready'
 i=0
-for ns in a b site exit; do
+for ns in "${nodes[@]}"; do
   i=$((i+1))
   mkdir -p "$ns/pki"
   cp root.pem "$ns/pki"
@@ -117,14 +133,16 @@ for ns in a b site exit; do
   pki request --key "$key" --out "$ns.csr"
   id=$(pki inspect --in "$key" --fingerprint spki)
   echo "$id" > "$ns.id"
-  pki issue node --crl-url http://10.13.0.2:8082/root.crl --crl-url https://192.0.2.2:8081/root.crl --ca root.pem --ca-key root.key --in "$ns.csr" --approved-key "$id" --out "$ns/pki/node.pem"
+  pki issue node --crl-url http://192.0.2.2:8082/root.crl --crl-url https://192.0.2.2:8081/root.crl --ca root.pem --ca-key root.key --in "$ns.csr" --approved-key "$id" --out "$ns/pki/node.pem"
   routes=()
   if [[ $ns == site ]]; then routes=(--routes '172.30.0.0/24,2001:db8:42::/64' --anycast-ips '10.13.0.200'); fi
   if [[ $ns == exit ]]; then routes=(--routes '0.0.0.0/0,::/0'); fi
-  pki issue grant --crl-url http://10.13.0.2:8082/cluster.crl --crl-url https://192.0.2.2:8081/cluster.crl --ipv4 "10.13.0.$i" --ipv6 "fd13::$i" "${routes[@]}" --ca cluster-chain.pem --ca-key ca.key --in "$ns.csr" --approved-key "$id" --out "$ns.leaf"
+  pki issue grant --groups "$ns" --crl-url http://192.0.2.2:8082/cluster.crl --crl-url https://192.0.2.2:8081/cluster.crl --ipv4 "10.13.0.$i" --ipv6 "fd13::$i" "${routes[@]}" --ca cluster.pem --ca-key ca.key --in "$ns.csr" --approved-key "$id" --out "$ns.leaf"
   cp "$ns.leaf" "$ns/pki/grant.pem"
+  mode=tun
+  if [[ $ns == relay ]]; then mode=none; fi
   cat > "$ns/node.yml" <<YAML
-interface: {mode: tun}
+interface: {mode: $mode}
 transport:
   listen: {udp: ["192.0.2.$i:4242"], tcp: ["192.0.2.$i:4242"]}
 YAML
@@ -134,11 +152,36 @@ YAML
     printf 'routes:\n  advertise:\n    - "%s"\n    - "%s"\n' "$prefix4" "$prefix6" >> "$ns/node.yml"
   fi
 done
+echo "relay: true" >> site/node.yml
+echo "relay: true" >> relay/node.yml
+echo "static_peers: [tcp://192.0.2.5:4242]" >> target/node.yml
+cat >> target/node.yml <<YAML
+firewall:
+  inbound:
+    - {proto: any, groups: a}
+YAML
+cat >> site/node.yml <<YAML
+firewall:
+  inbound:
+    - {proto: icmp, peer: any}
+    - {proto: icmp, groups: a, local_cidr: 10.13.0.200/32}
+    - {proto: icmp, groups: a, local_cidr: 172.30.0.0/24}
+    - {proto: icmp, groups: a, local_cidr: '2001:db8:42::/64'}
+  outbound:
+    - {proto: icmp, groups: a, local_cidr: any}
+YAML
 cat > a/node.yml <<YAML
+firewall:
+  outbound:
+    - {proto: any, peer: any}
+  inbound:
+    - {proto: icmp, peer: any}
 management: true
+path_policy: {peers: {"10.13.0.6": relay-only}}
 interface: {mode: tun, route_table: 200}
 transport:
   listen: {udp: ["192.0.2.1:4242"]}
+  interface: eth0
   socket_mark: 42
 static_peers:
   - tcp://192.0.2.3:4242
@@ -153,7 +196,7 @@ routes:
     - prefix: "::/0"
       via: fd13::4
 YAML
-for ns in b exit; do
+for ns in b exit relay; do
   printf 'static_peers:\n  - udp://192.0.2.3:4242\n' >> "$ns/node.yml"
 done
 for spec in 'site lan 172.30.0 2001:db8:42' 'exit wan 198.51.100 2001:db8:99'; do
@@ -169,10 +212,12 @@ for spec in 'site lan 172.30.0 2001:db8:42' 'exit wan 198.51.100 2001:db8:99'; d
   ip -n "$host" route add 10.13.0.0/24 via "$v4.1"
   ip -n "$host" -6 route add fd13::/64 via "$v6::1"
 done
+# Let strict reverse-path validation find the physical subnet even for unmarked replies.
+ip -n a -4 rule add pref 90 to 192.0.2.0/24 lookup main
 for fam in -4 -6; do ip -n a "$fam" rule add pref 100 not fwmark 42 lookup 200; done
 start() {
   local i
-  ip netns exec "$1" "$binary" serve -c "$lab/$1/node.yml" > "$1.log" 2>&1 &
+  ip netns exec "$1" "$binary" run -c "$lab/$1/node.yml" > "$1.log" 2>&1 &
   nodepid=$!
   for ((i=0;i<300;i++)); do
     if grep -q "^ready " "$1.log"; then return; fi
@@ -196,13 +241,31 @@ wait_log a '^connected .* at tcp://192[.]0[.]2[.]3:4242$'
 wait_log b '^connected '
 ping_from a 172.30.0.2
 ip netns exec a "$binary" status --ip 172.30.0.2 > status.log
+grep -q '^Groups: a$' status.log
+grep -q '^Peer groups: site$' status.log
+grep -q '^Firewall: 1 inbound rules, 1 outbound rules' status.log
 grep -Eq '^Preferred path: (tcp|udp) ' status.log
 ping_from b 10.13.0.3
 ping_from a 10.13.0.3
 ping_from a 10.13.0.200
-ip netns exec b python3 -u crl-server.py 10.13.0.2 8082 > crl-mesh.log 2>&1 &
-crl_mesh_pid=$!
-wait_log crl-mesh '^ready$'
+# A -> site (TCP) -> relay (QUIC, no TUN) -> target (TCP).
+start relay
+wait_log relay '^connected '
+start target
+wait_log target '^connected '
+ping_from a 10.13.0.6
+for family in 4 6; do
+  prefix=10.13.0.
+  if [[ $family == 6 ]]; then prefix=fd13::; fi
+  for method in -U -I -T; do
+    ip netns exec a traceroute "-$family" "$method" -n -q 1 -w 3 -m 3 "${prefix}6" > trace.log
+    awk 'NR>1 {print $2}' trace.log > hops
+    printf '%s\n' "${prefix}3" "${prefix}5" "${prefix}6" | diff -u - hops
+  done
+done
+ip netns exec b python3 -u crl-server.py 192.0.2.2 8082 > crl-primary.log 2>&1 &
+primary_pid=$!
+wait_log crl-primary '^ready$'
 ip netns exec b python3 -u -c 'import socket
 s=socket.socket(socket.AF_INET6);s.bind(("fd13::2",8080));s.listen();print("ready")
 c,_=s.accept()
@@ -229,10 +292,10 @@ echo invalid > a/pki/grant.pem
 kill -HUP "$apid"
 wait_log a '^reload .*failed=\["credentials: .*ready=true'
 ping_from a fd13::2
-pki issue grant --crl-url http://10.13.0.2:8082/cluster.crl --crl-url https://192.0.2.2:8081/cluster.crl --ipv4 10.13.0.1 --ipv6 fd13::1 --ca cluster-chain.pem --ca-key ca.key --in a.csr --approved-key "$(cat a.id)" --out renewed.leaf
-cp renewed.leaf a/pki/grant.pem
+pki issue grant --groups a --crl-url http://192.0.2.2:8082/cluster.crl --crl-url https://192.0.2.2:8081/cluster.crl --ipv4 10.13.0.1 --ipv6 fd13::1 --ca cluster.pem --ca-key ca.key --in a.csr --approved-key "$(cat a.id)" --out replacement.leaf
+mv replacement.leaf a/pki/grant.pem
 kill -HUP "$apid"
-wait_log a '^reload applied=\[[^]]*"credentials"[^]]*\] failed=\[\] ready=true$'
+wait_log a '^reload applied=\[[^]]*"credentials"[^]]*\] failed=\[\] restart=\[\] ready=true$'
 : > resume
 wait "$clientpid"
 wait "$serverpid"
@@ -247,13 +310,39 @@ ping_from a 10.13.0.2
 publish cluster
 kill -HUP "$nodepid"
 wait_log a "^reload "
-wait_crl "^CRL http://10[.]13[.]0[.]2:8082/cluster[.]crl .*state=valid .*number=2 "
-grep -q '10[.]13[.]0[.]1 ' crl-mesh.log
-kill "$crl_mesh_pid"
-wait "$crl_mesh_pid" || true
+wait_crl "^CRL http://192[.]0[.]2[.]2:8082/cluster[.]crl .*state=valid .*number=2 "
+grep -q '192[.]0[.]2[.]1 ' crl-primary.log
+kill "$primary_pid"
+wait "$primary_pid" || true
 publish cluster
 kill -HUP "$nodepid"
 wait_log a "^reload "
 wait_crl "^CRL https://192[.]0[.]2[.]2:8081/cluster[.]crl .*state=valid .*number=3 "
 grep -q '192[.]0[.]2[.]1 ' crl-http.log
-echo "Linux TUN: mesh HTTP and external HTTPS CRL recovery, cold IPv6 TCP, dual-stack site/default routes, marked TCP/UDP, reload and cleanup passed"
+# Recreate the same device name with a new index. The original process
+# must reopen UDP and re-establish its static TCP contact without a signal.
+mac=$(ip -n a -o link show eth0 | sed -E 's/.*link\/ether ([a-f0-9:]+).*/\1/')
+old_index=$(ip -n a -o link show eth0 | cut -d: -f1)
+ip link del v-a
+wait_log a 'waiting for interface'
+ip link add v-a type veth peer name eth0 netns a
+ip link set v-a master br0
+ip link set v-a up
+ip -n a link set eth0 address "$mac"
+ip -n a addr add 192.0.2.1/24 dev eth0
+ip -n a link set eth0 up
+test "$(ip -n a -o link show eth0 | cut -d: -f1)" != "$old_index"
+for attempt in {1..200}; do
+  kill -0 "$nodepid"
+  if [[ $(grep -c '^connected .* at tcp://192[.]0[.]2[.]3:4242$' a.log) -ge 2 ]]; then break; fi
+  sleep .1
+done
+test "$(grep -c '^connected .* at tcp://192[.]0[.]2[.]3:4242$' a.log)" -ge 2
+ip netns exec a ss -Huln | grep -q '192.0.2.1%eth0:4242'
+# Remote peers retire the old instance independently after a missed probe.
+for attempt in {1..10}; do
+  if ping_from a 198.51.100.2; then break; fi
+done
+ping_from a 198.51.100.2
+ping_from a 2001:db8:42::2
+echo "Linux TUN: dual-stack UDP/ICMP/TCP traceroute, interface replacement, host HTTP and HTTPS CRL recovery, cold IPv6 TCP, dual-stack site/default routes, marked TCP/UDP, reload and cleanup passed"

@@ -272,8 +272,7 @@ func (n *Node) prunePaths() {
 	expiredPeers := make(map[PeerID]bool)
 	for peer, paths := range n.peers {
 		var authorized bool
-		for i := len(paths.sessions) - 1; i >= 0; i-- {
-			s := paths.sessions[i]
+		for _, s := range slices.Backward(paths.sessions) {
 			authorized = authorized || now.Before(s.until)
 			if n.sessionAllowedLocked(s) {
 				continue

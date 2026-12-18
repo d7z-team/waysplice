@@ -7,12 +7,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net"
-	"net/netip"
 	"slices"
 	"time"
 
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
+	"gopkg.d7z.net/waysplice/internal/revocation"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -111,6 +109,27 @@ func earlierDeadline(a, b time.Time) time.Time {
 	return b
 }
 
+func (n *Node) authorizeObjectSigner(ctx context.Context, p *topologyView, chain []*x509.Certificate) (pki.Identity, *x509.Certificate, time.Time, error) {
+	identity, nodePaths, grantPaths, err := pki.VerifyObjectSigner(chain, n.o.Auth.RootCA, p.cluster, time.Now())
+	if err != nil {
+		return pki.Identity{}, nil, time.Time{}, err
+	}
+	if _, ok := p.members[n.id]; !ok {
+		return identity, nil, time.Time{}, ErrPathPolicy
+	}
+	check := ChainCheck{Member: identity.ID, Local: identity.ID == n.id, Purpose: NodeIdentity, Usage: x509.ExtKeyUsageClientAuth}
+	nodeEnd, err := n.chainDeadline(ctx, check, nodePaths)
+	if err != nil {
+		return identity, nil, time.Time{}, err
+	}
+	check.Purpose, check.Usage = ClusterGrant, x509.ExtKeyUsageCodeSigning
+	grantEnd, err := n.chainDeadline(ctx, check, grantPaths)
+	if err != nil {
+		return identity, nil, time.Time{}, err
+	}
+	return identity, nodePaths[0][0], earlierDeadline(nodeEnd, grantEnd), nil
+}
+
 // A hook can shorten a PKIX path's lifetime or deny that particular path.
 func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x509.Certificate) (time.Time, error) {
 	var best time.Time
@@ -119,16 +138,6 @@ func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x
 		end := path[0].NotAfter
 		for _, c := range path[1:] {
 			end = earlierDeadline(c.NotAfter, end)
-		}
-		if n.crls != nil {
-			limit, err := n.crls.Check(ctx, path, n.o.Auth.AllowUnknownRevocation)
-			if err != nil {
-				denied = err
-				continue
-			}
-			if !limit.IsZero() {
-				end = earlierDeadline(end, limit)
-			}
 		}
 		if n.o.Auth.CheckChain != nil {
 			check.Chain = path
@@ -141,6 +150,16 @@ func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x
 				end = earlierDeadline(limit, end)
 			}
 		}
+		if n.revocations != nil && time.Now().Before(end) {
+			limit, err := n.revocations.Check(ctx, path)
+			if err != nil {
+				denied = err
+				continue
+			}
+			if !limit.IsZero() {
+				end = earlierDeadline(end, limit)
+			}
+		}
 		if end.After(best) {
 			best = end
 		}
@@ -149,37 +168,6 @@ func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x
 		return time.Time{}, errors.Join(ErrPathPolicy, denied, ctx.Err())
 	}
 	return best, ctx.Err()
-}
-
-// DialCertificateTCP uses an existing authorized path for a certificate HTTP service.
-// Requiring a usable path avoids waiting for bootstrap authentication during CRL fetching.
-func (n *Node) DialCertificateTCP(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	n.mu.Lock()
-	p := n.policy.Load()
-	connected := false
-	if n.state == running && address.IsValid() && address.Port() != 0 &&
-		p.cluster.Contains(address.Addr()) && n.ready(p) && n.o.Auth.DialMeshTCP != nil {
-		identity := n.cred.Load().identity
-		source := identity.IPv4
-		if address.Addr().Is6() {
-			source = identity.IPv6
-		}
-		packet := innerPacket{source: source, destination: address.Addr()}
-		for _, paths := range n.peers {
-			if n.preferredSessionLocked(paths, false, &packet) != nil {
-				connected = true
-				break
-			}
-		}
-	}
-	n.mu.Unlock()
-	if !connected {
-		return nil, pkihttp.ErrMeshUnavailable
-	}
-	return n.o.Auth.DialMeshTCP(ctx, address)
 }
 
 func (n *Node) credentialDeadline(ctx context.Context, p *topologyView, c *credentials) (time.Time, error) {
@@ -263,21 +251,24 @@ func (n *Node) validateCredentialStructure(view *topologyView, c *credentials) e
 	return nil
 }
 
-// ValidateCertificates checks profiles, signatures and local permissions without requiring current authorization.
-func (n *Node) ValidateCertificates(in LocalCertificates) error {
-	c, err := prepareCertificates(in)
-	if err != nil {
-		return err
+// A session may keep its original, narrower grant after a local expansion.
+func (c *credentials) coversGrant(old pki.Identity) bool {
+	for _, group := range old.Groups {
+		if !slices.Contains(c.identity.Groups, group) {
+			return false
+		}
 	}
-	return n.validateCredentialStructure(n.policy.Load(), c)
-}
-
-// ReloadCRLs replaces explicit local evidence and rechecks current authorizations.
-func (n *Node) ReloadCRLs(ctx context.Context, lists [][]byte) error {
-	if err := n.crls.Configure(lists, n.o.Auth.CRLCacheDir); err != nil {
-		return err
+	for _, prefix := range old.RoutedPrefixes {
+		if !c.identity.AllowsRoute(prefix) {
+			return false
+		}
 	}
-	return n.Revalidate(ctx)
+	for _, ip := range old.AnycastIPs {
+		if !slices.Contains(c.identity.AnycastIPs, ip) {
+			return false
+		}
+	}
+	return true
 }
 
 // ReloadCertificates verifies and atomically installs a complete credential set
@@ -289,33 +280,10 @@ func (n *Node) ReloadCertificates(ctx context.Context, in LocalCertificates) err
 	if err != nil {
 		return err
 	}
-	ctx, finish, err := n.beginPolicyUpdate(ctx)
-	if err != nil {
-		return err
-	}
-	defer finish()
-	p := n.policy.Load()
-	end, err := n.credentialDeadline(ctx, p, c)
-	if err != nil {
-		return err
-	}
-	if err := n.checkLocalIntroductionBudget(p, c); err != nil {
-		return err
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.state == closed || n.ctx.Err() != nil {
-		return ErrNodeClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !time.Now().Before(end) {
+	if c.identity.Addresses != n.Addresses() {
 		return ErrPathPolicy
 	}
-	c.until = end
-	n.cred.Store(c)
-	return nil
+	return n.updatePolicy(ctx, nil, c)
 }
 
 func (n *Node) memberOf(p *topologyView) bool {
@@ -330,17 +298,18 @@ func (n *Node) ready(p *topologyView) bool {
 	return n.memberOf(p) && time.Now().Before(n.cred.Load().until)
 }
 
-// CRLStatus describes the latest revocation evidence for an issuer.
-type CRLStatus = pkihttp.CRLStatus
+// RevocationStatus describes an issuer CRL or a certificate's OCSP response.
+type RevocationStatus = revocation.Status
 
-// RevocationStatus reports the issuers encountered while verifying credentials.
-func (n *Node) RevocationStatus() []CRLStatus { return n.crls.Status() }
+// RevocationStatus returns the current evidence and pending requests.
+func (n *Node) RevocationStatus() []RevocationStatus { return n.revocations.Status() }
 
 func (n *Node) monitorRevocation() {
-	delay := pkihttp.ReviewInterval
+	delay := n.revocations.NextReview(n.ready(n.policy.Load()))
 	if n.cred.Load().until.IsZero() {
 		delay = 0
 	}
+	wake := time.Now().Add(delay)
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	for {
@@ -348,20 +317,20 @@ func (n *Node) monitorRevocation() {
 		case <-n.ctx.Done():
 			return
 		case <-timer.C:
-		case <-n.crls.Changed:
-		}
-		if n.cred.Load().until.IsZero() || len(n.crls.Status()) > 0 {
-			_ = n.updatePolicy(n.ctx, nil)
-		}
-		delay = pkihttp.ReviewInterval - 10*time.Second
-		if !n.ready(n.policy.Load()) {
-			delay = 5 * time.Second
-		}
-		for _, s := range n.crls.Status() {
-			if remaining := time.Until(s.NextUpdate); remaining > 0 {
-				delay = min(delay, max(time.Second, remaining-time.Second))
+		case <-n.revocations.Changed:
+		case <-n.revocations.Schedule:
+			delay = n.revocations.NextReview(n.ready(n.policy.Load()))
+			if next := time.Now().Add(delay); next.Before(wake) {
+				timer.Reset(delay)
+				wake = next
 			}
+			continue
 		}
-		timer.Reset(max(time.Second, delay))
+		if n.cred.Load().until.IsZero() || n.revocations.Active() {
+			_ = n.updatePolicy(n.ctx, nil, nil)
+		}
+		delay = n.revocations.NextReview(n.ready(n.policy.Load()))
+		wake = time.Now().Add(delay)
+		timer.Reset(delay)
 	}
 }

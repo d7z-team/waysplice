@@ -28,7 +28,8 @@ jobs:
         working-directory: examples
         shell: bash
         run: |
-          for example in quickstart discovery relay gateway pki portshare addressing anycast netstack service authority; do
+          # TestTCPDrainAndWithdrawal already runs the anycast example in go test.
+          for example in quickstart discovery relay gateway pki portshare addressing netstack service; do
             go run "./$example"
           done
 
@@ -57,6 +58,10 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/waysplice" ./cmd/waysplice
           go build -o "$RUNNER_TEMP/tun-demo" ./examples/tun
+          if ! command -v traceroute >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y traceroute
+          fi
           sudo modprobe tun
           sudo unshare --net bash -ec 'ip link set lo up; exec "$1"' _ "$RUNNER_TEMP/tun-demo"
           sudo bash e2e/linux/tun.sh "$RUNNER_TEMP/waysplice"
@@ -64,7 +69,7 @@ jobs:
         run: |
           go mod vendor
           git apply --directory=vendor/gvisor.dev/gvisor patches/gvisor-ipv4-ttl.patch
-          go test -mod=vendor -race -count=1 -run '^TestNodeGVisorForwardingAndDetach$' ./e2e
+          go test -mod=vendor -race -count=1 -run '^TestNodeGVisorForwardingAndDetach$' ./e2e -args -patched-gvisor
 
   cross-compile:
     runs-on: ubuntu-latest

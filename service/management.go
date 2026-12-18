@@ -16,43 +16,45 @@ import (
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
-type managementRequest struct {
-	reload bool
-	reply  chan localapi.Report
+func (s *Service) checkManagementContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.Cause(s.ctx)
 }
 
-func (s *Service) report(ctx context.Context, reload bool) (localapi.Report, error) {
-	if err := ctx.Err(); err != nil {
+// Reload serializes credential, firewall, path policy and local trust updates.
+// Inspect Failed and Restart in the report for per-setting outcomes.
+func (s *Service) Reload(ctx context.Context) (localapi.Report, error) {
+	select {
+	case <-ctx.Done():
+		return localapi.Report{}, ctx.Err()
+	case <-s.ctx.Done():
+		return localapi.Report{}, context.Cause(s.ctx)
+	case s.reload <- struct{}{}:
+	}
+	defer func() { <-s.reload }()
+	if err := s.checkManagementContext(ctx); err != nil {
 		return localapi.Report{}, err
 	}
-	req := managementRequest{reload, make(chan localapi.Report, 1)}
-	select {
-	case <-ctx.Done():
-		return localapi.Report{}, ctx.Err()
-	case <-s.ctx.Done():
-		return localapi.Report{}, context.Cause(s.ctx)
-	case s.requests <- req:
-	}
-	select {
-	case <-ctx.Done():
-		return localapi.Report{}, ctx.Err()
-	case <-s.ctx.Done():
-		return localapi.Report{}, context.Cause(s.ctx)
-	case r := <-req.reply:
-		return r, nil
-	}
+	report := s.config.reload(s.ctx, s.node, s.trust)
+	report.Revocations = s.revocations()
+	s.config.logger.Printf("reload applied=%q failed=%q restart=%q ready=%t",
+		report.Applied, report.Failed, report.Restart, s.node.ControlStatus().Ready)
+	return report, nil
 }
 
-// Reload rereads path policy, credentials, local CRLs and manual revocations, then revalidates active chains.
-// Inspect Failed and Restart in the report for per-setting outcomes.
-func (s *Service) Reload(ctx context.Context) (localapi.Report, error) { return s.report(ctx, true) }
+func (s *Service) revocations() localapi.Revocations {
+	list := s.trust.active.Load()
+	return localapi.Revocations{
+		DeniedPeers: len(list.peers), DeniedCertificates: len(list.certificates),
+		Evidence: s.node.RevocationStatus(),
+	}
+}
 
 // Paths lists established paths.
 func (s *Service) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := context.Cause(s.ctx); err != nil {
+	if err := s.checkManagementContext(ctx); err != nil {
 		return nil, err
 	}
 	return s.node.Paths(), nil
@@ -60,10 +62,7 @@ func (s *Service) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
 
 // SetRelayDraining controls admission of new transit circuits.
 func (s *Service) SetRelayDraining(ctx context.Context, enabled bool) (waysplice.RelayStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return waysplice.RelayStatus{}, err
-	}
-	if err := context.Cause(s.ctx); err != nil {
+	if err := s.checkManagementContext(ctx); err != nil {
 		return waysplice.RelayStatus{}, err
 	}
 	if err := s.node.SetTransitDraining(enabled); err != nil {
@@ -77,12 +76,11 @@ func (s *Service) Status(ctx context.Context, ip netip.Addr) (localapi.Snapshot,
 	if ip.Is4In6() || ip.Zone() != "" {
 		return localapi.Snapshot{}, errors.New("expected a mesh IPv4 or IPv6 address")
 	}
-	r, err := s.report(ctx, false)
-	if err != nil {
+	if err := s.checkManagementContext(ctx); err != nil {
 		return localapi.Snapshot{}, err
 	}
 	node := s.node
-	snapshot := localapi.Snapshot{Renewals: r.Renewals, Revocations: r.Revocations, Node: node.ControlStatus(), Addresses: node.Addresses(), Relay: node.RelayStatus()}
+	snapshot := localapi.Snapshot{Revocations: s.revocations(), Node: node.ControlStatus(), Addresses: node.Addresses(), Relay: node.RelayStatus()}
 	snapshot.Forwards = slices.Clone(s.forwards)
 	snapshot.DirectNeighbors, snapshot.DirectPaths, snapshot.RelayPaths = node.PathCounts()
 	if !ip.IsValid() {

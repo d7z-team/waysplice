@@ -1,8 +1,6 @@
 package main
 
 import (
-	"bufio"
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,7 +43,7 @@ func TestCLIQuickstart(t *testing.T) {
 		require.Less(t, configs, len(names))
 		fixture, err := os.ReadFile(filepath.Join("..", "..", "examples", "config", "quickstart", names[configs]+".yml"))
 		require.NoError(t, err)
-		require.Equal(t, strings.TrimSpace(string(fixture)), strings.TrimSpace(block[2]))
+		require.YAMLEq(t, string(fixture), block[2])
 		fmt.Fprintf(&script, "cat > %s/node.yml <<'QUICKSTART_CONFIG'\n%s\nQUICKSTART_CONFIG\n", names[configs], block[2])
 		configs++
 	}
@@ -58,74 +56,41 @@ func TestCLIQuickstart(t *testing.T) {
 	lab := filepath.Join(base, "waysplice-demo")
 	server := httptest.NewServer(http.FileServer(http.Dir(filepath.Join(lab, "www"))))
 	t.Cleanup(server.Close)
-	// Cleanup sends SIGINT after the test context has already been canceled.
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	start := func(name string) string {
+	// Use ephemeral ports in both deployments and read the actual bindings.
+	start := func(name, binding string, replacements ...string) string {
 		t.Helper()
-		logPath := filepath.Join(lab, name+".log")
-		log, err := os.Create(logPath)
+		config := filepath.Join(lab, name, "node.yml")
+		data, err := os.ReadFile(config)
 		require.NoError(t, err)
-		child := exec.CommandContext(ctx, exe, "serve", "--config", filepath.Join(lab, name, "node.yml"))
-		child.Env, child.Stderr = env, log
-		require.NoError(t, child.Start())
-		done := make(chan error, 1)
-		go func() { done <- child.Wait() }()
-		t.Cleanup(func() {
-			_ = child.Process.Signal(os.Interrupt)
-			select {
-			case err := <-done:
-				require.NoError(t, err)
-			case <-time.After(5 * time.Second):
-				_ = child.Process.Kill()
-				t.Errorf("CLI did not stop after SIGINT: %v", <-done)
-			}
-			require.NoError(t, log.Close())
-		})
-		return logPath
-	}
-	// Ephemeral underlay and host ports isolate concurrent test runs.
-	alicePath := filepath.Join(lab, "alice", "node.yml")
-	alice, err := os.ReadFile(alicePath)
-	require.NoError(t, err)
-	aliceText := strings.ReplaceAll(string(alice), "127.0.0.1:18080", strings.TrimPrefix(server.URL, "http://"))
-	aliceText = strings.ReplaceAll(aliceText, "127.0.0.1:4242", "127.0.0.1:0")
-	require.NoError(t, os.WriteFile(alicePath, []byte(aliceText), 0o600))
-	aliceLog := start("alice")
-	var address string
-	require.Eventually(t, func() bool {
-		data, _ := os.ReadFile(aliceLog)
-		scanner := bufio.NewScanner(strings.NewReader(string(data)))
-		for scanner.Scan() {
-			if strings.HasPrefix(scanner.Text(), "transport udp ") {
-				address = strings.TrimPrefix(scanner.Text(), "transport udp ")
-			}
-		}
-		return address != "" && strings.Contains(string(data), "ready ")
-	}, 5*time.Second, 10*time.Millisecond)
-	bobPath := filepath.Join(lab, "bob", "node.yml")
-	bob, err := os.ReadFile(bobPath)
-	require.NoError(t, err)
-	bobText := strings.ReplaceAll(string(bob), "127.0.0.1:4242", address)
-	bobText = strings.ReplaceAll(bobText, "127.0.0.1:28080", "127.0.0.1:0")
-	require.NoError(t, os.WriteFile(bobPath, []byte(bobText), 0o600))
-	bobLog := start("bob")
-	client := &http.Client{Timeout: 2 * time.Second}
-	require.Eventually(t, func() bool {
-		data, _ := os.ReadFile(bobLog)
-		for _, line := range strings.Split(string(data), "\n") {
-			if !strings.HasPrefix(line, "forward tcp ") {
-				continue
-			}
-			fields := strings.Fields(line)
-			response, err := client.Get("http://" + fields[2] + "/")
-			if err != nil {
+		text := strings.NewReplacer(replacements...).Replace(string(data))
+		require.NoError(t, os.WriteFile(config, []byte(text), 0o600))
+		output := startCLINode(t, exe, env, config)
+		var address string
+		require.Eventually(t, func() bool {
+			log := output()
+			if !strings.Contains(log, "ready ") {
 				return false
 			}
-			body, err := io.ReadAll(response.Body)
-			_ = response.Body.Close()
-			return err == nil && response.StatusCode == http.StatusOK && string(body) == "hello\n"
+			for line := range strings.SplitSeq(log, "\n") {
+				if value, ok := strings.CutPrefix(line, binding); ok {
+					address, _, _ = strings.Cut(value, " ")
+					return address != ""
+				}
+			}
+			return false
+		}, 5*time.Second, 10*time.Millisecond)
+		return address
+	}
+	alice := start("alice", "transport udp ", "127.0.0.1:18080", strings.TrimPrefix(server.URL, "http://"), "127.0.0.1:4242", "127.0.0.1:0")
+	bob := start("bob", "forward tcp ", "127.0.0.1:4242", alice, "127.0.0.1:28080", "127.0.0.1:0")
+	client := &http.Client{Timeout: 2 * time.Second}
+	require.Eventually(t, func() bool {
+		response, err := client.Get("http://" + bob + "/")
+		if err != nil {
+			return false
 		}
-		return false
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		return err == nil && response.StatusCode == http.StatusOK && string(body) == "hello\n"
 	}, 10*time.Second, 20*time.Millisecond)
 }

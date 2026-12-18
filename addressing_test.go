@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -488,6 +489,9 @@ func TestChaosRelayOnlyWhileShaping(t *testing.T) {
 	f.link(0, 1)
 	f.link(1, 2)
 	f.cfg.Members[1].Transit = true
+	f.opts[2].Auth.Certificates = f.issue(f.ips[2], pki.Scope{Groups: []string{"Web"}})
+	f.opts[0].Firewall = &firewall.Config{Outbound: []firewall.Rule{{Proto: "any", Groups: []string{"Web"}}}}
+	f.opts[1].Firewall = &firewall.Config{}
 	f.cfg.Members[0].BytesPerSecond = 1
 	for i := range f.opts {
 		f.opts[i].MaintenanceInterval = time.Hour

@@ -8,21 +8,77 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
-	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service/localapi"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestFirewallReload(t *testing.T) {
+	self := demo.NewHost(1)
+	self.Groups = []string{"Ops", "007"}
+	opts, err := demo.NodeOptions(self)
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+	path := filepath.Join(dir, "node.yml")
+	write := func(content string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte("interface: {mode: none}\ntransport: {listen: {}}\n"+content), 0o600))
+	}
+	write("")
+	c, err := loadConfig(path, Options{})
+	require.NoError(t, err)
+	node, trust, err := c.prepare(t.Context(), true)
+	require.NoError(t, err)
+	defer node.Close()
+	require.Nil(t, node.ControlStatus().Firewall)
+	write("firewall: {inbound: [{proto: tcp, port: 80, groups: 007}], outbound: [{proto: any, groups: 'Ops,007'}]}")
+	report := c.reload(t.Context(), node, trust)
+	require.Contains(t, report.Applied, "firewall")
+	require.Equal(t, []string{"007"}, c.opts.Firewall.Inbound[0].Groups)
+	require.Equal(t, []string{"Ops", "007"}, c.opts.Firewall.Outbound[0].Groups)
+	before := node.ControlStatus()
+	require.Equal(t, 1, before.Firewall.InboundRules)
+	require.Equal(t, 1, before.Firewall.OutboundRules)
+	require.Contains(t, c.reload(t.Context(), node, trust).Unchanged, "firewall")
+	for _, bad := range []string{
+		"null",
+		"{wrong: []}",
+		"{inbound: null}",
+		"{inbound: [], inbound: []}",
+		"{outbound: [{proto: tcp, port: 0, peer: any}]}",
+		"{inbound: [{proto: any, peer: any, groups: ''}]}",
+		"{inbound: [{proto: any, peer: any, cidr: null}]}",
+		"{inbound: [{proto: any, groups: A, groups: B}]}",
+		"{inbound: [{proto: any, peer: any, group: Ops}]}",
+	} {
+		write("firewall: " + bad)
+		require.Error(t, Check(t.Context(), path, Options{}), bad)
+		require.NotEmpty(t, c.reload(t.Context(), node, trust).Failed, bad)
+		require.Equal(t, before.Firewall, node.ControlStatus().Firewall)
+	}
+	write("")
+	require.Contains(t, c.reload(t.Context(), node, trust).Restart, "firewall")
+	require.Equal(t, before.Firewall, node.ControlStatus().Firewall)
+	write("firewall: {}")
+	require.Contains(t, c.reload(t.Context(), node, trust).Applied, "firewall")
+	require.NotNil(t, node.ControlStatus().Firewall)
+	require.Zero(t, *node.ControlStatus().Firewall)
+}
 
 func TestPathPolicyReload(t *testing.T) {
 	opts, err := demo.NodeOptions(demo.NewHost(1))
@@ -34,7 +90,7 @@ func TestPathPolicyReload(t *testing.T) {
 	const first = "path_policy:\n  default: direct-only\n  peers:\n    fd13::2: relay-only\n"
 	write := func(policy string) {
 		t.Helper()
-		require.NoError(t, os.WriteFile(path, []byte("revocation: {required: false}\ninterface:\n  mode: none\ntransport:\n  listen: {}\n"+policy), 0o600))
+		require.NoError(t, os.WriteFile(path, []byte("interface:\n  mode: none\ntransport:\n  listen: {}\n"+policy), 0o600))
 	}
 	write(first)
 	svc, err := Start(t.Context(), path, Options{})
@@ -70,7 +126,7 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 	require.NoError(t, err)
 	dir := t.TempDir()
 	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
-	const original = "revocation: {required: false}\nroutes: {accept: [{prefix: 192.0.2.0/24, via: fd13::2}, {prefix: 2001:db8::/48}]}\nstatic_peers: ['tcp://[::1]:4242','udp://127.0.0.1:4242']\n"
+	const original = "routes: {accept: [{prefix: 192.0.2.0/24, via: fd13::2}, {prefix: 2001:db8::/48}]}\nstatic_peers: ['tcp://[::1]:4242','udp://127.0.0.1:4242']\n"
 	write := func(file, content string) {
 		t.Helper()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, file), []byte(content), 0o600))
@@ -84,7 +140,7 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 	require.NoError(t, err)
 	defer node.Close()
 
-	write("node.yml", "revocation: {required: false}\nroutes: {accept: [{prefix: 2001:db8::/48}, {prefix: 192.0.2.0/24, via: fd13::2}]}\nstatic_peers: ['udp://127.0.0.1:4242','tcp://[0:0:0:0:0:0:0:1]:4242','udp://127.0.0.1:4242']\n")
+	write("node.yml", "routes: {accept: [{prefix: 2001:db8::/48}, {prefix: 192.0.2.0/24, via: fd13::2}]}\nstatic_peers: ['udp://127.0.0.1:4242','tcp://[0:0:0:0:0:0:0:1]:4242','udp://127.0.0.1:4242']\n")
 	same := c.reload(t.Context(), node, r)
 	require.Empty(t, same.Restart)
 	require.Empty(t, same.Failed)
@@ -101,7 +157,7 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 	write("node.yml", fmt.Sprintf("transport: {listen: {tcp: []}}\nstatic_peers: ['tcp://127.0.0.1:4000']\ntrust:\n  deny_peers: ['%s']\n", self.ID))
 	require.Error(t, Check(t.Context(), c.path, Options{}))
 	report := c.reload(t.Context(), node, r)
-	require.ElementsMatch(t, []string{"transport.listen", "routes", "static_peers", "revocation.required"}, report.Restart)
+	require.ElementsMatch(t, []string{"transport.listen", "routes", "static_peers"}, report.Restart)
 	require.Contains(t, report.Applied, "trust.policy")
 	require.Len(t, report.Failed, 1)
 	require.Contains(t, report.Failed[0], "credentials")
@@ -119,7 +175,9 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 }
 
 func TestChaosForwardReload(t *testing.T) {
-	opts, err := demo.NodeOptions(demo.NewHost(1), demo.NewHost(2))
+	server := demo.NewHost(2)
+	server.Groups = []string{"Echo"}
+	opts, err := demo.NodeOptions(demo.NewHost(1), server)
 	require.NoError(t, err)
 	dir := t.TempDir()
 	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
@@ -149,7 +207,8 @@ func TestChaosForwardReload(t *testing.T) {
 		_ = listener.Close()
 		<-done
 	})
-	original := fmt.Sprintf("revocation: {required: false}\ntransport: {listen: {}}\nstatic_peers: ['tcp://%s']\nforwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::2]:80'}]\n", physical.Addr())
+	const allow = "firewall: {outbound: [{proto: tcp, port: 80, groups: Echo}]}\n"
+	original := allow + fmt.Sprintf("transport: {listen: {}}\nstatic_peers: ['tcp://%s']\nforwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::2]:80'}]\n", physical.Addr())
 	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
 	svc, err := Start(t.Context(), path, Options{})
 	require.NoError(t, err)
@@ -191,56 +250,150 @@ func TestChaosForwardReload(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "echo", string(reply[:]))
 	}
+	// Withdraw the rule while the forwarded connection has unacknowledged
+	// data, then let TCP retransmit over the same sockets after restoration.
+	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(original, allow, "firewall: {}\n", 1)), 0o600))
+	report, err := svc.Reload(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, report.Applied, "firewall")
+	blocked, err := svc.Status(t.Context(), netip.Addr{})
+	require.NoError(t, err)
+	require.Zero(t, blocked.Node.Firewall.ActiveFlows)
+	_, err = conn.Write([]byte("resume"))
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		status, err := svc.Status(t.Context(), netip.Addr{})
+		return err == nil && status.Node.Firewall.DroppedOutbound > 0
+	}, 3*time.Second, 10*time.Millisecond)
+	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
+	report, err = svc.Reload(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, report.Applied, "firewall")
+	var resumed [6]byte
+	_, err = io.ReadFull(conn, resumed[:])
+	require.NoError(t, err)
+	require.Equal(t, "resume", string(resumed[:]))
 }
 
-func TestLocalCRLReloadTracksAcceptedFiles(t *testing.T) {
+func TestCredentialFilesReload(t *testing.T) {
 	root, cluster, err := demo.NewIssuers()
 	require.NoError(t, err)
+	self := demo.NewHost(1)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "node.yml")
+	const config = "interface: {mode: none}\ntransport: {listen: {}}\n"
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	install := func(h demo.Host) string {
+		t.Helper()
+		opts, err := demo.NodeOptionsWithIssuers(root, cluster, h)
+		require.NoError(t, err)
+		require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+		cert, err := x509.ParseCertificate(opts[0].Auth.Certificates.Node.Certificate[0])
+		require.NoError(t, err)
+		return cert.SerialNumber.String()
+	}
+	first := install(self)
+	svc, err := Start(t.Context(), path, Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, svc.Close()) }()
+	check := func(want string) {
+		t.Helper()
+		snapshot, err := svc.Status(t.Context(), netip.Addr{})
+		require.NoError(t, err)
+		require.True(t, snapshot.Node.Ready)
+		require.Equal(t, want, snapshot.Node.NodeSerial)
+	}
+	reload := func() localapi.Report {
+		t.Helper()
+		r, err := svc.Reload(t.Context())
+		require.NoError(t, err)
+		return r
+	}
+	check(first)
+	other := demo.NewHost(2)
+	install(other)
+	require.Contains(t, reload().Restart, "pki.identity")
+	check(first)
+	replacement := install(self)
+	check(first)
+	require.NoError(t, os.WriteFile(path, []byte(config+"trust: {deny_certificates: [pki/node.pem]}\n"), 0o600))
+	for range 2 {
+		require.NotEmpty(t, reload().Failed)
+		check(first)
+	}
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	require.Contains(t, reload().Applied, "credentials")
+	check(replacement)
+	require.Contains(t, reload().Unchanged, "credentials")
+	replacement = install(self)
+	require.NoError(t, os.Chmod(filepath.Join(dir, "pki"), 0o500))
+	defer func() { require.NoError(t, os.Chmod(filepath.Join(dir, "pki"), 0o700)) }()
+	require.Contains(t, reload().Applied, "credentials")
+	check(replacement)
+}
+
+func TestChaosRevocationExpiryAndRecovery(t *testing.T) {
+	root, cluster, err := demo.NewIssuers()
+	require.NoError(t, err)
+	var data atomic.Pointer[[]byte]
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		if der := data.Load(); der != nil {
+			w.Header().Set("Cache-Control", "max-age=600")
+			_, _ = w.Write(*der)
+		} else {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	root.CRLURLs = []string{server.URL + "/root.crl"}
 	opts, err := demo.NodeOptionsWithIssuers(root, cluster, demo.NewHost(1))
 	require.NoError(t, err)
 	dir := t.TempDir()
 	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
 	path := filepath.Join(dir, "node.yml")
-	const base = "interface: {mode: none}\ntransport: {listen: {}}\nrevocation: {required: false, files: [%s]}\n"
-	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, ""), 0o600))
-	c, err := loadConfig(path, Options{})
+	require.NoError(t, os.WriteFile(path, []byte("interface: {mode: none}\ntransport: {listen: {}}\n"), 0o600))
+	var sockets atomic.Int32
+	host := Options{SocketControl: func(_, addr string, _ syscall.RawConn) error {
+		if addr == server.Listener.Addr().String() {
+			sockets.Add(1)
+		}
+		return nil
+	}}
+	require.NoError(t, Check(t.Context(), path, host))
+	require.Zero(t, requests.Load())
+	svc, err := Start(t.Context(), path, host)
 	require.NoError(t, err)
-	node, trust, err := c.prepare(t.Context(), true)
-	require.NoError(t, err)
-	defer node.Close()
-	report := c.reload(t.Context(), node, trust)
-	require.Contains(t, report.Unchanged, "revocation.files")
-	now := time.Now().UTC().Truncate(time.Second)
-	var lists [][]byte
-	for i, ca := range []pki.Issuer{root, cluster} {
-		der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(1), ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)}, ca.Chain[0], ca.Signer)
+	defer func() { require.NoError(t, svc.Close()) }()
+	snapshot := func() localapi.Snapshot {
+		t.Helper()
+		status, err := svc.Status(t.Context(), netip.Addr{})
 		require.NoError(t, err)
-		lists = append(lists, der)
-		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("%d.der", i)), der, 0o600))
+		return status
 	}
-	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "0.der, 1.der"), 0o600))
-	report = c.reload(t.Context(), node, trust)
-	require.Empty(t, report.Failed)
-	require.Contains(t, report.Applied, "revocation.files")
-	require.Equal(t, lists, c.opts.Auth.CRLs)
-	require.True(t, node.ControlStatus().Ready)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.der"), []byte("invalid"), 0o600))
-	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "invalid.der"), 0o600))
-	report = c.reload(t.Context(), node, trust)
-	require.Contains(t, strings.Join(report.Failed, " "), "revocation.files:")
-	require.Equal(t, []string{"0.der", "1.der"}, c.Revocation.Files)
-	require.Equal(t, lists, c.opts.Auth.CRLs)
-	require.True(t, node.ControlStatus().Ready)
-	leaf, err := x509.ParseCertificate(opts[0].Auth.Certificates.Node.Certificate[0])
+	require.Eventually(t, func() bool { return requests.Load() > 0 }, time.Second, 10*time.Millisecond)
+	require.Positive(t, sockets.Load())
+	require.False(t, snapshot().Node.Ready)
+	publish := func(n int64, ttl time.Duration) {
+		t.Helper()
+		now := time.Now()
+		der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+			Number: big.NewInt(n), ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(ttl),
+		}, root.Chain[0], root.Signer)
+		require.NoError(t, err)
+		data.Store(&der)
+	}
+	publish(1, 3*time.Second)
+	_, err = svc.Reload(t.Context())
 	require.NoError(t, err)
-	withdrawal, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(2), ThisUpdate: now, NextUpdate: now.Add(time.Hour), RevokedCertificateEntries: []x509.RevocationListEntry{{SerialNumber: leaf.SerialNumber, RevocationTime: now}}}, root.Chain[0], root.Signer)
+	require.True(t, snapshot().Node.Ready)
+	data.Store(nil)
+	_, err = svc.Reload(t.Context())
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "0.der"), withdrawal, 0o600))
-	require.NoError(t, os.WriteFile(path, fmt.Appendf(nil, base, "0.der, 1.der"), 0o600))
-	report = c.reload(t.Context(), node, trust)
-	require.Empty(t, report.Failed)
-	require.Contains(t, report.Applied, "revocation.files")
-	require.False(t, node.ControlStatus().Ready)
-	report = c.reload(t.Context(), node, trust)
-	require.Contains(t, report.Unchanged, "revocation.files")
+	require.True(t, snapshot().Node.Ready)
+	require.Eventually(t, func() bool { return !snapshot().Node.Ready }, 5*time.Second, 20*time.Millisecond)
+	publish(2, time.Hour)
+	require.Eventually(t, func() bool { return snapshot().Node.Ready }, 8*time.Second, 20*time.Millisecond)
+	require.Equal(t, "2", snapshot().Evidence[0].Number)
 }

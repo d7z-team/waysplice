@@ -117,7 +117,7 @@ func (n *Node) deliveryInstanceLocked(peer PeerID) (InstanceID, bool) {
 }
 
 // admitSessionLocked checks path policy and pins the member to one run before
-// register can replace or reuse an existing path.
+// registerSession can replace or reuse an existing path.
 func (n *Node) admitSessionLocked(s *session) error {
 	if n.addressConflictLocked(s.remoteIdentity) {
 		n.recordObservationLocked(s.observation("address conflict"), nil)
@@ -217,8 +217,7 @@ func (n *Node) ResolveInstanceConflict(peer PeerID, keep InstanceID) error {
 func (n *Node) detachOtherInstancesLocked(peer PeerID, keep InstanceID) []*session {
 	var detached []*session
 	if paths := n.peers[peer]; paths != nil {
-		for i := len(paths.sessions) - 1; i >= 0; i-- {
-			s := paths.sessions[i]
+		for _, s := range slices.Backward(paths.sessions) {
 			if s.instance != keep {
 				n.removeSessionLocked(s)
 				detached = append(detached, s)

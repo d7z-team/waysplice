@@ -54,7 +54,7 @@ func (n *Node) exchangeAdvert(s *session) {
 	reply, err := s.request(s.ctx, opHello, body, maxControlFrame)
 	var remote advert
 	var next time.Time
-	if err == nil && json.Unmarshal(reply, &remote) == nil {
+	if err == nil && decodeControl(reply, &remote) && remote.Seen >= 0 {
 		n.receiveAdvert(s, remote)
 		next = expires.Add(-introductionRefreshLead)
 	}

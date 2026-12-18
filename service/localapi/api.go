@@ -3,7 +3,6 @@ package localapi
 
 import (
 	"net/netip"
-	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/pki"
@@ -11,7 +10,6 @@ import (
 
 // Snapshot contains local node diagnostics.
 type Snapshot struct {
-	Renewals []RenewalStatus `json:"renewals,omitempty"`
 	Revocations
 	Node            waysplice.ControlStatus `json:"node"`
 	Addresses       pki.Addresses           `json:"addresses"`
@@ -52,29 +50,17 @@ type PathPolicy struct {
 
 // Revocations summarizes the policies loaded by the running process.
 type Revocations struct {
-	DeniedPeers        int                   `json:"denied_peers"`
-	DeniedCertificates int                   `json:"denied_certificates"`
-	CRLs               []waysplice.CRLStatus `json:"crls,omitempty"`
-}
-
-// RenewalStatus describes one configured leaf renewal.
-type RenewalStatus struct {
-	URL string `json:"url,omitempty"`
-	// State is scheduled, retrying, needs_review, install_failed, or awaiting_authorization.
-	State       string    `json:"state"`
-	Role        string    `json:"role"`
-	Pending     bool      `json:"pending"`
-	NextAttempt time.Time `json:"next_attempt,omitzero"`
-	LastError   string    `json:"last_error,omitempty"`
+	DeniedPeers        int                          `json:"denied_peers"`
+	DeniedCertificates int                          `json:"denied_certificates"`
+	Evidence           []waysplice.RevocationStatus `json:"evidence,omitempty"`
 }
 
 // Report is the result of one serialized management operation.
 type Report struct {
-	Renewals  []RenewalStatus `json:"renewals,omitempty"`
-	Applied   []string        `json:"applied,omitempty"`
-	Unchanged []string        `json:"unchanged,omitempty"`
-	Failed    []string        `json:"failed,omitempty"`
-	Restart   []string        `json:"restart_required,omitempty"`
+	Applied   []string `json:"applied,omitempty"`
+	Unchanged []string `json:"unchanged,omitempty"`
+	Failed    []string `json:"failed,omitempty"`
+	Restart   []string `json:"restart_required,omitempty"`
 
 	Revocations
 }

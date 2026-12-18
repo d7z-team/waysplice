@@ -6,7 +6,10 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 // MaxIPPacketSize is the largest inner packet accepted by a node, in bytes.
@@ -22,6 +25,7 @@ type PortStats struct {
 	ReceivedPackets, ReceivedBytes    uint64
 	SentPackets, SentBytes            uint64
 	RejectedInbound, RejectedOutbound uint64
+	FirewallInbound, FirewallOutbound uint64
 	Queued                            int
 	LastDrop                          string
 }
@@ -32,7 +36,8 @@ type PortStats struct {
 // limit is too small. An attempt that ends while dialing or waiting for
 // bandwidth can report an empty Transport. Peer is zero if discovery failed.
 // Use errors.Is on Err to distinguish an unavailable peer, an instance conflict,
-// a path denial, or an unauthorized address.
+// a path denial, an unauthorized address or ErrFirewallDenied. ErrHopLimitExceeded means the
+// packet expired inside a relay path and was not sent to the destination.
 type TransmitResult struct {
 	Peer                PeerID
 	Source, Destination netip.Addr
@@ -49,6 +54,10 @@ type TransmitResult struct {
 type IPPortOptions struct {
 	// Deliver receives a complete packet and its authenticated end-to-end sender.
 	Deliver func(from PeerID, packet []byte)
+	// CountRelayHops charges one TTL or Hop Limit per relay on outgoing unicast.
+	// On expiry, Deliver receives a local ICMP error attributed to the relay
+	// that authenticated the probe response. Linux TUN enables this option.
+	CountRelayHops bool
 	// ResolveNextHop chooses a member synchronously for a VIP or downstream
 	// destination when WriteIP has no explicit next hop. The packet is read-only
 	// for the duration of the call. Return ErrNextHopRequired to use automatic
@@ -61,7 +70,8 @@ type IPPortOptions struct {
 
 type outboundPacket struct {
 	innerPacket
-	data []byte
+	data         []byte
+	pinAfterSend bool
 }
 
 type ipQueue struct {
@@ -100,6 +110,9 @@ type IPPort struct {
 	flowSweep   time.Time
 	lookupUntil map[netip.Addr]time.Time
 	stats       PortStats
+
+	tracker                       firewall.Tracker // Protected by Node.mu, like the current policy.
+	deniedInbound, deniedOutbound atomic.Uint64
 }
 
 // OpenIPPort attaches the sole IP receiver, including before Start.
@@ -136,6 +149,7 @@ func (p *IPPort) Close() {
 	n.mu.Lock()
 	if n.port == p {
 		n.port = nil
+		p.tracker = firewall.Tracker{}
 	}
 	n.mu.Unlock()
 }
@@ -191,7 +205,10 @@ func (p *IPPort) reconcileQueueLocked(peer PeerID) (instance InstanceID, suspend
 func (p *IPPort) Stats() PortStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.stats
+	stats := p.stats
+	stats.FirewallInbound = p.deniedInbound.Load()
+	stats.FirewallOutbound = p.deniedOutbound.Load()
+	return stats
 }
 
 // WriteIP queues a copy for the specified member. With a zero next hop, primary
@@ -254,6 +271,7 @@ func (p *IPPort) enqueue(via PeerID, ip innerPacket, b []byte, allowAutomatic bo
 	if err := p.checkSourceLocked(cfg, ip.source); err != nil {
 		return err
 	}
+	var pinAfterSend bool
 	peers, group, err := cfg.groupRecipients(ip.destination)
 	if err != nil {
 		return err
@@ -283,7 +301,7 @@ func (p *IPPort) enqueue(via PeerID, ip innerPacket, b []byte, allowAutomatic bo
 				return p.queueForDiscoveryLocked(cfg, ip, b)
 			}
 			if err == ErrNextHopRequired {
-				peer, err = p.resolveGatewayLocked(ip, b, false)
+				peer, pinAfterSend, err = p.resolveGatewayLocked(ip, b, false)
 				if err == ErrPeerUnavailable {
 					return p.queueForDiscoveryLocked(cfg, ip, b)
 				}
@@ -315,7 +333,7 @@ func (p *IPPort) enqueue(via PeerID, ip innerPacket, b []byte, allowAutomatic bo
 			continue
 		}
 		if packet == nil {
-			packet = &outboundPacket{innerPacket: ip, data: slices.Clone(b)}
+			packet = &outboundPacket{innerPacket: ip, data: slices.Clone(b), pinAfterSend: pinAfterSend}
 		}
 		q.packets = append(q.packets, packet)
 		p.stats.Queued++
@@ -369,24 +387,31 @@ func (n *Node) receiveIP(s *session, b []byte) {
 	if err == nil && (!n.usableLocked(s) || !ip.authorizedOn(n, s.remoteIdentity, s.localIdentity)) {
 		err = ErrAddressUnauthorized
 	}
-	pinReply := err == nil && ip.source != s.remoteIdentity.IPv4 && ip.source != s.remoteIdentity.IPv6 &&
-		!n.policy.Load().importRoute(ip.source).Via.IsValid() && n.importsAddressLocked(s.peer, ip.source)
-	n.mu.Unlock()
 	if port == nil {
+		n.mu.Unlock()
 		return
 	}
 	if err == nil && n.o.InboundPolicy != nil {
-		if !n.o.InboundPolicy(s.peer, ip.source, ip.destination) {
+		n.mu.Unlock()
+		allowed := n.o.InboundPolicy(s.peer, ip.source, ip.destination)
+		n.mu.Lock()
+		// The host may have replaced the policy or detached this receiver.
+		if !allowed {
 			err = ErrPathPolicy
-		} else {
-			// A host callback may revalidate the node before returning.
-			n.mu.Lock()
-			if !n.usableLocked(s) || !ip.authorizedOn(n, s.remoteIdentity, s.localIdentity) {
-				err = ErrAddressUnauthorized
-			}
-			n.mu.Unlock()
+		} else if n.port != port || !n.usableLocked(s) || !ip.authorizedOn(n, s.remoteIdentity, s.localIdentity) {
+			err = ErrAddressUnauthorized
 		}
 	}
+	if err == nil && !s.firewallAllowsLocked(ip, b, true, true) {
+		err = ErrFirewallDenied
+		port.deniedInbound.Add(1)
+	}
+	if err == nil {
+		s.lastTraffic = time.Now()
+	}
+	pinReply := err == nil && ip.source != s.remoteIdentity.IPv4 && ip.source != s.remoteIdentity.IPv6 &&
+		!n.policy.Load().importRoute(ip.source).Via.IsValid() && n.importsAddressLocked(s.peer, ip.source)
+	n.mu.Unlock()
 	if err != nil {
 		port.rejectInbound(err)
 		return
@@ -419,4 +444,38 @@ func (p *IPPort) rejectInbound(err error) {
 		p.stats.RejectedInbound++
 		p.stats.LastDrop = err.Error()
 	}
+}
+
+// ApplyFirewall atomically installs both allow lists, including on an attached
+// port. Existing flows revalidate their original direction on next use.
+func (n *Node) ApplyFirewall(config firewall.Config) error {
+	policy, err := firewall.Compile(&config)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	if n.state == closed {
+		n.mu.Unlock()
+		return ErrNodeClosed
+	}
+	n.filter = policy
+	port := n.port
+	if port != nil && len(config.Inbound) == 0 && len(config.Outbound) == 0 {
+		port.tracker = firewall.Tracker{}
+	}
+	n.mu.Unlock()
+	if port != nil {
+		port.revalidateQueues(nil)
+	}
+	return nil
+}
+
+func (s *session) firewallAllowsLocked(ip innerPacket, b []byte, inbound, commit bool) bool {
+	n := s.n
+	if n.filter == nil {
+		return true
+	}
+	cfg := n.policy.Load()
+	group := ip.destination.IsMulticast() || ip.destination == limitedBroadcast || ip.destination == cfg.directedBroadcast
+	return n.port != nil && n.port.tracker.Allow(n.filter, &s.filterPeer, b, inbound, group, commit, time.Now())
 }

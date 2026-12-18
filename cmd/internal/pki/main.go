@@ -1,8 +1,7 @@
-// Package pki provides certificate issuance and certificate service commands.
+// Package pki provides offline credential commands.
 package pki
 
 import (
-	"bytes"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -14,51 +13,26 @@ import (
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/pki/issuer"
-	"gopkg.d7z.net/waysplice/pki/renewal"
 
 	"github.com/spf13/cobra"
 )
 
 func NewCommand() *cobra.Command {
-	root := command.New("pki", "Issue credentials and manage a single signing authority")
+	root := command.New("pki", "Create and verify credentials offline")
 	root.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
-	for _, spec := range []struct{ name, short string }{
-		{"keygen", "Generate a local PKCS#8 private key"},
-		{"request", "Create a PKCS#10 certificate request"},
-	} {
-		root.AddCommand(newKeyCommand(spec.name, spec.short))
-	}
-	root.AddCommand(newIssueCommand("root", "Create an ordinary root and initialize its history"))
 	issue := command.New("issue", "Issue an independently approved credential offline")
 	issue.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
-	for _, spec := range []struct{ name, short string }{
-		{"node", "Issue an address-free node identity"},
-		{"grant", "Issue cluster addresses and permissions"},
-		{"ca", "Issue a delegated certificate authority"},
-	} {
-		issue.AddCommand(newIssueCommand(spec.name, spec.short))
-	}
-	root.AddCommand(issue)
-	for _, spec := range []struct{ name, short string }{
-		{"init", "Initialize new CA state or import a complete inventory"},
-		{"serve", "Publish renewal and CRL endpoints"},
-		{"revoke", "Revoke a certificate, successors or public key"},
-		{"unblock", "Permit future issuance for a blocked public key"},
-		{"rebind", "Install a new chain for the same signing identity"},
-		{"inventory", "Export complete logical authority state"},
-		{"crl", "Export or refresh a signed full CRL"},
-		{"status", "Read committed CA history with its public chain"},
-	} {
-		root.AddCommand(newIssuerCommand(spec.name, spec.short))
-	}
-	for _, spec := range []struct{ name, short string }{
-		{"inspect", "Inspect a certificate, CSR or key"},
-		{"export", "Extract a public certificate as PEM or DER"},
-		{"verify", "Verify a credential offline"},
-	} {
-		root.AddCommand(newInspectionCommand(spec.name, spec.short))
-	}
+	issue.AddCommand(
+		newIssueCommand("node", "Issue an address-free node identity"),
+		newIssueCommand("grant", "Issue cluster addresses and permissions"),
+		newIssueCommand("ca", "Issue a delegated certificate authority"),
+	)
+	root.AddCommand(
+		newKeyCommand("keygen", "Generate a local PKCS#8 private key"),
+		newKeyCommand("request", "Create a PKCS#10 certificate request"),
+		newIssueCommand("root", "Create an ordinary trust root"),
+		issue, newInspectCommand(), newVerifyCommand(),
+	)
 	return root
 }
 
@@ -91,7 +65,8 @@ func newKeyCommand(kind, short string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			data, err = issuer.EncodeKey(signer, secret)
+			data, err = pki.EncodeKeyPEM(signer, secret)
+			defer clear(data)
 			if err != nil {
 				return err
 			}
@@ -132,19 +107,16 @@ func writeOutput(path string, b []byte, out io.Writer) error {
 		_, err := out.Write(b)
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	tmp, err := atomicfile.Stage(path, b)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
-	if err == nil {
-		err = f.Sync()
-	}
-	err = errors.Join(err, f.Close())
+	err = os.Link(tmp, path)
+	cleanup := os.Remove(tmp)
 	if err != nil {
-		return errors.Join(err, os.Remove(path))
+		return errors.Join(err, cleanup)
 	}
-	return atomicfile.SyncDir(filepath.Dir(path))
+	return errors.Join(cleanup, atomicfile.SyncDir(filepath.Dir(path)))
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {
@@ -153,8 +125,4 @@ func readChain(path string) ([]*x509.Certificate, error) {
 		return nil, err
 	}
 	return pki.ParseCertificatesPEM(b)
-}
-
-func defaultStateDir(c *x509.Certificate) string {
-	return filepath.Join(".waysplice", "issuers", renewal.Fingerprint(bytes.Join([][]byte{c.RawSubject, c.RawSubjectPublicKeyInfo}, nil)))
 }

@@ -70,7 +70,7 @@ func (p *IPPort) discover(ctx context.Context, addr, via netip.Addr, q *pendingL
 	for _, b := range q.packets {
 		failure := err
 		if !primary {
-			id, _ = p.resolveGatewayLocked(b.innerPacket, b.data, true)
+			id, b.pinAfterSend, _ = p.resolveGatewayLocked(b.innerPacket, b.data, true)
 			if id != (PeerID{}) {
 				failure = nil
 			} else if failure == nil {

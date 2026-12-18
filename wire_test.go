@@ -2,16 +2,18 @@ package waysplice
 
 import (
 	"bytes"
+	"crypto/mldsa"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/netip"
-	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
 )
@@ -33,8 +35,8 @@ func TestControlFrameBudget(t *testing.T) {
 }
 
 func TestWireStreams(t *testing.T) {
-	require.Equal(t, []byte{1, 2, 3, 4, 5}, []byte{
-		opPing, opHello, opLookup, opCircuit, opIP,
+	require.Equal(t, []byte{1, 2, 3, 4, 5, 6}, []byte{
+		opPing, opHello, opLookup, opCircuit, opIP, opCircuitProbe,
 	})
 	f := newFixture(t, "tcp", "tcp", "tcp")
 	f.link(0, 1)
@@ -164,17 +166,8 @@ func TestWireJSON(t *testing.T) {
 	ep := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:4242")}
 	token := "0123456789abcdef0123456789abcdef"
 	intro := introduction{Addresses: addresses, Instance: InstanceID{1}, Endpoints: []Endpoint{ep}, RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("172.16.1.0/24")}, Expires: expiry}
-	q := query{ID: token, IP: addresses.IPv4, Origin: signedIntroduction{0xfb, 0xff}, Visited: []PeerID{id}, Budget: 1234 * time.Millisecond}
+	q := query{ID: token, IP: addresses.IPv4, Origin: signedIntroduction{0xfb, 0xff}, Visited: []PeerID{id}, Expires: expiry.UnixNano(), Signature: []byte{1, 2}, Budget: 1234 * time.Millisecond}
 
-	// Compare JSON values without rounding integers or depending on object key order.
-	decode := func(t *testing.T, r io.Reader) any {
-		t.Helper()
-		d := json.NewDecoder(r)
-		d.UseNumber()
-		var v any
-		require.NoError(t, d.Decode(&v))
-		return v
-	}
 	for _, tc := range []struct {
 		name  string
 		value any
@@ -183,23 +176,51 @@ func TestWireJSON(t *testing.T) {
 		{
 			"hello",
 			advert{ep.Address, signedIntroduction{0xfb, 0xff}, 1700000000000000001},
-			`{"seen":1700000000000000001,"observed":"[2001:db8::1]:4242","record":"+/8="}`,
+			`{"observed":"[2001:db8::1]:4242","record":"+/8=","seen":1700000000000000001}`,
 		},
 		{"empty hello", advert{}, `{"observed":"","record":null}`},
 		{"introduction", intro, `{"instance":"01000000000000000000000000000000","endpoints":[{"network":"udp","address":"[2001:db8::1]:4242"}],"routedPrefixes":["172.16.1.0/24"],"expires":"2026-01-02T03:04:05.123456789Z"}`},
 		{"member introduction", introduction{Addresses: addresses, Instance: InstanceID{1}, Expires: expiry}, `{"instance":"01000000000000000000000000000000","endpoints":null,"expires":"2026-01-02T03:04:05.123456789Z"}`},
-		{"lookup", q, `{"id":"0123456789abcdef0123456789abcdef","ip":"10.13.0.1","origin":"+/8=","visited":["` + id.String() + `"],"budget":1234000000}`},
+		{"lookup", q, `{"id":"0123456789abcdef0123456789abcdef","ip":"10.13.0.1","visited":["` + id.String() + `"],"expires":1767323045123456789,"signature":"AQI=","budget":1234000000}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := json.Marshal(tc.value)
 			require.NoError(t, err)
-			require.Equal(t, decode(t, strings.NewReader(tc.want)), decode(t, bytes.NewReader(got)))
+			require.Equal(t, tc.want, string(got))
 		})
 	}
+	require.Equal(t, []byte{0, 2, 0xfb, 0xff}, q.frame()[:4])
 	q.Target = &id
 	got, err := json.Marshal(q)
 	require.NoError(t, err)
 	var fields map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal(got, &fields))
 	require.Equal(t, `"`+id.String()+`"`, string(fields["target"]))
+}
+
+func TestLookupFrameCapacity(t *testing.T) {
+	q := query{ID: "0123456789abcdef0123456789abcdef", Target: &PeerID{1}, Origin: make([]byte, pki.MaxDocument), Visited: make([]PeerID, maxCircuitNodes-1), Route: true, Signature: make([]byte, mldsa.MLDSA87().SignatureSize()), Expires: time.Now().UnixNano(), Budget: lookupLifetime}
+	body := q.frame()
+	require.NotEmpty(t, body)
+	require.LessOrEqual(t, len(body), maxControlFrame)
+	require.Equal(t, pki.MaxDocument, int(binary.BigEndian.Uint16(body)))
+	q.Origin = append(q.Origin, 0)
+	require.Nil(t, q.frame())
+}
+
+func TestControlEncoding(t *testing.T) {
+	const valid = `{"observed":"","record":null,"seen":1700000000000000001}`
+	var a advert
+	require.True(t, decodeControl([]byte(valid), &a))
+	require.Equal(t, int64(1700000000000000001), a.Seen)
+	for _, wire := range []string{
+		valid + valid,
+		`{"observed":"","record":null,"extra":1}`,
+		`{"Observed":"","record":null}`,
+		`{"observed":"","record":null,"seen":1,"seen":2}`,
+		`{"observed":"","record":null,"seen":"42"}`,
+		`{"observed":"","record":null,"seen":1.0}`,
+	} {
+		require.False(t, decodeControl([]byte(wire), new(advert)), wire)
+	}
 }

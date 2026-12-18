@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.d7z.net/waysplice/pki/issuer"
+	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
 )
@@ -37,7 +37,7 @@ func TestKeygenPasswordInputs(t *testing.T) {
 			data, err := os.ReadFile("key.pem")
 			require.NoError(t, err)
 			require.Contains(t, string(data), "BEGIN ENCRYPTED PRIVATE KEY")
-			_, err = issuer.ParseKey(data, test.password)
+			_, err = pki.ParseKeyPEM(data, test.password)
 			require.NoError(t, err)
 		})
 	}
@@ -46,11 +46,10 @@ func TestKeygenPasswordInputs(t *testing.T) {
 func TestPasswordStdinRequiresCSRFile(t *testing.T) {
 	t.Chdir(t.TempDir())
 	input := strings.NewReader("unconsumed password")
-	args := []string{"issue", "node", "--ca", "root.pem", "--ca-key", "root.key", "--password-stdin", "--approved-key", strings.Repeat("1", 64), "--state", "state", "--out", "node.pem"}
+	args := []string{"issue", "node", "--ca", "root.pem", "--ca-key", "root.key", "--password-stdin", "--approved-key", strings.Repeat("1", 64), "--out", "node.pem"}
 	err := execute(t.Context(), args, input, io.Discard, io.Discard)
 	require.ErrorContains(t, err, "--password-stdin requires --in FILE")
 	require.Equal(t, len("unconsumed password"), input.Len())
-	require.NoDirExists(t, "state")
 	require.NoFileExists(t, "node.pem")
 }
 

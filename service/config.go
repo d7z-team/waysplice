@@ -1,59 +1,32 @@
 package service
 
 import (
-	"bytes"
 	"cmp"
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
-	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/deploycfg"
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/pki/renewal"
 
 	"go.yaml.in/yaml/v3"
 )
 
-type settings struct {
-	deploycfg.File `yaml:",inline"`
-
-	path      string
-	Transport struct {
-		Listen           *endpoints
-		Advertise        endpoints
-		HideEndpoints    bool   `yaml:"hide_endpoints"`
-		SocketMark       uint32 `yaml:"socket_mark"`
-		ALPN             string
-		CurvePreferences []string `yaml:"curve_preferences"`
-	}
-	Probe struct {
-		Interval         time.Duration
-		FailureThreshold int `yaml:"failure_threshold"`
-	}
-	DialTimeout time.Duration `yaml:"dial_timeout"`
-}
-
 type config struct {
 	logger *log.Logger
 	*settings
-	host     Options
-	cluster  pki.Cluster
-	opts     waysplice.Options
-	bindings []deploycfg.Binding
-	meshDial func(context.Context, netip.AddrPort) (net.Conn, error)
+	host           Options
+	interfaceIndex int
+	cluster        pki.Cluster
+	opts           waysplice.Options
+	bindings       []forwardBinding
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {
@@ -79,28 +52,58 @@ func readCertificate(path string) (*x509.Certificate, error) {
 	return certs[0], nil
 }
 
-func sameCertificateChains(a, b waysplice.LocalCertificates) bool {
-	return slices.EqualFunc(a.Node.Certificate, b.Node.Certificate, bytes.Equal) && slices.EqualFunc(a.Grant, b.Grant, bytes.Equal)
+type deploymentCredentials struct {
+	waysplice.LocalCertificates
+	root, cluster *x509.Certificate
+	identity      pki.Identity
 }
 
-func loadCredentials(c deploycfg.PKI) (waysplice.LocalCertificates, []*x509.Certificate, error) {
-	var set waysplice.LocalCertificates
-	pair, err := tls.LoadX509KeyPair(c.Cert, c.Key)
+func (c credentialFiles) load() (deploymentCredentials, error) {
+	var set deploymentCredentials
+	root, err := readCertificate(c.RootCA)
 	if err != nil {
-		return set, nil, err
+		return set, err
+	}
+	set.root = root
+	data, err := keyfile.Read(c.Key)
+	if err != nil {
+		return set, err
+	}
+	defer clear(data)
+	key, err := pki.ParseKeyPEM(data, "")
+	if err != nil {
+		return set, fmt.Errorf("%s: %w", c.Key, err)
+	}
+	certs, err := readChain(c.Cert)
+	if err != nil {
+		return set, err
+	}
+	if !pki.MatchesKey(key, certs[0]) {
+		return set, errors.New("node key does not match certificate")
+	}
+	set.Node = tls.Certificate{Leaf: certs[0], PrivateKey: key}
+	for _, cert := range certs {
+		set.Node.Certificate = append(set.Node.Certificate, cert.Raw)
 	}
 	chain, err := readChain(c.Grant)
 	if err != nil {
-		return set, nil, err
+		return set, err
 	}
 	if len(chain) < 2 {
-		return set, nil, errors.New("grant requires a leaf and its cluster CA")
+		return set, errors.New("grant requires a leaf and its cluster CA")
 	}
-	set.Node = pair
+	if !pki.MatchesKey(key, chain[0]) {
+		return set, errors.New("node key does not match grant")
+	}
 	for _, cert := range chain {
 		set.Grant = append(set.Grant, cert.Raw)
 	}
-	return set, chain, nil
+	set.cluster = chain[len(chain)-1]
+	set.identity, err = pki.ReadIdentity(chain[0])
+	if err != nil {
+		return set, fmt.Errorf("%s: %w", c.Grant, err)
+	}
+	return set, nil
 }
 
 func (c *settings) resolve(path string) string {
@@ -110,57 +113,29 @@ func (c *settings) resolve(path string) string {
 	return filepath.Join(filepath.Dir(c.path), path)
 }
 
-func readYAML(path string, dst any) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if err = d.Decode(dst); err != nil {
-		return fmt.Errorf("%s: %w", path, err)
-	}
-	if err = d.Decode(new(any)); err != io.EOF {
-		return fmt.Errorf("%s: expected a single YAML document", path)
-	}
-	return nil
-}
-
-func (c *settings) readCRLFiles() ([][]byte, error) {
-	var lists [][]byte
-	for _, path := range c.Revocation.Files {
-		data, err := os.ReadFile(c.resolve(path))
-		if err != nil {
-			return nil, err
-		}
-		lists = append(lists, data)
-	}
-	return lists, nil
-}
-
 func readSettings(path string) (*settings, error) {
-	c := settings{path: path}
-	if err := readYAML(path, &c); err != nil {
+	file, err := os.Open(path)
+	if err != nil {
 		return nil, err
+	}
+	defer file.Close() //nolint:errcheck // Input only.
+	c := settings{path: path}
+	decoder := yaml.NewDecoder(file)
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&c); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		return nil, fmt.Errorf("%s: expected a single YAML document", path)
 	}
 	pkiPath := func(path, name string) string {
 		return c.resolve(cmp.Or(path, filepath.Join("pki", name)))
 	}
 	c.PKI.RootCA = pkiPath(c.PKI.RootCA, "root.pem")
-
 	c.PKI.Cert = pkiPath(c.PKI.Cert, "node.pem")
 	c.PKI.Key = pkiPath(c.PKI.Key, "node.key")
 	c.PKI.Grant = pkiPath(c.PKI.Grant, "grant.pem")
-
-	for role, bases := range c.PKI.Renew {
-		urls, err := pkihttp.NormalizeServiceURLs(bases)
-		if (role != renewal.Identity && role != renewal.Grant) || len(urls) == 0 || err != nil {
-			return nil, fmt.Errorf("pki.renew: invalid role or certificate services for %q", role)
-		}
-		c.PKI.Renew[role] = urls
-	}
-	c.Interface.Mode = cmp.Or(c.Interface.Mode, deploycfg.DefaultMode)
-
+	c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
 	return &c, nil
 }
 
@@ -175,49 +150,33 @@ func loadConfig(path string, opts Options) (*config, error) {
 	}
 
 	c := &config{settings: file, host: opts, logger: log.New(cmp.Or(opts.Diagnostics, io.Discard), "", 0)}
+	set, err := c.PKI.load()
+	if err != nil {
+		return nil, err
+	}
 	auth := &c.opts.Auth
-	auth.AllowUnknownRevocation = !c.Revocation.IsRequired()
-	if auth.RootCA, err = readCertificate(c.PKI.RootCA); err != nil {
-		return nil, err
-	}
-	set, chain, err := loadCredentials(c.PKI)
-	if err != nil {
-		return nil, err
-	}
-	id, err := pki.ReadIdentity(chain[0])
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", c.PKI.Grant, err)
-	}
-	auth.ClusterCA = chain[len(chain)-1]
+	auth.RootCA, auth.ClusterCA = set.root, set.cluster
+	id := set.identity
 	if err := auth.ClusterCA.CheckSignatureFrom(auth.RootCA); err != nil {
 		return nil, fmt.Errorf("cluster CA signature: %w", err)
 	}
-	if auth.CRLs, err = c.readCRLFiles(); err != nil {
-		return nil, err
-	}
-	auth.CRLCacheDir = c.resolve(cmp.Or(c.Revocation.CacheDir, ".waysplice/crls"))
-	if c.PKI.ServiceRoots != "" {
-		data, e := os.ReadFile(c.resolve(c.PKI.ServiceRoots))
-		if e != nil {
-			return nil, e
-		}
-		auth.ServiceRoots = x509.NewCertPool()
-		if !auth.ServiceRoots.AppendCertsFromPEM(data) {
-			return nil, errors.New("pki.service_roots: no certificates")
-		}
-	}
-	auth.Certificates = set
+	auth.Certificates = set.LocalCertificates
 	c.cluster, err = pki.ReadClusterCA(auth.ClusterCA)
 	if err != nil {
 		return nil, err
 	}
+	c.opts.MaxSessions = c.MaxSessions
 	c.opts.MaxCircuits = cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
 	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.opts.MaxCircuits/2+c.opts.MaxCircuits%2)
-	c.opts.Topology, err = c.Topology(id)
+	c.opts.Topology, err = c.topology(id)
 	if err != nil {
 		return nil, err
 	}
-	if c.opts.PathPolicy, err = c.PathPolicy.Parse(); err != nil {
+	if c.opts.Firewall, err = parseFirewall(c.Firewall); err != nil {
+		return nil, err
+	}
+	c.Firewall = yaml.Node{}
+	if c.opts.PathPolicy, err = c.PathPolicy.parse(); err != nil {
 		return nil, fmt.Errorf("path_policy: %w", err)
 	}
 	if c.Interface.Mode == "tun" && runtime.GOOS != "linux" {
@@ -226,7 +185,7 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err := c.prepareTransport(); err != nil {
 		return nil, err
 	}
-	if c.bindings, err = c.Bindings(id); err != nil {
+	if c.bindings, err = c.forwardBindings(id.Addresses); err != nil {
 		return nil, err
 	}
 	return c, nil

@@ -1,7 +1,9 @@
 package waysplice
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
@@ -15,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 
@@ -23,11 +26,12 @@ import (
 
 // The first byte on each application stream selects its wire format.
 const (
-	opPing    byte = 0x01
-	opHello   byte = 0x02
-	opLookup  byte = 0x03
-	opCircuit byte = 0x04
-	opIP      byte = 0x05
+	opPing         byte = 0x01
+	opHello        byte = 0x02
+	opLookup       byte = 0x03
+	opCircuit      byte = 0x04
+	opIP           byte = 0x05
+	opCircuitProbe byte = 0x06
 )
 
 const (
@@ -96,7 +100,9 @@ type session struct {
 	peer                          PeerID
 	instance                      InstanceID
 	registeredAt, lastAlive       time.Time
+	lastTraffic                   time.Time // Protected by n.mu. Probes and advertisements do not extend residency.
 	localIdentity, remoteIdentity pki.Identity
+	filterPeer                    firewall.Peer
 	remoteIPLimit                 int
 	localEndpoint                 netip.AddrPort
 	forwardedContact              netip.AddrPort // Configured TCP contact when the host dialer remaps it.
@@ -104,6 +110,7 @@ type session struct {
 	endpoint                      netip.AddrPort
 	path                          []PeerID
 	state                         tls.ConnectionState
+	serials                       pathSerials // Lazily formatted under Node.mu.
 	outgoing                      bool
 	q                             *quic.Conn
 	mux                           *yamux.Session
@@ -202,7 +209,7 @@ func (n *Node) attachQUIC(parent context.Context, q *quic.Conn, peer PeerID, out
 		return nil, err
 	}
 	s.localEndpoint = addrPort(q.LocalAddr())
-	return n.register(s)
+	return n.registerSession(s)
 }
 
 // exchangeDeadline caps a single exchange by both the caller and the node.
@@ -279,32 +286,44 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 		s.close()
 		return nil, ctx.Err()
 	}
-	return n.register(s)
+	return n.registerSession(s)
 }
 
-func (n *Node) register(s *session) (*session, error) {
+func (n *Node) registerSession(s *session) (registered *session, err error) {
+	defer func() {
+		if registered != s {
+			s.close()
+		}
+	}()
 	if len(s.path) > 0 && (s.path[0] != n.id || s.path[len(s.path)-1] != s.peer) {
-		s.close()
 		return nil, ErrPathPolicy
+	}
+	// Bind conntrack to credentials and the remote run, independent of transport.
+	local, remote := sha256.Sum256(s.localGrant[0].Raw), sha256.Sum256(s.remoteGrant[0].Raw)
+	binding := sha256.New()
+	binding.Write(s.peer[:])
+	binding.Write(s.instance[:])
+	binding.Write(local[:])
+	binding.Write(remote[:])
+	s.filterPeer = firewall.Peer{
+		ID: s.peer, Groups: s.remoteIdentity.Groups,
+		Local: s.localIdentity.Addresses, Binding: [sha256.Size]byte(binding.Sum(nil)),
 	}
 	s.refreshBudget()
 	ctx, cancel := context.WithTimeout(n.ctx, n.o.DialTimeout)
 	defer cancel()
 	for {
 		if n.reviewing.Load() {
-			s.close()
 			return nil, ErrPolicyUpdating
 		}
 		p := n.policy.Load()
 		end, err := s.authorizationDeadline(ctx, p)
 		if err != nil {
-			s.close()
 			return nil, err
 		}
 		n.mu.Lock()
 		if n.reviewing.Load() {
 			n.mu.Unlock()
-			s.close()
 			return nil, ErrPolicyUpdating
 		}
 		if n.policy.Load() == p {
@@ -313,12 +332,16 @@ func (n *Node) register(s *session) (*session, error) {
 		}
 		n.mu.Unlock()
 	}
+	if !n.cred.Load().coversGrant(s.localIdentity) {
+		n.mu.Unlock()
+		return nil, ErrPathPolicy
+	}
 	if err := n.admitSessionLocked(s); err != nil {
 		n.mu.Unlock()
-		s.close()
 		return nil, err
 	}
 	s.registeredAt = time.Now()
+	s.lastTraffic = s.registeredAt
 	s.lastAlive = s.registeredAt
 	s.lastProbe = s.registeredAt
 	if intro, ok := n.discovered[s.peer]; ok && !intro.retryAfter.IsZero() {
@@ -329,37 +352,23 @@ func (n *Node) register(s *session) (*session, error) {
 	firstPath := paths == nil
 	if firstPath {
 		paths = &peerPaths{lastCanary: s.registeredAt}
+	}
+	reuse, replaced := paths.matchSessionLocked(s)
+	if reuse != nil {
+		n.mu.Unlock()
+		return reuse, nil
+	}
+	if replaced == nil && n.sessionCount >= n.o.MaxSessions {
+		replaced = n.idleSessionLocked(s.registeredAt)
+		if replaced == nil {
+			n.mu.Unlock()
+			return nil, ErrQueueFull
+		}
+	}
+	if firstPath {
 		n.peers[s.peer] = paths
 	}
-	var replaced, standby *session
-	sameFamily := 0
-	remote := s.contactEndpoint()
-	for _, old := range paths.sessions {
-		if old.kind != s.kind || old.outgoing != s.outgoing || !slices.Equal(old.path, s.path) || old.closed.Load() || !n.sessionAllowedLocked(old) {
-			continue
-		}
-		previous := old.contactEndpoint()
-		if s.kind == "relay" || s.outgoing && previous == remote {
-			n.mu.Unlock()
-			s.close()
-			return old, nil
-		}
-		if previous.Addr().BitLen() != remote.Addr().BitLen() {
-			continue
-		}
-		// Distinct source ports on one listener can represent different NAT paths.
-		if !s.outgoing && previous == remote && old.localEndpoint == s.localEndpoint {
-			replaced = old
-			break
-		}
-		sameFamily++
-		if standby == nil || standby == paths.active {
-			standby = old
-		}
-	}
-	if replaced == nil && sameFamily >= maxDirectPerFamily {
-		replaced = standby
-	}
+	n.sessionCount++
 	s.ctx, s.cancel = context.WithCancel(n.ctx)
 	paths.sessions = append(paths.sessions, s)
 	if n.pathRegistered != nil {
@@ -464,6 +473,8 @@ func (s *session) request(ctx context.Context, op byte, body []byte, limit int) 
 		return nil, err
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
+	defer stop()
 	return readFrame(c, limit)
 }
 
@@ -524,7 +535,14 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 			n.receiveIP(s, b)
 		}
 	}
-	b, err := readFrame(c, maxControlFrame)
+	limit := maxControlFrame
+	if op[0] == opCircuitProbe {
+		if len(s.path) > 0 {
+			return
+		}
+		limit = circuitProbeSize
+	}
+	b, err := readFrame(c, limit)
 	if err != nil {
 		return
 	}
@@ -534,7 +552,7 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 	switch op[0] {
 	case opHello:
 		var a advert
-		if json.Unmarshal(b, &a) != nil {
+		if !decodeControl(b, &a) || a.Seen < 0 {
 			return
 		}
 		n.receiveAdvert(s, a)
@@ -549,6 +567,8 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		}
 	case opLookup:
 		n.handleLookup(s, c, b)
+	case opCircuitProbe:
+		n.handleCircuitProbe(s, c, b)
 	case opCircuit:
 		if len(s.path) == 0 {
 			owned = !n.forwardCircuit(s, c, b)
@@ -560,9 +580,18 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 // exceeds the UDP payload limit, so this local query never emits a packet.
 func (s *session) refreshBudget() {
 	if s.q != nil {
-		var limit *quic.DatagramTooLargeError
-		if errors.As(s.q.SendDatagram(s.n.sizeQuery), &limit) {
+		if limit, ok := errors.AsType[*quic.DatagramTooLargeError](s.q.SendDatagram(s.n.sizeQuery)); ok {
 			s.budget.Store(limit.MaxDatagramPayloadSize)
 		}
 	}
+}
+
+// A single wire encoding also excludes duplicate fields, alternate spellings,
+// unknown members and nulls that encoding/json would silently ignore.
+func decodeControl(data []byte, dst any) bool {
+	if json.Unmarshal(data, dst) != nil {
+		return false
+	}
+	canonical, err := json.Marshal(dst)
+	return err == nil && bytes.Equal(canonical, data)
 }

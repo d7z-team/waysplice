@@ -40,7 +40,7 @@ func TestIssuanceAndCMS(t *testing.T) {
 	require.NoError(t, err)
 	req, err := CreateCSR(interKey, pkix.Name{CommonName: "issuer"})
 	require.NoError(t, err)
-	profile.Scope = nil
+	profile.Scope = &Scope{Network: "mesh", Groups: []string{"Dev", "Ops"}}
 	profile.Subject = req.Subject
 	profile.MaxPathLen = 0
 	clusterIssuer := Issuer{Chain: []*x509.Certificate{root}, Signer: key}
@@ -68,11 +68,14 @@ func TestIssuanceAndCMS(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			req, err := CreateCSR(signer, pkix.Name{CommonName: name})
 			require.NoError(t, err)
-			enrollment := GrantProfile{Name: name, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh"}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
+			enrollment := GrantProfile{Name: name, IPv4: netip.MustParseAddr("10.0.0.1"), IPv6: netip.MustParseAddr("fd42::1"), Scope: Scope{Network: "mesh", Groups: []string{"Ops", "Dev"}}, PublicKeyHash: sha256.Sum256(req.RawSubjectPublicKeyInfo), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute)}
 			peer, err := NewPeerID(req.PublicKey)
 			require.NoError(t, err)
 			leaf, err := issuer.IssueGrant(req, enrollment)
 			require.NoError(t, err)
+			member, err := ReadIdentity(leaf)
+			require.NoError(t, err)
+			require.Equal(t, []string{"Dev", "Ops"}, member.Groups)
 			crt := tls.Certificate{Certificate: [][]byte{leaf.Raw, inter.Raw, root.Raw}, PrivateKey: signer}
 			wire, err := SignObject("team", "introduction", []byte("original content"), crt)
 			require.NoError(t, err)

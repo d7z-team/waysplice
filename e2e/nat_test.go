@@ -10,19 +10,13 @@ import (
 	"gopkg.d7z.net/waysplice"
 
 	"github.com/stretchr/testify/require"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
-
-type forwardHeader struct{ network *network }
-
-func (h forwardHeader) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
-	h.network.forwardHeaders.Store(pkt, pkt.NetworkHeader().View())
-	return true, false
-}
 
 type ports struct{ src, dst uint16 }
 
@@ -64,11 +58,9 @@ func (g gateway) install(t *testing.T, n *network) {
 	n.mu.Lock()
 	n.gates[linkAddress{g.wan, g.public.Addr()}] = &natGate{g.filter, make(map[netip.AddrPort]map[netip.AddrPort]bool)}
 	n.mu.Unlock()
-	// gVisor reads the ingress TTL after DeepCopyForForwarding,
-	// which may recycle its backing chunk. Retain the header across dispatch.
-	forward := s.IPTables().GetTable(stack.FilterID, false)
-	forward.Rules[forward.BuiltinChains[stack.Forward]].Matchers = []stack.Matcher{forwardHeader{network: n}}
-	s.IPTables().ReplaceTable(stack.FilterID, forward, false)
+	retainIPv4Headers(s, func(pkt *stack.PacketBuffer, h *buffer.View) {
+		n.forwardHeaders.Store(pkt, h)
+	})
 	table := s.IPTables().GetTable(stack.NATID, false)
 	all := addr("255.255.255.255")
 	filter := stack.EmptyFilter4()

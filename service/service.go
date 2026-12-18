@@ -6,16 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/ipdevice"
-	"gopkg.d7z.net/waysplice/internal/pkihttp"
 	"gopkg.d7z.net/waysplice/service/internal/localsocket"
 	"gopkg.d7z.net/waysplice/service/localapi"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
@@ -24,9 +23,6 @@ import (
 
 // Options connects a deployment to its host. The zero value uses the system network.
 type Options struct {
-	// DialMeshTCP connects through the host VPN only, without physical fallback.
-	// Native TUN and netstack modes provide their own mesh dialer.
-	DialMeshTCP func(context.Context, netip.AddrPort) (net.Conn, error)
 	SocketPath  string
 	Diagnostics io.Writer
 	// OpenInterface creates the device for external mode. Each Read or Write transfers
@@ -34,7 +30,8 @@ type Options struct {
 	// writes. Ownership transfers to the service when this callback succeeds.
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
 	// SocketControl runs before binding physical listeners or dialing physical TCP,
-	// host CRL and renewal services, and their DNS servers. It is mutually exclusive with socket_mark.
+	// CRL and OCSP endpoints, and their DNS servers. It is mutually exclusive with
+	// transport.socket_mark and transport.interface.
 	SocketControl func(network, address string, conn syscall.RawConn) error
 }
 
@@ -53,7 +50,9 @@ type Service struct {
 	cancel   context.CancelCauseFunc
 	node     *waysplice.Node
 	forwards []localapi.ForwardStatus
-	requests chan managementRequest
+	config   *config
+	trust    *trustPolicy
+	reload   chan struct{}
 	done     chan struct{}
 	err      error
 }
@@ -73,7 +72,7 @@ func Check(ctx context.Context, path string, opts Options) error {
 	}
 	defer node.Close()
 	if c.Interface.Mode == "tun" {
-		err = (waysplicetun.Options{Name: c.Interface.Name, MTU: c.Interface.MTU, RouteTable: c.Interface.RouteTable}).Validate(node)
+		err = c.tunOptions().Validate(node)
 	} else {
 		_, err = node.LinkMTU(c.Interface.MTU)
 	}
@@ -84,7 +83,7 @@ func Check(ctx context.Context, path string, opts Options) error {
 	return context.Cause(ctx)
 }
 
-// Start returns when management and recovery resources are running. Data-plane
+// Start returns when deployment resources are running. Data-plane
 // authorization is reported by Status in Snapshot.Node.Ready. Canceling ctx stops the service.
 func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	c, err := loadConfig(path, opts)
@@ -92,10 +91,10 @@ func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	s := &Service{ctx: ctx, cancel: cancel, requests: make(chan managementRequest), done: make(chan struct{})}
+	s := &Service{ctx: ctx, cancel: cancel, config: c, reload: make(chan struct{}, 1), done: make(chan struct{})}
 	ready := make(chan struct{})
 	go func() {
-		s.err = s.run(c, ready)
+		s.err = s.run(ready)
 		if s.err != nil {
 			s.err = fmt.Errorf("%s: %w", path, s.err)
 		}
@@ -131,13 +130,15 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 		return nil, nil, err
 	}
 	opts := c.host
-	if c.Transport.SocketMark != 0 && opts.SocketControl != nil {
-		return nil, nil, errors.New("configure either SocketControl or transport.socket_mark")
-	}
-	if !check && c.Interface.Mode == "external" {
-		if opts.OpenInterface == nil {
-			return nil, nil, errors.New("external mode requires OpenInterface")
+	if !check && c.Transport.Interface != "" {
+		link, err := c.transportInterface()
+		if err != nil {
+			return nil, nil, err
 		}
+		c.interfaceIndex = link.Index
+	}
+	if !check && c.Interface.Mode == "external" && opts.OpenInterface == nil {
+		return nil, nil, errors.New("external mode requires OpenInterface")
 	}
 	management := c.Management || opts.SocketPath != ""
 	if management && runtime.GOOS != "linux" {
@@ -151,22 +152,19 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 		return nil, nil, err
 	}
 	c.opts.Auth.CheckChain = revoked.check
-	c.meshDial = opts.DialMeshTCP
-	c.opts.Auth.DialMeshTCP = func(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
-		if c.meshDial == nil {
-			return nil, pkihttp.ErrMeshUnavailable
-		}
-		return c.meshDial(ctx, address)
-	}
 	node, err := c.newNode(ctx, check)
 	if err != nil {
+		// A recreated link can be up before its listen addresses have returned.
+		if c.interfaceIndex != 0 && errors.Is(err, syscall.EADDRNOTAVAIL) {
+			return nil, nil, fmt.Errorf("%w: %w", ErrInterfaceUnavailable, err)
+		}
 		return nil, nil, err
 	}
 	return node, revoked, nil
 }
 
-func (s *Service) run(c *config, ready chan struct{}) error {
-	ctx := s.ctx
+func (s *Service) run(ready chan struct{}) error {
+	ctx, c := s.ctx, s.config
 	opts := c.host
 	node, revoked, err := c.prepare(ctx, false)
 	if err != nil {
@@ -175,17 +173,16 @@ func (s *Service) run(c *config, ready chan struct{}) error {
 	defer node.Close()
 	logger := c.logger
 
-	s.node = node
+	s.node, s.trust = node, revoked
 	var tasks []func() error
 	var network *waysplicegvisor.Network
 	switch c.Interface.Mode {
 	case "tun":
-		device, err := waysplicetun.Open(node, waysplicetun.Options{Name: c.Interface.Name, MTU: c.Interface.MTU, RouteTable: c.Interface.RouteTable})
+		device, err := waysplicetun.Open(node, c.tunOptions())
 		if err != nil {
 			return err
 		}
 		defer device.Close()
-		c.meshDial = device.DialTCP
 		tasks = append(tasks, func() error { return device.Run(ctx) })
 	case "external":
 		mtu, err := node.LinkMTU(c.Interface.MTU)
@@ -220,7 +217,6 @@ func (s *Service) run(c *config, ready chan struct{}) error {
 			return err
 		}
 		defer network.Close()
-		c.meshDial = network.DialTCP
 	}
 	var bound []io.Closer
 	defer func() {
@@ -275,5 +271,20 @@ func (s *Service) run(c *config, ready chan struct{}) error {
 		return err
 	}
 	close(ready)
-	return c.monitor(ctx, node, revoked, s.requests)
+	if c.interfaceIndex != 0 {
+		timer := time.NewTicker(time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			case <-timer.C:
+				if _, err := c.transportInterface(); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	<-ctx.Done()
+	return context.Cause(ctx)
 }

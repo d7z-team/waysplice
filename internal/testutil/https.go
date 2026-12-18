@@ -1,4 +1,4 @@
-// Package testutil provides HTTPS fixtures for the node and signing service tests.
+// Package testutil provides HTTPS fixtures for the revocation tests.
 package testutil
 
 import (

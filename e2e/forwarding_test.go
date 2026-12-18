@@ -2,6 +2,7 @@ package e2e_test
 
 import (
 	"bytes"
+	"flag"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -21,6 +22,8 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
+
+var patchedGVisor = flag.Bool("patched-gvisor", false, "verify deployed gVisor forwarding without the lab header guard")
 
 // Observe what actually reaches the downstream wire after the Waysplice hop.
 type observedLAN struct {
@@ -44,6 +47,13 @@ func (lan *observedLAN) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Er
 func TestNodeGVisorForwardingAndDetach(t *testing.T) {
 	client, gateway := forwardingPair(t)
 	a, g, h := newStack(t), newStack(t), newStack(t)
+	var pinnedIPv4 atomic.Bool
+	if !*patchedGVisor {
+		retainIPv4Headers(g, func(_ *stack.PacketBuffer, h *buffer.View) {
+			pinnedIPv4.Store(true)
+			t.Cleanup(h.Release)
+		})
+	}
 	var ingress4, ingress6 atomic.Bool
 	epA, err := waysplicegvisor.NewEndpoint(client, waysplicegvisor.Options{ObserveReceive: func(from waysplice.PeerID, packet []byte) {
 		if from != gateway.ID() {
@@ -124,6 +134,9 @@ func TestNodeGVisorForwardingAndDetach(t *testing.T) {
 		require.Equal(t, bytes.Repeat([]byte("x"), 1200), buf[:n])
 	}
 
+	if !*patchedGVisor {
+		require.True(t, pinnedIPv4.Load(), "IPv4 forwarding must hold the original header through the TTL read")
+	}
 	require.True(t, ingress4.Load() && ingress6.Load())
 	require.EqualValues(t, ipv4.DefaultTTL-1, observed.ttl4.Load())
 	require.EqualValues(t, ipv6.DefaultTTL-1, observed.ttl6.Load())

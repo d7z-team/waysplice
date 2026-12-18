@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/pem"
@@ -37,17 +37,53 @@ func cliExecutable(t *testing.T) (string, []string) {
 	t.Helper()
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	data, err := os.ReadFile(exe)
-	require.NoError(t, err)
-	name := "waysplice"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
 	dir := t.TempDir()
-	path := filepath.Join(dir, name)
-	require.NoError(t, os.WriteFile(path, data, 0o755))
+	path := exe
+	if runtime.GOOS != "windows" {
+		// The Bash walkthrough invokes the same executable by name.
+		path = filepath.Join(dir, "waysplice")
+		require.NoError(t, os.Symlink(exe, path))
+	}
 	env := append(os.Environ(), "WAYSPLICE_INTERNAL_TEST_CLI=1", "GORACE=atexit_sleep_ms=0", "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return path, env
+}
+
+// startCLINode captures process diagnostics without blocking the child on a pipe.
+func startCLINode(t *testing.T, exe string, env []string, config string, extra ...string) func() string {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "node.log")
+	log, err := os.Create(logPath)
+	require.NoError(t, err)
+	cmd := exec.Command(exe, append([]string{"run", "--config", config}, extra...)...)
+	cmd.Env, cmd.Stderr = env, log
+	if err := cmd.Start(); err != nil {
+		_ = log.Close()
+		t.Fatal(err)
+	}
+	output := func() string {
+		data, _ := os.ReadFile(logPath)
+		// Ignore a partially written line until the next poll.
+		return string(data[:bytes.LastIndexByte(data, '\n')+1])
+	}
+	t.Cleanup(func() {
+		if runtime.GOOS == "windows" {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		} else {
+			_ = cmd.Process.Signal(os.Interrupt)
+			timeout := time.AfterFunc(5*time.Second, func() { _ = cmd.Process.Kill() })
+			err := cmd.Wait()
+			timeout.Stop()
+			if err != nil {
+				t.Errorf("CLI shutdown: %v", err)
+			}
+		}
+		if t.Failed() {
+			t.Log(output())
+		}
+	})
+	require.NoError(t, log.Close())
+	return output
 }
 
 func TestMain(m *testing.M) {
@@ -60,7 +96,7 @@ func TestMain(m *testing.M) {
 
 // Both command processes know only the hub. The first UDP request must survive
 // discovery, and two TCP proxies must preserve EOF while the target writes a reply.
-func TestServeProcesses(t *testing.T) {
+func TestRunProcesses(t *testing.T) {
 	onLinux := runtime.GOOS == "linux"
 	if onLinux {
 		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
@@ -112,7 +148,7 @@ func TestServeProcesses(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, demo.WriteCredentials(dir, opts[i].Auth))
 		path := filepath.Join(dir, "node.yml")
-		config := fmt.Sprintf("revocation: {required: false}\nstatic_peers:\n  - tcp://%s\ntransport:\n  listen: {tcp: ['127.0.0.1:0']}\nforwards:\n%s\n", hubListener.Addr(), forward)
+		config := fmt.Sprintf("static_peers:\n  - tcp://%s\ntransport:\n  listen: {tcp: ['127.0.0.1:0']}\nforwards:\n%s\n", hubListener.Addr(), forward)
 		config += "path_policy:\n  peers:\n    fd13::3: direct-only\n"
 		if i == 1 {
 			config += "anycast_ips: [10.13.0.200]\n"
@@ -128,21 +164,24 @@ func TestServeProcesses(t *testing.T) {
 			}
 		}
 		require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
-		cmd := exec.CommandContext(ctx, exe, append([]string{"serve", "-c", path}, socketArgs...)...)
-		cmd.Env = env
-		stderr, err := cmd.StderrPipe()
-		require.NoError(t, err)
-		require.NoError(t, cmd.Start())
-		t.Cleanup(func() {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		})
-		scanner := bufio.NewScanner(stderr)
+		output := startCLINode(t, exe, env, path, socketArgs...)
 		if onLinux {
 			require.Eventually(t, func() bool {
 				s, err := client.Status(ctx, netip.Addr{})
 				return err == nil && s.Node.Ready && s.DirectNeighbors == 1
 			}, 6*time.Second, 10*time.Millisecond)
+			paths, err := client.Paths(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, paths)
+			for _, drain := range []bool{true, false} {
+				status, err := client.SetRelayDraining(ctx, drain)
+				require.NoError(t, err)
+				require.Equal(t, drain, status.Draining)
+			}
+			report, err := client.Reload(ctx)
+			require.NoError(t, err)
+			require.Empty(t, report.Failed)
+			require.Contains(t, report.Unchanged, "credentials")
 			args := append([]string{"status", "--json", "--ip", h.IPv4.String()}, socketArgs...)
 			query := exec.CommandContext(ctx, exe, args...)
 			query.Env = env
@@ -184,31 +223,25 @@ func TestServeProcesses(t *testing.T) {
 				}, mesh)
 			}
 		} else {
-			// These platforms expose process diagnostics through stderr.
-			ready, connected := false, false
-			for scanner.Scan() {
-				line := scanner.Text()
-				if i == 0 && strings.HasPrefix(line, "forward ") {
+			// On platforms without local management, wait for the hub connection in stderr.
+			require.Eventually(t, func() bool {
+				log := output()
+				return strings.Contains(log, "ready ") && strings.Contains(log, "connected "+h.ID.String()+" at ")
+			}, 6*time.Second, 10*time.Millisecond)
+			if i == 0 {
+				for line := range strings.SplitSeq(output(), "\n") {
 					fields := strings.Fields(line)
-					if fields[1] == "tcp" {
-						tcpAddr = fields[2]
-					} else {
-						udpAddr = fields[2]
+					if len(fields) >= 3 && fields[0] == "forward" {
+						switch fields[1] {
+						case "tcp":
+							tcpAddr = fields[2]
+						case "udp":
+							udpAddr = fields[2]
+						}
 					}
 				}
-				t.Log(line)
-				ready = ready || strings.HasPrefix(line, "ready ")
-				connected = connected || strings.HasPrefix(line, "connected "+h.ID.String()+" at ")
-				if ready && connected {
-					break
-				}
 			}
-			require.True(t, ready && connected, "process must register its own entrypoint path before its first lookup")
 		}
-		go func() {
-			for scanner.Scan() {
-			}
-		}()
 	}
 	require.Eventually(t, func() bool {
 		_, aliceReady := hub.PreferredPath(a.ID)
@@ -233,7 +266,7 @@ func TestServeProcesses(t *testing.T) {
 	}
 }
 
-func TestServeCheckConfiguration(t *testing.T) {
+func TestRunCheckConfiguration(t *testing.T) {
 	dir := t.TempDir()
 	host := demo.NewHost(1)
 	opts, err := demo.NodeOptions(host)
@@ -248,13 +281,18 @@ func TestServeCheckConfiguration(t *testing.T) {
 	defer listener.Close()
 	config := fmt.Appendf(minimal, "\ntransport: {listen: {tcp: ['%s']}}\n", listener.Addr())
 	require.NoError(t, os.WriteFile(path, config, 0o600))
-	require.NoError(t, executeCLI(t.Context(), []string{"serve", "--check", "--config", path}, io.Discard))
+	require.NoError(t, executeCLI(t.Context(), []string{"run", "--check", "--config", path}, io.Discard))
 	_, err = os.Stat(filepath.Join(dir, ".waysplice"))
 	require.ErrorIs(t, err, os.ErrNotExist, "offline validation must leave deployment files untouched")
+
+	for _, invalid := range []string{"\nunknown_field: true\n", "\n---\nmanagement: true\n"} {
+		require.NoError(t, os.WriteFile(path, append(minimal, invalid...), 0o600))
+		require.ErrorContains(t, executeCLI(t.Context(), []string{"run", "--check", "--config", path}, io.Discard), path)
+	}
 
 	foreign, _, err := demo.NewIssuers()
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pki", "root.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: foreign.Chain[0].Raw}), 0o600))
 	require.NoError(t, os.WriteFile(path, minimal, 0o600))
-	require.ErrorContains(t, executeCLI(t.Context(), []string{"serve", "--check", "--config", path}, io.Discard), "cluster CA signature")
+	require.ErrorContains(t, executeCLI(t.Context(), []string{"run", "--check", "--config", path}, io.Discard), "cluster CA signature")
 }

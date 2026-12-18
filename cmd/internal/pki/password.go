@@ -1,9 +1,9 @@
 package pki
 
 import (
+	"bytes"
 	"context"
 	"crypto"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -11,7 +11,8 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
-	"gopkg.d7z.net/waysplice/pki/issuer"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -44,6 +45,7 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 		if err != nil {
 			return "", err
 		}
+		defer clear(data)
 		value := strings.TrimRight(string(data), "\r\n")
 		if value == "" {
 			return "", errors.New("password file must not be empty")
@@ -87,6 +89,7 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 		if terminal == nil {
 			var data []byte
 			data, readErr = io.ReadAll(input)
+			defer clear(data)
 			value = strings.TrimRight(string(data), "\r\n")
 		} else {
 			value, readErr = terminal.ReadPassword("Password: ")
@@ -118,18 +121,17 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 }
 
 func (p *passwordInput) readKey(cmd *cobra.Command, path string) (crypto.Signer, error) {
-	data, err := os.ReadFile(path)
+	data, err := keyfile.Read(path)
 	if err != nil {
 		return nil, err
 	}
+	defer clear(data)
 	password, err := p.read(cmd, false)
 	if err != nil {
 		return nil, err
 	}
-	if password == "" {
-		if block, _ := pem.Decode(data); block != nil && block.Type == "ENCRYPTED PRIVATE KEY" {
-			return nil, errors.New("encrypted private key requires --password, --password-file or --password-stdin")
-		}
+	if password == "" && bytes.HasPrefix(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+		return nil, errors.New("encrypted private key requires --password, --password-file or --password-stdin")
 	}
-	return issuer.ParseKey(data, password)
+	return pki.ParseKeyPEM(data, password)
 }

@@ -1,36 +1,56 @@
-# 节点身份、签发与证书服务
+# 节点身份与离线签发
 
-普通根签发身份 CA 和集群 CA；节点用身份链认证，用同钥集群授权取得双栈地址和权限。签发完全本地化，实际准入由使用证书的节点验证。[CLI](cli.md) · [完整实验](quickstart.md)
+普通根签发身份 CA 和集群 CA。节点用身份链认证，用同钥集群授权取得双栈地址和权限。签发完全本地化，实际准入由使用证书的节点验证。[CLI](cli.md) · [完整实验](quickstart.md)
 
 ## 签发证书
 
-```sh
-waysplice pki keygen --out node.key
-waysplice pki request --key node.key --out node.csr
-waysplice pki inspect --in node.csr --fingerprint spki
-waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
-  --approved-key HEX --crl-url https://pki.example/root/v1/crl --out node.pem
-```
+1. 在节点上生成私钥和 CSR。签发者通过独立渠道核对公钥指纹，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
+2. 签发者维护地址占用、签发与吊销台账。使用外部 OCSP 时将签发序列号登记给响应者。集群 CA 由根直接签发，站点 CA 必须显式获得上级允许的 IPv4 和 IPv6 范围。路由、分组和服务地址按级委派。[角色参数](cli.md#角色参数组合) · [地址分配](addressing.md#签发和分配)
+3. 在节点部署下列文件。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
 
-HEX 必须由签发者独立核对。身份与授权可任意顺序签发，grant 不需要先取得身份。CRL URI 只签入扩展，服务可以尚未上线；签发端不查询上级吊销状态。
+| 默认文件 | 内容与顺序 |
+| --- | --- |
+| `pki/root.pem` | 普通自签根 |
+| `pki/node.key` | 节点明文 PKCS#8 私钥，限制为服务账户可读 |
+| `pki/node.pem` | 节点身份叶、可选身份中间 CA |
+| `pki/grant.pem` | 同钥授权叶、可选站点 CA、固定集群 CA |
 
-CA 私钥可用 `keygen --password-stdin` 加密保存；后续命令的口令来源见 [CLI 参考](cli.md#密钥口令)。
+私钥文件为单个 PEM 块，上限 64 KiB。CA 私钥可[加密保存](cli.md#密钥口令)。加密格式使用 PBES2、PBKDF2-HMAC-SHA256、16 字节盐和 AES-256-CBC。生成时迭代 600,000 次，读取时接受 600,000 至 2,000,000 次。
 
-输出为叶在前的 PEM 链，普通根单独安装；授权文件止于集群 CA。普通根自动初始化，其他全新 CA 使用 `init --first`。集群 CA 默认允许一层下级 CA，身份和站点 CA 默认不允许下级 CA，根默认两层。网段、路由和服务地址不得超出上级委派。[角色参数](cli.md#角色参数组合)
+## 证书分组
+
+签发者在集群授权中指定成员分组，例如 `issue grant --groups Ops,Web`。每组为 1 至 32 个 ASCII 字母或数字，区分大小写，最多 16 组。用半角逗号分隔，禁止空格、空项和重复。无组时省略参数。分组会随授权链和签名介绍提供给对端，适合用作[防火墙条件](serve-config.md#防火墙)。
+
+集群 CA 可以签发任意合法分组。站点 CA 用 `issue ca --permit-groups Ops,Web` 指定可委派的集合，下级 CA 和成员都只能取得其子集。未列出分组或没有 mesh 扩展的站点 CA 只能签发无组授权。普通根、身份链和集群 CA 证书不填分组。[Go 签发示例](../examples/pki/main.go)
 
 ## 信任与授权
 
-节点验证身份链、授权链、公钥一致性和本地策略。中间 CA 被吊销后，实际验证路径包含它的证书均不能获得准入；固定根的撤信任由部署者更新配置。每次新连接重新认证；新握手使用新凭据，旧连接继续按实际握手凭据复核。
+节点验证身份链、授权链、公钥一致性和本地策略。中间 CA 被吊销后，实际验证路径包含它的证书均不能获得准入。更换信任根需由部署者更新配置并重启。换证后的新握手使用新凭据，旧连接继续按实际握手凭据复核。
 
-静态入口获准接收本机授权，部署者须选择可信入口。移除入口时同步更新拨号方配置；密钥泄漏用 PeerID 拒绝规则覆盖同钥材料。[宿主授权](integration.md#选择本机安全策略)
+静态入口获准接收本机授权，部署者须选择可信入口。移除入口时同步更新拨号方配置。密钥泄漏用 PeerID 拒绝规则覆盖同钥材料。[宿主授权](integration.md#选择本机安全策略)
+
+## Go 签发与验证
+
+- 用 `pki.GenerateKey` 或已有的 `crypto.Signer` 签发。`pki.EncodeKeyPEM` 和 `pki.ParseKeyPEM` 读写单个 PKCS#8 密钥，空口令对应明文。
+- `pki.Issuer` 提供 `IssueCA`、`IssueNode` 和 `IssueGrant`。通过 `CRLURLs` 和 `OCSPURLs` 写入吊销端点。`CAProfile.MaxPathLen` 为零时只许签叶证书。`SignatureAlgorithm` 取零值时由 Go 按签发密钥选择。[站点 CA 示例](../examples/pki/main.go)
+- `pki.VerifyNode` 按用途返回身份公钥指纹和验证路径。将该指纹和固定集群传入 `pki.VerifyGrant`，核验同钥授权。[节点加载与复核](integration.md#热加载与宿主授权)
 
 ## 证书规范
 
-对接外部 PKI 时，在 `Auth.RootCA` 配置身份和授权链共用的普通自签根，省略 EKU，成员网段及 mesh 权限由集群 CA 声明。可用 `pki.ValidateRoot` 检查根的配置。身份中间 CA 的 EKU 恰好为 clientAuth 和 serverAuth，集群及站点 CA 的 EKU 恰好为 codeSigning。每级 CA 的基本约束独立限制下级深度；CA 使用 `keyCertSign`，证书服务还要求直属 CA 具有 `cRLSign`。集群 CA 必须由普通根直属签发。
+对接外部 PKI 时，先用 `pki.ValidateRoot` 校验普通根。各级 CA 使用 `keyCertSign`，签署 CRL 时还需 `cRLSign`。每级基本约束独立限制下级深度。
 
-普通根或其身份中间 CA 签发节点叶，主体仅含 `CN=mesh node`，密钥用途为 digitalSignature，扩展密钥用途为 clientAuth、serverAuth 和私有节点 EKU（mesh 扩展 OID 后接 `.1`）。`VerifyNode` 接受的 X.509 扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识和可选的 CRL 分发点（OID `2.5.29.31`）。TLS 链依次装入身份叶和身份中间 CA。[签发和校验 API](integration.md#热加载与宿主授权)
+| 角色 | 扩展密钥用途（EKU） | 身份与范围 |
+| --- | --- | --- |
+| 普通根 | 省略 | 自签，身份和授权链共用，省略 mesh 扩展与 IP 名称约束。 |
+| 身份中间 CA | 仅 `clientAuth`、`serverAuth` | 省略 mesh 扩展与 IP 名称约束。 |
+| 节点身份叶 | `clientAuth`、`serverAuth` 和私有节点 EKU（下述 OID 后接 `.1`） | 由普通根或身份中间 CA 签发。主体仅 `CN=mesh node`，密钥用途仅 `digitalSignature`。 |
+| 集群 CA | 仅 `codeSigning` | 普通根直接签发。`cluster` 为真，IP 名称约束恰好允许一个 IPv4 和一个 IPv6 成员网段。 |
+| 站点 CA | 仅 `codeSigning` | 从上级委派双栈范围。`cluster` 为假。 |
+| 集群授权叶 | 包含 `codeSigning` | X.509 v3，与身份叶同钥。若指定密钥用途，须包含 `digitalSignature`。 |
 
-集群授权叶证书必须有两个 `iPAddress` SAN，分别用 4 字节编码 IPv4、16 字节编码原生 IPv6。证书中两项的顺序任意。mesh 扩展的 OID 为 `1.2.840.113556.1.8000.2554.26659.52563.57837.16539.38613.9490006.11144251`，关键性标志为 false。其 DER 值为以下 ASN.1 结构。
+`VerifyNode` 接受的身份叶扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识、CRL 分发点、AIA 和 `noRevAvail`。
+
+授权叶必须有两个 `iPAddress` SAN，分别为 4 字节 IPv4 和 16 字节原生 IPv6，顺序任意。mesh 扩展的 OID 为 `1.2.840.113556.1.8000.2554.26659.52563.57837.16539.38613.9490006.11144251`，关键性标志为 false。其 DER 值如下。
 
 ```asn1
 MeshScope ::= SEQUENCE {
@@ -38,55 +58,34 @@ MeshScope ::= SEQUENCE {
     routedPrefixes SEQUENCE OF Prefix,
     cluster BOOLEAN,
     anycastPools SEQUENCE OF Prefix,
-    anycastIPs SEQUENCE OF OCTET STRING
+    anycastIPs SEQUENCE OF OCTET STRING,
+    groups IA5String OPTIONAL
 }
 Prefix ::= SEQUENCE { address OCTET STRING, bits INTEGER }
 ```
 
-网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。前缀地址按网络序编码，主机位置零。字段顺序固定，空列表编码为空序列。
+网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。前缀地址按网络序编码，主机位置零。字段顺序固定，空列表编码为空序列。`groups` 按组名 ASCII 升序拼接，以半角逗号分隔，无组时省略该字段。
 
 ## 签名对象 API
 
 `pki.VerifyObjectSignature` 验证 CMS 签名、用途、域及所附证书集合，随后必须将返回的材料交给 `pki.VerifyObjectSigner` 验证身份和授权链、核对同一公钥，再应用宿主信任策略和业务有效期。独立验签用法见[可执行 Go 示例](../pki/example_test.go)。
 
-本机身份链与授权链合计受 24 KiB 凭据预算约束，完整签名介绍另有 44 KiB 上限。`pki.CheckObjectSize` 可提前检查，超限返回 `pki.ErrDocumentTooLarge`；创建节点、换证及更新通告均可能因材料过大失败。
+本机身份链、授权链和授权叶的签发者名称（`RawIssuer`）合计受 24 KiB 凭据预算约束，完整签名介绍另有 44 KiB 上限。`pki.CheckObjectSize` 可提前检查，超限返回 `pki.ErrDocumentTooLarge`。创建节点、换证及更新通告均可能因材料过大失败。
 
-## 证书服务
+## 吊销检查
 
-```sh
-waysplice pki serve --ca issuer-chain.pem --key issuer.key --state ./issuer-state \
-  --listen 127.0.0.1:8081
-```
+为每张非根证书独立指定其直属签发者的地址。`--crl-url` 写入 CRL Distribution Points，`--ocsp-url` 写入 AIA 的 OCSP 访问方法。地址可重复指定，均由宿主网络访问。HTTPS 使用系统信任根。签发和离线预检只处理本地材料。
 
-每个服务只管理一个直属 CA。默认回环 HTTP，通过 mesh 映射或 HTTPS 反代公开；也可显式指定数字监听地址和 `--tls-cert/--tls-key`。多个入口必须连接同一逻辑状态；反代去掉配置的外部前缀。
-
-签发时的 `--crl-url` 填写完整分发地址，例如 `http://10.13.0.10:8080/v1/crl`、`https://pki.example/root/v1/crl`。CA 自身的分发点属于它的上级。严格准入需要整链有效 CRL，可使用本地文件、可用缓存、mesh HTTP 或宿主 HTTPS；不硬性要求特定入口形式。
-
-本地日志记录签发、唯一续约后继、撤权和公钥禁用；CRL 是派生发布快照，其过期不会使本地历史失效。私钥由调用方保管，Unix 状态目录使用 0700。备份完整目录与私钥；单张 CRL 无法恢复签发清单和续约关系。外部接管用完整 inventory，含签发清单、续约映射、公钥禁用和撤权基线。同钥同主体换证使用 `rebind` 沿用历史。[管理参数](cli.md#pki-init)
-
-## 续约与撤权
-
-两张叶分别在有效期约三分之二时同钥、同主题、同权限续约，时长沿用原证书并截到签发链最早到期。直属服务仅检查登记目标、持钥证明和自己的本地状态，不依赖另一条链或上级服务在线。
-
-每个目标最多一个持久后继，重复请求返回同一结果；旧叶过期后仍能补取已签结果，未有后继的过期叶须人工重新批准。新旧证书自然重叠至各自到期，提前停用须显式吊销。客户端先验证并持久保存候选，再在整套凭据通过准入后激活，另一角色暂时不可用不丢失结果。
-
-```sh
-waysplice pki revoke --ca issuer-chain.pem --key issuer.key --cert old.pem --out list.der
-waysplice pki revoke --ca issuer-chain.pem --key issuer.key --cert old.pem --successors --out list.der
-waysplice pki revoke --ca issuer-chain.pem --key issuer.key --peer HEX --reason 1 --out list.der
-```
-
-单证书吊销不隐式影响后继；`--successors` 明确扩展范围；`--peer` 覆盖本 CA 的同钥材料并禁止继续签发续约。`unblock` 只允许未来签发，不撤回旧序列号吊销。CA 由直属上级吊销。人工改权使用新签发，完成安装后明确停用旧授权。[恢复状态](serve.md#在线续约恢复)
-
-CRL 默认有效 30 天，剩余 7 天刷新，DER 上限 16 MiB。到期证书可从在线快照清理，完整撤权历史保存在本地日志。使用方保留已知撤权事实和版本，清理条目不会恢复仍有效的旧材料。`pki serve` 发布的 HTTP 新鲜期最长 60 秒且不超过签名期限；支持 ETag 和条件请求。[消费缓存](serve-config.md#吊销)
-
-## 证书服务 HTTP API
-
-| 请求 | 成功响应 |
+| 证书声明 | 节点准入 |
 | --- | --- |
-| `POST /v1/renew` | JSON：`chain` 为叶在前的 DER 数组，`renew_after` 为下次续约窗口。未到窗口返回原证书。 |
-| `GET /v1/crl` | `application/pkix-crl` 完整 DER CRL，支持 304。 |
+| 无地址 | 只校验证书链、授权和本地策略。离线工具为此类终端证书写入非关键的 `noRevAvail`。 |
+| 仅 OCSP 或 CRL | 按声明检查，可使用仍在签名有效期内的缓存。 |
+| 两者都有 | 优先复用新鲜证据，再查询 OCSP。响应未知或不可用时尝试完整 CRL。 |
 
-续约请求为 JSON `{ "csr": "BASE64" }`，使用 `pki/renewal.NewRequest(key, issuerDER, targetDER)` 构建。CSR 仅有一个绑定扩展，OID 为 mesh 扩展 OID 后接 `.2`；DER SEQUENCE 依次为 INTEGER 版本 1、字符串 `waysplice-renew`、32 字节直属 CA 证书摘要和32 字节登记目标证书摘要。CSR 公钥必须匹配目标。
+身份链和授权链逐级检查至普通根之前，包含中间 CA。已确认吊销始终拒绝。声明了地址却没有可用证据时，依赖这条路径的准入失败。信任根由部署方直接更换。
 
-请求上限 128 KiB；重放不能新增第二个后继。400 为编码错误，403 为证明或撤权拒绝，409 为无后继的过期目标或无法延长，429 为容量限制，503 为临时不可用。客户端只对临时失败切换入口。续约响应使用 `no-store`。
+- [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) 定义 CRL 验证，[RFC 10007](https://www.rfc-editor.org/rfc/rfc10007) 明确了 `cRLSign` 的要求。节点接收直属 CA 签发的完整 DER 名单，最大 16 MiB，检查签名、用途、时间和编号。
+- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。请求使用 SHA-256 CertID，编码后 URL 最长 255 字节时使用 GET，更长时使用 POST。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
+- [RFC 9608](https://www.rfc-editor.org/rfc/rfc9608) 的 `noRevAvail` 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
+
+[本地换证](serve.md#在线重载) · [本地拒绝名单](serve-config.md#吊销)

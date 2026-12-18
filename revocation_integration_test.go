@@ -8,14 +8,12 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net/http"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/testutil"
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/pki/issuer"
 
 	"github.com/stretchr/testify/require"
 )
@@ -97,7 +95,6 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 		leaf, err := ca.IssueNode(csr, id, now, now.Add(time.Hour/2))
 		require.NoError(t, err)
 		auth := &f.opts[i].Auth
-		auth.AllowUnknownRevocation = false
 		auth.ClusterCA = f.ca
 		auth.Certificates.Grant = [][]byte{grant.Raw, f.ca.Raw}
 		auth.Certificates.Node.Certificate = [][]byte{leaf.Raw}
@@ -143,12 +140,12 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	require.Same(t, previous, target.cred.Load())
 	nodeCSR, err := pki.CreateCSR(labKey(f.ips[1]), pkix.Name{})
 	require.NoError(t, err)
-	renewed, err := identityCA.IssueNode(nodeCSR, target.id, now, now.Add(time.Hour/2))
+	reissued, err := identityCA.IssueNode(nodeCSR, target.id, now, now.Add(time.Hour/2))
 	require.NoError(t, err)
 	replacement := f.opts[1].Auth.Certificates
-	replacement.Node.Certificate = [][]byte{renewed.Raw, inter.Raw}
+	replacement.Node.Certificate = [][]byte{reissued.Raw, inter.Raw}
 	require.NoError(t, target.ReloadCertificates(t.Context(), replacement))
-	require.Equal(t, renewed.SerialNumber, target.cred.Load().nodeChain[0].SerialNumber)
+	require.Equal(t, reissued.SerialNumber, target.cred.Load().nodeChain[0].SerialNumber)
 	intro := target.localIntroduction(target.policy.Load()).record
 	_, _, err = gateway.verifyIntroduction(t.Context(), gateway.policy.Load(), intro, nil)
 	require.NoError(t, err)
@@ -176,37 +173,8 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 	_, _, err = gateway.verifyIntroduction(t.Context(), gateway.policy.Load(), intro, nil)
 	require.Error(t, err)
-	mu.Lock()
-	baseline := append([]byte(nil), replies["/identity"].der...)
-	mu.Unlock()
-	state := filepath.Join(t.TempDir(), "issuer")
-	opts := issuer.Options{Authority: identityCA}
-	require.NoError(t, issuer.Initialize(t.Context(), state, opts, issuer.Inventory{Certificates: [][]byte{renewed.Raw, f.opts[1].Auth.Certificates.Node.Certificate[0]}, CRL: baseline}))
-	local, err := issuer.Open(t.Context(), state, opts)
+	fresh, err := identityCA.IssueNode(nodeCSR, target.id, now, now.Add(time.Hour/2))
 	require.NoError(t, err)
-	fresh, err := local.IssueNode(t.Context(), nodeCSR, target.id, pki.NodeProfile{NotBefore: now, NotAfter: now.Add(time.Hour / 2)})
-	require.NoError(t, err, "parent withdrawal does not require the offline signer to query a remote service")
-	freshChain, err := pki.ParseCertificatesPEM(fresh)
-	require.NoError(t, err)
-	_, _, err = gateway.authorizeNode(t.Context(), freshChain, x509.ExtKeyUsageServerAuth, false)
+	_, _, err = gateway.authorizeNode(t.Context(), []*x509.Certificate{fresh, inter}, x509.ExtKeyUsageServerAuth, false)
 	require.Error(t, err, "a new serial cannot bypass the revoked CA on its actual verification path")
-}
-
-func TestLocalCRLEvidenceBootstrapsStrictNodes(t *testing.T) {
-	f := newFixture(t, "tcp", "tcp")
-	now := time.Now().UTC().Truncate(time.Second)
-	var lists [][]byte
-	for _, ca := range []pki.Issuer{f.root, {Chain: []*x509.Certificate{f.ca, f.root.Chain[0]}, Signer: f.key}} {
-		der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{Number: big.NewInt(1), ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)}, ca.Chain[0], ca.Signer)
-		require.NoError(t, err)
-		lists = append(lists, der)
-	}
-	for i := range f.opts {
-		f.opts[i].Auth.AllowUnknownRevocation = false
-		f.opts[i].Auth.CRLs = lists
-		f.opts[i].Auth.CRLCacheDir = t.TempDir()
-	}
-	f.start()
-	require.Eventually(t, func() bool { return f.nodes[0].ControlStatus().Ready && f.nodes[1].ControlStatus().Ready }, 3*time.Second, 10*time.Millisecond)
-	require.NoError(t, f.nodes[0].ConnectPeer(t.Context(), f.ips[1]))
 }

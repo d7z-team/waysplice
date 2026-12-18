@@ -1,40 +1,70 @@
-# waysplice serve 配置参考
+# waysplice run 配置参考
 
-`waysplice serve --config node.yml` 读取一个 YAML 文档，拒绝未知字段。命令默认读取当前目录的 `node.yml`，Linux 安装包的服务读取 `/etc/waysplice/node.yml`。配置里的相对路径以 `node.yml` 所在目录为基准。时长写作 `500ms`、`4s`、`5m` 等。`waysplice serve --check -c node.yml` 离线校验凭据结构、配置、路由和本地 CRL 格式，保持部署文件不变。实际启动时才创建持久缓存、绑定监听、接入网卡并下载远程名单。[最小配置](../examples/config/minimal.yml) · [Linux 服务](serve.md#安装-linux-服务) · [CLI 参数](cli.md#serve)
+`node.yml` 只接受一个 YAML 文档，未知字段会报错。文件路径相对配置文件所在目录解析，时长可写 `500ms`、`4s` 或 `5m`。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
 
 ## 节点配置
+
+以下字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
+
+### 凭据与服务
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `pki.root_ca` | `pki/root.pem` | 一张普通根 CA |
-| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 节点叶、由近及远的普通身份中间 CA，以及对应私钥 |
-| `pki.service_roots` | 系统 HTTPS 根 | 可指定证书服务的私有根 PEM，修改后重启。 |
+| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份叶和从近到远的身份中间 CA。私钥为单个未加密的 PKCS#8 PEM 块。 |
 | `pki.grant` | `pki/grant.pem` | 按顺序拼接同钥授权叶、各级站点 CA（如有）、集群 CA。服务从 `pki.root_ca` 取得普通根验证该链。 |
-| `static_peers` | 空列表 | 主动拨号并持续重试的物理端点，每项为 `udp://IP:端口` 或 `tcp://IP:端口`，IPv6 加方括号。手填端点获准在节点 TLS 认证和集群标记核对后接收本机授权；验证双方完整授权后才登记邻居。多个端点可指向同一成员。按协议和地址族最多保持两条出向路径。已知成员的两个位置都在用时，其余同类入口作为备用，空出位置后再试。 |
-| `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。默认路径与 `status` 一致；也可用 `serve --socket /绝对路径` 显式开启并选址。 |
+| `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。格式为 `udp://IP:端口` 或 `tcp://[IPv6]:端口`，端口非零。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
+| `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。默认路径与 `status` 一致。也可用 `run --socket /绝对路径` 显式开启并选址。 |
 | `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
-| `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`direct-only`。 |
-| `path_policy.peers` | 空映射 | 按成员的集群 IPv4 或 IPv6 主地址配置例外，可选 `auto`、`direct-only`、`relay-only`。 |
+| `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向业务流量。 |
+| `forwards` | 空列表 | netstack 端口转发列表，见[端口转发](#端口转发)。 |
+
+### 外层传输与探活
+
+| 字段 | 缺省值 | 用法 |
+| --- | --- | --- |
+| `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 发布可达的物理 IP:端口列表，物理地址位于成员网段及 VIP 池之外 |
+| `transport.hide_endpoints` | `false` | 隐藏成员介绍中的本机物理端点。直接相连的邻居仍能看到对端套接字地址 |
+| `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。同名网卡重建后 `run` 自动重开服务。 |
+| `transport.socket_mark` | `0` | Linux 外层套接字及宿主侧 CRL、OCSP 请求的 fwmark，配合系统策略路由 |
+| `transport.alpn` | `waysplice-mesh/2` | TLS/QUIC 的 ALPN，1 至 255 字节，互联节点使用相同值 |
+| `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，以 Go 的字符串拼写为准 |
+| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时 |
+| `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数 |
+
+### IP 接口与路由
+
+| 字段 | 缺省值 | 用法 |
+| --- | --- | --- |
+| `interface.mode` | `netstack` | 用户态栈 `netstack`、Linux 主机 `tun`、[宿主 VPN](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
+| `interface.name`、`interface.route_table` | `waysplice0`、主路由表 | 仅用于 Linux TUN。接口名最多 15 字节。表号 253、255 保留。任一地址族导入默认路由都须使用独立表并设置[宿主策略规则](serve.md#linux-主机与站点网关)。 |
+| `interface.mtu` | `1300` | `tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
+| `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 Linux TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
+| `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
+| `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址。external 模式交给宿主安装。 |
+| `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
+| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 开启组播，列出本机订阅的具体组地址。普通组投递给已知订阅者，全节点组投递给已知成员。 |
+
+`external` 需要宿主在 `service.Start` 时提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
+
+### 连接与带宽上限
+
+| 字段 | 缺省值 | 用法 |
+| --- | --- | --- |
+| `max_sessions` | `2048` | 直连和中继会话总上限。达到上限后可回收闲置至少一分钟的普通直连。 |
 | `max_circuits` | `512` | 本机始发、终止和中继的在建与已建电路总数，零使用默认值。 |
 | `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
 | `bytes_per_second` | `0` | 本机发送和中继的合计字节速率，零表示不限速。 |
-| `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址；external 模式交给宿主安装。 |
-| `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
-| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 开启组播，列出本机订阅的具体组地址。普通组投递给已知订阅者，全节点组投递给已知成员。 |
-| `transport.listen.udp`、`.tcp` | 省略整个 `listen` 时在支持的 IPv4、IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，每种协议、地址族最多一个。显式提供 `listen` 后只监听列出的套接字。仅向外拨 TCP 时可写 `listen: {}`。向静态 UDP 入口拨号需要同地址族的 UDP 监听。 |
-| `transport.advertise.udp`、`.tcp` | 无显式通告地址 | 发布可达的物理 IP:端口列表，物理地址位于成员网段及 VIP 池之外 |
-| `transport.hide_endpoints` | `false` | 隐藏成员介绍中的本机物理端点；直接相连的邻居仍能看到对端套接字地址 |
-| `transport.socket_mark` | `0` | Linux 外层套接字及宿主侧 CRL、续约请求的 fwmark；配合系统策略路由 |
-| `transport.alpn` | `waysplice-mesh` | TLS/QUIC 的 ALPN，1 至 255 字节；互联节点使用相同值 |
-| `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，以 Go 的字符串拼写为准 |
-| `dial_timeout` | `4s` | 连接拨号超时 |
-| `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数 |
-| `interface.mode` | `netstack` | `netstack` 提供用户态双栈及端口映射；`tun` 接入 Linux 主机；`external` 供嵌入应用调用 `service.Start` 并通过 `Options.OpenInterface` 交付设备；`none` 仅运行节点传输和发现等能力 |
-| `interface.name`、`interface.route_table` | `waysplice0`、主路由表 | 仅用于 Linux TUN。导入 IPv4 或 IPv6 的默认路由时须指定独立路由表，并为对应地址族配置宿主策略规则 |
-| `interface.mtu` | `1300` | 网卡 MTU，以字节计，最小 1280，最大为节点收包上限。适用于 tun、netstack 和 external |
-| `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 Linux TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
-| `routes.accept` | 空列表 | 每项填写集群许可内的目的 `prefix`，可选的 `via` 为其他节点的 IPv4 或 IPv6 集群主地址。相同前缀只填一次，重叠时按最长本地前缀。省略网关则自动选路，指定网关则仅使用它对该目的有效的签名通告。三个 IP 接口模式共用此策略。IPv4 和 IPv6 默认出口分别配置。变更前缀或网关需重启，仅调整顺序无需重启。 |
-| `forwards` | 空列表 | netstack 端口转发列表，见下节。 |
+
+## 配置生效范围
+
+| 操作 | 生效方式 |
+| --- | --- |
+| 在原路径替换身份链和授权链 | 同一公钥、双栈主地址、普通根和集群 CA 时可[在线重载](serve.md#在线重载)。 |
+| 更新 `trust`、`path_policy`、新增或替换 `firewall` | 各项独立重载。防火墙两方向作为一个整体校验。 |
+| 关闭已启用的防火墙 | 省略整个 `firewall` 并重启。`firewall: {}` 表示双向拒绝，可立即重载。 |
+| 更换身份、信任锚、凭据文件路径或修改其他启动设置 | 重启。仅调整 `static_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
@@ -54,20 +84,51 @@ forwards:
 
 | 字段 | 约束 |
 | --- | --- |
-| `direction` | 必须显式选择：`mesh_to_host` 在集群监听、向宿主拨号；`host_to_mesh` 在宿主监听、向集群拨号。 |
+| `direction` | `mesh_to_host` 在集群监听、向宿主拨号。`host_to_mesh` 在宿主监听、向集群拨号。 |
 | `protocol` | `tcp` 或 `udp`。 |
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
-| `target` | 明确单播 IP 和非零端口，IPv6 形如 `[fd13::2]:53`。 |
+| `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |
 
-宿主和集群使用独立的套接字空间，`direction` 决定监听与拨号所在的网络。集群监听只允许本机主地址或已启用的 VIP；宿主监听由系统检查地址是否可绑定。
+转发仅限 `interface.mode: netstack`，修改需重启。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
 
-实际绑定地址见 `waysplice status`。同一网络侧、协议、地址族的重叠监听会被拒绝，错误标出 `forwards[索引].字段`。转发仅限 `interface.mode: netstack`，修改需重启。
+配置错误标出 `forwards[索引].字段`。实际绑定地址和自动分配的端口见 `waysplice status`。
 
-TCP 和 UDP 转发拨号均以 15 秒为上限。每个 TCP 监听器最多同时占用 128 条连接，包含正在拨号的连接，双向空闲 5 分钟后释放。
+TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 条连接，含正在拨号的连接，双向空闲 5 分钟释放。每个 UDP 监听器最多 1024 个客户端会话，双向空闲 2 分钟释放。
 
-原路径的本机凭据、本地 CRL 文件及列表、手动吊销名单和 `path_policy` 支持在线重载。其他启动配置变更也需重启，重载报告的 `restart_required` 列出检测到的变化。[重载操作与日志](serve.md#在线重载)
+## 防火墙
+
+启动时省略 `firewall` 会关闭过滤。启用后，每个方向只允许规则匹配的流量及有效回包。省略某个方向等于该方向没有放行规则。以下节点允许同时属于 `Ops` 和 `Web` 的成员访问本机 TCP 443，允许 `Clients` 访问本机 VIP 的 UDP 53，并可向任意成员发起 ping。
+
+```yaml
+firewall:
+  inbound:
+    - {proto: tcp, port: 443, groups: "Ops,Web"}
+    - {proto: udp, port: 53, groups: Clients, local_cidr: 10.13.0.200/32}
+  outbound:
+    - {proto: icmp, peer: any}
+```
+
+同一条规则的所有条件必须满足，多条规则匹配任一即可。CIDR 的主机位须为零，单个 IP 用 `/32` 或 `/128`。每条至少指定 `groups`、`peer`、`cidr` 之一。匹配对象是内层 IP 包及其端到端会话，任播和网关使用实际选中的成员身份。规则仍受证书、路由和路径策略约束。
+
+| 字段 | 含义 |
+| --- | --- |
+| `proto` | 必填，`tcp`、`udp`、`icmp`（含 ICMPv6）或 `any`。 |
+| `port` | 仅 TCP、UDP 必填。目的端口 `1` 至 `65535`、闭区间如 `8000-8099` 或 `any`。 |
+| `groups` | 单个字符串，要求对端具备全部列出的[证书分组](pki.md#证书分组)。在行内映射中给多组值加引号，如 `"Ops,Web"`。 |
+| `peer` | 对端完整的 PeerID（64 个十六进制字符）或 `any`。 |
+| `cidr` | 对端网络前缀或 `any`。入站看源地址，出站看目的地址。 |
+| `local_cidr` | 本地地址前缀或 `any`。入站看目的地址，出站看源地址。默认仅匹配本机双栈主地址，VIP、下游地址和入站广播、组播需显式放行。 |
+
+拒绝时静默丢包。每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。TCP FIN 将期限缩短到 30 秒，RST 结束跟踪。ICMP 错误若要作为回包放行，须引用同一成员的有效流。广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，TCP 和 UDP 的端口条件须使用 `port: any`，也可用 `proto: any`。
+
+重载失败保留原规则。成功后已有流在下一包按原发起方向复核，空规则集立即清空连接状态。握手、发现和中继密文由[路径策略](#路径策略)及成员授权管理。
 
 ## 路径策略
+
+| 字段 | 缺省值 | 用法 |
+| --- | --- | --- |
+| `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`direct-only`。 |
+| `path_policy.peers` | 空映射 | 按成员的集群 IPv4 或 IPv6 主地址配置例外，可选 `auto`、`direct-only`、`relay-only`。 |
 
 ```yaml
 path_policy:
@@ -81,39 +142,13 @@ path_policy:
 
 任一主地址的规则作用于整个成员，可在目标离线时预配。两个主地址都有规则时，取允许方式的交集。仅直连和仅中继同时命中时，没有可用路径。任播实例和下游网关选定后，同样按该成员的策略建链。中继节点用自己的 `relay` 配置启用转发。[查询路径](serve.md#查询正在运行的节点)
 
-## 证书服务
-
-签发者配置的多个 CRL URI 写入子证书的标准 `cRLDistributionPoints` 扩展。集群内使用数字 IP 的 HTTP 地址，外部使用 HTTPS。准入从显式本地文件、持久缓存或分发入口取得整链名单，核验签发者、签名、时间、编号与序列号；正常运行可复用已认证路径访问内网入口。根作为固定信任锚。[签发配置](pki.md#签发证书) · [服务端设置](pki.md#证书服务)
-
-## 在线续约
-
-`pki.renew` 按角色指定有序的服务基址列表，可含反向代理路径。HTTP 仅通过当前集群访问数字 IP；HTTPS 使用宿主网络并正常验证服务端证书。为需要自动续约的角色配置其直属 CA 服务地址。
-
-```yaml
-pki:
-  renew:
-    identity:
-      - http://10.13.0.10:8080
-      - https://identity.example.org/waysplice
-    grant:
-      - http://[fd13::a]:8080
-      - https://cluster.example.org/waysplice
-```
-
-按列表顺序尝试入口，明确拒绝后停止切换。HTTPS 默认使用系统根，可用 `pki.service_roots` 指定私有服务根 PEM；不会自动信任 mesh 根。HTTP 不回退宿主网络。仅 mesh 的部署须通过本地证据或可用缓存解决冷启动；外部 HTTPS 可提供恢复入口。
-
-两张叶各自在有效期约三分之二时错峰续约，分别重试。节点须有权限替换并同步对应 PEM 文件和父目录。新旧证书自然重叠到期。候选先持久化，整套凭据可授权后激活；过期状态仍可启动管理和恢复。更新基址后重启。[续约和撤权](pki.md#续约与撤权) · [恢复方法](serve.md#在线续约恢复)
-
 ## 吊销
 
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
-| `revocation.required` | `true` | 每条认证路径上的非根证书均须取得有效吊销状态。设为 `false` 时允许状态未知，已确认撤销仍拒绝。修改后重启。 |
-| `revocation.files` | 空 | 本地完整 CRL 文件列表；可随重载更新。 |
-| `revocation.cache_dir` | `.waysplice/crls` | 相对 YAML 的持久证据目录；保存版本、已知撤权和原始新鲜度。修改后重启。 |
-| `trust.deny_peers` | 空列表 | 按 PeerID 拒绝公钥及其同钥续签。 |
+| `trust.deny_peers` | 空列表 | 按 PeerID 拒绝使用该公钥的所有证书。 |
 | `trust.deny_certificates` | 空列表 | 每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
 
-HTTP 入口仅在集群就绪且已有目标认证路径时使用；宿主 VPN 的集群拨号接入见[Go 指南](integration.md#热加载与宿主授权)。
+证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。节点在配置目录下按需创建 `.waysplice/revocation` 缓存，保留签名证据、版本和已知吊销。凭据目录只需可读。
 
-证据可跨重启复用，重新读取文件或启动进程不会重置 HTTP 新鲜期。本地文件按签名期限使用。网络名单按 HTTP 缓存规则复用。`max-age` 或 `Expires` 决定新鲜期，扣除响应年龄，且使用期限以签名的 `nextUpdate` 为上限。缓存需要复核时向源站验证，切换入口也不能回滚编号或遗忘已知撤权。签名仍有效且有 ETag 或 Last-Modified 时使用条件请求，304 可更新 HTTP 缓存期限。签名已到期时重新获取完整名单。`no-store` 使后续准入重新获取名单。名单超过验证容量时拒绝依赖该签发者的准入，需处理容量或轮换 CA。手动规则可热重载。[状态与复核](serve.md#证书吊销) · [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111)
+每轮策略复核共用 15 秒的网络查询时限。重启后按原始新鲜期使用缓存。CRL 支持 ETag 和 Last-Modified 条件请求，HTTP 缓存期限不能延长签名的 `nextUpdate`。发送 SIGHUP 或调用 `POST /reload` 可触发复核。[检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)

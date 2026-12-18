@@ -51,7 +51,7 @@ func (intro *learnedIntroduction) active(mode PathMode, now time.Time) bool {
 type cachedIntroduction struct {
 	introduction
 	record     signedIntroduction
-	grantLeaf  *x509.Certificate // Each reload parses a fresh grant leaf, including node-only renewals.
+	grantLeaf  *x509.Certificate // Each reload parses a fresh grant leaf, even if only the identity certificate changed.
 	policy     weak.Pointer[topologyView]
 	candidates []Endpoint // Includes observations omitted from the signed record for size.
 }
@@ -201,30 +201,17 @@ func (n *Node) localIntroduction(p *topologyView) cachedIntroduction {
 	return *cache
 }
 
-func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record signedIntroduction, reply *query) (pki.Identity, learnedIntroduction, error) {
+func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record signedIntroduction, request *query) (pki.Identity, learnedIntroduction, error) {
 	body, chain, err := pki.VerifyObjectSignature(record, p.cluster.Network(), "introduction")
 	if err != nil {
 		return pki.Identity{}, learnedIntroduction{}, err
 	}
-	identity, nodePaths, grantPaths, err := pki.VerifyObjectSigner(chain, n.o.Auth.RootCA, p.cluster, time.Now())
-	if err != nil {
-		return pki.Identity{}, learnedIntroduction{}, err
-	}
-	if _, ok := p.members[n.id]; !ok {
-		return identity, learnedIntroduction{}, ErrPathPolicy
-	}
-	check := ChainCheck{Member: identity.ID, Local: identity.ID == n.id, Purpose: NodeIdentity, Usage: x509.ExtKeyUsageClientAuth}
-	nodeEnd, err := n.chainDeadline(ctx, check, nodePaths)
-	if err != nil {
-		return identity, learnedIntroduction{}, err
-	}
-	check.Purpose, check.Usage = ClusterGrant, x509.ExtKeyUsageCodeSigning
-	grantEnd, err := n.chainDeadline(ctx, check, grantPaths)
+	identity, nodeLeaf, until, err := n.authorizeObjectSigner(ctx, p, chain)
 	if err != nil {
 		return identity, learnedIntroduction{}, err
 	}
 	intro := introduction{Addresses: identity.Addresses}
-	if json.Unmarshal(body, &intro) != nil {
+	if !decodeControl(body, &intro) {
 		return identity, learnedIntroduction{}, ErrPathPolicy
 	}
 	now := time.Now()
@@ -234,7 +221,7 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record s
 	if !now.Before(intro.Expires) || intro.Expires.After(now.Add(introductionLifetime+introductionClockSkew)) {
 		return identity, learnedIntroduction{}, ErrPathPolicy
 	}
-	if reply != nil && !intro.match(*reply, identity.ID, p.cluster.Contains(reply.IP)).IsValid() {
+	if request != nil && (identity.ID != request.Visited[0] || request.Expires > intro.Expires.UnixNano() || pki.VerifyLookup(chain[0], request.digest(n.clusterFingerprint), request.Signature) != nil) {
 		return identity, learnedIntroduction{}, ErrPathPolicy
 	}
 	for _, vip := range intro.AnycastIPs {
@@ -260,9 +247,9 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record s
 	return identity, learnedIntroduction{
 		introduction:    intro,
 		record:          record,
-		authorizedUntil: earlierDeadline(intro.Expires, earlierDeadline(nodeEnd, grantEnd)),
+		authorizedUntil: earlierDeadline(intro.Expires, until),
 		grantHash:       sha256.Sum256(chain[0].Raw),
-		nodeHash:        sha256.Sum256(nodePaths[0][0].Raw),
+		nodeHash:        sha256.Sum256(nodeLeaf.Raw),
 		firstSeen:       now,
 		lastSeen:        now,
 	}, nil
@@ -270,15 +257,19 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record s
 
 func (n *Node) learnIntroduction(ctx context.Context, record signedIntroduction, reply *query) (PeerID, bool) {
 	p := n.policy.Load()
-	identity, intro, err := n.verifyIntroduction(ctx, p, record, reply)
-	peer := identity.ID
-	if err != nil {
-		return peer, false
+	identity, intro, err := n.verifyIntroduction(ctx, p, record, nil)
+	if err != nil || reply != nil && !intro.match(*reply, identity.ID, p.cluster.Contains(reply.IP)).IsValid() {
+		return identity.ID, false
 	}
+	return identity.ID, n.cacheIntroduction(p, identity, intro)
+}
+
+func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro learnedIntroduction) bool {
+	peer := identity.ID
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.policy.Load() != p || n.peerPathOverrides[peer] == Blocked {
-		return peer, false
+		return false
 	}
 	bound, _ := n.deliveryInstanceLocked(peer)
 	if peer == n.id {
@@ -286,28 +277,28 @@ func (n *Node) learnIntroduction(ctx context.Context, record signedIntroduction,
 	}
 	if n.addressConflictLocked(identity) {
 		n.recordObservationLocked(intro.observation(peer, "address conflict"), intro.RoutedPrefixes)
-		return peer, false
+		return false
 	}
 	if bound != (InstanceID{}) && bound != intro.Instance {
 		n.recordObservationLocked(intro.observation(peer, "instance mismatch"), intro.RoutedPrefixes)
-		return peer, false
+		return false
 	}
 	if peer == n.id {
-		return peer, false
+		return false
 	}
 	old := n.discovered[peer]
 	oldValid := intro.lastSeen.Before(old.authorizedUntil)
 	if oldValid && old.Expires.After(intro.Expires) {
 		if old.Instance != intro.Instance {
 			n.recordObservationLocked(intro.observation(peer, "different signed instance"), intro.RoutedPrefixes)
-			return peer, false
+			return false
 		}
-		return peer, true
+		return true
 	}
 	if old.Instance == intro.Instance && old.grantHash == intro.grantHash && old.nodeHash == intro.nodeHash {
 		intro.firstSeen = old.firstSeen
 		intro.retryAfter = old.retryAfter
-		if slices.Equal(old.record, record) {
+		if slices.Equal(old.record, intro.record) {
 			intro.lastSeen = old.lastSeen
 		}
 	} else if oldValid && old.Instance != intro.Instance {
@@ -323,7 +314,7 @@ func (n *Node) learnIntroduction(ctx context.Context, record signedIntroduction,
 	n.discovered[peer] = intro
 	n.discoveredOwners[intro.IPv4] = peer
 	n.discoveredOwners[intro.IPv6] = peer
-	return peer, true
+	return true
 }
 
 // Remove the derived indexes together when replacing or expiring a signed introduction.

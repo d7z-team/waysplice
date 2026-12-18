@@ -2,13 +2,11 @@
 package main
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"fmt"
 	"log"
-	"math/big"
 	"net/netip"
 	"time"
 
@@ -43,7 +41,7 @@ func run() error {
 	site, err := issuer.IssueCA(siteCSR, pki.CAProfile{
 		Subject: siteCSR.Subject, NotBefore: clusterCA.NotBefore, NotAfter: clusterCA.NotAfter,
 		PermittedIPs: []netip.Prefix{netip.MustParsePrefix("10.13.0.0/27"), netip.MustParsePrefix("fd13::/120")},
-		Scope:        &pki.Scope{Network: "demo"},
+		Scope:        &pki.Scope{Network: "demo", Groups: []string{"Clients", "Ops"}},
 	}, siteID)
 	if err != nil {
 		return err
@@ -62,6 +60,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	enrollment.Groups = []string{"Clients"}
 	csr, err := pki.CreateCSR(key, pkix.Name{CommonName: "alice"})
 	if err != nil {
 		return err
@@ -70,17 +69,26 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	encoded, err := pki.EncodeKeyPEM(identityKey, "example passphrase")
+	if err != nil {
+		return err
+	}
+	defer clear(encoded)
+	identityKey, err = pki.ParseKeyPEM(encoded, "example passphrase")
+	if err != nil {
+		return err
+	}
 	identityCSR, err := pki.CreateCSR(identityKey, pkix.Name{CommonName: "Demo identity CA"})
 	if err != nil {
 		return err
 	}
 	root := authority.Chain[0]
-	authority.CRLURLs = []string{"http://10.13.0.10:8080/root.crl", "https://pki.example/root.crl"}
+	authority.CRLURLs = []string{"https://pki.example/root.crl"}
 	intermediate, err := authority.IssueCA(identityCSR, pki.CAProfile{Subject: identityCSR.Subject, NotBefore: root.NotBefore, NotAfter: root.NotAfter}, sha256.Sum256(identityCSR.RawSubjectPublicKeyInfo))
 	if err != nil {
 		return err
 	}
-	identityCA := pki.Issuer{Chain: []*x509.Certificate{intermediate, root}, Signer: identityKey, CRLURLs: []string{"http://10.13.0.10:8080/identity.crl", "https://pki.example/identity.crl"}}
+	identityCA := pki.Issuer{Chain: []*x509.Certificate{intermediate, root}, Signer: identityKey, OCSPURLs: []string{"http://ocsp.example/identity"}, CRLURLs: []string{"https://pki.example/identity.crl"}}
 	fmt.Printf("Identity CA EKU=%v, pathLen=%d\n", intermediate.ExtKeyUsage, intermediate.MaxPathLen)
 	node, err := identityCA.IssueNode(csr, enrollment.PublicKeyHash, enrollment.NotBefore, enrollment.NotAfter)
 	if err != nil {
@@ -108,21 +116,6 @@ func run() error {
 	}
 	fmt.Printf("site CA public key: %s, signed by cluster with %s\n", site.PublicKeyAlgorithm, site.SignatureAlgorithm)
 	fmt.Printf("verified %s on demo with a %s cluster grant\n", id, leaf.SignatureAlgorithm)
-	now := time.Now()
-	der, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
-		Number: big.NewInt(1), ThisUpdate: now, NextUpdate: now.Add(24 * time.Hour),
-		RevokedCertificateEntries: []x509.RevocationListEntry{{SerialNumber: leaf.SerialNumber, RevocationTime: now}},
-	}, site, siteKey)
-	if err != nil {
-		return err
-	}
-	// On subsequent downloads, pass the last accepted list to preserve withdrawals.
-	list, err := pki.ParseCRLUpdate(der, site, nil)
-	if err != nil {
-		return err
-	}
-	index := make(pki.RevocationIndex)
-	index.Add(site, list)
-	fmt.Printf("site CRL %s revokes this grant: %t\n", list.Number, index.Revoked(leaf, site))
+	fmt.Printf("node OCSP=%v CRL=%v\n", node.OCSPServer, node.CRLDistributionPoints)
 	return nil
 }

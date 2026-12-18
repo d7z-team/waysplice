@@ -1,9 +1,6 @@
 package yamux
 
-import (
-	"fmt"
-	"net"
-)
+import "net"
 
 // hasAddr is used to get the address from the underlying connection
 type hasAddr interface {
@@ -21,7 +18,7 @@ func (*yamuxAddr) Network() string {
 }
 
 func (y *yamuxAddr) String() string {
-	return fmt.Sprintf("yamux:%s", y.Addr)
+	return "yamux:" + y.Addr
 }
 
 // Addr is used to get the address of the listener.

@@ -7,15 +7,11 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/pki/issuer"
 
 	"github.com/stretchr/testify/require"
 )
@@ -50,95 +46,79 @@ func TestOfflinePKICommands(t *testing.T) {
 	require.NoError(t, execute(t.Context(), []string{"request", "--key", "cluster.key", "--password-stdin", "--out", "cluster.csr"}, strings.NewReader(password+"\r\n"), io.Discard, &diagnostics))
 	require.Empty(t, diagnostics.String())
 	approved := strings.TrimSpace(command("inspect", "--in", "cluster.csr", "--fingerprint", "spki"))
-	ca := command("issue", "ca", "--cluster", "--network", "demo", "--name", "Cluster", "--permit-ips", "10.13.0.0/24,fd13::/64", "--ca", "root.pem", "--ca-key", "root.key", "--password", password, "--in", "cluster.csr", "--approved-key", approved, "--crl-url", "https://127.0.0.1:1/root.crl")
-	root, err := os.ReadFile("root.pem")
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile("cluster.pem", append([]byte(ca), root...), 0o600))
-	command("init", "--first", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password)
+	ca := command("issue", "ca", "--cluster", "--network", "demo", "--name", "Cluster",
+		"--permit-ips", "10.13.0.0/24,fd13::/64", "--ca", "root.pem", "--ca-key", "root.key",
+		"--password", password, "--in", "cluster.csr", "--approved-key", approved,
+		"--ocsp-url", "http://ocsp.example.test/root", "--ocsp-url", "http://ocsp.example.test/root",
+		"--crl-url", "https://127.0.0.1:1/root.crl")
+	require.NoError(t, os.WriteFile("cluster.pem", []byte(ca), 0o600))
+	command("keygen", "--out", "site.key")
+	command("request", "--key", "site.key", "--out", "site.csr")
+	siteKey := strings.TrimSpace(command("inspect", "--in", "site.csr", "--fingerprint", "spki"))
+	command("issue", "ca", "--ca", "cluster.pem", "--ca-key", "cluster.key", "--password-file", "password.txt", "--name", "Site",
+		"--in", "site.csr", "--approved-key", siteKey, "--permit-ips", "10.13.0.0/25,fd13::/96", "--permit-groups", "Ops,007", "--out", "site.pem")
+	require.Contains(t, command("inspect", "--in", "site.pem"), "permittedGroups=007,Ops")
 	command("keygen", "--algorithm", "ml-dsa-87", "--out", "node.key")
 	command("request", "--key", "node.key", "--out", "node.csr")
 	peer := strings.TrimSpace(command("inspect", "--in", "node.csr", "--fingerprint", "spki"))
-	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key", "--password-file", "password.txt", "--in", "node.csr", "--approved-key", peer, "--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--crl-url", "https://127.0.0.1:1/cluster.crl", "--out", "grant.pem")
-	require.NoError(t, execute(t.Context(), []string{"issue", "node", "--ca", "root.pem", "--ca-key", "root.key", "--password-stdin", "--in", "node.csr", "--approved-key", peer, "--crl-url", "https://127.0.0.1:1/root.crl", "--out", "node.pem"}, strings.NewReader(password+"\n"), io.Discard, io.Discard))
+	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key",
+		"--password-file", "password.txt", "--in", "node.csr", "--approved-key", peer,
+		"--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--out", "grant.pem", "--groups", "Ops,Admin,007",
+		"--crl-url", "https://127.0.0.1:1/cluster.crl", "--ocsp-url", "http://ocsp.example.test/cluster")
+	node := []string{
+		"issue", "node", "--ca", "root.pem", "--ca-key", "root.key",
+		"--password-stdin", "--in", "node.csr", "--approved-key", peer, "--out", "node.pem",
+		"--ocsp-url", "http://ocsp.example.test/root", "--crl-url", "https://127.0.0.1:1/root.crl",
+	}
+	require.NoError(t, execute(t.Context(), node, strings.NewReader(password+"\n"), io.Discard, io.Discard))
 	require.Contains(t, command("verify", "--root", "root.pem", "--in", "node.pem"), peer)
 	require.Contains(t, command("verify", "--role", "grant", "--root", "root.pem", "--cluster-ca", "cluster.pem", "--in", "grant.pem"), peer)
 	require.Error(t, execute(t.Context(), []string{"verify", "--root", "root.pem", "--in", "node.pem", "--peer", strings.Repeat("0", 64)}, strings.NewReader(""), io.Discard, io.Discard))
+	require.Contains(t, command("inspect", "--in", "cluster.pem"), "memberIPv4=10.13.0.0/24 memberIPv6=fd13::/64")
+	require.Contains(t, command("inspect", "--in", "grant.pem"), "network=demo peer="+peer+" ipv4=10.13.0.1 ipv6=fd13::1")
+	require.Contains(t, command("inspect", "--in", "grant.pem"), "groups=007,Admin,Ops")
 	var inspection map[string]any
+	require.NoError(t, json.Unmarshal([]byte(command("inspect", "--in", "grant.pem", "--format", "json")), &inspection))
+	require.Equal(t, []any{"007", "Admin", "Ops"}, inspection["groups"])
 	require.NoError(t, json.Unmarshal([]byte(command("inspect", "--in", "node.pem", "--format", "json")), &inspection))
 	require.Equal(t, peer, inspection["spki_sha256"])
-	command("export", "--in", "grant.pem", "--out", "leaf.pem")
-	certs, err := readChain("leaf.pem")
+	require.Equal(t, []any{"http://ocsp.example.test/root"}, inspection["ocsp_servers"])
+	certs, err := readChain("grant.pem")
 	require.NoError(t, err)
-	require.Len(t, certs, 1)
+	require.Len(t, certs, 2)
 	require.Equal(t, x509.MLDSA65, certs[0].SignatureAlgorithm)
-	command("revoke", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password, "--peer", peer, "--out", "list.der")
-	command("inventory", "--ca", "cluster.pem", "--out", "inventory.json")
-	var inventory issuer.Inventory
-	data, err := os.ReadFile("inventory.json")
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(data, &inventory))
-	require.Len(t, inventory.Certificates, 1)
-	require.Len(t, inventory.Blocked, 1)
-	command("init", "--ca", "cluster.pem", "--key", "cluster.key", "--password-file", "password.txt", "--inventory", "inventory.json", "--state", "imported")
-	command("unblock", "--ca", "cluster.pem", "--key", "cluster.key", "--password", password, "--peer", peer, "--state", "imported")
-	data, err = os.ReadFile("list.der")
-	require.NoError(t, err)
-	list, err := x509.ParseRevocationList(data)
-	require.NoError(t, err)
-	require.Len(t, list.RevokedCertificateEntries, 1)
+	require.Equal(t, []string{"http://ocsp.example.test/cluster"}, certs[0].OCSPServer)
+	require.Equal(t, []string{"http://ocsp.example.test/root"}, certs[1].OCSPServer)
+	require.Equal(t, []string{"https://127.0.0.1:1/root.crl"}, certs[1].CRLDistributionPoints)
 }
 
-type serviceLog struct{ lines chan string }
-
-func (w serviceLog) Write(data []byte) (int, error) {
-	w.lines <- strings.TrimSpace(string(data))
-	return len(data), nil
-}
-
-func TestDirectHTTPSService(t *testing.T) {
+func TestKeyPublicationAndInspection(t *testing.T) {
 	t.Chdir(t.TempDir())
-	for _, args := range [][]string{{"keygen", "--password", "service secret", "--out", "root.key"}, {"root", "--key", "root.key", "--password", "service secret", "--name", "Root", "--out", "root.pem"}} {
-		require.NoError(t, execute(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard))
-	}
-	fixture := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
-	fixture.Close()
-	pair := fixture.TLS.Certificates[0]
-	require.NoError(t, os.WriteFile("https.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]}), 0o600))
-	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	args := []string{"keygen", "--out", "node.key"}
+	require.NoError(t, execute(t.Context(), args, nil, io.Discard, io.Discard))
+	err := execute(t.Context(), []string{"root", "--key", "node.key", "--name", "Root", "--signature-algorithm", "SHA256-RSA", "--out", "root.pem"}, nil, io.Discard, io.Discard)
+	require.Error(t, err)
+	require.NoFileExists(t, "root.pem")
+	first, err := os.ReadFile("node.key")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile("https.key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0o600))
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	log := serviceLog{lines: make(chan string, 1)}
-	done := make(chan error, 1)
-	go func() {
-		done <- execute(ctx, []string{"serve", "--ca", "root.pem", "--key", "root.key", "--password-stdin", "--listen", "127.0.0.1:0", "--tls-cert", "https.pem", "--tls-key", "https.key"}, strings.NewReader("service secret\n"), io.Discard, log)
-	}()
-	var base string
-	select {
-	case line := <-log.lines:
-		base = strings.TrimPrefix(line, "waysplice certificate service: ")
-	case err := <-done:
-		require.NoError(t, err)
-		t.Fatal("service exited before listening")
-	case <-time.After(3 * time.Second):
-		t.Fatal("service did not listen")
-	}
-	response, err := fixture.Client().Get(base + "/v1/crl")
+	require.ErrorIs(t, execute(t.Context(), args, nil, io.Discard, io.Discard), os.ErrExist)
+	current, err := os.ReadFile("node.key")
 	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, response.StatusCode)
-	der, err := io.ReadAll(response.Body)
+	require.Equal(t, first, current)
+	files, err := os.ReadDir(".")
 	require.NoError(t, err)
-	require.NoError(t, response.Body.Close())
-	roots, err := readChain("root.pem")
+	require.Len(t, files, 1)
+	id, err := inspect(current, "spki", "text")
 	require.NoError(t, err)
-	_, err = pki.ParseFullCRL(der, roots[0])
+	block, _ := pem.Decode(current)
+	raw, err := inspect(block.Bytes, "spki", "text")
 	require.NoError(t, err)
-	cancel()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("service did not stop")
-	}
+	require.Equal(t, id, raw)
+	_, err = inspect(append(current, first...), "spki", "text")
+	require.Error(t, err)
+	block.Bytes = append(block.Bytes, 0)
+	_, err = inspect(block.Bytes, "spki", "text")
+	require.Error(t, err)
+	_, err = pki.ParseKeyPEM(pem.EncodeToMemory(block), "")
+	require.Error(t, err)
 }

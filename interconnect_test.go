@@ -200,8 +200,8 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
-	renewed := f.issue(b.Addresses().IPv4, pki.Scope{AnycastIPs: []netip.Addr{vip}})
-	require.NoError(t, b.ReloadCertificates(t.Context(), renewed))
+	reissued := f.issue(b.Addresses().IPv4, pki.Scope{AnycastIPs: []netip.Addr{vip}})
+	require.NoError(t, b.ReloadCertificates(t.Context(), reissued))
 	// A second physical listener forwards authenticated connections to the same node.
 	go func() {
 		for range 2 {
@@ -618,4 +618,47 @@ func TestUDPListenerFailure(t *testing.T) {
 	f.start()
 	require.NoError(t, f.nodes[0].Close())
 	require.Empty(t, f.nodes[0].ControlStatus().ListenerErrors)
+}
+
+func TestSessionPressurePreservesBusyPaths(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
+	f.opts[0].MaxSessions = 2
+	f.cfg.Members[1].Transit = true
+	f.start()
+	n, relay, peer, other := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+	connect := func(i int) error {
+		return n.ConnectPeerEndpoint(t.Context(), f.nodes[i].ID(), f.cfg.Members[i].Endpoints[0])
+	}
+	require.NoError(t, connect(1))
+	require.NoError(t, connect(2))
+	r := n.preferredSession(relay.ID(), true)
+	s := n.preferredSession(peer.ID(), true)
+	require.NotNil(t, r)
+	require.NotNil(t, s)
+	n.mu.Lock()
+	r.lastTraffic = time.Now().Add(-3 * time.Minute)
+	s.lastTraffic = time.Now().Add(-2 * time.Minute)
+	n.mu.Unlock()
+	received := make(chan struct{}, 1)
+	_, err := n.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) { received <- struct{}{} }})
+	require.NoError(t, err)
+	out, err := peer.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+	require.NoError(t, err)
+	require.NoError(t, out.WriteIP(n.ID(), testIPv4(f.ips[2], f.ips[0], "busy")))
+	select {
+	case <-received:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing packet on the incumbent path")
+	}
+	require.ErrorIs(t, connect(3), ErrQueueFull)
+	require.True(t, n.usable(s))
+	n.mu.Lock()
+	s.lastTraffic = time.Now().Add(-2 * time.Minute)
+	n.mu.Unlock()
+	n.exchangeAdvert(s)
+	require.NoError(t, connect(3))
+	require.True(t, n.usable(r))
+	require.False(t, n.usable(s))
+	require.NotNil(t, n.preferredSession(other.ID(), true))
+	require.Len(t, n.Paths(), 2)
 }

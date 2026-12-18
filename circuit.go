@@ -76,6 +76,7 @@ type circuitLease struct {
 	ends    []net.Conn // streams owned by this reservation, protected by n.mu
 	inbound PeerID
 	transit bool
+	ready   bool // Both transit legs are established, protected by n.mu.
 }
 
 func (l *circuitLease) reserve() bool {
@@ -282,7 +283,7 @@ func (l *circuitLease) attachEndpoint(ctx context.Context, c net.Conn, out bool)
 
 func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 	var req circuitRequest
-	if json.Unmarshal(b, &req) != nil {
+	if !decodeControl(b, &req) {
 		return false
 	}
 	pos := slices.Index(req.Path, n.id)
@@ -307,6 +308,9 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 			l.close()
 			return true
 		}
+		n.mu.Lock()
+		l.ready = true
+		n.mu.Unlock()
 	}
 	if _, err := c.Write([]byte{circuitReady}); err != nil {
 		l.close()

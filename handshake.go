@@ -37,8 +37,15 @@ func (n *Node) tlsConfig(peer PeerID, outgoing bool, c *credentials) *tls.Config
 	}
 	if c != nil {
 		cfg.Certificates = []tls.Certificate{c.Node}
-	} else {
+	}
+	if !outgoing {
 		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			if !slices.Equal(hello.SupportedProtos, cfg.NextProtos) {
+				return nil, ErrPathPolicy
+			}
+			if c != nil {
+				return cfg, nil
+			}
 			snapshot, ok := hello.Context().Value(credentialContextKey{}).(*credentials)
 			if !ok {
 				return nil, ErrPathPolicy
@@ -108,7 +115,7 @@ func (s *session) writeGrant(ctx context.Context, w io.Writer, local *credential
 			continue
 		}
 		now := time.Now()
-		allowed := now.Before(until) && n.state == running && n.pathAllowedLocked(s)
+		allowed := n.cred.Load().coversGrant(local.identity) && now.Before(until) && n.state == running && n.pathAllowedLocked(s)
 		if s.outgoing {
 			_, configured := p.members[s.peer]
 			allowed = allowed && (configured || s.discloseToEndpoint || slices.Contains(n.o.Auth.TrustedEntrypoints, s.peer) || now.Before(n.discovered[s.peer].authorizedUntil))
@@ -156,7 +163,7 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 	}
 	s.peer = id
 	s.localGrant, s.localNode, s.localIdentity = local.grantChain, local.nodeChain, local.identity
-	tags, err := s.state.ExportKeyingMaterial("EXPORTER-waysplice-cluster", s.n.clusterFingerprint[:], 64)
+	tags, err := s.state.ExportKeyingMaterial("EXPORTER-waysplice-mesh-v2", s.n.clusterFingerprint[:], 64)
 	if err != nil {
 		return err
 	}

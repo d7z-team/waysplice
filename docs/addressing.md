@@ -31,7 +31,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 ## 广播与组播
 
-`Topology.EnableBroadcast` 控制广播收发，`EnableMulticast` 控制组播收发，两者默认关闭。用 `node.ApplyTopology(ctx, topology)` 更新本机视图。在接收成员的 `MulticastGroups` 中列出要订阅的组地址。发送方使用本机拓扑中的成员和订阅；自动模式还纳入有效签名介绍中的成员和订阅。接收方按自己的视图校验交付资格。不同站点 CA 签发的成员共享一条逻辑链路。[拓扑字段](../topology.go)
+`Topology.EnableBroadcast` 控制广播收发，`EnableMulticast` 控制组播收发，两者默认关闭。用 `node.ApplyTopology(ctx, topology)` 更新本机视图。在接收成员的 `MulticastGroups` 中列出要订阅的组地址。发送方使用本机拓扑中的成员和订阅。自动模式还纳入有效签名介绍中的成员和订阅。接收方按自己的视图校验交付资格。不同站点 CA 签发的成员共享一条逻辑链路。[拓扑字段](../topology.go)
 
 | 目的地址 | 远端接收者 |
 | --- | --- |
@@ -46,11 +46,17 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 ## 自动选路
 
-`Topology.Automatic` 使用签名介绍中的活动 VIP 和下游前缀。本机 `AcceptRoutes` 按最长目的前缀匹配，成员主地址和任播池始终保留。自动规则要求下游通告的整个前缀在导入范围内，实际收发还须通过会话授权。首次访问 VIP、尚未发现网关或只有默认出口等较宽匹配时，端口通过已有邻居查询候选。新流按最长前缀选择，等长候选按流哈希选择。IPv4 和 IPv6 默认路由分别导入。[服务配置](serve-config.md)
+启用 `Topology.Automatic` 后，节点从有效的签名介绍中发现 VIP 和网关。成员网段与 VIP 池保留各自的授权规则。下游目的按 `AcceptRoutes` 最长前缀匹配，IPv4 和 IPv6 默认路由分别导入。[部署示例](serve.md#linux-主机与站点网关)
 
-规则指定 `Via` 时，本机只向持有该集群主地址、且有效通告覆盖目的地址的网关发送。网关的主地址可与目的地址分属不同地址族。该规则也约束回包和宿主显式指定的下一跳。入站仍根据发送方的授权和本机允许的地址范围检查。
+| 本机导入规则 | 网关通告 | 出站结果 |
+| --- | --- | --- |
+| `172.30.0.0/16` | `172.30.1.0/24` | 可自动选用该网关访问这个 /24。 |
+| 仅 `172.30.1.0/24` | `172.30.0.0/16` | 通告超出导入范围，不能自动选用。 |
+| `172.30.1.0/24` 固定 `via: 10.13.0.3` | 指定网关通告 `172.30.0.0/16` | 允许访问导入的 /24。该网关不可用时停止转发。 |
 
-自动规则下，活动流继续使用已选且仍获准的实例或网关。经网关收到新流时，回包优先走入站网关。TCP、UDP 使用地址、协议和可读取的传输端口，分片按地址和协议绑定。每个 IP 端口最多记录 8192 个绑定，空闲五分钟后过期。表满时已有绑定继续生效，新流按当前候选选择。
+`Via` 指定网关的集群主地址，可与目的地址跨族。固定规则约束出站、回包和宿主显式选择的下一跳。入站仍需检查来源授权，限制入站网关另用 `Options.InboundPolicy`。
+
+自动选择时，新流优先最长匹配，等长候选按流哈希选择。活动流沿用有效绑定，回包优先经入站网关。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。每个 IP 端口最多记录 8192 个绑定，空闲五分钟后过期。表满时已有绑定继续生效。
 
 ## 下一跳与回程
 
@@ -61,18 +67,11 @@ if err := cluster.ValidateMember(pair); err != nil {
 | 服务 VIP | `node.AnycastMembers(vip)` 列出拓扑许可的成员和自动模式下有效的签名通告，其中可以包含本机。选定远端后调用 `port.WriteIP(peerID, packet)`。本机服务由宿主栈交付。 |
 | 下游地址 | 传入有相应路由授权的网关 ID。两个网关承载同一前缀时，原始端口的 `Deliver(from, packet)` 提供入站网关的认证 ID，宿主可按该 ID 回包，出站仍须满足命中的固定网关规则。 |
 
-对 VIP 或下游地址传入零 ID 时，端口优先调用宿主的 `ResolveNextHop(dst, packet)`，每个包独立决策。端口按当前授权复核回调给出的成员 ID。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给自动选路。回调给出其他错误时，写入方直接收到该错误；返回零 ID 且无错误时，写入方收到 `ErrNextHopRequired`。显式拓扑模式需要宿主指定下一跳。
+对 VIP 或下游地址传入零 ID 时，端口优先调用宿主的 `ResolveNextHop(dst, packet)`，每个包独立决策。端口按当前授权复核回调给出的成员 ID。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给自动选路。回调给出其他错误时，写入方直接收到该错误。返回零 ID 且无错误时，写入方收到 `ErrNextHopRequired`。显式拓扑模式需要宿主指定下一跳。
 
-写往未知且可分配的主地址时，端口按目的地址暂存报文，通过已有认证邻居查询。查询完成后重新核对地址归属、本机发送权限和对端路径策略，再把报文移入成员队列。每个端口最多同时查询 8 个目的，每个目的最多暂存 64 包，暂存也计入端口总量。查找失败通过 `ObserveTransmit` 报告，未确定成员时 `Peer` 为零。关闭端口会取消查询并清空暂存。要提前确认路径，可调用 `ConnectPeer(ctx, dst)`。[地址查询](integration.md#按地址发现成员和下游网关)
+向未知的可分配主地址写包时，端口暂存报文并查询邻居。查找失败通过 `ObserveTransmit` 报告，尚未确定成员时 `Peer` 为零。预连接用 `ConnectPeer(ctx, dst)`。[地址查询](integration.md#按地址发现成员和下游网关) · [发送结果](integration.md#ip-收发与网关)
 
-网关的 `RoutedPrefixes` 同时批准发往该范围的目的地址以及网关代表的源地址，支持下游主动发起的连接。已有默认出口时，调用 `RefreshIP(ctx, dst)` 可查询新通告该目的的站点。用 `DownstreamGateway(dst)` 核对自动拓扑中实际命中的本机规则和候选网关。给两个网关分别批准 `0.0.0.0/0` 与站点 `/24` 后，宿主可优先经站点网关发包；入站时两者都可以代表该站点。需要限定入站网关时，在 `Options.InboundPolicy` 中同时核对网关 PeerID 和包的源地址。双栈默认出口另外需要批准 `::/0`。成员网段中的未分配地址和已保留的服务池始终按各自规则交付。[双出口示例](../examples/gateway/main.go)
-
-向因实例冲突而暂停交付的成员发送单播时，`WriteIP` 返回 `ErrInstanceConflict`，gVisor 网卡将其映射为 `tcpip.ErrNotPermitted`。组投递仍可向其他获准成员入队。
-
-通过 `ObserveTransmit` 读取已出队包的结果，用 `errors.Is` 区分路径不可达（`ErrPeerUnavailable`）、路径策略拒绝（`ErrPathPolicy`）和地址未获授权（`ErrAddressUnauthorized`）。
-
-- 冷拨失败时，端口丢弃该成员的剩余积压，并计入 `RejectedOutbound`。
-- 建链后失去可用路径时，当前包报告失败，下一包可向同一成员重新建链。切换到 `RelayOnly` 会使等待旧直连带宽的包收到 `ErrPathPolicy`。其余获准的包按顺序在新会话上复核证书权限后发送。[发送队列](../ip_transmit.go)
+网关的 `RoutedPrefixes` 同时批准目的和源地址。若两个网关分别获准 `0.0.0.0/0` 和站点 /24，二者都可能代表该站点发包。用 `DownstreamGateway(dst)` 查看本机规则和候选，用 `RefreshIP(ctx, dst)` 查询新网关。[双出口示例](../examples/gateway/main.go)
 
 ## 任播服务
 
@@ -86,11 +85,20 @@ go run ./examples/anycast
 
 示例的宿主只发起一种 IPv4 TCP 服务，拨号前已知源端口。做透明转发时，宿主需要让同一 IP 数据报的分片获得一致的下一跳，或拒绝无法归属的分片。处理内层 QUIC 时，连接迁移可改变五元组，终止 QUIC 的应用可按真实连接生命周期绑定实例。[QUIC 连接迁移](https://www.rfc-editor.org/rfc/rfc9000#section-9)
 
-探活阈值、接流名单、排空期限及配置发布均由应用决定。拓扑更新只在应用它的节点生效，已交给底层传输的包仍可能随后到达，接收端按本机视图验权。库只在所选成员的获准路径之间评分和切换。中继按端到端电路转发，服务实例直接接收发给自己的 VIP 包。[线路策略](integration.md#跨机器连接)
-
 ## gVisor 接入
 
+自建栈通过 `waysplicegvisor.NewEndpoint` 占用节点 IP 端口，再调用 `CreateNIC`。注册失败时调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。[IPv4 网关构建](integration.md#gvisor-的-ipv4-网关构建)
+
 - 用成员主地址和 `cluster.Subnet(ip).Bits()` 为 NIC 设置掩码，并添加相应的直连路由。IPv4 定向广播依赖 NIC 的实际前缀长度。
-- 将广播、组播及服务地址的路由指向 mesh NIC。独立 VIP 池可单独配置直连路由。广播发送端设置 `SO_BROADCAST`；组播接收端在业务栈加入相应组，并在拓扑声明接收成员。应用选择与该成员匹配的源地址。
+- 将广播、组播及服务地址的路由指向 mesh NIC。独立 VIP 池可单独配置直连路由。广播发送端设置 `SO_BROADCAST`。组播接收端在业务栈加入相应组，并在拓扑声明接收成员。应用选择与该成员匹配的源地址。
 - 在每个服务实例的 NIC 上另行配置 VIP，通常使用 /32 或 /128，并将服务 socket 绑定到 VIP。gVisor 可用 `stack.NeverPrimaryEndpoint` 保留主地址作为普通出站源。已有的本机 VIP 或接口作用域组流量按宿主栈的本地交付规则处理。[网关示例](../examples/gateway/main.go)
-- 自建 gVisor 栈在 NIC 路由中填写网关 IP 时，以该地址查找完整成员身份。使用 `waysplicegvisor.NewNetwork` 时，自定义选择器返回成员即选用该成员，返回 `ErrNextHopRequired` 则按静态表最长前缀选择，再回退到自动发现；其他错误交给调用方。访问远端 VIP 时，直连路由配合 `waysplicegvisor.Options.ResolveNextHop` 可按业务连接指定实例。使用宿主机路由表、策略路由或 NAT 的接入程序自行配置这些规则。按指定成员估算路由 MTU 可用 `node.RecommendedMTU(peerID, dst.Is6(), int(ep.MTU()))`。gVisor 可基于实际路由 MTU 选择 TCP 段大小。多网关回程可以用 `ObserveReceive` 在协议栈接收前记录实际网关，用 `ResolveNextHop` 为对应业务选择回程。[接入指南](integration.md#ip-收发与网关)
+
+`waysplicegvisor.NewNetwork` 先调用自定义 `ResolveNextHop`。返回 `ErrNextHopRequired` 时按静态路由表最长前缀选择，再回退到自动发现。其他错误直接返回。自建栈在 NIC 路由中填写网关 IP 时，以该地址查找成员。用 `node.RecommendedMTU(peerID, dst.Is6(), int(ep.MTU()))` 估算路径 MTU。
+
+### 网关转发检查
+
+1. 签发链、网关授权和 `Member.RoutedPrefixes` 均允许下游前缀。客户端已导入相应路由或在显式拓扑中批准并选择该网关。[签发参数](cli.md#角色参数组合)
+2. 网关的 mesh 和 LAN 两个 NIC 都有地址，使用 `SetNICForwarding` 为两端开启相应地址族的转发。
+3. 下游主机经网关 LAN 地址返回成员网段，或由宿主配置 SNAT。接管默认路由时给外层连接保留物理路径。[Linux 配置](serve.md#linux-主机与站点网关)
+
+多网关场景可用 `ObserveReceive(from, packet)` 在协议栈接收前记录认证发送方，在 `ResolveNextHop` 中选用该回程。回调可能并发，包只读，回调外使用须先复制。[网关示例](../examples/gateway/main.go)

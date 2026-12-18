@@ -5,10 +5,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/deploycfg"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
@@ -37,14 +37,12 @@ func (c *config) restartFields(next *settings) []string {
 			fields = append(fields, name)
 		}
 	}
-	changed("pki.renew", !maps.EqualFunc(c.PKI.Renew, next.PKI.Renew, slices.Equal[[]string]))
 	changed("management", c.host.SocketPath == "" && c.Management != next.Management)
-	changed("pki.service_roots", c.PKI.ServiceRoots != next.PKI.ServiceRoots)
-	changed("revocation.cache_dir", c.Revocation.CacheDir != next.Revocation.CacheDir)
 	changed("pki.root_ca", c.PKI.RootCA != next.PKI.RootCA)
 	changed("pki.cert", c.PKI.Cert != next.PKI.Cert)
 	changed("pki.key", c.PKI.Key != next.PKI.Key)
 	changed("pki.grant", c.PKI.Grant != next.PKI.Grant)
+	changed("max_sessions", c.MaxSessions != next.MaxSessions)
 	changed("max_circuits", c.MaxCircuits != next.MaxCircuits)
 	changed("circuits_per_neighbor", c.CircuitsPerNeighbor != next.CircuitsPerNeighbor)
 	changed("relay", c.Relay != next.Relay)
@@ -56,6 +54,7 @@ func (c *config) restartFields(next *settings) []string {
 	changed("transport.listen", !a.Listen.equal(b.Listen))
 	changed("transport.advertise", !a.Advertise.equal(&b.Advertise))
 	changed("transport.hide_endpoints", a.HideEndpoints != b.HideEndpoints)
+	changed("transport.interface", a.Interface != b.Interface)
 	changed("transport.socket_mark", a.SocketMark != b.SocketMark)
 	changed("transport.alpn", a.ALPN != b.ALPN)
 	changed("transport.curve_preferences", !slices.Equal(a.CurvePreferences, b.CurvePreferences))
@@ -68,11 +67,9 @@ func (c *config) restartFields(next *settings) []string {
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
 	changed("probe.failure_threshold", c.Probe.FailureThreshold != next.Probe.FailureThreshold)
 	changed("dial_timeout", c.DialTimeout != next.DialTimeout)
-	changed("revocation.required", c.Revocation.IsRequired() != next.Revocation.IsRequired())
 	return fields
 }
 
-// The monitor serializes local policy, credential and renewal changes.
 func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolicy) localapi.Report {
 	var report localapi.Report
 	record := func(name string, changed bool, err error) {
@@ -86,19 +83,35 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		}
 	}
 
-	var trustChanged, reviewed bool
+	var trustChanged bool
 	next, err := readSettings(c.path)
 	if err != nil {
 		record("config", false, err)
 	} else {
 		report.Restart = c.restartFields(next)
-		endpoints, parseErr := deploycfg.StaticEndpoints(next.StaticPeers, c.cluster)
+		endpoints, parseErr := staticEndpoints(next.StaticPeers, c.cluster)
 		if parseErr != nil {
 			record("static_peers", false, parseErr)
 		} else if !sameSet(c.opts.Auth.TrustedEndpoints, endpoints) {
 			report.Restart = append(report.Restart, "static_peers")
 		}
-		policy, err := next.PathPolicy.Parse()
+		filter, filterErr := parseFirewall(next.Firewall)
+		switch {
+		case filterErr != nil:
+			record("firewall", false, filterErr)
+		case filter == nil && c.opts.Firewall != nil:
+			report.Restart = append(report.Restart, "firewall")
+		case filter != nil:
+			changed := !reflect.DeepEqual(c.opts.Firewall, filter)
+			if changed {
+				filterErr = node.ApplyFirewall(*filter)
+				if filterErr == nil {
+					c.opts.Firewall = filter
+				}
+			}
+			record("firewall", changed, filterErr)
+		}
+		policy, err := next.PathPolicy.parse()
 		active := &c.opts.PathPolicy
 		changed := err == nil && (active.Default != policy.Default || !maps.Equal(active.Peers, policy.Peers))
 		if changed {
@@ -110,38 +123,33 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		record("path_policy", changed, err)
 		trustChanged, err = r.load(next)
 		record("trust", trustChanged, err)
-		local, evidenceErr := next.readCRLFiles()
-		changed = !slices.Equal(c.Revocation.Files, next.Revocation.Files) || !slices.EqualFunc(c.opts.Auth.CRLs, local, bytes.Equal)
-		if evidenceErr == nil && changed {
-			evidenceErr = node.ReloadCRLs(ctx, local)
-			if evidenceErr == nil {
-				c.Revocation.Files = slices.Clone(next.Revocation.Files)
-				c.opts.Auth.CRLs = local
-				reviewed = true
-			}
+	}
+	// A replacement may be incomplete while an unrelated denial must take effect.
+	set, err := c.PKI.load()
+	auth := &c.opts.Auth
+	active := &auth.Certificates
+	switch {
+	case err != nil:
+		record("credentials", false, err)
+	case !set.root.Equal(auth.RootCA):
+		if !slices.Contains(report.Restart, "pki.root_ca") {
+			report.Restart = append(report.Restart, "pki.root_ca")
 		}
-		record("revocation.files", changed, evidenceErr)
-	}
-	var reviewErr error
-	if !reviewed {
-		reviewErr = node.Revalidate(ctx)
-	}
-	record("trust.policy", trustChanged, reviewErr)
-
-	set, _, err := loadCredentials(c.PKI)
-	active := &c.opts.Auth.Certificates
-	changed := err == nil && !sameCertificateChains(*active, set)
-	if changed {
-		err = node.ValidateCertificates(set)
+	case !set.cluster.Equal(auth.ClusterCA):
+		report.Restart = append(report.Restart, "pki.cluster_ca")
+	case set.identity.ID != node.ID() || set.identity.Addresses != node.Addresses():
+		report.Restart = append(report.Restart, "pki.identity")
+	case slices.EqualFunc(active.Node.Certificate, set.Node.Certificate, bytes.Equal) && slices.EqualFunc(active.Grant, set.Grant, bytes.Equal):
+		record("credentials", false, nil)
+	default:
+		err = node.ReloadCertificates(ctx, set.LocalCertificates)
+		record("credentials", true, err)
 		if err == nil {
-			*active = set
-			record("credentials", true, nil)
-			record("credentials.authorization", true, node.ReloadCertificates(ctx, set))
+			*active = set.LocalCertificates
+			record("trust.policy", trustChanged, nil)
 			return report
 		}
 	}
-
-	record("credentials", changed, err)
-
+	record("trust.policy", trustChanged, node.Revalidate(ctx))
 	return report
 }

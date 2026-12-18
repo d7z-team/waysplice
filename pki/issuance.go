@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,6 +24,8 @@ type Issuer struct {
 	Signer crypto.Signer
 	// CRLURLs are the distribution points written into issued certificates, in preference order.
 	CRLURLs []string
+	// OCSPURLs identifies responders in the authority information access extension.
+	OCSPURLs []string
 }
 
 // CAProfile specifies an issuing authority's validity, name and delegation limits.
@@ -41,11 +45,6 @@ type CAProfile struct {
 	PermittedIPs []netip.Prefix
 }
 
-// NodeProfile sets the validity of an address-free node identity.
-type NodeProfile struct {
-	NotBefore, NotAfter time.Time
-}
-
 // GrantProfile describes the identity and SPKI SHA-256 digest approved by the registration authority.
 type GrantProfile struct {
 	Name       string
@@ -55,25 +54,25 @@ type GrantProfile struct {
 	NotBefore, NotAfter time.Time
 }
 
-// ValidCRLURL validates HTTPS and numeric-IP HTTP distribution points.
-// The HTTP transport must enforce the destination's mesh scope.
-func ValidCRLURL(point string) bool {
+// ValidRevocationURL reports whether point is an absolute HTTP(S) URL usable by the host.
+func ValidRevocationURL(point string) bool {
 	u, err := url.Parse(point)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || strings.ContainsAny(point, "# \t\n\r") ||
+		strings.HasSuffix(u.Host, ":") || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	ip, err := netip.ParseAddr(u.Hostname())
-	return u.Scheme == "https" || u.Scheme == "http" && err == nil && ip.IsGlobalUnicast() && !ip.Is4In6() && ip.Zone() == ""
+	if u.Port() != "" {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (ca Issuer) authority(at time.Time) (*x509.Certificate, error) {
 	if len(ca.Chain) == 0 || ca.Chain[0] == nil || !MatchesKey(ca.Signer, ca.Chain[0]) {
 		return nil, errors.New("issuer key mismatch")
-	}
-	for _, point := range ca.CRLURLs {
-		if !ValidCRLURL(point) {
-			return nil, errors.New("invalid CRL distribution point")
-		}
 	}
 	return validateIssuerPath(ca.Chain, at)
 }
@@ -83,7 +82,7 @@ func validateIssuerPath(chain []*x509.Certificate, at time.Time) (*x509.Certific
 		return nil, errors.New("empty issuer chain")
 	}
 	for i, c := range chain {
-		if c == nil || !c.IsCA || !c.BasicConstraintsValid || c.KeyUsage&x509.KeyUsageCertSign == 0 || at.Before(c.NotBefore) || !at.Before(c.NotAfter) || ((c.MaxPathLenZero || c.MaxPathLen > 0) && i > c.MaxPathLen) {
+		if c == nil || !validRevocationProfile(c) || !c.IsCA || !c.BasicConstraintsValid || c.KeyUsage&x509.KeyUsageCertSign == 0 || at.Before(c.NotBefore) || !at.Before(c.NotAfter) || ((c.MaxPathLenZero || c.MaxPathLen > 0) && i > c.MaxPathLen) {
 			return nil, errors.New("invalid issuer path or validity")
 		}
 		if i > 0 {
@@ -147,10 +146,24 @@ func (ca Issuer) signCertificate(template, issuer *x509.Certificate, subjectKey 
 	if !template.NotAfter.After(template.NotBefore) || template.NotBefore.Before(issuer.NotBefore) || template.NotAfter.After(issuer.NotAfter) {
 		return nil, errors.New("invalid certificate interval")
 	}
-	for _, point := range ca.CRLURLs {
-		if !slices.Contains(template.CRLDistributionPoints, point) {
-			template.CRLDistributionPoints = append(template.CRLDistributionPoints, point)
+	for _, endpoints := range []struct {
+		urls   []string
+		target *[]string
+	}{
+		{urls: ca.CRLURLs, target: &template.CRLDistributionPoints},
+		{urls: ca.OCSPURLs, target: &template.OCSPServer},
+	} {
+		for _, point := range endpoints.urls {
+			if !ValidRevocationURL(point) {
+				return nil, fmt.Errorf("invalid revocation URL %q", point)
+			}
+			if !slices.Contains(*endpoints.target, point) {
+				*endpoints.target = append(*endpoints.target, point)
+			}
 		}
+	}
+	if !template.IsCA && len(ca.CRLURLs)+len(ca.OCSPURLs) == 0 {
+		template.ExtraExtensions = append(template.ExtraExtensions, pkix.Extension{Id: noRevAvail, Value: asn1.NullBytes})
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, issuer, subjectKey, ca.Signer)
 	if err != nil {

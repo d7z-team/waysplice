@@ -92,6 +92,37 @@ func run() error {
 		return err
 	}
 	fmt.Printf("draining relay with %d transit circuit(s)\n", nodes[1].RelayStatus().TransitCircuits)
+	// Raw ports opt into the hop counting used by Linux TUN.
+	hops := make(chan waysplice.PeerID, 1)
+	port, err := nodes[0].OpenIPPort(waysplice.IPPortOptions{
+		CountRelayHops: true,
+		Deliver: func(from waysplice.PeerID, packet []byte) {
+			if len(packet) >= 48 && packet[6] == 58 && packet[40] == 3 && packet[41] == 0 {
+				hops <- from
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	probe := make([]byte, 40)
+	probe[0], probe[6], probe[7] = 0x60, 59, 1 // IPv6, no next header, Hop Limit 1.
+	copy(probe[8:24], a.IPv6.AsSlice())
+	copy(probe[24:], b.IPv6.AsSlice())
+	if err := port.WriteIP(b.ID, probe); err != nil {
+		return err
+	}
+	select {
+	case id := <-hops:
+		if id != next {
+			return fmt.Errorf("unexpected first hop %s", id)
+		}
+		fmt.Printf("hop 1: %s\n", r.IPv6)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	port.Close()
+
 	if err := demo.ExchangeIPv6(ctx, nodes[0], nodes[2], circuit[2]); err != nil {
 		return err
 	}

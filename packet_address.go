@@ -1,12 +1,12 @@
 package waysplice
 
 import (
-	"encoding/binary"
 	"errors"
 	"net/netip"
 	"slices"
 	"time"
 
+	ippacket "gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -17,31 +17,12 @@ type innerPacket struct {
 	destination netip.Addr
 }
 
-func parseInnerPacket(packet []byte) (innerPacket, error) {
-	if len(packet) == 0 || len(packet) > MaxIPPacketSize {
+func parseInnerPacket(b []byte) (innerPacket, error) {
+	src, dst, ok := ippacket.Addresses(b, false)
+	if !ok || len(b) > MaxIPPacketSize {
 		return innerPacket{}, ErrInvalidPacketAddress
 	}
-	var ip innerPacket
-	switch packet[0] >> 4 {
-	case 4:
-		if len(packet) < 20 {
-			return innerPacket{}, ErrInvalidPacketAddress
-		}
-		headerLen := int(packet[0]&0x0f) * 4
-		if headerLen < 20 || len(packet) < headerLen || int(binary.BigEndian.Uint16(packet[2:4])) != len(packet) {
-			return innerPacket{}, ErrInvalidPacketAddress
-		}
-		ip.source, _ = netip.AddrFromSlice(packet[12:16])
-		ip.destination, _ = netip.AddrFromSlice(packet[16:20])
-	case 6:
-		if len(packet) < 40 || 40+int(binary.BigEndian.Uint16(packet[4:6])) != len(packet) {
-			return innerPacket{}, ErrInvalidPacketAddress
-		}
-		ip.source, _ = netip.AddrFromSlice(packet[8:24])
-		ip.destination, _ = netip.AddrFromSlice(packet[24:40])
-	default:
-		return innerPacket{}, ErrInvalidPacketAddress
-	}
+	ip := innerPacket{source: src, destination: dst}
 	if !isTunnelUnicast(ip.source) || (!isTunnelUnicast(ip.destination) && !validGroup(ip.destination) && ip.destination != limitedBroadcast) {
 		return ip, ErrInvalidPacketAddress
 	}

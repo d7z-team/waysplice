@@ -15,6 +15,38 @@ type peerPaths struct {
 	nextEndpoint int
 }
 
+// Match only sessions of the same transport and direction. An admitted
+// connection may reuse a live path or replace one when its family is full.
+func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session) {
+	var standby *session
+	sameFamily := 0
+	remote := s.contactEndpoint()
+	for _, old := range paths.sessions {
+		if old.kind != s.kind || old.outgoing != s.outgoing || !slices.Equal(old.path, s.path) || old.closed.Load() || !s.n.sessionAllowedLocked(old) {
+			continue
+		}
+		previous := old.contactEndpoint()
+		if s.kind == "relay" || s.outgoing && previous == remote {
+			return old, nil
+		}
+		if previous.Addr().BitLen() != remote.Addr().BitLen() {
+			continue
+		}
+		// Distinct source ports on one listener can represent different NAT paths.
+		if !s.outgoing && previous == remote && old.localEndpoint == s.localEndpoint {
+			return nil, old
+		}
+		sameFamily++
+		if standby == nil || standby == paths.active {
+			standby = old
+		}
+	}
+	if sameFamily >= maxDirectPerFamily {
+		return nil, standby
+	}
+	return nil, nil
+}
+
 func (n *Node) removeSessionLocked(s *session) {
 	paths := n.peers[s.peer]
 	if paths == nil {
@@ -22,6 +54,7 @@ func (n *Node) removeSessionLocked(s *session) {
 	}
 	if i := slices.Index(paths.sessions, s); i >= 0 {
 		paths.sessions = slices.Delete(paths.sessions, i, i+1)
+		n.sessionCount--
 	}
 	if paths.active == s {
 		paths.active = nil
@@ -32,6 +65,41 @@ func (n *Node) removeSessionLocked(s *session) {
 			delete(n.conflicts, s.peer)
 		}
 	}
+}
+
+// Reclaim only on admission pressure. A circuit can still be carrying traffic
+// while both of its direct legs look idle to the local IP port.
+func (n *Node) idleSessionLocked(now time.Time) *session {
+	p := n.policy.Load()
+	protected := make(map[PeerID]bool)
+	for _, id := range p.members[n.id].Links {
+		protected[id] = true
+	}
+	for _, id := range n.o.Auth.TrustedEntrypoints {
+		protected[id] = true
+	}
+	for lease := range n.circuits {
+		for _, leg := range lease.legs {
+			protected[leg.peer] = true
+		}
+	}
+	before := now.Add(-time.Minute)
+	var oldest *session
+	for id, paths := range n.peers {
+		if protected[id] || p.members[id].Transit || n.attempts[id] != nil {
+			continue
+		}
+		for _, candidate := range paths.sessions {
+			if candidate.lease != nil || candidate.closed.Load() || !candidate.lastTraffic.Before(before) {
+				continue
+			}
+			if candidate.outgoing && slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{candidate.kind, candidate.contactEndpoint()}) {
+				continue
+			}
+			before, oldest = candidate.lastTraffic, candidate
+		}
+	}
+	return oldest
 }
 
 func (s *session) cost() time.Duration {
@@ -170,6 +238,9 @@ func (n *Node) maintain() {
 	upkeep := func() {
 		n.prunePaths()
 		n.mu.Lock()
+		if n.filter != nil && n.port != nil {
+			n.port.tracker.Expire(time.Now())
+		}
 		nextNeighbor = n.dialNeighborsLocked(nextNeighbor)
 		n.mu.Unlock()
 	}
@@ -330,7 +401,7 @@ func (n *Node) RecommendedMTU(peer PeerID, ipv6 bool, limit int) int {
 	if limit <= 0 || limit > n.o.MaxIPSize {
 		limit = n.o.MaxIPSize
 	}
-	if ipv6 && limit < 1280 {
+	if ipv6 && limit < MinMTU {
 		return 0
 	}
 	n.mu.Lock()
@@ -339,7 +410,7 @@ func (n *Node) RecommendedMTU(peer PeerID, ipv6 bool, limit int) int {
 		limit = min(limit, s.remoteIPLimit)
 		if b := int(s.budget.Load()); b > 0 {
 			if ipv6 {
-				b = max(1280, b)
+				b = max(MinMTU, b)
 			}
 			limit = min(limit, b)
 		}

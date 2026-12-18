@@ -50,7 +50,7 @@ case <-ctx.Done():
 - 物理 TCP 监听遇到暂时性错误时退避重试。TCP 监听或 UDP 读取循环因错误退出时，两个仍打开的分支都会报告该错误。主动关闭的分支返回 `net.ErrClosed`。
 - TCP 和 UDP 可以分别启用。双栈部署为每个物理地址族分别创建分流器，IPv6 分支传给 `TCP6`、`UDP6`。将可达的公网地址和端口按通常方式放入拓扑端点或签名通告。
 - `udp.Mesh()` 返回公开的 `meshwire.SharedSocket`，可以直接传入节点的 UDP 选项。宿主若只需统计 mesh 流量，可以在包装类型中嵌入该接口并覆盖 `ReadFrom` 或 `WriteTo`。节点会通过包装后的套接字调用 `ConfigureMeshQUIC`。统计整个物理端口的流量时，在调用 `NewUDP` 前包装原始套接字。[接口定义](../meshwire/transport.go)
-- 分流器接管传入的物理套接字。关闭某个逻辑分支只结束该分支的监听或数据报 I/O，另一分支可以继续工作。已经交出的 TCP 连接由接收方关闭。每个逻辑 UDP 分支有独立的读写截止时间；节点关闭时为 QUIC 的最后一次写入留出最多一个 `DialTimeout`。整个服务退出时先关闭节点和网站，再关闭分流器以释放物理端口。
+- 分流器接管传入的物理套接字。关闭某个逻辑分支只结束该分支的监听或数据报 I/O，另一分支可以继续工作。已经交出的 TCP 连接由接收方关闭。每个逻辑 UDP 分支有独立的读写截止时间。节点关闭时为 QUIC 的最后一次写入留出最多一个 `DialTimeout`。整个服务退出时先关闭节点和网站，再关闭分流器以释放物理端口。
 
 ## 自建 QUIC transport
 
@@ -66,7 +66,7 @@ socket.ConfigureMeshQUIC(transport, config)
 ## 部署边界
 
 - TCP 分流用于客户端先发数据的服务。客户端 ALPN 列表只含约定的 mesh 标识时进入 `Mesh()`，其他可识别的 TCP 流量进入 `Other()`。TCP 交付从第一个原始字节开始，由接收方握手。
-- mesh 使用 QUIC v1；网站可以独立使用 HTTP/3、QUIC v2、TLS 和客户端认证。mesh 认证及路径策略只影响 mesh 分支。UDP 单字节 `00` 保留给 NAT 打洞。
-- 每个 TCP 监听最多等待 128 个连接，分类和交付时限为 2 秒；TCP/UDP 接受的 ClientHello 最大为 64 KiB。UDP 分支各排队 256 个数据报，队满时丢弃新报文，应用须按协议处理重传。
-- UDP 分支保留 `net.PacketConn` 的载荷、报文边界和源地址，包括零长度数据报。需按入站目的 IP 选择回包源地址时，分别绑定本地 IP；逻辑接口不传递逐包目的地址、ECN 或批量收发辅助信息。内核缓冲在物理套接字上配置。
-- 节点入站容量使用 `MaxInboundHandshakes`；网站接收方负责自己的连接容量。[节点参数](integration.md#拨号探活与容量参数)
+- mesh 使用 QUIC v1。网站可以独立使用 HTTP/3、QUIC v2、TLS 和客户端认证。mesh 认证及路径策略只影响 mesh 分支。UDP 单字节 `00` 保留给 NAT 打洞。
+- TCP 分类与交付的总时限为 2 秒。逻辑 UDP 分支队满会丢弃新报文，应用按协议处理重传。[分流与容量](develop/architecture.md#共享端口)
+- UDP 分支保留 `net.PacketConn` 的载荷、报文边界和源地址，包括零长度数据报。需按入站目的 IP 选择回包源地址时，分别绑定本地 IP。逻辑接口不传递逐包目的地址、ECN 或批量收发辅助信息。内核缓冲在物理套接字上配置。
+- 节点入站容量使用 `MaxInboundHandshakes`。网站接收方负责自己的连接容量。[节点参数](integration.md#拨号探活与容量参数)

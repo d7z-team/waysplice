@@ -2,7 +2,10 @@ package waysplice
 
 import (
 	"context"
+	"crypto"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -28,13 +31,15 @@ type IPMatch struct {
 }
 
 type query struct {
-	ID      string             `json:"id"`
-	IP      netip.Addr         `json:"ip"`
-	Target  *PeerID            `json:"target,omitempty"` // Peer sought by a rendezvous or a relay path query.
-	Origin  signedIntroduction `json:"origin"`
-	Visited []PeerID           `json:"visited"`
-	Route   bool               `json:"route,omitempty"` // Request the live path to Target.
-	Budget  time.Duration      `json:"budget"`
+	ID        string             `json:"id"`
+	IP        netip.Addr         `json:"ip"`
+	Target    *PeerID            `json:"target,omitempty"` // Peer sought by a rendezvous or a relay path query.
+	Origin    signedIntroduction `json:"-"`
+	Visited   []PeerID           `json:"visited"`
+	Route     bool               `json:"route,omitempty"` // Request the live path to Target.
+	Expires   int64              `json:"expires"`
+	Signature []byte             `json:"signature"`
+	Budget    time.Duration      `json:"budget"`
 }
 
 type ipResolution struct {
@@ -296,14 +301,63 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []lookupAnswer {
 	return answers
 }
 
-func (n *Node) runLookup(ctx context.Context, ip netip.Addr, target *PeerID, route func(lookupReply) bool) map[PeerID]bool {
-	origin := n.localIntroduction(n.policy.Load()).record
-	if len(origin) == 0 || ctx.Err() != nil {
-		return map[PeerID]bool{}
+const lookupLifetime = 30 * time.Second
+
+// Only the remaining budget and the suffix of the forwarding path change at each hop.
+func (q query) digest(cluster [sha256.Size]byte) [sha256.Size]byte {
+	q.Visited = q.Visited[:1]
+	q.Budget = 0
+	q.Signature = nil
+	metadata, _ := json.Marshal(q)
+	origin := sha256.Sum256(q.Origin)
+	h := sha256.New()
+	h.Write(cluster[:])
+	h.Write(origin[:])
+	h.Write(metadata)
+	return [sha256.Size]byte(h.Sum(nil))
+}
+
+// Keep the CMS record binary: base64 expansion plus an ML-DSA-87 signature
+// and the full hop list would exceed the 64 KiB control limit.
+func (q query) frame() []byte {
+	metadata, err := json.Marshal(q)
+	if err != nil || len(q.Origin) == 0 || len(q.Origin) > pki.MaxDocument || 2+len(q.Origin)+len(metadata) > maxControlFrame {
+		return nil
+	}
+	body := make([]byte, 2, 2+len(q.Origin)+len(metadata))
+	binary.BigEndian.PutUint16(body, uint16(len(q.Origin)))
+	body = append(body, q.Origin...)
+	return append(body, metadata...)
+}
+
+func (n *Node) newQuery(ip netip.Addr, target *PeerID, route bool) (query, error) {
+	intro := n.localIntroduction(n.policy.Load())
+	cred := n.cred.Load()
+	if len(intro.record) == 0 || intro.grantLeaf != cred.cmsSigner.Leaf {
+		return query{}, ErrPathPolicy
 	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
-	q := query{ID: hex.EncodeToString(nonce[:]), IP: ip, Target: target, Route: route != nil, Origin: origin, Visited: []PeerID{n.id}}
+	q := query{
+		ID: hex.EncodeToString(nonce[:]), IP: ip, Target: target, Route: route,
+		Origin: intro.record, Visited: []PeerID{n.id},
+		Expires: min(intro.Expires.UnixNano(), time.Now().Add(lookupLifetime).UnixNano()),
+	}
+	sig, err := pki.SignLookup(cred.cmsSigner.PrivateKey.(crypto.Signer), q.digest(n.clusterFingerprint))
+	q.Signature = sig
+	return q, err
+}
+
+func (n *Node) runLookup(ctx context.Context, ip netip.Addr, target *PeerID, route func(lookupReply) bool) map[PeerID]bool {
+	if ctx.Err() != nil {
+		return nil
+	}
+	q, err := n.newQuery(ip, target, route != nil)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithDeadline(ctx, time.Unix(0, q.Expires))
+	defer cancel()
 	return n.forwardLookup(ctx, q, route)
 }
 
@@ -426,8 +480,8 @@ func (n *Node) queryNeighbor(ctx context.Context, s *session, q query, results c
 	}
 	deadline, _ := ctx.Deadline()
 	q.Budget = time.Until(deadline)
-	body, err := json.Marshal(q)
-	if err != nil || len(body) > maxControlFrame || q.Budget <= 0 {
+	body := q.frame()
+	if body == nil || q.Budget <= 0 {
 		return
 	}
 	c, err := s.openRequest(ctx, opLookup, body)
@@ -452,6 +506,9 @@ func (n *Node) queryNeighbor(ctx context.Context, s *session, q query, results c
 			reply.path = make([]PeerID, count)
 			for i := range reply.path {
 				copy(reply.path[i][:], record[1+i*len(PeerID{}):])
+				if reply.path[i] == (PeerID{}) || slices.Contains(reply.path[:i], reply.path[i]) {
+					return
+				}
 			}
 			if !slices.Equal(reply.path[:len(q.Visited)], q.Visited) || reply.path[len(q.Visited)] != s.peer || reply.path[count-1] != *q.Target {
 				return
@@ -468,6 +525,11 @@ func (n *Node) queryNeighbor(ctx context.Context, s *session, q query, results c
 
 const maxRecentQueries = 1024
 
+type queryKey struct {
+	origin PeerID
+	id     string
+}
+
 type seenQuery struct {
 	neighbor PeerID
 	until    time.Time
@@ -475,7 +537,7 @@ type seenQuery struct {
 
 // admitLookup charges all sessions of an authenticated neighbor to one budget.
 // Keep half the window available to other neighbors, including new arrivals.
-func (n *Node) admitLookup(neighbor PeerID, id string, now time.Time) bool {
+func (n *Node) admitLookup(neighbor PeerID, id queryKey, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	used := 0
@@ -495,11 +557,29 @@ func (n *Node) admitLookup(neighbor PeerID, id string, now time.Time) bool {
 
 func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 	var q query
-	if json.Unmarshal(b, &q) != nil || len(q.ID) != 32 || q.Budget <= 0 {
+	if len(b) < 2 {
+		return
+	}
+	size := int(binary.BigEndian.Uint16(b))
+	if size == 0 || size > pki.MaxDocument || 2+size >= len(b) || !decodeControl(b[2+size:], &q) {
+		return
+	}
+	q.Origin = b[2 : 2+size]
+	now := time.Now()
+	expires := time.Unix(0, q.Expires)
+	if !now.Before(expires) || expires.After(now.Add(lookupLifetime+introductionClockSkew)) || len(q.Signature) == 0 || len(q.ID) != 32 || q.Budget <= 0 {
+		return
+	}
+	if nonce, err := hex.DecodeString(q.ID); err != nil || hex.EncodeToString(nonce) != q.ID {
 		return
 	}
 	if len(q.Visited) == 0 || len(q.Visited) >= maxCircuitNodes || q.Visited[len(q.Visited)-1] != s.peer || slices.Contains(q.Visited, n.id) {
 		return
+	}
+	for i, id := range q.Visited {
+		if id == (PeerID{}) || slices.Contains(q.Visited[:i], id) {
+			return
+		}
 	}
 	if q.Route && (q.Target == nil || len(s.path) != 0 || !n.policy.Load().automatic) {
 		return
@@ -508,16 +588,18 @@ func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 		if !n.policy.Load().discoveryAddress(q.IP) {
 			return
 		}
-	} else if *q.Target == (PeerID{}) || q.IP.IsValid() {
+	} else if *q.Target == (PeerID{}) || slices.Contains(q.Visited, *q.Target) || q.IP.IsValid() {
 		return
 	}
-	ctx, cancel := context.WithTimeout(n.ctx, min(q.Budget, n.o.DialTimeout))
+	ctx, cancel := context.WithTimeout(n.ctx, min(q.Budget, n.o.DialTimeout, expires.Sub(now)))
 	defer cancel()
-	origin, ok := n.learnIntroduction(ctx, q.Origin, nil)
-	if !ok || origin != q.Visited[0] {
+	p := n.policy.Load()
+	identity, intro, err := n.verifyIntroduction(ctx, p, q.Origin, &q)
+	if err != nil || ctx.Err() != nil || !n.usable(s) {
 		return
 	}
-	if !n.admitLookup(s.peer, q.ID, time.Now()) {
+	origin := identity.ID
+	if !n.admitLookup(s.peer, queryKey{origin, q.ID}, time.Now()) || !n.cacheIntroduction(p, identity, intro) {
 		return
 	}
 	// A probe to the origin would disclose our physical source address even

@@ -5,10 +5,12 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -26,6 +28,23 @@ func newStack(t *testing.T) *stack.Stack {
 	})
 	t.Cleanup(s.Destroy)
 	return s
+}
+
+// The unpatched stack borrows the IPv4 header across DeepCopyForForwarding,
+// which can recycle the chunk before the TTL read. Pin it through dispatch.
+type forwardHeader func(*stack.PacketBuffer, *buffer.View)
+
+func (hold forwardHeader) Match(_ stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
+	hold(pkt, pkt.NetworkHeader().View())
+	return true, false
+}
+
+func retainIPv4Headers(s *stack.Stack, hold forwardHeader) {
+	forward := s.IPTables().GetTable(stack.FilterID, false)
+	// GetTable shares the installed rules. In-place edits make ReplaceTable skip activation.
+	forward.Rules = slices.Clone(forward.Rules)
+	forward.Rules[forward.BuiltinChains[stack.Forward]].Matchers = []stack.Matcher{hold}
+	s.IPTables().ReplaceTable(stack.FilterID, forward, false)
 }
 
 func gvisorAddr(ip netip.Addr) tcpip.Address { return tcpip.AddrFromSlice(ip.AsSlice()) }
