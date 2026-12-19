@@ -1,12 +1,14 @@
 package pki
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -16,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/limits"
 )
 
 // Issuer owns the signing key of the first CA in Chain. Ancestors follow in issuing order.
@@ -244,6 +248,48 @@ func CreateCSR(key crypto.Signer, subject pkix.Name) (*x509.CertificateRequest, 
 	return x509.ParseCertificateRequest(der)
 }
 
+// ParseCSR reads a single PKCS#10 request and verifies proof of possession.
+func ParseCSR(data []byte) (*x509.CertificateRequest, error) {
+	if err := limits.CertificateFile.Check(len(data)); err != nil {
+		return nil, err
+	}
+	if trimmed := bytes.TrimSpace(data); bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
+		block, rest := pem.Decode(trimmed)
+		if block == nil || block.Type != "CERTIFICATE REQUEST" || len(bytes.TrimSpace(rest)) != 0 {
+			return nil, errors.New("expected one CERTIFICATE REQUEST")
+		}
+		data = block.Bytes
+	}
+	csr, err := x509.ParseCertificateRequest(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("CSR signature: %w", err)
+	}
+	return csr, nil
+}
+
+// IssuedChain includes the root for CA bundles and omits it for node and grant chains.
+func IssuedChain(cert *x509.Certificate, issuers []*x509.Certificate) []*x509.Certificate {
+	if !cert.IsCA && len(issuers) > 0 {
+		issuers = issuers[:len(issuers)-1]
+	}
+	chain := make([]*x509.Certificate, len(issuers)+1)
+	chain[0] = cert
+	copy(chain[1:], issuers)
+	return chain
+}
+
+// EncodeCertificatesPEM encodes certificates in the supplied order.
+func EncodeCertificatesPEM(chain []*x509.Certificate) []byte {
+	var data bytes.Buffer
+	for _, cert := range chain {
+		_ = pem.Encode(&data, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	}
+	return data.Bytes()
+}
+
 func verifyRequest(csr *x509.CertificateRequest, approvedKeyHash [sha256.Size]byte) error {
 	if csr == nil {
 		return errors.New("certificate request required")
@@ -307,6 +353,27 @@ func (ca Issuer) IssueCA(csr *x509.CertificateRequest, p CAProfile, approvedKeyH
 	return ca.signCertificate(c, parent, csr.PublicKey)
 }
 
+// ValidateGrant checks a proposed member against the scope of a validated issuer chain.
+func ValidateGrant(chain []*x509.Certificate, member Identity) error {
+	clusterCA, err := checkDelegation(&member.Scope, chain)
+	if err != nil {
+		return err
+	}
+	cluster, err := ReadClusterCA(clusterCA)
+	if err != nil {
+		return err
+	}
+	if err := cluster.validateIdentity(member); err != nil {
+		return err
+	}
+	for _, a := range []netip.Addr{member.IPv4, member.IPv6} {
+		if err := checkPermittedRange(netip.PrefixFrom(a, a.BitLen()), chain); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // IssueGrant checks the CSR signature and approved public key hash, then issues
 // a code-signing grant for the approved addresses and network permissions.
 func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e GrantProfile) (*x509.Certificate, error) {
@@ -318,15 +385,7 @@ func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e GrantProfile) (*x509
 		return nil, err
 	}
 	t := &x509.Certificate{Subject: pkix.Name{CommonName: e.Name}, NotBefore: e.NotBefore, NotAfter: e.NotAfter, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}}
-	clusterCA, err := checkDelegation(&e.Scope, ca.Chain)
-	if err != nil {
-		return nil, err
-	}
-	cluster, err := ReadClusterCA(clusterCA)
-	if err != nil {
-		return nil, err
-	}
-	if err := cluster.validateIdentity(Identity{Addresses: Addresses{e.IPv4, e.IPv6}, Scope: e.Scope}); err != nil {
+	if err = ValidateGrant(ca.Chain, Identity{Addresses: Addresses{IPv4: e.IPv4, IPv6: e.IPv6}, Scope: e.Scope}); err != nil {
 		return nil, err
 	}
 	ext, err := e.extension()
@@ -335,11 +394,6 @@ func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e GrantProfile) (*x509
 	}
 	t.ExtraExtensions = []pkix.Extension{ext}
 	t.IPAddresses = []net.IP{e.IPv4.AsSlice(), e.IPv6.AsSlice()}
-	for _, a := range []netip.Addr{e.IPv4, e.IPv6} {
-		if err := checkPermittedRange(netip.PrefixFrom(a, a.BitLen()), ca.Chain); err != nil {
-			return nil, err
-		}
-	}
 	leaf, err := ca.signCertificate(t, parent, csr.PublicKey)
 	if err != nil {
 		return nil, err
@@ -386,7 +440,7 @@ func (ca Issuer) IssueNode(csr *x509.CertificateRequest, approved [32]byte, star
 	if err != nil {
 		return nil, err
 	}
-	chain := append([]*x509.Certificate{node}, ca.Chain[:len(ca.Chain)-1]...)
+	chain := IssuedChain(node, ca.Chain)
 	for _, usage := range template.ExtKeyUsage {
 		if _, _, err := VerifyNode(chain, root, usage, node.NotBefore); err != nil {
 			return nil, err

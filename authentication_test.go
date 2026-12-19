@@ -27,37 +27,58 @@ import (
 )
 
 func TestIntroductionAfterSignerReload(t *testing.T) {
-	f := newFixture(t, "tcp", "tcp")
+	f := newFixture(t, "", "")
 	f.start()
 	sender, receiver := f.nodes[0], f.nodes[1]
-	to := &session{peer: receiver.id}
-	ad, _ := sender.advert(to)
-	_, ok := receiver.learnIntroduction(t.Context(), ad.Record, nil)
-	require.True(t, ok)
+	original := sender.cred.Load()
+	to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
+	from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
+	first, expires := sender.advert(to)
+	require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
+	restored, err := from.restoreIntroduction(first.Record)
+	require.NoError(t, err)
+	require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, restored)
+	receiver.receiveAdvert(from, first)
+	ack, _ := receiver.advert(from)
+	require.Equal(t, expires.UnixNano(), ack.Seen)
+
 	set := f.opts[0].Auth.Certificates
 	reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
-	for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, reissued} {
-		ack, _ := receiver.advert(&session{peer: sender.id})
+	for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
 		to.acknowledgedIntro.Store(ack.Seen)
-		ad, _ = sender.advert(to)
+		ad, _ := sender.advert(to)
 		require.Empty(t, ad.Record)
 		require.NoError(t, sender.ReloadCertificates(t.Context(), next))
 		ad, _ = sender.advert(to)
-		record := ad.Record
-		_, chain, err := pki.VerifyObjectSignature(record, sender.Cluster().Network(), "introduction")
+		require.True(t, bytes.Contains(ad.Record, next.Node.Certificate[0]))
+		require.True(t, bytes.Contains(ad.Record, next.Grant[0]))
+		require.False(t, bytes.Contains(ad.Record, f.ca.Raw))
+		record, err := from.restoreIntroduction(ad.Record)
 		require.NoError(t, err)
-		require.True(t, grantLeaf(t, next).Equal(chain[0]))
-		require.True(t, slices.ContainsFunc(chain[1:], next.Node.Leaf.Equal))
+		local := sender.localIntroduction(sender.policy.Load())
+		require.Equal(t, local.record, record)
 		peer, ok := receiver.learnIntroduction(t.Context(), record, nil)
 		require.True(t, ok)
 		require.Equal(t, sender.id, peer)
+		ack, _ = receiver.advert(from)
+		require.Equal(t, local.Expires.UnixNano(), ack.Seen)
+		wrong, err := from.restoreIntroduction(local.wire.direct)
+		require.NoError(t, err)
+		_, accepted := receiver.learnIntroduction(t.Context(), wrong, nil)
+		require.False(t, accepted)
 	}
+	require.NoError(t, sender.ReloadCertificates(t.Context(), set))
+	again, _ := sender.advert(to)
+	require.False(t, bytes.Contains(again.Record, set.Grant[0]))
+	record, err := from.restoreIntroduction(again.Record)
+	require.NoError(t, err)
+	require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, record)
 }
 
 // Model an outgoing handshake after TLS has authenticated the remote node.
 func startGrantWrite(local, remote *Node, w io.Writer) <-chan error {
 	s := session{n: local, peer: remote.ID(), outgoing: true, state: tls.ConnectionState{
-		PeerCertificates: []*x509.Certificate{remote.cred.Load().Node.Leaf},
+		PeerCertificates: remote.cred.Load().nodeChain,
 	}}
 	done := make(chan error, 1)
 	go func() { done <- s.writeGrant(local.ctx, w, local.cred.Load()) }()
@@ -126,9 +147,9 @@ func TestRevalidateDuringGrantWrite(t *testing.T) {
 		require.NoError(t, later.SetWriteDeadline(time.Now().Add(time.Second)))
 		second := startGrantWrite(n, peer, later)
 		synctest.Wait()
-		body, err := readFrame(r, grantHeaderBytes+maxCredentialBytes)
+		body, err := readFrame(r, maxControlFrame)
 		require.NoError(t, err)
-		require.Equal(t, bytes.Join(n.cred.Load().Grant, nil), body[grantHeaderBytes:])
+		require.Equal(t, n.cred.Load().Grant[0], body[grantHeaderBytes:])
 		require.NoError(t, <-first)
 		synctest.Wait()
 		require.Len(t, reviews, 1)
@@ -375,6 +396,10 @@ func TestGrantDisclosure(t *testing.T) {
 						require.NoError(t, serverErr)
 						require.True(t, bytes.HasPrefix(sent.Bytes(), tags[:32]))
 						require.True(t, bytes.HasPrefix(replied.Bytes(), tags[32:]))
+						require.False(t, bytes.Contains(sent.Bytes(), f.ca.Raw))
+						require.False(t, bytes.Contains(replied.Bytes(), f.ca.Raw))
+						require.True(t, f.ca.Equal(in.remoteGrant[len(in.remoteGrant)-1]))
+						require.True(t, f.ca.Equal(out.remoteGrant[len(out.remoteGrant)-1]))
 					} else {
 						require.Error(t, clientErr)
 						require.Error(t, serverErr)

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 
+	"gopkg.d7z.net/waysplice/internal/limits"
+
 	"golang.org/x/text/language"
 )
 
@@ -130,6 +132,19 @@ type Problem struct {
 	Suffix string `json:",omitempty"`
 }
 
+var sizeMessages = map[string]string{
+	"identity chain":              "limit.identity",
+	"grant chain":                 "limit.grant",
+	"introduction":                "limit.introduction",
+	"circuit-probe":               "limit.probe",
+	"advertised endpoints":        "limit.endpoints",
+	limits.KeyFile.Object:         "limit.key",
+	limits.CertificateFile.Object: "limit.certificate",
+	limits.Profile.Object:         "limit.deployment",
+	limits.Backup.Object:          "limit.backup",
+	"VPN message":                 "limit.vpn",
+}
+
 // Describe keeps paths and rollback failures around a translatable cause.
 func Describe(err error) Problem {
 	switch p := err.(type) {
@@ -141,6 +156,13 @@ func Describe(err error) Problem {
 		return *p
 	}
 	text := err.Error()
+	if size, ok := errors.AsType[*limits.Error](err); ok {
+		code := sizeMessages[size.Object]
+		if code != "" {
+			prefix, suffix, _ := strings.Cut(text, size.Error())
+			return Problem{Code: code, Value: fmt.Sprintf("%d / %d", size.Actual, size.Limit), Prefix: prefix, Suffix: suffix}
+		}
+	}
 	if p, ok := errors.AsType[Problem](err); ok {
 		if prefix, suffix, found := strings.Cut(text, p.Error()); found {
 			p.Prefix = prefix + p.Prefix

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,8 +24,7 @@ type diskResponse struct {
 	Fresh  time.Time
 }
 type diskEvidence struct {
-	DER       []byte
-	Withdrawn map[string]bool
+	Withdrawn []string `json:",omitempty"`
 	Responses map[string]diskResponse
 }
 
@@ -69,8 +69,16 @@ func (v *Verifier) stateFor(src source) (*cacheEntry, error) {
 	return s, nil
 }
 
+func (s *cacheEntry) validEvidenceSize(size, metadata int) bool {
+	limit := pki.MaxCRLBytes
+	if s.status.Protocol == "OCSP" {
+		limit = maxOCSPBytes
+	}
+	return size > 0 && size <= limit && metadata > 0 && metadata <= evidenceCapacity-8-size
+}
+
 func (v *Verifier) restore(s *cacheEntry, src source) error {
-	path := filepath.Join(v.cacheDir, hex.EncodeToString(s.key[:])+".json")
+	path := filepath.Join(v.cacheDir, hex.EncodeToString(s.key[:])+".bin")
 	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -79,18 +87,37 @@ func (v *Verifier) restore(s *cacheEntry, src source) error {
 		return err
 	}
 	defer func() { _ = file.Close() }()
+	var header [8]byte
+	if _, err = io.ReadFull(file, header[:]); err != nil {
+		return err
+	}
+	size, meta := int(binary.BigEndian.Uint32(header[:])), int(binary.BigEndian.Uint32(header[4:]))
+	if !s.validEvidenceSize(size, meta) {
+		return errCapacity
+	}
+	der := make([]byte, size)
+	if _, err = io.ReadFull(file, der); err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, int64(meta)+1))
+	if err != nil {
+		return err
+	}
+	if len(data) != meta {
+		return errors.New("invalid revocation metadata length")
+	}
 	var disk diskEvidence
-	if err := json.NewDecoder(io.LimitReader(file, 96<<20)).Decode(&disk); err != nil {
+	if err = json.Unmarshal(data, &disk); err != nil {
 		return err
 	}
 	if src.cert == nil {
-		crl, err := pki.ParseFullCRL(disk.DER, src.issuer)
+		crl, err := pki.ParseFullCRL(der, src.issuer)
 		if err != nil {
 			return err
 		}
 		s.list = cacheList(crl)
 	} else {
-		s.list, err = parseOCSP(disk.DER, src)
+		s.list, err = parseOCSP(der, src)
 		if err != nil {
 			return err
 		}
@@ -98,7 +125,9 @@ func (v *Verifier) restore(s *cacheEntry, src source) error {
 	if s.list.issued.After(time.Now()) {
 		return errors.New("future revocation evidence")
 	}
-	s.list.remember(disk.Withdrawn)
+	for _, serial := range disk.Withdrawn {
+		s.list.remember(serial)
+	}
 	if !v.hasCapacity(s, s.list) {
 		return errCapacity
 	}
@@ -114,7 +143,7 @@ func (v *Verifier) persist(s *cacheEntry, list *evidence) error {
 	if v.cacheDir == "" {
 		return nil
 	}
-	disk := diskEvidence{DER: list.der, Withdrawn: list.revoked, Responses: make(map[string]diskResponse)}
+	disk := diskEvidence{Withdrawn: list.historical, Responses: make(map[string]diskResponse)}
 	for point, entry := range s.responses {
 		disk.Responses[point] = diskResponse{Header: entry.header, Fresh: entry.fresh}
 	}
@@ -122,7 +151,14 @@ func (v *Verifier) persist(s *cacheEntry, list *evidence) error {
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(filepath.Join(v.cacheDir, hex.EncodeToString(s.key[:])+".json"), data)
+	if !s.validEvidenceSize(len(list.der), len(data)) {
+		return errCapacity
+	}
+	out := make([]byte, 0, 8+len(list.der)+len(data))
+	out = binary.BigEndian.AppendUint32(out, uint32(len(list.der)))
+	out = binary.BigEndian.AppendUint32(out, uint32(len(data)))
+	out = append(out, list.der...)
+	return atomicfile.Write(filepath.Join(v.cacheDir, hex.EncodeToString(s.key[:])+".bin"), append(out, data...))
 }
 
 func cacheList(list *x509.RevocationList) *evidence {
@@ -141,11 +177,10 @@ func cacheList(list *x509.RevocationList) *evidence {
 	return next
 }
 
-func (list *evidence) remember(withdrawals map[string]bool) {
-	for serial := range withdrawals {
-		if !list.revoked[serial] {
-			list.revoked[serial] = true
-			list.size += len(serial) + 64
-		}
+func (list *evidence) remember(serial string) {
+	if !list.revoked[serial] {
+		list.revoked[serial] = true
+		list.historical = append(list.historical, serial)
+		list.size += len(serial) + 80
 	}
 }

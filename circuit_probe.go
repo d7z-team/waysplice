@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 )
@@ -90,6 +91,9 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 	var err error
 	if pos == hop {
 		response, err = pki.SignObject(policy.cluster.Network(), "circuit-probe", probeChallenge(request, path), cred.cmsSigner)
+		if err == nil {
+			response, err = cms.Forward(response, n.o.Auth.ClusterCA)
+		}
 	} else {
 		ctx, cancel := context.WithTimeout(lease.ctx, n.o.DialTimeout)
 		defer cancel()
@@ -107,7 +111,11 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 }
 
 func (s *session) verifyCircuitProbe(ctx context.Context, policy *topologyView, request, response []byte) (pki.Identity, time.Time, error) {
-	body, chain, err := pki.VerifyObjectSignature(response, policy.cluster.Network(), "circuit-probe")
+	record, err := cms.Restore(response, s.n.o.Auth.ClusterCA, nil, nil)
+	if err != nil {
+		return pki.Identity{}, time.Time{}, err
+	}
+	body, chain, err := pki.VerifyObjectSignature(record, policy.cluster.Network(), "circuit-probe")
 	if err != nil {
 		return pki.Identity{}, time.Time{}, err
 	}

@@ -2,20 +2,85 @@ package ui
 
 import (
 	"cmp"
+	"context"
+	"errors"
+	"io"
 	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 )
+
+// Read and validate off the UI thread. Only the page that opened the picker
+// may consume its result.
+func openFile[T any](c *client, title string, ext []string, read func(io.Reader) (T, error), use func(T) error) {
+	if c.busy || c.update.State == platform.Stopping {
+		return
+	}
+	page := c.page
+	picker := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
+		if err != nil {
+			c.details(c.T("import.openFailed"), bodyText(c.Explain(err)))
+			return
+		}
+		if reader == nil {
+			return
+		}
+		c.setBusy(true)
+		go func() {
+			value, err := read(reader)
+			err = errors.Join(err, reader.Close())
+			fyne.Do(func() {
+				c.setBusy(false)
+				if c.page != page {
+					return
+				}
+				if err == nil {
+					err = use(value)
+				}
+				if err != nil {
+					c.details(c.T("import.failed"), bodyText(c.Explain(err)))
+				}
+			})
+		}()
+	}, c.window)
+	// Android document providers may not assign a MIME type to .waysplice files.
+	if !c.mobile && len(ext) > 0 {
+		picker.SetFilter(storage.NewExtensionFileFilter(ext))
+	}
+	picker.SetTitleText(title)
+	picker.SetConfirmText(c.T("action.open"))
+	picker.SetDismissText(c.T("action.cancel"))
+	c.showFileDialog(picker)
+}
+
+func (c *client) importFile(previous *profile.Record, update bool) {
+	ext := []string{".waysplice", ".zip"}
+	if update {
+		ext = append(ext, ".yml", ".yaml")
+	}
+	openFile(c, c.T("network.import"), ext, func(reader io.Reader) (profile.Record, error) {
+		if update {
+			return previous.Update(context.Background(), reader)
+		}
+		return profile.Import(context.Background(), reader, previous)
+	}, func(rec profile.Record) error {
+		c.confirmImport(rec, previous, update)
+		return nil
+	})
+}
 
 func (c *client) confirmImport(rec profile.Record, previous *profile.Record, updating bool) {
 	for _, existing := range c.records {

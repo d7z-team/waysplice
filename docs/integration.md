@@ -34,9 +34,7 @@ return svc.Wait()
 
 ### 内存部署
 
-[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。可传入部分归档，独立 YAML 只设置 `Config`，并补上模式和监听默认值。超过输入或解压大小限制时返回 `service.ErrProfileTooLarge`。
-
-用 `profile.MissingFile()` 检查缺件，补齐 [`*service.Profile`](../service/profile.go) 的 YAML 和四份 PEM 后，调用 `info, err := service.InspectProfile(ctx, profile)` 离线校验。
+[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。可传入部分归档，独立 YAML 只设置 `Config`，并补上模式和监听默认值。用 `profile.MissingFile()` 检查缺件，补齐 [`service.Profile`](../service/profile.go) 的 YAML 和四份 PEM 后，用 `info, err := service.InspectProfile(ctx, profile)` 离线校验。
 
 ```go
 opts := service.Options{Profile: func() *service.Profile { return profile }}
@@ -57,7 +55,7 @@ return svc.Wait()
 | 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发，方向使用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[YAML 写法](serve-config.md#端口转发) |
 | 判断是否重启 | `info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
 
-导出前用 `InspectProfile` 校验完整部署。`profile.ExportYAML()` 输出合并覆盖值后的独立配置，`profile.ExportArchive()` 输出含明文私钥的完整 ZIP。由宿主限制文件访问权限并管理 DNS。[`examples/vpn`](../examples/vpn/main.go) 演示组装、校验和导出。
+保存前用 `profile.CheckArchiveSize()` 检查导出大小。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断归档是否超限。`profile.ExportYAML()` 输出合并本机设置的独立配置，`profile.ExportArchive()` 输出含明文私钥的完整 ZIP。由宿主保护文件并管理 DNS。[导出示例](../examples/vpn/main.go) · [签发端预检与交付](pki.md#签发端预检与交付)
 
 ### 接入宿主 VPN 接口
 
@@ -74,41 +72,13 @@ return svc.Wait()
 
 `Options.Auth` 指定普通根、固定集群 CA、节点证书和同钥授权链。`Options.Topology` 指定本机及获准成员，`Network` 默认取集群 CA 中的网络名。显式填写时两者须一致。[加载证书](#热加载与宿主授权) · [创建节点](../examples/demo/nodes.go)
 
-运行[双节点示例](../README.md#quick-start)时可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
-
 ### 节点生命周期
 
-以下示例假定宿主已在 `opts.Auth.TrustedEndpoints` 批准入口 `ep`。`New` 成功后节点接管传入的套接字和监听器，失败时调用方负责关闭。
+1. `waysplice.New(ctx, opts)` 成功后节点接管传入的套接字和监听器，失败时由宿主关闭。创建成功即安排 `defer node.Close()`。
+2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能连接、查询和写包。`ControlStatus().Ready` 表示本机获准收发，连接状态另看[路径](#运行状态)。
+3. 单次拨号使用独立超时。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
 
-```go
-func serve(serviceCtx context.Context, opts waysplice.Options, ep waysplice.Endpoint) error {
-    socket, err := net.ListenPacket("udp4", "0.0.0.0:4242")
-    if err != nil {
-        return err
-    }
-    opts.Transport.UDP4 = socket
-    node, err := waysplice.New(serviceCtx, opts)
-    if err != nil {
-        socket.Close()
-        return err
-    }
-    defer node.Close()
-    if err := node.Start(); err != nil {
-        return err
-    }
-
-    dialCtx, cancel := context.WithTimeout(serviceCtx, 5*time.Second)
-    _, err = node.ConnectEndpoint(dialCtx, ep)
-    cancel()
-    if err != nil {
-        return err
-    }
-    <-serviceCtx.Done()
-    return serviceCtx.Err()
-}
-```
-
-需要接收首包时在 `Start` 前调用 `OpenIPPort`。连接、网络查询和写包需先启动节点，重复启动返回 `ErrNodeAlreadyStarted`。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
+[双节点示例](../examples/quickstart/main.go)可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
 
 ## 选择本机安全策略
 
@@ -140,6 +110,8 @@ opts.Firewall = &firewall.Config{
 `node.ApplyFirewall(cfg)` 接受 `firewall.Config` 值，校验后保存私有副本。`Options.InboundPolicy` 与防火墙均须通过，包括已有流的回包。`ControlStatus().Groups` 反映本机授权，`PathStatus.Groups` 来自该路径的对端证书。
 
 ### 只通告指定物理端点
+
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经过筛选、去重后合计最多 16 项。监听地址和 NAT 观测只占用剩余空间。可在启动前将两条证书链传给 `Options.ValidateDeployment` 检查[通告容量](pki.md#签名对象-api)。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -259,19 +231,9 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 ### 拨号、探活与容量参数
 
-`Options` 中以下参数取零时使用默认值。
+[`Options`](../node.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。用 `ControlStatus().Circuits` 查看占用。[共享端口容量](portshare.md#部署边界)
 
-| 参数 | 默认值 | 作用范围 |
-| --- | --- | --- |
-| `MaxSessions` | 2048 | 已注册路径总数。达到上限后尝试回收空闲至少一分钟的普通直连。无法腾出名额时返回 `ErrQueueFull`。[回收条件](../paths.go) |
-| `MaxInboundHandshakes` | 256 | 所有地址族共用的入站直连建链上限。[共享端口容量](portshare.md#部署边界) |
-| `MaxCircuits` | 512 | 本机发起、终止和转发的电路合计占用，含正在建立的电路。用 `ControlStatus().Circuits` 读取当前占用。 |
-| `MaintenanceInterval` | 2 秒 | 重试拓扑中的离线邻居，清理过期路径和发现记录。 |
-| `Probe.Interval` | 继承 `MaintenanceInterval` | 本机对每条已建路径发起探活的目标间隔。 |
-| `Probe.FailureThreshold` | 3 | 本机连续多少次探活失败后关闭该路径。成功一次就清零。 |
-| `DialTimeout` | 4 秒 | 拨号、握手、控制交换和传输写入的基础超时。中继建链按剩余跳数计算预算。 |
-
-探活摘除时间还受排队、超时和底层连接状态影响。依赖 UDP 保活时应为 NAT 映射和 QUIC 空闲超时留出余量。
+`DialTimeout` 影响建链和控制交换，中继按剩余跳数分配预算。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
 
 ### 中继额度、权重与排空
 

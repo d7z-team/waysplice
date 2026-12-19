@@ -11,6 +11,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -234,6 +235,11 @@ func TestPolicyWriteFailure(t *testing.T) {
 	for _, category := range []profile.Category{profile.Firewall, profile.Paths} {
 		t.Run(string(category), func(t *testing.T) {
 			c := editingClient(t)
+			opts, err := demo.NodeOptions(demo.NewHost(2))
+			require.NoError(t, err)
+			files, err := demo.CredentialFiles(opts[0].Auth)
+			require.NoError(t, err)
+			c.records[0].Profile = service.Profile{Mode: service.ModeVPN, Config: []byte("{}"), Root: files["pki/root.pem"], Key: files["pki/node.key"], Node: files["pki/node.pem"], Grant: files["pki/grant.pem"]}
 			c.records[0].Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
 			old := c.records[0]
 			c.commands = make(chan platform.Command, 1)

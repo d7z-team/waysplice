@@ -9,11 +9,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
 )
@@ -55,6 +54,15 @@ func TestWireStreams(t *testing.T) {
 		require.NoError(t, c.SetDeadline(time.Now().Add(4*time.Second)))
 		return c
 	}
+	t.Run("reject oversized headers before payload", func(t *testing.T) {
+		for op, limit := range map[byte]int{opPing: 32, opHello: maxControlFrame, opLookup: maxControlFrame, opCircuit: maxPathBytes, opCircuitProbe: circuitProbeSize} {
+			c := open(t)
+			_, err := c.Write(binary.BigEndian.AppendUint32([]byte{op}, uint32(limit+1)))
+			require.NoError(t, err)
+			_, err = c.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		}
+	})
 	t.Run("ping", func(t *testing.T) {
 		c := open(t)
 		_, err := c.Write([]byte{0x01, 0, 0, 0, 3, 'p', '2', 'p'})
@@ -96,12 +104,11 @@ func TestWireStreams(t *testing.T) {
 		require.EqualValues(t, 2, port.Stats().ReceivedPackets)
 	})
 	t.Run("circuit acknowledgement", func(t *testing.T) {
-		pathJSON, err := json.Marshal(map[string][]string{"path": {client.ID().String(), relay.ID().String(), f.nodes[2].ID().String()}})
-		require.NoError(t, err)
+		path := appendPath(nil, []PeerID{client.ID(), relay.ID(), f.nodes[2].ID()})
 		c := open(t)
-		_, err = c.Write([]byte{opCircuit})
+		_, err := c.Write([]byte{opCircuit})
 		require.NoError(t, err)
-		require.NoError(t, writeFrame(c, pathJSON))
+		require.NoError(t, writeFrame(c, path))
 		var ack [1]byte
 		_, err = io.ReadFull(c, ack[:])
 		require.NoError(t, err)
@@ -159,68 +166,103 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	require.Equal(t, append(binary.BigEndian.AppendUint32(nil, uint32(len(payload))), payload...), reply)
 }
 
-func TestWireJSON(t *testing.T) {
-	addresses := labAddresses(netip.MustParseAddr("10.13.0.1"))
-	id := labPeer(addresses.IPv4)
-	expiry := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)
+func TestWireEncoding(t *testing.T) {
 	ep := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:4242")}
-	token := "0123456789abcdef0123456789abcdef"
-	intro := introduction{Addresses: addresses, Instance: InstanceID{1}, Endpoints: []Endpoint{ep}, RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("172.16.1.0/24")}, Expires: expiry}
-	q := query{ID: token, IP: addresses.IPv4, Origin: signedIntroduction{0xfb, 0xff}, Visited: []PeerID{id}, Expires: expiry.UnixNano(), Signature: []byte{1, 2}, Budget: 1234 * time.Millisecond}
-
-	for _, tc := range []struct {
-		name  string
-		value any
-		want  string
-	}{
-		{
-			"hello",
-			advert{ep.Address, signedIntroduction{0xfb, 0xff}, 1700000000000000001},
-			`{"observed":"[2001:db8::1]:4242","record":"+/8=","seen":1700000000000000001}`,
-		},
-		{"empty hello", advert{}, `{"observed":"","record":null}`},
-		{"introduction", intro, `{"instance":"01000000000000000000000000000000","endpoints":[{"network":"udp","address":"[2001:db8::1]:4242"}],"routedPrefixes":["172.16.1.0/24"],"expires":"2026-01-02T03:04:05.123456789Z"}`},
-		{"member introduction", introduction{Addresses: addresses, Instance: InstanceID{1}, Expires: expiry}, `{"instance":"01000000000000000000000000000000","endpoints":null,"expires":"2026-01-02T03:04:05.123456789Z"}`},
-		{"lookup", q, `{"id":"0123456789abcdef0123456789abcdef","ip":"10.13.0.1","visited":["` + id.String() + `"],"expires":1767323045123456789,"signature":"AQI=","budget":1234000000}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := json.Marshal(tc.value)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, string(got))
-		})
-	}
-	require.Equal(t, []byte{0, 2, 0xfb, 0xff}, q.frame()[:4])
-	q.Target = &id
-	got, err := json.Marshal(q)
+	intro := introduction{Instance: InstanceID{1}, Endpoints: []Endpoint{ep}, RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("172.16.1.0/24")}, Expires: time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)}
+	data, err := json.Marshal(intro)
 	require.NoError(t, err)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(got, &fields))
-	require.Equal(t, `"`+id.String()+`"`, string(fields["target"]))
+	const want = `{"instance":"01000000000000000000000000000000","endpoints":[{"network":"udp","address":"[2001:db8::1]:4242"}],"routedPrefixes":["172.16.1.0/24"],"expires":"2026-01-02T03:04:05.123456789Z"}`
+	if string(data) != want {
+		t.Fatalf("unexpected canonical introduction: %s", data)
+	}
+	for _, a := range []advert{{}, {Observed: ep.Address, Record: signedIntroduction{0xfb, 0xff}, Seen: 1}, {Observed: netip.MustParseAddrPort("192.0.2.1:53")}} {
+		b := a.frame()
+		if a.Observed == ep.Address {
+			require.Equal(t, "00000000000000010620010db80000000000000000000000011092fbff", hex.EncodeToString(b))
+		}
+		got, ok := parseAdvert(b)
+		require.True(t, ok)
+		require.Equal(t, a, got)
+		for i := range len(b) - len(a.Record) {
+			_, ok = parseAdvert(b[:i])
+			require.False(t, ok)
+		}
+	}
+	_, ok := parseAdvert((advert{Observed: netip.MustParseAddrPort("192.0.2.1:0")}).frame())
+	require.False(t, ok)
+	id := PeerID{1}
+	for _, tc := range []struct {
+		ip        netip.Addr
+		target    *PeerID
+		route     bool
+		kind, dst string
+	}{
+		{netip.MustParseAddr("10.13.0.1"), nil, false, "01", "0a0d0001"},
+		{netip.MustParseAddr("2001:db8::1"), nil, false, "02", "20010db8000000000000000000000001"},
+		{netip.Addr{}, &id, false, "03", id.String()},
+		{netip.Addr{}, &id, true, "04", id.String()},
+	} {
+		q := query{ID: [16]byte{1}, IP: tc.ip, Target: tc.target, Route: tc.route, Expires: 2, Budget: 3, Origin: []byte{0xfa}, Signature: []byte{0xfb, 0xfc}, Visited: []PeerID{{2}}}
+		data := q.frame()
+		require.Equal(t, tc.kind+"01"+strings.Repeat("00", 15)+"00000000000000020000000000000003"+tc.dst+"01"+q.Visited[0].String()+"0002fbfcfa", hex.EncodeToString(data))
+		got, ok := parseQuery(data)
+		require.True(t, ok)
+		require.Equal(t, q, got)
+		for i := range data {
+			_, ok = parseQuery(data[:i])
+			require.False(t, ok)
+		}
+	}
+	for _, ids := range [][]PeerID{nil, {{}}, {{1}, {1}}, make([]PeerID, maxCircuitNodes+1)} {
+		path, _ := parsePath(appendPath(nil, ids))
+		require.Nil(t, path)
+	}
 }
 
 func TestLookupFrameCapacity(t *testing.T) {
-	q := query{ID: "0123456789abcdef0123456789abcdef", Target: &PeerID{1}, Origin: make([]byte, pki.MaxDocument), Visited: make([]PeerID, maxCircuitNodes-1), Route: true, Signature: make([]byte, mldsa.MLDSA87().SignatureSize()), Expires: time.Now().UnixNano(), Budget: lookupLifetime}
+	sig := mldsa.MLDSA87().SignatureSize()
+	q := query{Target: &PeerID{1}, Origin: make([]byte, maxControlFrame-maxQueryMetadata-sig), Visited: make([]PeerID, maxCircuitNodes-1), Route: true, Signature: make([]byte, sig), Expires: time.Now().UnixNano(), Budget: lookupLifetime}
+	for i := range q.Visited {
+		q.Visited[i][0] = byte(i + 2)
+	}
 	body := q.frame()
-	require.NotEmpty(t, body)
-	require.LessOrEqual(t, len(body), maxControlFrame)
-	require.Equal(t, pki.MaxDocument, int(binary.BigEndian.Uint16(body)))
+	require.Len(t, body, maxControlFrame)
+	got, ok := parseQuery(body)
+	require.True(t, ok)
+	require.Equal(t, q, got)
 	q.Origin = append(q.Origin, 0)
 	require.Nil(t, q.frame())
+	_, ok = parseQuery(append(body, 0))
+	require.False(t, ok)
 }
 
-func TestControlEncoding(t *testing.T) {
-	const valid = `{"observed":"","record":null,"seen":1700000000000000001}`
-	var a advert
-	require.True(t, decodeControl([]byte(valid), &a))
-	require.Equal(t, int64(1700000000000000001), a.Seen)
-	for _, wire := range []string{
-		valid + valid,
-		`{"observed":"","record":null,"extra":1}`,
-		`{"Observed":"","record":null}`,
-		`{"observed":"","record":null,"seen":1,"seen":2}`,
-		`{"observed":"","record":null,"seen":"42"}`,
-		`{"observed":"","record":null,"seen":1.0}`,
-	} {
-		require.False(t, decodeControl([]byte(wire), new(advert)), wire)
+func FuzzControlFrames(f *testing.F) {
+	f.Add((advert{Observed: netip.MustParseAddrPort("[2001:db8::1]:443")}).frame())
+	f.Add((query{IP: netip.MustParseAddr("10.0.0.1"), Visited: []PeerID{{1}}, Expires: 2, Budget: 1, Origin: []byte{1}, Signature: []byte{2}}).frame())
+	f.Fuzz(func(t *testing.T, b []byte) {
+		if a, ok := parseAdvert(b); ok {
+			require.Equal(t, b, a.frame())
+		}
+		if q, ok := parseQuery(b); ok {
+			require.Equal(t, b, q.frame())
+		}
+		if path, rest := parsePath(b); path != nil {
+			require.Equal(t, b[:len(b)-len(rest)], appendPath(nil, path))
+		}
+	})
+}
+
+func BenchmarkHello(b *testing.B) {
+	f := newFixture(b, "", "")
+	f.start()
+	n := f.nodes[0]
+	cred := n.cred.Load()
+	s := &session{n: n, peer: f.nodes[1].id, localNode: cred.nodeChain, localGrant: cred.grantChain}
+	a, _ := n.advert(s)
+	require.NotEmpty(b, a.Record)
+	b.ReportAllocs()
+	for b.Loop() {
+		data := a.frame()
+		b.ReportMetric(float64(len(data)), "wire-B")
 	}
 }

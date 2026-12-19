@@ -5,9 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/netip"
 	"runtime"
 	"sort"
@@ -67,6 +65,7 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	q, err := x.newQuery(netip.Addr{}, &owner.id, false)
 	require.NoError(t, err)
 	q.Budget = forwarder.o.DialTimeout
+	q.Origin = q.local.direct
 	body := q.frame()
 	var reply bytes.Buffer
 	forwarder.handleLookup(s, &reply, body)
@@ -179,16 +178,19 @@ func TestHiddenIntroduction(t *testing.T) {
 	}, time.Second, time.Millisecond)
 	// Report a NAT mapping on the actual QUIC adjacency and inspect H's signed reply.
 	s := relay.preferredSession(target, true)
-	raw, err := s.request(t.Context(), opHello, []byte(`{"observed":"198.51.100.8:45001","record":null}`), maxControlFrame)
+	raw, err := s.request(t.Context(), opHello, (advert{Observed: netip.MustParseAddrPort("198.51.100.8:45001")}).frame(), maxControlFrame)
 	require.NoError(t, err)
-	var hello advert
-	require.NoError(t, json.Unmarshal(raw, &hello))
+	hello, ok := parseAdvert(raw)
+	require.True(t, ok)
 	h.mu.Lock()
 	observations := len(h.observations)
 	h.mu.Unlock()
 	require.Zero(t, observations)
 
-	_, intro, err := relay.verifyIntroduction(t.Context(), relay.policy.Load(), hello.Record, nil)
+	record, err := s.restoreIntroduction(hello.Record)
+	require.NoError(t, err)
+	require.Less(t, len(hello.Record), len(record)-len(f.ca.Raw))
+	_, intro, err := relay.verifyIntroduction(t.Context(), relay.policy.Load(), record, nil)
 	require.NoError(t, err)
 	require.Empty(t, intro.Endpoints)
 	require.Equal(t, []netip.Prefix{prefix}, intro.RoutedPrefixes)
@@ -196,7 +198,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	relay.mu.Lock()
 	origin := relay.discovered[target].record
 	relay.mu.Unlock()
-	require.Equal(t, hello.Record, origin)
+	require.Equal(t, record, origin)
 	_, err = visitor.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[1])
 	require.NoError(t, err)
 	// The live query reaches H via the relay. Its signed reply must not be
@@ -206,7 +208,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	visitor.mu.Lock()
 	answer := visitor.discovered[target].record
 	visitor.mu.Unlock()
-	require.Equal(t, hello.Record, answer)
+	require.Equal(t, record, answer)
 
 	// An older, still-valid public introduction may arrive after H restarts
 	// with private endpoints. The relay must keep the newer signed record.
@@ -266,10 +268,9 @@ func TestAdvertRetainsUsableNATMapping(t *testing.T) {
 	observer, target := f.nodes[0], f.nodes[1]
 	s := observer.preferredSession(target.ID(), true)
 	require.NotNil(t, s)
-	for _, port := range []uint16{mapping.Address.Port(), mapping.Address.Port() + 1, 0} {
-		report, err := json.Marshal(advert{Observed: netip.AddrPortFrom(mapping.Address.Addr(), port)})
-		require.NoError(t, err)
-		_, err = s.request(t.Context(), opHello, report, maxControlFrame)
+	for _, port := range []uint16{mapping.Address.Port(), mapping.Address.Port() + 1} {
+		report := (advert{Observed: netip.AddrPortFrom(mapping.Address.Addr(), port)}).frame()
+		_, err := s.request(t.Context(), opHello, report, maxControlFrame)
 		require.NoError(t, err)
 	}
 	matches, err := observer.RefreshIP(t.Context(), route.Addr().Next())
@@ -459,9 +460,9 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	member := &f.cfg.Members[0]
 	grant := netip.MustParsePrefix("172.16.0.0/16")
 	wide := f.issue(member.IPv4, pki.Scope{RoutedPrefixes: []netip.Prefix{grant}})
-	routes := make([]netip.Prefix, 4096)
+	routes := make([]netip.Prefix, 5000)
 	for i := range routes {
-		routes[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, byte(i >> 4), byte(i << 4)}), 32)
+		routes[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, byte(i >> 8), byte(i)}), 32)
 	}
 	member.RoutedPrefixes = routes
 	opts := f.opts[0]
@@ -533,10 +534,10 @@ func TestColdPrimaryDiscovery(t *testing.T) {
 	hub := f.nodes[1]
 	now := time.Now()
 	for i := range maxRecentQueries / 2 {
-		require.True(t, hub.admitLookup(server.ID(), queryKey{server.ID(), fmt.Sprintf("%032x", i)}, now))
+		require.True(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [16]byte{byte(i), byte(i >> 8)}}, now))
 	}
-	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), "overflow"}, now))
-	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), fmt.Sprintf("%032x", 0)}, now))
+	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [16]byte{0xff, 0xff}}, now))
+	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), [16]byte{}}, now))
 	dst := server.Addresses().IPv4
 	_, known := client.LookupPeer(dst)
 	require.False(t, known)
@@ -618,7 +619,8 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
 	q.Budget = time.Second
-	digest := q.digest(origin.clusterFingerprint)
+	record := origin.localIntroduction(origin.policy.Load()).record
+	digest := q.digest(origin.clusterFingerprint, record)
 	message := append([]byte("waysplice-mesh/1 lookup\x00"), digest[:]...)
 	require.NoError(t, origin.cred.Load().cmsSigner.Leaf.CheckSignature(x509.PureEd25519, message, q.Signature))
 	ask := func(q query) []byte {
@@ -627,15 +629,16 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 		return out.Bytes()
 	}
 	for _, change := range []func(*query){
-		func(r *query) { r.ID = "00000000000000000000000000000000" },
+		func(r *query) { r.ID = [16]byte{} },
 		func(r *query) { r.IP = owner.Addresses().IPv6 },
 		func(r *query) { r.IP = netip.Addr{}; r.Target = &owner.id },
 		func(r *query) { r.Expires-- },
 		func(r *query) { r.Signature = nil },
+		func(r *query) { r.Origin = q.local.direct },
 		func(r *query) { r.Visited = []PeerID{hop.ID()} },
 		func(r *query) { r.Visited = append(r.Visited, hop.ID()) },
 		func(r *query) {
-			r.Origin = hop.localIntroduction(hop.policy.Load()).record
+			r.Origin = hop.localIntroduction(hop.policy.Load()).wire.forward
 			r.Visited = []PeerID{hop.ID()}
 		},
 	} {
@@ -646,7 +649,7 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	for _, duration := range []time.Duration{-time.Second, 2*lookupLifetime - introductionRefreshLead} {
 		stale := q
 		stale.Expires = time.Now().Add(duration).UnixNano()
-		stale.Signature, err = pki.SignLookup(origin.cred.Load().Node.PrivateKey.(crypto.Signer), stale.digest(origin.clusterFingerprint))
+		stale.Signature, err = pki.SignLookup(origin.cred.Load().Node.PrivateKey.(crypto.Signer), stale.digest(origin.clusterFingerprint, record))
 		require.NoError(t, err)
 		require.Empty(t, ask(stale))
 	}

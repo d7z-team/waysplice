@@ -1,16 +1,15 @@
 package pki
 
 import (
-	"bytes"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -142,13 +141,7 @@ func (o *issueOptions) run(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	var bundle bytes.Buffer
-	for _, cert := range chain {
-		if err := pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}); err != nil {
-			return err
-		}
-	}
-	return writeOutput(o.dst, bundle.Bytes(), cmd.OutOrStdout())
+	return writeOutput(o.dst, pki.EncodeCertificatesPEM(chain), cmd.OutOrStdout())
 }
 
 func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pki.Scope) ([]*x509.Certificate, error) {
@@ -205,14 +198,7 @@ func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pk
 	if err != nil {
 		return nil, err
 	}
-	if trimmed := bytes.TrimSpace(request); bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
-		block, rest := pem.Decode(trimmed)
-		if block == nil || block.Type != "CERTIFICATE REQUEST" || len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("expected one CERTIFICATE REQUEST")
-		}
-		request = block.Bytes
-	}
-	csr, err := x509.ParseCertificateRequest(request)
+	csr, err := pki.ParseCSR(request)
 	if err != nil {
 		return nil, err
 	}
@@ -231,11 +217,14 @@ func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pk
 	if err != nil {
 		return nil, err
 	}
-	// Signing bundles include the root. Wire credentials end at the last intermediate.
-	if o.role != "ca" {
-		chain = chain[:len(chain)-1]
+	issued := pki.IssuedChain(leaf, chain)
+	switch o.role {
+	case "node":
+		err = waysplice.CheckCredentialSize(issued, nil)
+	case "grant":
+		err = waysplice.CheckCredentialSize(nil, issued)
 	}
-	return append([]*x509.Certificate{leaf}, chain...), nil
+	return issued, err
 }
 
 func parseList[T any](items []string, parse func(string) (T, error)) ([]T, error) {

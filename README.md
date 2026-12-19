@@ -5,6 +5,7 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 | Goal | Start here |
 | --- | --- |
 | Use VPN or port forwarding on Linux, Windows or Android | [Network client](docs/client.md) |
+| Set up a CA and issue node credentials | [Client](docs/client.md#ca-与证书) · [Offline issuance](docs/pki.md) |
 | Run a node or gateway | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
 | Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 
@@ -18,7 +19,7 @@ For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your applic
 
 ## Quick start
 
-With Go 1.27.3 or later, run two authenticated nodes on loopback from the repository root. The example creates temporary credentials.
+With the Go version specified in [go.mod](go.mod) or later, run two authenticated nodes on loopback from the repository root. The example creates temporary credentials.
 
 ```sh
 go run ./examples/quickstart
@@ -28,7 +29,7 @@ Bob connects to Alice and sends an IPv6 packet. The example prints the negotiate
 
 ## Packages and guides
 
-The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API. Peers and shared listeners must agree on the [Mesh v1](docs/develop/mesh.md) ALPN, which defaults to `waysplice-mesh/1`.
+The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 | Package | Guide |
 | --- | --- |

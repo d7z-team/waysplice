@@ -84,7 +84,7 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	// current credentials unusable while the new topology takes effect.
 	if replacement != nil {
 		creds = replacement
-		if err := n.checkLocalIntroductionBudget(p, creds); err != nil {
+		if err := n.checkControlCapacity(p, creds); err != nil {
 			return nil, err
 		}
 	}
@@ -93,12 +93,12 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	if replacement != nil && err != nil {
 		return nil, err
 	}
-	if after, local := p.members[n.id]; next != nil && local {
+	if after, local := p.members[n.id]; next != nil && local && replacement == nil {
 		before, existed := old.members[n.id]
 		if !existed || next.automatic != old.automatic || next.multicast != old.multicast ||
 			!slices.Equal(before.RoutedPrefixes, after.RoutedPrefixes) || !slices.Equal(before.Endpoints, after.Endpoints) ||
 			!slices.Equal(before.AnycastIPs, after.AnycastIPs) || !slices.Equal(before.MulticastGroups, after.MulticastGroups) {
-			if err := n.checkLocalIntroductionBudget(next, creds); err != nil {
+			if err := n.checkControlCapacity(next, creds); err != nil {
 				return nil, err
 			}
 		}

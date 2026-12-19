@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"gopkg.d7z.net/waysplice/internal/limits"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,6 +76,8 @@ func TestCatalogs(t *testing.T) {
 }
 
 func TestLocalizedMessages(t *testing.T) {
+	size := fmt.Errorf("Alice: %w", &limits.Error{Object: "grant chain", Actual: 65519, Limit: 65518})
+	require.Equal(t, "Alice: 授权链超出上限（65519 / 65518 字节）", Language("zh-Hans").Explain(size))
 	require.Equal(t, "1 day left", English.T("count.days", 1))
 	require.Equal(t, "2 days left", English.T("count.days", 2))
 	require.Equal(t, "Noch 1 Tag", Language("de").T("count.days", 1))

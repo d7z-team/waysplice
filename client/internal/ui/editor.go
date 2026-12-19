@@ -26,6 +26,7 @@ type page struct {
 	restoreKeys          func()
 	firstSubscriber      int
 	onSaved              func(profile.Record)
+	saveTemplate         func(profile.Record) error
 	refreshPreferences   func()
 	feedback             *widget.Label
 }
@@ -34,7 +35,7 @@ func (c *client) edit(title string, body fyne.CanvasObject) *page {
 	return c.openPage(title, body, true)
 }
 
-func (c *client) openPage(title string, body fyne.CanvasObject, editable bool) *page {
+func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, actions ...fyne.CanvasObject) *page {
 	e := &page{
 		c: c, parent: c.page, firstSubscriber: len(c.subscribers),
 		scroll: container.NewVScroll(body), feedback: widget.NewLabel(""),
@@ -56,7 +57,11 @@ func (c *client) openPage(title string, body fyne.CanvasObject, editable bool) *
 	}
 	headingLabel := heading(title)
 	headingLabel.Wrapping = fyne.TextWrapWord
-	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), centerY(e.feedback), centerY(headingLabel))
+	trailing := container.NewHBox(centerY(e.feedback))
+	for _, item := range actions {
+		trailing.Add(item)
+	}
+	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), trailing, centerY(headingLabel))
 	e.content = container.NewBorder(header, footer, nil, nil, e.scroll)
 	if c.main == nil {
 		c.main = container.NewStack()
@@ -178,6 +183,14 @@ func (e *page) beginSave() bool {
 }
 
 func (e *page) saveDraft(rec profile.Record) {
+	if e.parent != nil && e.parent.saveTemplate != nil {
+		if err := e.parent.saveTemplate(rec); err != nil {
+			e.fail(e.c.Explain(err))
+			return
+		}
+		e.c.popPages(e.parent)
+		return
+	}
 	if !e.beginSave() {
 		return
 	}
@@ -211,6 +224,9 @@ func (e *page) watch(controls ...fyne.CanvasObject) {
 		case *widget.RadioGroup:
 			before := w.Selected
 			values = append(values, func() bool { return before != w.Selected })
+		case *widget.CheckGroup:
+			before := slices.Clone(w.Selected)
+			values = append(values, func() bool { return !slices.Equal(before, w.Selected) })
 		case *widget.Check:
 			before := w.Checked
 			values = append(values, func() bool { return before != w.Checked })

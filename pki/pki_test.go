@@ -21,6 +21,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,6 +84,10 @@ func TestIssuanceAndCMS(t *testing.T) {
 			body, chain, err := VerifyObjectSignature(wire, "team", "introduction")
 			require.NoError(t, err)
 			require.Equal(t, "original content", string(body))
+			sig, err := SignLookup(signer, sha256.Sum256(body))
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(sig), MaxSignatureSize(signer.Public()))
+			require.ErrorIs(t, CheckObjectSize("team", "introduction", body, crt, len(wire)-1), ErrDocumentTooLarge)
 			_, err = VerifyGrant(chain, roots, cluster, peer, now)
 			require.NoError(t, err)
 			_, _, err = VerifyObjectSignature(wire, "other", "introduction")
@@ -95,7 +101,7 @@ func TestIssuanceAndCMS(t *testing.T) {
 				data := make([]byte, MaxDocument)
 				chainOnly := tls.Certificate{Certificate: crt.Certificate}
 				limit := sort.Search(len(data), func(i int) bool {
-					err := CheckObjectSize("team", "introduction", data[:i+1], chainOnly)
+					err := CheckObjectSize("team", "introduction", data[:i+1], chainOnly, MaxDocument)
 					if err != nil {
 						require.ErrorIs(t, err, ErrDocumentTooLarge)
 					}
@@ -108,15 +114,35 @@ func TestIssuanceAndCMS(t *testing.T) {
 				got, _, err := VerifyObjectSignature(wire, "team", "introduction")
 				require.NoError(t, err)
 				require.Equal(t, data[:limit], got)
-				_, _, err = VerifyObjectSignature(append(wire, 0), "team", "introduction")
-				require.Error(t, err)
-				// ECDSA integers have variable DER length. Other signatures fill
-				// the preflight budget exactly.
+				// ECDSA integers have variable DER length. Other signatures
+				// fill the preflight budget exactly.
 				if name != "ECDSA" {
 					require.Len(t, wire, MaxDocument)
 					_, err = SignObject("team", "introduction", data[:limit+1], crt)
 					require.ErrorIs(t, err, ErrDocumentTooLarge)
 				}
+				if name != "Ed25519" {
+					return
+				}
+				compact, err := cms.Forward(wire, root)
+				require.NoError(t, err)
+				require.True(t, bytes.Contains(compact, inter.Raw))
+				require.False(t, bytes.Contains(compact, root.Raw))
+				restored, err := cms.Restore(compact, root, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, wire, restored)
+				_, _, err = VerifyObjectSignature(append(wire, 0), "team", "introduction")
+				require.Error(t, err)
+
+				// The received frame fits, but adding the pinned CA crosses the limit.
+				oversized, err := cms.Parse(compact)
+				require.NoError(t, err)
+				oversized.Signers[0].Signature = append(oversized.Signers[0].Signature, 0)
+				frame, err := oversized.Marshal()
+				require.NoError(t, err)
+				require.Less(t, len(frame), MaxDocument)
+				_, err = cms.Restore(frame, root, nil, nil)
+				require.ErrorContains(t, err, "oversized")
 			})
 			if name == "ECDSA" {
 				exe, err := exec.LookPath("openssl")

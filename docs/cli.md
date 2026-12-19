@@ -15,7 +15,7 @@ waysplice pki <command> [flags]
 ## 输入、输出与路径
 
 - CLI 路径相对当前工作目录，节点配置中的路径相对 YAML 所在目录。
-- 支持 `--in` 的命令默认从标准输入读取（`--in -`）。`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。此类输入上限为 4 MiB，单个 PKCS#8 私钥文件上限为 64 KiB。
+- 支持 `--in` 的命令默认从标准输入读取（`--in -`）。`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。[文件与证书链大小限制](pki.md#部署检查)
 - 支持 `--out` 的命令默认输出到标准输出（`--out -`）。`keygen` 必须指定文件。命令创建的新文件权限为 0600，文件须尚不存在。shell 的 `>` 重定向遵循 shell 自己的权限和覆盖规则。
 - 标准输出承载命令结果，标准错误承载诊断和服务日志。成功退出码为 0，启动、运行及关闭错误为 1。`run` 收到 SIGINT 或 SIGTERM 后正常关闭并返回 0。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
@@ -115,7 +115,7 @@ waysplice pki inspect --in node.pem --format json
 waysplice pki keygen --algorithm ed25519 --out node.key
 ```
 
-`--out` 必须指定新文件。`--algorithm` 支持 `ed25519`、`p256`、`rsa`、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。`waysplice run` 加载的节点私钥须为未加密的 PKCS#8 PEM。
+`--out` 必须指定新文件。`--algorithm` 支持 `ed25519`、`p256`、`rsa`（3072 位）、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。`waysplice run` 加载的节点私钥须为未加密的 PKCS#8 PEM。
 
 ## pki root
 
@@ -144,7 +144,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
   --approved-key "$approved_key" --out node.pem
 ```
 
-`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI`（CRL 分发点）和 `--ocsp-url URI`（AIA 的 OCSP 地址），支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。
+`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI`（CRL 分发点）和 `--ocsp-url URI`（AIA 的 OCSP 地址），支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。签发和验证时按角色检查[单链容量](pki.md#部署检查)。
 
 ### 角色参数组合
 
@@ -160,7 +160,9 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 ## pki inspect
 
-`--in` 接受 PEM 或 DER 编码的证书、CSR、未加密 PKCS#8 私钥或 PKIX 公钥。PEM 链只检查第一张证书。结果可用 `--out` 保存。`--format text|json` 默认 text，`--fingerprint spki|certificate` 仅输出摘要。JSON 的 `groups` 和 `permitted_groups` 数组分别显示成员分组和站点 CA 委派范围，无组时省略。`crl_distribution_points` 和 `ocsp_servers` 给出证书声明的地址。
+`--in` 接受 PEM 或 DER 编码的证书、CSR、未加密 PKCS#8 私钥或 PKIX 公钥。PEM 链只读取第一张证书。`inspect` 提取字段和指纹，CSR 签名由 `issue` 核验，证书信任链用 `verify` 核验。
+
+结果可用 `--out` 保存。`--format text|json` 默认 text，`--fingerprint spki|certificate` 仅输出摘要。JSON 的 `groups` 和 `permitted_groups` 数组分别显示成员分组和站点 CA 委派范围，无组时省略。`crl_distribution_points` 和 `ocsp_servers` 给出证书声明的地址。
 
 ## pki verify
 
@@ -171,4 +173,6 @@ waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem \
   --peer "$peer" --in grant.pem
 ```
 
-`--root` 必填。默认 `--role node` 检查身份链的客户端和服务端用途。`--role grant` 还须用 `--cluster-ca` 指定集群 CA。`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。
+`--root` 必须提供一张普通根。默认 `--role node` 同时检查客户端和服务端用途。`--role grant` 取 `--cluster-ca` 文件中的首张证书作为固定集群 CA，授权链以该证书结尾且仅包含它一次。
+
+`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。

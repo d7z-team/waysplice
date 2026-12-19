@@ -151,7 +151,11 @@ func TestResetAfterPeerRestart(t *testing.T) {
 	require.NoError(t, e)
 	srv, e := l.Accept(ctx)
 	require.NoError(t, e)
-	require.NoError(t, conn.SendDatagram([]byte("warm")))
+	// Complete a round trip so post-handshake traffic doesn't trigger a second reset.
+	require.NoError(t, srv.SendDatagram([]byte("warm")))
+	warm, e := conn.ReceiveDatagram(ctx)
+	require.NoError(t, e)
+	require.NoError(t, conn.SendDatagram(warm))
 	_, e = srv.ReceiveDatagram(ctx)
 	require.NoError(t, e)
 	remote.mute.Store(true)

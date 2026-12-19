@@ -11,6 +11,7 @@ import (
 	"fmt"
 
 	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 
 	"github.com/youmark/pkcs8"
 )
@@ -57,7 +58,12 @@ func EncodeKeyPEM(key crypto.Signer, password string) ([]byte, error) {
 	if len(password) != 0 {
 		label = encryptedKeyLabel
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: label, Bytes: der}), nil
+	data := pem.EncodeToMemory(&pem.Block{Type: label, Bytes: der})
+	if err := limits.KeyFile.Check(len(data)); err != nil {
+		clear(data)
+		return nil, err
+	}
+	return data, nil
 }
 
 // ParseKeyPEM decodes one plain or PBES2-encrypted PKCS#8 PEM signing key.

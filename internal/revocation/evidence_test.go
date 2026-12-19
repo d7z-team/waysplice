@@ -3,6 +3,7 @@ package revocation
 import (
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/binary"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +43,21 @@ func TestChaosEvidenceRestartAndPrunedHistory(t *testing.T) {
 	_, err := first.Check(t.Context(), chain)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, requests.Load())
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	path := filepath.Join(dir, entries[0].Name())
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, len(der), int(binary.BigEndian.Uint32(raw)))
+	require.Equal(t, der, raw[8:8+len(der)])
+	require.NotContains(t, string(raw[8+len(der):]), "Withdrawn")
+	for _, bad := range [][]byte{raw[:7], raw[:len(raw)-1], append(raw, 0), binary.BigEndian.AppendUint64(nil, ^uint64(0))} {
+		require.NoError(t, os.WriteFile(path, bad, 0o600))
+		_, err = NewVerifier(server.Client(), dir).Check(t.Context(), chain)
+		require.Error(t, err)
+	}
+	require.NoError(t, os.WriteFile(path, raw, 0o600))
 	restarted := NewVerifier(server.Client(), dir)
 	other := &cacheEntry{validUntil: ca.Chain[0].NotAfter, list: &evidence{size: 64 << 20}}
 	restarted.entries[[32]byte{}] = other

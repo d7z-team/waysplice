@@ -15,6 +15,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/service"
 )
 
@@ -46,6 +47,10 @@ func (s session) run(ctx context.Context) error {
 		err := conn.SetDeadline(time.Now().Add(time.Minute))
 		if err == nil {
 			err = send(conn, req)
+			if _, oversized := errors.AsType[*limits.Error](err); oversized {
+				problem := i18n.Describe(err)
+				return Result{Error: &problem}, nil
+			}
 		}
 		if err == nil {
 			err = receive(conn, &result)
@@ -118,7 +123,14 @@ func serveControl(parent context.Context, conn net.Conn, opts service.Options, c
 		}
 	}()
 	h := host{mode: service.ModeVPN, options: opts, changes: changes}
-	return h.serve(ctx, requests, func(r Result) error { return send(conn, r) })
+	return h.serve(ctx, requests, func(r Result) error {
+		err := send(conn, r)
+		if _, oversized := errors.AsType[*limits.Error](err); oversized {
+			problem := i18n.Describe(err)
+			return send(conn, Result{Error: &problem})
+		}
+		return err
+	})
 }
 
 const maxMessage = 8 << 20
@@ -130,7 +142,7 @@ func send(w io.Writer, v any) error {
 	}
 	defer clear(data)
 	if len(data) > maxMessage {
-		return errors.New("control message too large")
+		return &limits.Error{Object: "VPN message", Actual: len(data), Limit: maxMessage}
 	}
 	if err = binary.Write(w, binary.BigEndian, uint32(len(data))); err != nil {
 		return err
@@ -147,7 +159,10 @@ func receive(r io.Reader, v any) error {
 	if err := binary.Read(r, binary.BigEndian, &size); err != nil {
 		return err
 	}
-	if size == 0 || size > maxMessage {
+	if size > maxMessage {
+		return &limits.Error{Object: "VPN message", Actual: int(size), Limit: maxMessage}
+	}
+	if size == 0 {
 		return errors.New("invalid control message length")
 	}
 	data := make([]byte, size)

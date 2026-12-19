@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/limits"
 )
 
 func ValidName(s string) bool {
@@ -25,6 +27,9 @@ func ValidName(s string) bool {
 
 // ParseCertificatesPEM reads one or more PEM certificates in the order supplied.
 func ParseCertificatesPEM(b []byte) ([]*x509.Certificate, error) {
+	if err := limits.CertificateFile.Check(len(b)); err != nil {
+		return nil, err
+	}
 	var out []*x509.Certificate
 	for len(bytes.TrimSpace(b)) > 0 {
 		block, rest := pem.Decode(b)

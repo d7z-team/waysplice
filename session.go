@@ -1,13 +1,11 @@
 package waysplice
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -24,20 +22,9 @@ import (
 	quic "github.com/quic-go/quic-go"
 )
 
-// The first byte on each application stream selects its wire format.
-const (
-	opPing         byte = 0x01
-	opHello        byte = 0x02
-	opLookup       byte = 0x03
-	opCircuit      byte = 0x04
-	opIP           byte = 0x05
-	opCircuitProbe byte = 0x06
-)
-
 const (
 	maxDirectPerFamily = 2 // per peer, transport and direction
 	maxSessionStreams  = 64
-	maxControlFrame    = 64 << 10
 )
 
 type qStream struct {
@@ -536,11 +523,20 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		}
 	}
 	limit := maxControlFrame
-	if op[0] == opCircuitProbe {
+	switch op[0] {
+	case opPing:
+		limit = 32
+	case opHello, opLookup:
+	case opCircuit, opCircuitProbe:
 		if len(s.path) > 0 {
 			return
 		}
-		limit = circuitProbeSize
+		limit = maxPathBytes
+		if op[0] == opCircuitProbe {
+			limit = circuitProbeSize
+		}
+	default:
+		return
 	}
 	b, err := readFrame(c, limit)
 	if err != nil {
@@ -551,28 +547,23 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 	}
 	switch op[0] {
 	case opHello:
-		var a advert
-		if !decodeControl(b, &a) || a.Seen < 0 {
+		a, ok := parseAdvert(b)
+		if !ok {
 			return
 		}
 		n.receiveAdvert(s, a)
 		reply, _ := n.advert(s)
-		out, _ := json.Marshal(reply)
 		if n.usable(s) {
-			_ = writeFrame(c, out)
+			_ = writeFrame(c, reply.frame())
 		}
 	case opPing:
-		if len(b) <= 32 {
-			_ = writeFrame(c, b)
-		}
+		_ = writeFrame(c, b)
 	case opLookup:
 		n.handleLookup(s, c, b)
 	case opCircuitProbe:
 		n.handleCircuitProbe(s, c, b)
 	case opCircuit:
-		if len(s.path) == 0 {
-			owned = !n.forwardCircuit(s, c, b)
-		}
+		owned = !n.forwardCircuit(s, c, b)
 	}
 }
 
@@ -584,14 +575,4 @@ func (s *session) refreshBudget() {
 			s.budget.Store(limit.MaxDatagramPayloadSize)
 		}
 	}
-}
-
-// A single wire encoding also excludes duplicate fields, alternate spellings,
-// unknown members and nulls that encoding/json would silently ignore.
-func decodeControl(data []byte, dst any) bool {
-	if json.Unmarshal(data, dst) != nil {
-		return false
-	}
-	canonical, err := json.Marshal(dst)
-	return err == nil && bytes.Equal(canonical, data)
 }

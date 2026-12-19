@@ -21,6 +21,20 @@ type Cluster struct {
 // Network returns the certified mesh network name.
 func (c Cluster) Network() string { return c.network }
 
+// CheckPinnedCA checks the placement of the pinned CA in deployment chains.
+// The identity chain may be omitted for a standalone grant. Call VerifyGrant
+// separately to verify signatures and delegation.
+func (c Cluster) CheckPinnedCA(nodes, grants []*x509.Certificate) error {
+	if len(grants) < 2 || c.certificate == "" {
+		return errors.New("grant requires a leaf and its cluster CA")
+	}
+	ca := grants[len(grants)-1]
+	if ca == nil || string(ca.Raw) != c.certificate || slices.ContainsFunc(grants[:len(grants)-1], ca.Equal) || slices.ContainsFunc(nodes, ca.Equal) {
+		return errors.New("expected a single cluster CA at the end of the grant chain")
+	}
+	return nil
+}
+
 // MemberPrefixes returns the two prefixes defining the logical mesh link.
 func (c Cluster) MemberPrefixes() (ipv4, ipv6 netip.Prefix) { return c.ipv4, c.ipv6 }
 

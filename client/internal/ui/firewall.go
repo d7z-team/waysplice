@@ -253,7 +253,7 @@ func (c *client) editRule(rec profile.Record, title string, rule firewall.Rule, 
 	}
 }
 
-func (c *client) ruleGroups(rec profile.Record, initial []string) (*widget.Select, *valueList) {
+func (c *client) ruleGroups(rec profile.Record, initial []string, known ...string) (*widget.Select, *valueList) {
 	groups := &valueList{
 		Container: container.NewVBox(), c: c, placeholder: c.T("identity.groups"), changed: func() {},
 		normalize: func(name string) (string, error) {
@@ -262,7 +262,7 @@ func (c *client) ruleGroups(rec profile.Record, initial []string) (*widget.Selec
 		},
 	}
 	groups.reset(initial)
-	var known []string
+	known = slices.Clone(known)
 	for _, p := range c.knownPeers(rec.ID) {
 		known = append(known, p.Groups...)
 	}

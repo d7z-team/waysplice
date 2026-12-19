@@ -146,9 +146,16 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	replacement.Node.Certificate = [][]byte{reissued.Raw, inter.Raw}
 	require.NoError(t, target.ReloadCertificates(t.Context(), replacement))
 	require.Equal(t, reissued.SerialNumber, target.cred.Load().nodeChain[0].SerialNumber)
-	intro := target.localIntroduction(target.policy.Load()).record
-	_, _, err = gateway.verifyIntroduction(t.Context(), gateway.policy.Load(), intro, nil)
+	// The old session has the previous identity. Carry the replacement chain
+	// through that path and recheck the learned record when its issuer changes.
+	outbound := target.preferredSession(gateway.id, false)
+	require.NotNil(t, outbound)
+	published := target.localIntroduction(target.policy.Load())
+	intro, err := session.restoreIntroduction(published.wire.forSession(outbound))
 	require.NoError(t, err)
+	require.Equal(t, published.record, intro)
+	_, ok := gateway.learnIntroduction(t.Context(), intro, nil)
+	require.True(t, ok)
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()

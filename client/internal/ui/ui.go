@@ -294,14 +294,16 @@ func (c *client) showHome() {
 		request := action(c.T("request.new"), theme.DocumentCreateIcon(), c.newRequest)
 		var language *widget.Button
 		language = action(c.T("language.title"), languageIcon, func() { c.showLanguages(language) })
-		c.bindNetworkActions(busy, add, request)
+		sign := action(c.T("ca.title"), theme.DocumentCreateIcon(), c.openSigning)
+		sign.Alignment = widget.ButtonAlignCenter
+		c.bindNetworkActions(busy, add, request, sign)
 		add.Importance = widget.HighImportance
 		add.Alignment, request.Alignment = widget.ButtonAlignCenter, widget.ButtonAlignCenter
 		guide := bodyText(c.T("network.empty"))
 		guide.Alignment = fyne.TextAlignCenter
 		box := container.NewVBox(layout.NewSpacer(),
 			pad(0, 4, c.brand(76)), container.NewCenter(heading("Waysplice")),
-			pad(0, 8, guide), add, request, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
+			pad(0, 8, guide), add, request, sign, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
 		c.setHomeContent(container.NewVScroll(pad(24, 16, container.New(maxWidthLayout{max: 328}, box))))
 		c.refreshTray()
 		return

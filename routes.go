@@ -103,7 +103,16 @@ func validateDownstreamPrefixes(cluster pki.Cluster, prefixes []netip.Prefix) er
 // InterfacePrefixes returns the member subnets, external VIP pools and
 // downstream routes to install on a host interface at attachment time.
 func (n *Node) InterfacePrefixes(routes RouteTable) []netip.Prefix {
-	p := n.policy.Load()
+	out := n.policy.Load().interfacePrefixes()
+	for _, r := range routes.routes {
+		if !slices.Contains(out, r.Prefix) {
+			out = append(out, r.Prefix)
+		}
+	}
+	return out
+}
+
+func (p *topologyView) interfacePrefixes() []netip.Prefix {
 	v4, v6 := p.cluster.MemberPrefixes()
 	out := []netip.Prefix{v4, v6}
 	for _, pool := range p.cluster.AnycastPools() {
@@ -113,11 +122,6 @@ func (n *Node) InterfacePrefixes(routes RouteTable) []netip.Prefix {
 	}
 	for _, r := range p.accept {
 		out = append(out, r.Prefix)
-	}
-	for _, r := range routes.routes {
-		if !slices.Contains(out, r.Prefix) {
-			out = append(out, r.Prefix)
-		}
 	}
 	return out
 }

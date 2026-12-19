@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"cmp"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -15,7 +14,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"go.yaml.in/yaml/v3"
@@ -53,8 +52,8 @@ func parseCertificate(name string, data []byte) (*x509.Certificate, error) {
 
 type deploymentCredentials struct {
 	waysplice.LocalCertificates
-	root, cluster *x509.Certificate
-	identity      pki.Identity
+	root, cluster, grant *x509.Certificate
+	identity             pki.Identity
 }
 
 func (c credentialFiles) load(profile *Profile) (deploymentCredentials, error) {
@@ -62,17 +61,17 @@ func (c credentialFiles) load(profile *Profile) (deploymentCredentials, error) {
 	var err error
 	if profile == nil {
 		profile = &Profile{}
-		if profile.Root, err = os.ReadFile(c.RootCA); err != nil {
+		if profile.Root, err = limits.CertificateFile.ReadFile(c.RootCA); err != nil {
 			return set, err
 		}
-		if profile.Key, err = keyfile.Read(c.Key); err != nil {
+		if profile.Key, err = limits.KeyFile.ReadFile(c.Key); err != nil {
 			return set, err
 		}
 		defer clear(profile.Key)
-		if profile.Node, err = os.ReadFile(c.Cert); err != nil {
+		if profile.Node, err = limits.CertificateFile.ReadFile(c.Cert); err != nil {
 			return set, err
 		}
-		if profile.Grant, err = os.ReadFile(c.Grant); err != nil {
+		if profile.Grant, err = limits.CertificateFile.ReadFile(c.Grant); err != nil {
 			return set, err
 		}
 	}
@@ -84,36 +83,44 @@ func (c credentialFiles) load(profile *Profile) (deploymentCredentials, error) {
 	if err != nil {
 		return set, fmt.Errorf("%s: %w", c.Key, err)
 	}
-	certs, err := parseChain(c.Cert, profile.Node)
-	if err != nil {
+	if err := set.readChains(c, profile); err != nil {
 		return set, err
 	}
-	if !pki.MatchesKey(key, certs[0]) {
+	if !pki.MatchesKey(key, set.Node.Leaf) {
 		return set, errors.New("node key does not match certificate")
 	}
-	set.Node = tls.Certificate{Leaf: certs[0], PrivateKey: key}
+	if !pki.MatchesKey(key, set.grant) {
+		return set, errors.New("node key does not match grant")
+	}
+	set.identity, err = pki.ReadIdentity(set.grant)
+	if err != nil {
+		return set, fmt.Errorf("%s: %w", c.Grant, err)
+	}
+	set.Node.PrivateKey = key
+	return set, nil
+}
+
+func (set *deploymentCredentials) readChains(c credentialFiles, profile *Profile) error {
+	certs, err := parseChain(c.Cert, profile.Node)
+	if err != nil {
+		return err
+	}
+	set.Node.Leaf = certs[0]
 	for _, cert := range certs {
 		set.Node.Certificate = append(set.Node.Certificate, cert.Raw)
 	}
 	chain, err := parseChain(c.Grant, profile.Grant)
 	if err != nil {
-		return set, err
+		return err
 	}
 	if len(chain) < 2 {
-		return set, errors.New("grant requires a leaf and its cluster CA")
-	}
-	if !pki.MatchesKey(key, chain[0]) {
-		return set, errors.New("node key does not match grant")
+		return errors.New("grant requires a leaf and its cluster CA")
 	}
 	for _, cert := range chain {
 		set.Grant = append(set.Grant, cert.Raw)
 	}
-	set.cluster = chain[len(chain)-1]
-	set.identity, err = pki.ReadIdentity(chain[0])
-	if err != nil {
-		return set, fmt.Errorf("%s: %w", c.Grant, err)
-	}
-	return set, nil
+	set.cluster, set.grant = chain[len(chain)-1], chain[0]
+	return nil
 }
 
 func (c *settings) resolve(path string) string {
@@ -132,6 +139,9 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 		profile = opts.Profile()
 		if profile == nil {
 			return nil, nil, errors.New("missing profile")
+		}
+		if err := limits.Profile.Check(profile.size()); err != nil {
+			return nil, nil, err
 		}
 		path = profileConfig
 		file = bytes.NewReader(profile.Config)
@@ -242,25 +252,33 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := c.configure(profile); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *config) configure(profile *Profile) error {
+	var err error
 	c.opts.MaxSessions = c.MaxSessions
 	c.opts.MaxCircuits = cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
 	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.opts.MaxCircuits/2+c.opts.MaxCircuits%2)
 	c.opts.Topology, err = c.topology(c.identity)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if c.opts.Firewall, err = profile.firewall(c.settings); err != nil {
-		return nil, err
+		return err
 	}
 	c.Firewall = yaml.Node{}
 	if c.opts.PathPolicy, err = profile.pathPolicy(c.settings); err != nil {
-		return nil, fmt.Errorf("path_policy: %w", err)
+		return fmt.Errorf("path_policy: %w", err)
 	}
 	if err := c.prepareTransport(); err != nil {
-		return nil, err
+		return err
 	}
 	if c.bindings, err = parseForwardBindings(c.Forwards, c.identity.Addresses, c.AnycastIPs); err != nil {
-		return nil, err
+		return err
 	}
-	return c, nil
+	return nil
 }

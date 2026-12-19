@@ -71,58 +71,64 @@ func NewRequest(name, algorithm string) (Record, error) {
 }
 
 func (r Record) RequestFingerprint() string {
-	block, _ := pem.Decode(r.CSR)
-	if block == nil {
+	if len(r.CSR) == 0 {
 		return ""
 	}
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
+	csr, err := pki.ParseCSR(r.CSR)
 	if err != nil {
 		return ""
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))
 }
 
-func readProfile(in io.Reader, previous *Record) (*service.Profile, error) {
+func readProfile(in io.Reader) (*service.Profile, error) {
 	p, err := service.ReadProfile(in)
 	switch {
-	case errors.Is(err, service.ErrProfileTooLarge):
-		return nil, i18n.Problem{Code: "error.archiveSize"}
 	case errors.Is(err, zip.ErrFormat), errors.Is(err, zip.ErrChecksum):
 		if file, ok := errors.AsType[*fs.PathError](err); ok {
 			return nil, i18n.Problem{Code: "error.archiveFile", Value: file.Path}
 		}
 		return nil, i18n.Problem{Code: "error.archive"}
-	case err != nil:
-		return nil, err
+	default:
+		return p, err
 	}
-	if previous == nil {
-		return p, nil
-	}
+}
+
+func (r Record) complete(p *service.Profile) error {
 	if p.Key != nil {
 		if name := p.MissingFile(); name != "" {
-			return nil, i18n.Problem{Code: "error.missing", Value: name}
+			return i18n.Problem{Code: "error.missing", Value: name}
 		}
-		if !bytes.Equal(p.Key, previous.Profile.Key) {
-			return nil, i18n.Problem{Code: "error.keyChanged"}
+		if !bytes.Equal(p.Key, r.Profile.Key) {
+			return i18n.Problem{Code: "error.keyChanged"}
 		}
 	}
-	p.Key = previous.Profile.Key
+	p.Key = r.Profile.Key
 	if p.Root == nil {
-		p.Root = previous.Profile.Root
+		p.Root = r.Profile.Root
 	}
-	return p, nil
+	return nil
 }
 
 // Import validates a new network, a signed request or a replacement for a known member.
 func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error) {
-	p, err := readProfile(in, previous)
+	p, err := readProfile(in)
 	if err != nil {
 		return Record{}, err
 	}
-	rec := Record{Profile: *p}
+	return ImportProfile(ctx, *p, previous)
+}
+
+// ImportProfile applies the same checks to local issuance and portable files.
+func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Record, error) {
+	var rec Record
 	if previous != nil {
+		if err := previous.complete(&p); err != nil {
+			return Record{}, err
+		}
 		rec.ID, rec.Name = previous.ID, previous.Name
 	}
+	rec.Profile = p
 	replacing := previous != nil && len(previous.CSR) == 0
 	if replacing {
 		if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
@@ -151,8 +157,11 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 // Update reads a replacement deployment before the user resolves local conflicts.
 // The imported baseline is verified independently of any local overrides.
 func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
-	p, err := readProfile(in, &r)
+	p, err := readProfile(in)
 	if err != nil {
+		return Record{}, err
+	}
+	if err := r.complete(p); err != nil {
 		return Record{}, err
 	}
 	if len(p.Config) == 0 {
@@ -201,6 +210,11 @@ func (s Store) Save(rec Record) error {
 	}
 	rec.Name = name
 	rec.Profile = rec.portableProfile()
+	if len(rec.CSR) == 0 {
+		if err := rec.Deployment().CheckArchiveSize(); err != nil {
+			return err
+		}
+	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -278,8 +292,8 @@ func (s Store) read(ctx context.Context, id string) (Record, error) {
 	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(rest) != 0 {
 		return r, i18n.Problem{Code: "error.request"}
 	}
-	csr, err := x509.ParseCertificateRequest(block.Bytes)
-	if err != nil || csr.CheckSignature() != nil {
+	csr, err := pki.ParseCSR(block.Bytes)
+	if err != nil {
 		return r, i18n.Problem{Code: "error.signature"}
 	}
 	key, err := pki.ParseKeyPEM(r.Profile.Key, "")

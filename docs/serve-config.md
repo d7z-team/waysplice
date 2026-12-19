@@ -8,7 +8,7 @@
 
 ### 凭据与服务
 
-`pki` 指定本机凭据路径，证书链顺序和密钥要求见[签发证书](pki.md#签发证书)。
+`pki` 指定本机凭据路径。[证书链顺序](pki.md#签发证书) · [密钥和大小限制](pki.md#部署检查)
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
@@ -26,7 +26,7 @@
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
-| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。与具体监听地址、NAT 观测一起通告，最多 16 项。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式地址去重后最多 16 项，超出时配置无效。监听地址和 NAT 观测按剩余容量补充。 |
 | `transport.hide_endpoints` | `false` | 隐藏签名介绍中的所有物理端点，包括 `advertise`。直连邻居仍能看到套接字地址。 |
 | `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。同名网卡重建后 `run` 自动重开服务。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
@@ -64,7 +64,7 @@
 
 完整配置包是扩展名为 `.waysplice` 或 `.zip` 的 ZIP，可用 [CLI](cli.md#run)、[网络客户端](client.md#导入与换证)或 [Go 服务](integration.md#内存部署)加载。归档根目录包含 `node.yml` 和[默认路径](#凭据与服务)下的 `pki/root.pem`、`pki/node.pem`、`pki/grant.pem`、`pki/node.key`。空配置写作 `{}`。
 
-归档和解压后的文件总量各限 2 MiB。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时去掉外层文件夹和其他附件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
+归档和解压文件总量各限 2 MiB，补齐本机密钥、根证书或配置后仍须满足限制。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时去掉外层文件夹和其他附件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
 
 | 设置 | 独立 YAML | 包内 `node.yml` |
 | --- | --- | --- |

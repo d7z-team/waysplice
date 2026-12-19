@@ -1,6 +1,8 @@
 package service
 
 import (
+	"bytes"
+	"crypto/rand"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/limits"
 
 	"github.com/stretchr/testify/require"
 )
@@ -48,6 +51,25 @@ func TestProfileDeployment(t *testing.T) {
 		_, err = InspectProfile(t.Context(), p)
 		require.Error(t, err, bad)
 	}
+}
+
+func TestArchivePreflight(t *testing.T) {
+	p := &Profile{Config: []byte("{}"), Root: []byte("root"), Node: []byte("node"), Grant: []byte("grant")}
+	require.ErrorContains(t, p.CheckArchiveSize(), profileKey)
+	config, err := p.ExportTemplate(nil)
+	require.NoError(t, err)
+	p.Config = config
+	p.Key = make([]byte, limits.Profile.Max-p.size())
+	require.NoError(t, p.CheckArchiveSize())
+	data, err := p.ExportArchive()
+	require.NoError(t, err)
+	restored, err := ReadProfile(bytes.NewReader(data))
+	require.NoError(t, err)
+	require.Equal(t, p.Key, restored.Key)
+	rand.Read(p.Key)
+	require.ErrorIs(t, p.CheckArchiveSize(), ErrProfileTooLarge)
+	_, err = p.ExportArchive()
+	require.ErrorIs(t, err, ErrProfileTooLarge)
 }
 
 func TestProfileInterfaceSelection(t *testing.T) {

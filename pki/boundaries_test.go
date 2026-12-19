@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -389,16 +391,18 @@ func TestNodeAndGrantProof(t *testing.T) {
 	require.NoError(t, err)
 	// A relay can re-encode the unsigned CMS certificate bag. Even a valid
 	// replacement for the same key must not replace the identity used at signing.
-	cms, err := parseCMS(wire)
+	object, err := cms.WithoutClusterCA(wire, ca)
 	require.NoError(t, err)
-	for i, c := range cms.Certificates {
+	for i, c := range object.Certificates {
 		if bytes.Equal(c.FullBytes, node.Raw) {
-			cms.Certificates[i] = raw(other.Raw)
+			object.Certificates[i] = raw(other.Raw)
 		}
 	}
-	tampered, err := wrapCMS(cms)
+	tampered, err := object.Marshal()
 	require.NoError(t, err)
-	_, _, err = VerifyObjectSignature(tampered, "private", "introduction")
+	restored, err := cms.Restore(tampered, ca, nil, nil)
+	require.NoError(t, err)
+	_, _, err = VerifyObjectSignature(restored, "private", "introduction")
 	require.Error(t, err)
 }
 

@@ -25,7 +25,7 @@ func ExampleVerifyObjectSignature() {
 	credentials := opts[0].Auth.Certificates
 	report, cert := []byte("ready"), tls.Certificate{PrivateKey: credentials.Node.PrivateKey, Certificate: slices.Concat(credentials.Grant, credentials.Node.Certificate)}
 	// Check the envelope against the wire budget before asking the signer to sign.
-	if err := pki.CheckObjectSize(cluster.Network(), "report", report, cert); err != nil {
+	if err := pki.CheckObjectSize(cluster.Network(), "report", report, cert, pki.MaxDocument); err != nil {
 		panic(err)
 	}
 	wire, err := pki.SignObject(cluster.Network(), "report", report, cert)

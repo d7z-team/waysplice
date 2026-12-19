@@ -3,11 +3,14 @@
 package platform
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -202,4 +205,17 @@ func TestChaosDisconnectDuringStartup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("startup not canceled")
 	}
+}
+
+func TestControlMessageBoundary(t *testing.T) {
+	var buf bytes.Buffer
+	msg := strings.Repeat("x", maxMessage-2)
+	require.Error(t, send(&buf, msg+"x"))
+	require.Zero(t, buf.Len())
+	require.NoError(t, send(&buf, msg))
+	var got string
+	require.NoError(t, receive(&buf, &got))
+	require.Equal(t, msg, got)
+	require.NoError(t, binary.Write(&buf, binary.BigEndian, uint32(maxMessage+1)))
+	require.ErrorContains(t, receive(&buf, &got), "VPN message")
 }

@@ -4,6 +4,8 @@
 
 ## 签发证书
 
+可使用[客户端离线签发](client.md#ca-与证书)或 CLI。两者共用 PKCS#10 申请、PEM 证书链和 PKCS#8 密钥格式。
+
 1. 在节点上生成私钥和 CSR。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
 2. 签发者维护地址占用、签发与吊销台账。使用外部 OCSP 时将签发序列号登记给响应者。集群 CA 由根直接签发，站点 CA 必须显式获得上级允许的 IPv4 和 IPv6 范围。路由、分组和服务地址按级委派。[角色参数](cli.md#角色参数组合) · [地址分配](addressing.md#签发和分配)
 3. 在节点部署下列文件。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
@@ -15,7 +17,11 @@
 | `pki/node.pem` | 节点身份叶、可选身份中间 CA |
 | `pki/grant.pem` | 同钥授权叶、可选站点 CA、固定集群 CA |
 
-私钥文件为单个 PEM 块，上限 64 KiB。CA 私钥可[加密保存](cli.md#密钥口令)。
+### 部署检查
+
+- 每份证书链或 CSR 文件最多 4 MiB，单个 PKCS#8 私钥文件最多 64 KiB。部署私钥用单个 PEM 块，CA 私钥可[加密保存](cli.md#密钥口令)。[配置包](serve-config.md#客户端配置包)另有归档和解压限制。
+- 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
+- 两条链分别合格后，含证书、端点、路由和签名的完整介绍仍须能装入控制帧。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
 
 ### 为客户端打包
 
@@ -64,8 +70,15 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 ## Go 签发与验证
 
 - 用 `pki.GenerateKey` 或已有的 `crypto.Signer` 签发。`pki.EncodeKeyPEM` 和 `pki.ParseKeyPEM` 读写单个 PKCS#8 密钥，空口令对应明文。
+- `pki.ParseCSR` 读取 PEM 或 DER 并验证申请签名。独立核对公钥后，用 `pki.ValidateGrant` 预检已验证签发链的委派范围。`pki.IssuedChain` 按证书用途组链，再用 `pki.EncodeCertificatesPEM` 编码。
 - `pki.Issuer` 提供 `IssueCA`、`IssueNode` 和 `IssueGrant`。通过 `CRLURLs` 和 `OCSPURLs` 写入吊销端点。`CAProfile.MaxPathLen` 为零时只许签叶证书。`SignatureAlgorithm` 取零值时由 Go 按签发密钥选择。[站点 CA 示例](../examples/pki/main.go)
-- `pki.VerifyNode` 按用途返回身份公钥指纹和验证路径。将该指纹和固定集群传入 `pki.VerifyGrant`，核验同钥授权。[节点加载与复核](integration.md#热加载与宿主授权)
+- `pki.VerifyNode` 按用途返回身份公钥指纹和验证路径。用 `cluster.CheckPinnedCA(nodes, grants)` 核对部署链中集群 CA 的位置，再将身份指纹和固定集群传入 `pki.VerifyGrant`，核验同钥授权。[节点加载与复核](integration.md#热加载与宿主授权)
+
+### 签发端预检与交付
+
+`waysplice.CheckCredentialSize` 分别检查[两条链的容量](#部署检查)。成员部署用 `service.InspectTemplate` 预检，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后还会核对固定集群 CA、成员公钥、授权范围和控制帧容量。签发者仍须独立验证信任链。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
+
+`profile.ExportTemplate(nil)` 合并部署配置，可传 `service.TemplateOptions` 调整监听端口、通告路由和 VIP。首次交付时设置 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`，换证时只设置 `Node` 和 `Grant`。`profile.ExportSigned()` 生成的归档不含私钥。[申请端导入](client.md#导入与换证)
 
 ## 证书规范
 
@@ -86,9 +99,9 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## 签名对象 API
 
-`pki.VerifyObjectSignature` 验证 CMS 签名、用途、域及所附证书集合，随后必须将返回的材料交给 `pki.VerifyObjectSigner` 验证身份和授权链、核对同一公钥，再应用宿主信任策略和业务有效期。独立验签用法见[可执行 Go 示例](../pki/example_test.go)。
+`pki.SignObject` 生成带完整证书集合的 CMS。`pki.VerifyObjectSignature` 验证 CMS 签名、用途、域及所附证书集合，随后必须将返回的材料交给 `pki.VerifyObjectSigner` 验证身份和授权链、核对同一公钥，再应用宿主信任策略和业务有效期。独立验签用法见[可执行 Go 示例](../pki/example_test.go)。
 
-本机身份链、授权链和授权叶的签发者名称（`RawIssuer`）合计受 24 KiB 凭据预算约束，完整签名介绍另有 44 KiB 上限。`pki.CheckObjectSize` 可提前检查，超限返回 `pki.ErrDocumentTooLarge`。创建节点、换证及更新通告均可能因材料过大失败。
+自定义 CMS 对象用 `pki.CheckObjectSize(network, kind, body, cert, limit)` 按最大签名长度预检。上限取调用方预算与 `pki.MaxDocument`（64 KiB）的较小值。超限可用 `errors.Is(err, pki.ErrDocumentTooLarge)` 判断。
 
 ## 吊销检查
 
@@ -102,8 +115,8 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 身份链和授权链逐级检查至普通根之前，包含中间 CA。已确认吊销始终拒绝。声明了地址却没有可用证据时，依赖这条路径的准入失败。信任根由部署方直接更换。
 
-- [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) 定义 CRL 验证，[RFC 10007](https://www.rfc-editor.org/rfc/rfc10007) 明确了 `cRLSign` 的要求。节点接收直属 CA 签发的完整 DER 名单，最大 16 MiB，检查签名、用途、时间和编号。
-- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。请求使用 SHA-256 CertID，完整 URL 不超过 255 字节时用 GET，超过时用 POST。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
-- [RFC 9608](https://www.rfc-editor.org/rfc/rfc9608) 的 `noRevAvail` 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
+- [CRL](https://www.rfc-editor.org/rfc/rfc5280) 使用直属 CA 签发的完整 DER 名单，最大 16 MiB，签发者需有 `cRLSign` 用途。
+- [OCSP](https://www.rfc-editor.org/rfc/rfc6960) 服务须支持 SHA-256 CertID。响应最大 256 KiB，须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者证书另含吊销地址时须有 `id-pkix-ocsp-nocheck`。
+- [`noRevAvail`](https://www.rfc-editor.org/rfc/rfc9608) 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
 
 [本地换证](serve.md#在线重载) · [本地拒绝名单](serve-config.md#吊销)

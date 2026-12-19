@@ -53,12 +53,15 @@ func (version evidenceVersion) supersedes(old evidenceVersion) bool {
 	return version.number.Cmp(old.number) > 0 && !version.issued.Before(old.issued)
 }
 
+const evidenceCapacity = 64 << 20
+
 type evidence struct {
 	evidenceVersion
-	until   time.Time
-	revoked map[string]bool
-	size    int
-	der     []byte
+	until      time.Time
+	revoked    map[string]bool
+	historical []string
+	size       int
+	der        []byte
 }
 
 func (list *evidence) validAt(at time.Time) bool {
@@ -377,7 +380,7 @@ func (v *Verifier) hasCapacity(s *cacheEntry, list *evidence) bool {
 			total += other.list.size
 		}
 	}
-	return total <= 64<<20
+	return total <= evidenceCapacity
 }
 
 // accept commits a verified list and its HTTP metadata together under v.mu.
@@ -391,7 +394,9 @@ func (v *Verifier) accept(s *cacheEntry, point string, list *evidence, cache res
 			if !withdrawn && !list.supersedes(previous.evidenceVersion) {
 				return nil, errors.New("revocation evidence rollback")
 			}
-			list.remember(previous.revoked)
+			for serial := range previous.revoked {
+				list.remember(serial)
+			}
 		}
 	}
 	if floor := s.uncommitted; floor != nil && list.hash != floor.hash && !list.supersedes(*floor) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -151,6 +152,8 @@ func TestCircuitProbeBindingAndPathSwitch(t *testing.T) {
 	response, err := s.lease.probeLeg(ctx, 0, req[:])
 	require.NoError(t, err)
 	policy := a.policy.Load()
+	require.False(t, bytes.Contains(response, f.ca.Raw))
+	require.True(t, bytes.Contains(response, relay.cred.Load().Grant[0]))
 	signer, _, err := s.verifyCircuitProbe(ctx, policy, req[:], response)
 	require.NoError(t, err)
 	require.Equal(t, relay.ID(), signer.ID)
@@ -168,7 +171,9 @@ func TestCircuitProbeBindingAndPathSwitch(t *testing.T) {
 	} {
 		signed, err := pki.SignObject(policy.cluster.Network(), "circuit-probe", probeChallenge(req[:], test.path), test.node.cred.Load().cmsSigner)
 		require.NoError(t, err)
-		_, _, err = s.verifyCircuitProbe(ctx, policy, req[:], signed)
+		wire, err := cms.Forward(signed, f.ca)
+		require.NoError(t, err)
+		_, _, err = s.verifyCircuitProbe(ctx, policy, req[:], wire)
 		require.ErrorIs(t, err, ErrPathPolicy)
 	}
 	bad = req

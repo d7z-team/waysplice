@@ -392,6 +392,8 @@ func TestSlowProbeRenewsIntroductionAndReconnects(t *testing.T) {
 	var err error
 	intro.record, err = a.signIntroduction(intro.introduction, a.cred.Load().cmsSigner)
 	require.NoError(t, err)
+	intro.wire, err = a.encodeIntroduction(intro.record, a.cred.Load())
+	require.NoError(t, err)
 	a.introMu.Lock()
 	a.introCache = intro
 	a.introMu.Unlock()

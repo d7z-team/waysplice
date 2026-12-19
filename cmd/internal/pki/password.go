@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
-	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/spf13/cobra"
@@ -121,7 +121,7 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 }
 
 func (p *passwordInput) readKey(cmd *cobra.Command, path string) (crypto.Signer, error) {
-	data, err := keyfile.Read(path)
+	data, err := limits.KeyFile.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

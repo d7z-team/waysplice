@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -12,8 +11,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -74,7 +71,7 @@ func (c *client) renameNetwork(rec profile.Record) {
 	d := c.newDialog(c.T("network.rename"), c.T("action.save"), body)
 	d.submit.OnTapped = func() {
 		rec.Name = strings.TrimSpace(name.Text)
-		c.saveForm(d, failure, c.T("network.saveFailed"), func() (profile.Record, error) { return rec, nil }, name)
+		c.saveForm(d, failure, c.T("network.saveFailed"), func() (profile.Record, error) { return rec, nil }, c.recordSaved, name)
 	}
 	c.validateNetworkName(name, d.submit, rec.Name)
 	d.show()
@@ -113,23 +110,43 @@ func (c *client) deleteNetwork(rec profile.Record) {
 	d.show()
 }
 
-func (c *client) newRequest() {
+var algorithms = []struct{ id, label string }{
+	{"ml-dsa-87", "ML-DSA-87"},
+	{"ml-dsa-65", "ML-DSA-65"},
+	{"ml-dsa-44", "ML-DSA-44"},
+	{"ed25519", "Ed25519"},
+	{"p256", "P-256"},
+	{"rsa", "RSA-3072"},
+}
+
+func (c *client) algorithmField(recommended string) *widget.Select {
+	options := make([]string, len(algorithms))
+	var selected int
+	for i, algorithm := range algorithms {
+		switch {
+		case algorithm.id == recommended:
+			options[i] = c.T("request.recommended", algorithm.label)
+			selected = i
+		case strings.HasPrefix(algorithm.id, "ml-dsa-"):
+			options[i] = c.T("request.postQuantum", algorithm.label)
+		default:
+			options[i] = algorithm.label
+		}
+	}
+	key := widget.NewSelect(options, nil)
+	key.SetSelectedIndex(selected)
+	return key
+}
+
+func (c *client) newRequest() { c.requestForm(c.recordSaved) }
+
+func (c *client) requestForm(saved func(profile.Record)) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
 	name := newFormEntry()
 	name.SetPlaceHolder(c.T("network.example"))
-	algorithms := []string{"ed25519", "p256", "rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87"}
-	keyOptions := slices.Clone(algorithms)
-	keyOptions[0] = c.T("request.recommended", algorithms[0])
-	for i, algorithm := range algorithms {
-		if strings.HasPrefix(algorithm, "ml-dsa-") {
-			keyOptions[i] = c.T("request.postQuantum", algorithm)
-		}
-	}
-	key := widget.NewSelect(keyOptions, nil)
-	key.SetSelected(keyOptions[0])
-
+	key := c.algorithmField("ml-dsa-44")
 	errLabel := bodyText("")
 	errLabel.Importance = widget.DangerImportance
 	errLabel.Hide()
@@ -147,10 +164,10 @@ func (c *client) newRequest() {
 		if index < 0 {
 			return
 		}
-		network, algorithm := name.Text, algorithms[index]
+		network, algorithm := name.Text, algorithms[index].id
 		c.saveForm(d, errLabel, c.T("error.requestFailed"), func() (profile.Record, error) {
 			return profile.NewRequest(network, algorithm)
-		}, name, key)
+		}, saved, name, key)
 	}
 	c.validateNetworkName(name, d.submit, "")
 	d.show()
@@ -158,7 +175,7 @@ func (c *client) newRequest() {
 }
 
 // Capture form values on the UI thread before starting expensive key generation or validation.
-func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepare func() (profile.Record, error), controls ...fyne.Disableable) {
+func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepare func() (profile.Record, error), saved func(profile.Record), controls ...fyne.Disableable) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
@@ -176,7 +193,7 @@ func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepa
 		fyne.Do(func() {
 			if !d.closed && err == nil {
 				d.close()
-				c.recordSaved(rec)
+				saved(rec)
 				return
 			}
 			c.setBusy(false)
@@ -192,52 +209,6 @@ func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepa
 			d.scroll.ScrollToBottom()
 		})
 	}()
-}
-
-func (c *client) importFile(previous *profile.Record, update bool) {
-	if c.busy || c.update.State == platform.Stopping {
-		return
-	}
-	picker := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
-		if err != nil {
-			c.details(c.T("import.openFailed"), bodyText(c.Explain(err)))
-			return
-		}
-		if reader == nil {
-			return
-		}
-		c.setBusy(true)
-		go func() {
-			var rec profile.Record
-			var err error
-			if update {
-				rec, err = previous.Update(context.Background(), reader)
-			} else {
-				rec, err = profile.Import(context.Background(), reader, previous)
-			}
-			_ = reader.Close()
-			fyne.Do(func() {
-				c.setBusy(false)
-				if err != nil {
-					c.details(c.T("import.failed"), bodyText(c.Explain(err)))
-					return
-				}
-				c.confirmImport(rec, previous, update)
-			})
-		}()
-	}, c.window)
-	// Android document providers may not assign a MIME type to .waysplice files.
-	if !c.mobile {
-		ext := []string{".waysplice", ".zip"}
-		if update {
-			ext = append(ext, ".yml", ".yaml")
-		}
-		picker.SetFilter(storage.NewExtensionFileFilter(ext))
-	}
-	picker.SetTitleText(c.T("network.import"))
-	picker.SetConfirmText(c.T("action.open"))
-	picker.SetDismissText(c.T("action.cancel"))
-	c.showFileDialog(picker)
 }
 
 func (c *client) saveFailed(err error) {

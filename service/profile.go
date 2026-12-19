@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -133,20 +134,63 @@ func InspectProfile(ctx context.Context, profile *Profile) (ProfileInfo, error) 
 		return info, err
 	}
 	status := node.ControlStatus()
+	info = c.profileInfo()
+	info.Root = fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.RootCA.Raw))
+	info.Cluster = fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.ClusterCA.Raw))
+	info.NodeExpires, info.GrantExpires = status.NodeExpires, status.GrantExpires
+	info.Routes, info.MTU = node.InterfacePrefixes(waysplice.RouteTable{}), mtu
+	info.AnycastIPs = node.LocalAnycastIPs()
+	return info, context.Cause(ctx)
+}
+
+// InspectTemplate validates a portable deployment against a proposed member
+// without the applicant's private key or a network device. The caller must
+// verify the supplied certificate chains against its trust policy.
+func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (ProfileInfo, error) {
+	var info ProfileInfo
+	opts := Options{Profile: func() *Profile { return p }}
+	settings, _, err := opts.readSettings("")
+	if err != nil {
+		return info, err
+	}
+	c := config{settings: settings, identity: member, cluster: cluster}
+	if err = c.configure(p); err != nil {
+		return info, err
+	}
+	if len(p.Node)+len(p.Grant) > 0 {
+		var set deploymentCredentials
+		if err := set.readChains(settings.PKI, p); err != nil {
+			return info, err
+		}
+		if len(p.Root) > 0 {
+			if err := p.checkZIPSize(); err != nil {
+				return info, err
+			}
+		}
+		c.opts.Auth.Certificates = set.LocalCertificates
+	}
+	routes, err := c.opts.ValidateDeployment(cluster, member)
+	if err != nil {
+		return info, err
+	}
+	info = c.profileInfo()
+	info.MTU = cmp.Or(c.Interface.MTU, waysplice.DefaultMTU)
+	if info.MTU < waysplice.MinMTU || info.MTU > waysplice.MaxIPPacketSize {
+		return ProfileInfo{}, fmt.Errorf("MTU must be between %d and %d", waysplice.MinMTU, waysplice.MaxIPPacketSize)
+	}
+	info.Routes = routes
+	return info, nil
+}
+
+func (c *config) profileInfo() ProfileInfo {
 	mode := ModeVPN
 	if c.Interface.Mode == "netstack" {
 		mode = ModeForward
 	}
-	info = ProfileInfo{
-		Mode: mode, Forwards: c.Forwards,
-		Member:      c.identity,
-		Root:        fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.RootCA.Raw)),
-		Cluster:     fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.ClusterCA.Raw)),
-		NodeExpires: status.NodeExpires, GrantExpires: status.GrantExpires,
-		PathPolicy: c.opts.PathPolicy, AnycastIPs: node.LocalAnycastIPs(),
-		Advertise: c.Routes.Advertise, Relay: c.Relay,
-		Routes:  node.InterfacePrefixes(waysplice.RouteTable{}),
-		Imports: c.Routes.Accept, MTU: mtu, Firewall: c.opts.Firewall,
+	info := ProfileInfo{
+		Mode: mode, Forwards: c.Forwards, Member: c.identity, PathPolicy: c.opts.PathPolicy,
+		AnycastIPs: c.AnycastIPs, Advertise: c.Routes.Advertise, Relay: c.Relay,
+		Imports: c.Routes.Accept, Firewall: c.opts.Firewall,
 	}
 	for _, ep := range c.opts.Auth.TrustedEndpoints {
 		info.Entrypoints = append(info.Entrypoints, ep.Network+"://"+ep.Address.String())
@@ -155,7 +199,7 @@ func InspectProfile(ctx context.Context, profile *Profile) (ProfileInfo, error) 
 		info.Listen = append([]waysplice.Endpoint{}, c.Transport.Listen.list()...)
 	}
 	info.startup = c.settings
-	return info, context.Cause(ctx)
+	return info
 }
 
 // StartupChanges reports deployment changes outside the client's editable

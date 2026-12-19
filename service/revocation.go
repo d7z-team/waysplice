@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"sync/atomic"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/limits"
 )
 
 type denyList struct {
@@ -44,7 +44,7 @@ func (r *trustPolicy) load(c *settings) (bool, error) {
 	}
 	for _, name := range c.Trust.DenyCertificates {
 		path := c.resolve(name)
-		data, err := os.ReadFile(path)
+		data, err := limits.CertificateFile.ReadFile(path)
 		if err != nil {
 			return false, fmt.Errorf("trust.deny_certificates: %w", err)
 		}

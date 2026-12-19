@@ -99,7 +99,11 @@ func (c *client) connectionSettings(rec profile.Record) {
 		if value == mode.Options[0] {
 			draft.Profile.Mode = service.ModeVPN
 			forward.Hide()
-			vpn.Show()
+			if e.parent != nil && e.parent.saveTemplate != nil {
+				vpn.Hide()
+			} else {
+				vpn.Show()
+			}
 		} else {
 			draft.Profile.Mode = service.ModeForward
 			vpn.Hide()

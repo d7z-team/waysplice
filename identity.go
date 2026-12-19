@@ -3,13 +3,13 @@ package waysplice
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"slices"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/revocation"
 	"gopkg.d7z.net/waysplice/pki"
 )
@@ -46,38 +46,74 @@ type ChainCheck struct {
 	Chain   []*x509.Certificate
 }
 
-func prepareCertificates(c LocalCertificates) (*credentials, error) {
-	if len(c.Node.Certificate) == 0 {
-		return nil, errors.New("node identity chain required")
-	}
+func prepareCertificates(c LocalCertificates, cluster pki.Cluster) (*credentials, error) {
 	c.Node.Certificate = cloneBytesList(c.Node.Certificate)
+	c.Grant = cloneBytesList(c.Grant)
+	cred, err := c.parseChains(cluster)
+	if err != nil {
+		return nil, err
+	}
+	if !pki.MatchesKey(c.Node.PrivateKey, cred.Node.Leaf) || !pki.MatchesKey(c.Node.PrivateKey, cred.cmsSigner.Leaf) {
+		return nil, errors.New("grant, node and private key must match")
+	}
+	return cred, nil
+}
+
+func (c LocalCertificates) parseChains(cluster pki.Cluster) (*credentials, error) {
 	nodes, err := pki.ParseChain(c.Node.Certificate)
 	if err != nil {
 		return nil, err
 	}
-	leaf := nodes[0]
-	c.Node = tls.Certificate{Certificate: c.Node.Certificate, PrivateKey: c.Node.PrivateKey, Leaf: leaf, SupportedSignatureAlgorithms: slices.Clone(c.Node.SupportedSignatureAlgorithms)}
-	c.Grant = cloneBytesList(c.Grant)
-	chain, err := pki.ParseChain(c.Grant)
+	grants, err := pki.ParseChain(c.Grant)
 	if err != nil {
 		return nil, err
 	}
-	if !pki.MatchesKey(c.Node.PrivateKey, leaf) || !pki.MatchesKey(c.Node.PrivateKey, chain[0]) {
-		return nil, errors.New("grant, node and private key must match")
+	if err := CheckCredentialSize(nodes, grants); err != nil {
+		return nil, err
 	}
-	id, err := pki.ReadIdentity(chain[0])
+	if err := cluster.CheckPinnedCA(nodes, grants); err != nil {
+		return nil, errors.Join(ErrPathPolicy, err)
+	}
+	id, err := pki.ReadIdentity(grants[0])
 	if err != nil {
 		return nil, err
 	}
-	signer := tls.Certificate{PrivateKey: c.Node.PrivateKey, Leaf: chain[0], Certificate: slices.Concat(c.Grant, c.Node.Certificate)}
-	size := len(chain[0].RawIssuer)
-	for _, der := range signer.Certificate {
-		size += len(der)
+	c.Node = tls.Certificate{
+		Certificate: c.Node.Certificate, PrivateKey: c.Node.PrivateKey, Leaf: nodes[0],
+		SupportedSignatureAlgorithms: slices.Clone(c.Node.SupportedSignatureAlgorithms),
 	}
-	if size > maxCredentialBytes {
-		return nil, errors.New("credential set exceeds frame budget")
+	signer := tls.Certificate{PrivateKey: c.Node.PrivateKey, Leaf: grants[0], Certificate: slices.Concat(c.Grant, c.Node.Certificate)}
+	return &credentials{LocalCertificates: c, cmsSigner: signer, nodeChain: nodes, grantChain: grants, identity: id}, nil
+}
+
+// SizeError reports the object, measured size and allowed limit. Sizes are
+// in bytes except for the number of advertised endpoints.
+type SizeError = limits.Error
+
+// CheckCredentialSize checks the TLS identity and grant chains independently.
+// Either chain may be omitted for split issuance. Options.ValidateDeployment
+// also checks the complete signed introduction.
+func CheckCredentialSize(nodes, grants []*x509.Certificate) error {
+	if len(nodes) == 0 && len(grants) == 0 {
+		return errors.New("missing credential chain")
 	}
-	return &credentials{LocalCertificates: c, cmsSigner: signer, nodeChain: nodes, grantChain: chain, identity: id}, nil
+	for _, item := range []struct {
+		name  string
+		chain []*x509.Certificate
+		limit int
+	}{{"identity chain", nodes, maxControlFrame}, {"grant chain", grants, maxControlFrame - grantHeaderBytes}} {
+		size := 0
+		for _, cert := range item.chain {
+			if cert == nil {
+				return errors.New("missing certificate")
+			}
+			size += len(cert.Raw)
+		}
+		if size > item.limit {
+			return &limits.Error{Object: item.name, Actual: size, Limit: item.limit}
+		}
+	}
+	return nil
 }
 
 func cloneBytesList(list [][]byte) [][]byte {
@@ -171,7 +207,7 @@ func (n *Node) chainDeadline(ctx context.Context, check ChainCheck, paths [][]*x
 }
 
 func (n *Node) credentialDeadline(ctx context.Context, p *topologyView, c *credentials) (time.Time, error) {
-	if sha256.Sum256(c.grantChain[len(c.grantChain)-1].Raw) != n.clusterFingerprint || c.identity.ID != n.id || !p.acceptsIdentity(c.identity) {
+	if c.identity.ID != n.id || !p.acceptsIdentity(c.identity) {
 		return time.Time{}, ErrPathPolicy
 	}
 	grant, err := n.authorizeGrant(ctx, p, n.id, c.grantChain)
@@ -228,7 +264,7 @@ func (s *session) authorizationDeadline(ctx context.Context, p *topologyView) (t
 }
 
 func (n *Node) validateCredentialStructure(view *topologyView, c *credentials) error {
-	if sha256.Sum256(c.grantChain[len(c.grantChain)-1].Raw) != n.clusterFingerprint || c.identity.ID != n.id || !view.acceptsIdentity(c.identity) {
+	if c.identity.ID != n.id || !view.acceptsIdentity(c.identity) {
 		return ErrPathPolicy
 	}
 	for i, chain := range [][]*x509.Certificate{c.nodeChain, c.grantChain} {
@@ -276,7 +312,7 @@ func (c *credentials) coversGrant(old pki.Identity) bool {
 // and signatures use the new credentials. Paths reports the certificates
 // actually used by established sessions.
 func (n *Node) ReloadCertificates(ctx context.Context, in LocalCertificates) error {
-	c, err := prepareCertificates(in)
+	c, err := prepareCertificates(in, n.Cluster())
 	if err != nil {
 		return err
 	}

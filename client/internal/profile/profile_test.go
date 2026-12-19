@@ -77,6 +77,15 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	files := sign("Dev")
 	files["pki/root.pem"] = encode(root.Chain[0])
 	files["node.yml"] = []byte("{}")
+	// A signed package that fits exactly must leave room for the local key.
+	total := 0
+	for _, part := range files {
+		total += len(part)
+	}
+	files["node.yml"] = append(files["node.yml"], bytes.Repeat([]byte(" "), (2<<20)-total)...)
+	_, err = Import(t.Context(), archive(t, files), &entries[0])
+	require.ErrorIs(t, err, service.ErrProfileTooLarge)
+	files["node.yml"] = []byte("{}")
 	rec, err := Import(t.Context(), archive(t, files), &entries[0])
 	require.NoError(t, err)
 	require.Empty(t, rec.CSR)
@@ -140,9 +149,9 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	delete(files, "../node.key")
 	files["node.yml"] = make([]byte, (2<<20)+1)
 	_, err = Import(t.Context(), archive(t, files), nil)
-	require.ErrorIs(t, err, i18n.Problem{Code: "error.archiveSize"})
+	require.ErrorIs(t, err, service.ErrProfileTooLarge)
 	_, err = Import(t.Context(), bytes.NewReader(files["node.yml"]), nil)
-	require.ErrorIs(t, err, i18n.Problem{Code: "error.archiveSize"})
+	require.ErrorIs(t, err, service.ErrProfileTooLarge)
 	wrong := rec
 	wrong.Profile.Key = broken.Profile.Key
 	broken.Profile.Key = rec.Profile.Key

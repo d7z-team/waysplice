@@ -17,20 +17,20 @@ import (
 	"math/big"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/protocol"
 
 	_ "crypto/sha512"
 )
 
 // MaxDocument is the largest DER object accepted by the mesh CMS profile.
-const MaxDocument = 44 << 10
+const MaxDocument = protocol.MaxControlFrame
 
-// ErrDocumentTooLarge means the content or its CMS envelope exceeds MaxDocument.
+// ErrDocumentTooLarge means the content or its CMS envelope exceeds the allowed size.
 var ErrDocumentTooLarge = errors.New("oversized CMS document")
 
 var (
-	oidData          = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
-	oidSigned        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
 	oidContentType   = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 3}
 	oidMessageDigest = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 4}
 	oidSHA512        = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 2, 3}
@@ -38,82 +38,17 @@ var (
 	oidMLDSA44       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
 )
 
-type (
-	algorithm   = pkix.AlgorithmIdentifier
-	contentInfo struct {
-		Type  asn1.ObjectIdentifier
-		Value asn1.RawValue `asn1:"optional"`
-	}
-)
+type algorithm = pkix.AlgorithmIdentifier
 
-type issuerSerial struct {
-	Issuer asn1.RawValue
-	Serial *big.Int
-}
 type attribute struct {
 	Type   asn1.ObjectIdentifier
 	Values []asn1.RawValue `asn1:"set"`
 }
-type signerInfo struct {
-	Version   int
-	SID       issuerSerial
-	Digest    algorithm
-	Attrs     asn1.RawValue
-	Algorithm algorithm
-	Signature []byte
-}
-type signedData struct {
-	Version      int
-	Digests      []algorithm `asn1:"set"`
-	Content      contentInfo
-	Certificates []asn1.RawValue `asn1:"optional,set,tag:0"`
-	CRLs         []asn1.RawValue `asn1:"optional,set,tag:1"`
-	Signers      []signerInfo    `asn1:"set"`
-}
 
 func raw(b []byte) asn1.RawValue { return asn1.RawValue{FullBytes: b} }
-func explicit(b []byte) asn1.RawValue {
-	return asn1.RawValue{Class: 2, Tag: 0, IsCompound: true, Bytes: b}
-}
-
-func readDER(b []byte, v any) error {
-	rest, err := asn1.Unmarshal(b, v)
-	if err != nil {
-		return err
-	}
-	if len(rest) != 0 {
-		return errors.New("trailing DER data")
-	}
-	return nil
-}
 
 func validAlg(a algorithm, oid asn1.ObjectIdentifier) bool {
 	return a.Algorithm.Equal(oid) && len(a.Parameters.FullBytes) == 0
-}
-
-func wrapCMS(s signedData) ([]byte, error) {
-	b, err := asn1.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	wire, err := asn1.Marshal(contentInfo{oidSigned, explicit(b)})
-	if len(wire) > MaxDocument {
-		return nil, ErrDocumentTooLarge
-	}
-	return wire, err
-}
-
-func parseCMS(b []byte) (signedData, error) {
-	var c contentInfo
-	var s signedData
-	if len(b) > MaxDocument || readDER(b, &c) != nil || !c.Type.Equal(oidSigned) || c.Value.Class != 2 || c.Value.Tag != 0 || !c.Value.IsCompound || readDER(c.Value.Bytes, &s) != nil || s.Version != 1 || !s.Content.Type.Equal(oidData) {
-		return s, errors.New("invalid CMS SignedData")
-	}
-	canonical, err := wrapCMS(s)
-	if err != nil || !bytes.Equal(canonical, b) {
-		return s, errors.New("noncanonical SignedData")
-	}
-	return s, nil
 }
 
 type cmsAlgorithm struct {
@@ -142,6 +77,25 @@ func objectAlgorithm(pub crypto.PublicKey) (cmsAlgorithm, error) {
 		}
 	}
 	return cmsAlgorithm{}, errors.New("unsupported CMS key")
+}
+
+// MaxSignatureSize returns the largest encoded signature for a supported
+// mesh key, or zero for an unsupported key.
+func MaxSignatureSize(pub crypto.PublicKey) int {
+	switch key := pub.(type) {
+	case ed25519.PublicKey:
+		return ed25519.SignatureSize
+	case *ecdsa.PublicKey:
+		// Both DER integers are positive and smaller than the curve order.
+		order := key.Params().N
+		sig, _ := asn1.Marshal(struct{ R, S *big.Int }{order, order})
+		return len(sig)
+	case *rsa.PublicKey:
+		return key.Size()
+	case *mldsa.PublicKey:
+		return key.Parameters().SignatureSize()
+	}
+	return 0
 }
 
 // SignLookup signs the digest of a mesh lookup using the introduction's key.
@@ -173,7 +127,7 @@ func (a cmsAlgorithm) attributes(payload []byte) (signed, tagged []byte, err err
 	h := a.digest.New()
 	h.Write(payload)
 	d, _ := asn1.Marshal(h.Sum(nil))
-	ct, _ := asn1.Marshal(oidData)
+	ct, _ := asn1.Marshal(cms.DataOID)
 	signed, err = asn1.MarshalWithParams([]attribute{{oidContentType, []asn1.RawValue{raw(ct)}}, {oidMessageDigest, []asn1.RawValue{raw(d)}}}, "set")
 	if err != nil {
 		return nil, nil, err
@@ -200,19 +154,19 @@ func certificateSetHash(certs []asn1.RawValue) ([sha256.Size]byte, error) {
 
 // SignObject creates an encapsulated CMS signature bound to its publisher, network and purpose.
 func SignObject(network, kind string, body []byte, cert tls.Certificate) ([]byte, error) {
-	return encodeObject(network, kind, body, cert, true)
+	return encodeObject(network, kind, body, cert, true, MaxDocument)
 }
 
-// CheckObjectSize checks that the complete CMS envelope fits MaxDocument, even
+// CheckObjectSize checks that the complete CMS envelope fits limit, even
 // with the largest signature for the key. It does not invoke the private signer.
-func CheckObjectSize(network, kind string, body []byte, cert tls.Certificate) error {
-	_, err := encodeObject(network, kind, body, cert, false)
+func CheckObjectSize(network, kind string, body []byte, cert tls.Certificate, limit int) error {
+	_, err := encodeObject(network, kind, body, cert, false, min(limit, MaxDocument))
 	return err
 }
 
-func encodeObject(network, kind string, body []byte, cert tls.Certificate, sign bool) ([]byte, error) {
+func encodeObject(network, kind string, body []byte, cert tls.Certificate, sign bool, limit int) ([]byte, error) {
 	if len(body) > MaxDocument {
-		return nil, ErrDocumentTooLarge
+		return nil, &limits.Error{Object: kind, Actual: len(body), Limit: limit, Cause: ErrDocumentTooLarge}
 	}
 	if !ValidName(network) || !ValidName(kind) || len(cert.Certificate) == 0 {
 		return nil, errors.New("invalid object or signing credential")
@@ -229,13 +183,17 @@ func encodeObject(network, kind string, body []byte, cert tls.Certificate, sign 
 		return nil, err
 	}
 	hash := sha256.Sum256(leaf.Raw)
-	var certs []asn1.RawValue
-	for _, der := range cert.Certificate {
-		certs = append(certs, raw(der))
+	certs := make([]asn1.RawValue, len(cert.Certificate))
+	for i, der := range cert.Certificate {
+		certs[i] = raw(der)
 	}
-	evidence, err := certificateSetHash(certs)
-	if err != nil {
-		return nil, err
+	// Size checks only need the fixed width of the certificate set digest.
+	var evidence [sha256.Size]byte
+	if sign {
+		evidence, err = certificateSetHash(certs)
+		if err != nil {
+			return nil, err
+		}
 	}
 	payload, err := asn1.Marshal(signedContent{network, kind, hash[:], evidence[:], body})
 	if err != nil {
@@ -249,45 +207,45 @@ func encodeObject(network, kind string, body []byte, cert tls.Certificate, sign 
 	if sign {
 		sig, err = crypto.SignMessage(cert.PrivateKey.(crypto.Signer), rand.Reader, attrs, a.prehash)
 	} else {
-		switch key := leaf.PublicKey.(type) {
-		case ed25519.PublicKey:
-			sig = make([]byte, ed25519.SignatureSize)
-		case *ecdsa.PublicKey:
-			// Both signature integers are positive and smaller than the curve order.
-			order := key.Params().N
-			sig, err = asn1.Marshal(struct{ R, S *big.Int }{order, order})
-		case *rsa.PublicKey:
-			sig = make([]byte, key.Size())
-		case *mldsa.PublicKey:
-			sig = make([]byte, key.Parameters().SignatureSize())
-		}
+		sig = make([]byte, MaxSignatureSize(leaf.PublicKey))
 	}
 	if err != nil {
 		return nil, err
 	}
-	octets, _ := asn1.Marshal(payload)
 	sigAlg := algorithm{Algorithm: a.oid}
 	if a.signature == x509.SHA256WithRSA {
 		sigAlg.Parameters = asn1.NullRawValue
 	}
-	si := signerInfo{1, issuerSerial{raw(leaf.RawIssuer), leaf.SerialNumber}, a.digestID(), raw(tagged), sigAlg, sig}
-	sd := signedData{Version: 1, Digests: []algorithm{a.digestID()}, Content: contentInfo{oidData, explicit(octets)}, Certificates: certs, Signers: []signerInfo{si}}
-	return wrapCMS(sd)
+	si := cms.SignerInfo{
+		Version: 1, SID: cms.IssuerSerial{Issuer: raw(leaf.RawIssuer), Serial: leaf.SerialNumber},
+		Digest: a.digestID(), Attrs: raw(tagged), Algorithm: sigAlg, Signature: sig,
+	}
+	sd := cms.SignedData{
+		Version: 1, Digests: []algorithm{a.digestID()},
+		Content:      cms.ContentInfo{Type: cms.DataOID, Payload: payload},
+		Certificates: certs, Signers: []cms.SignerInfo{si},
+	}
+	wire, err := sd.Marshal()
+	if len(wire) > limit {
+		return nil, &limits.Error{Object: kind, Actual: len(wire), Limit: limit, Cause: ErrDocumentTooLarge}
+	}
+	return wire, err
 }
 
 // VerifyObjectSignature checks the CMS signature, domain and certificate set.
 // Pass the returned certificates to [VerifyObjectSigner] to verify cluster membership.
 func VerifyObjectSignature(der []byte, network, kind string) ([]byte, []*x509.Certificate, error) {
-	s, err := parseCMS(der)
+	s, err := cms.Parse(der)
 	if err != nil {
 		return nil, nil, err
 	}
-	var payload []byte
+	payload := s.Content.Payload
 	var v signedContent
 	if len(s.Signers) != 1 || len(s.Digests) != 1 || len(s.CRLs) != 0 {
 		return nil, nil, errors.New("expected single-signer CMS")
 	}
-	if s.Content.Value.Class != 2 || s.Content.Value.Tag != 0 || !s.Content.Value.IsCompound || readDER(s.Content.Value.Bytes, &payload) != nil || readDER(payload, &v) != nil || v.Network != network || v.Kind != kind {
+	if cms.ReadDER(payload, &v) != nil ||
+		v.Network != network || v.Kind != kind {
 		return nil, nil, errors.New("invalid CMS content or domain")
 	}
 	evidence, err := certificateSetHash(s.Certificates)

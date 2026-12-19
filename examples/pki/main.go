@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service"
 )
 
 func main() {
@@ -46,7 +47,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	siteIssuer := pki.Issuer{Chain: []*x509.Certificate{site, clusterCA, authority.Chain[0]}, Signer: siteKey}
+	siteIssuer := pki.Issuer{Chain: pki.IssuedChain(site, issuer.Chain), Signer: siteKey}
 	// A workstation with only the pinned public root can verify this delegation.
 	if err := pki.ValidateIssuerChain(siteIssuer.Chain, time.Now()); err != nil {
 		return err
@@ -88,13 +89,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	identityCA := pki.Issuer{Chain: []*x509.Certificate{intermediate, root}, Signer: identityKey, OCSPURLs: []string{"http://ocsp.example/identity"}, CRLURLs: []string{"https://pki.example/identity.crl"}}
+	identityCA := pki.Issuer{Chain: pki.IssuedChain(intermediate, authority.Chain), Signer: identityKey, OCSPURLs: []string{"http://ocsp.example/identity"}, CRLURLs: []string{"https://pki.example/identity.crl"}}
 	fmt.Printf("Identity CA EKU=%v, pathLen=%d\n", intermediate.ExtKeyUsage, intermediate.MaxPathLen)
 	node, err := identityCA.IssueNode(csr, enrollment.PublicKeyHash, enrollment.NotBefore, enrollment.NotAfter)
 	if err != nil {
 		return err
 	}
-	id, _, err := pki.VerifyNode([]*x509.Certificate{node, intermediate}, root, x509.ExtKeyUsageServerAuth, time.Now())
+	nodes := pki.IssuedChain(node, identityCA.Chain)
+	id, _, err := pki.VerifyNode(nodes, root, x509.ExtKeyUsageServerAuth, time.Now())
 	if err != nil {
 		return err
 	}
@@ -110,9 +112,21 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	_, err = pki.VerifyGrant([]*x509.Certificate{leaf, site, clusterCA}, roots, cluster, id, time.Now())
+	grants := pki.IssuedChain(leaf, siteIssuer.Chain)
+	if err := cluster.CheckPinnedCA(nodes, grants); err != nil {
+		return err
+	}
+	_, err = pki.VerifyGrant(grants, roots, cluster, id, time.Now())
 	if err != nil {
 		return fmt.Errorf("verify cluster grant: %w", err)
+	}
+	member := pki.Identity{ID: id, Addresses: pki.Addresses{IPv4: enrollment.IPv4, IPv6: enrollment.IPv6}, Scope: enrollment.Scope}
+	deployment := service.Profile{
+		Config: []byte("{}"), Root: pki.EncodeCertificatesPEM(authority.Chain),
+		Node: pki.EncodeCertificatesPEM(nodes), Grant: pki.EncodeCertificatesPEM(grants),
+	}
+	if _, err = service.InspectTemplate(&deployment, cluster, member); err != nil {
+		return fmt.Errorf("validate deployment: %w", err)
 	}
 	fmt.Printf("site CA public key: %s, signed by cluster with %s\n", site.PublicKeyAlgorithm, site.SignatureAlgorithm)
 	fmt.Printf("verified %s on demo with a %s cluster grant\n", id, leaf.SignatureAlgorithm)

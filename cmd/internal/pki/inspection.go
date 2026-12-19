@@ -11,8 +11,10 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/spf13/cobra"
@@ -83,6 +85,9 @@ func newVerifyCommand() *cobra.Command {
 		}
 		switch role {
 		case "node":
+			if err = waysplice.CheckCredentialSize(chain, nil); err != nil {
+				return err
+			}
 			for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
 				id, _, err := pki.VerifyNode(chain, roots[0], usage, now)
 				if err != nil {
@@ -93,6 +98,9 @@ func newVerifyCommand() *cobra.Command {
 				}
 			}
 		case "grant":
+			if err = waysplice.CheckCredentialSize(nil, chain); err != nil {
+				return err
+			}
 			clusterChain, err := readChain(pin)
 			if err != nil {
 				return err
@@ -102,6 +110,9 @@ func newVerifyCommand() *cobra.Command {
 			}
 			cluster, err := pki.ReadClusterCA(clusterChain[0])
 			if err != nil {
+				return err
+			}
+			if err := cluster.CheckPinnedCA(nil, chain); err != nil {
 				return err
 			}
 			pool := x509.NewCertPool()
@@ -181,6 +192,9 @@ func inspect(inputData []byte, fingerprint, format string) ([]byte, error) {
 			signer, err = keyfile.ParseDER(inputData)
 		}
 		if err != nil {
+			if _, oversize := errors.AsType[*limits.Error](err); oversize {
+				return nil, err
+			}
 			return nil, errors.New("unrecognized certificate, CSR, or key")
 		}
 		spki, err = x509.MarshalPKIXPublicKey(signer.Public())

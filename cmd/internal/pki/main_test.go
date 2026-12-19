@@ -70,6 +70,11 @@ func TestOfflinePKICommands(t *testing.T) {
 		"--password-stdin", "--in", "node.csr", "--approved-key", peer, "--out", "node.pem",
 		"--ocsp-url", "http://ocsp.example.test/root", "--crl-url", "https://127.0.0.1:1/root.crl",
 	}
+	oversize := append([]string(nil), node...)
+	oversize[len(oversize)-1] = "https://pki.example/" + strings.Repeat("x", 64<<10)
+	err = execute(t.Context(), oversize, strings.NewReader(password+"\n"), io.Discard, io.Discard)
+	require.ErrorContains(t, err, "identity chain")
+	require.NoFileExists(t, "node.pem")
 	require.NoError(t, execute(t.Context(), node, strings.NewReader(password+"\n"), io.Discard, io.Discard))
 	require.Contains(t, command("verify", "--root", "root.pem", "--in", "node.pem"), peer)
 	require.Contains(t, command("verify", "--role", "grant", "--root", "root.pem", "--cluster-ca", "cluster.pem", "--in", "grant.pem"), peer)
@@ -121,4 +126,19 @@ func TestKeyPublicationAndInspection(t *testing.T) {
 	require.Error(t, err)
 	_, err = pki.ParseKeyPEM(pem.EncodeToMemory(block), "")
 	require.Error(t, err)
+}
+
+func TestInputLimits(t *testing.T) {
+	t.Chdir(t.TempDir())
+	input := bytes.Repeat([]byte(" "), (4<<20)+1)
+	data, err := readInput("-", bytes.NewReader(input[:4<<20]))
+	require.NoError(t, err)
+	require.Len(t, data, 4<<20)
+	require.NoError(t, os.WriteFile("chain.pem", input, 0o600))
+	_, err = readChain("chain.pem")
+	require.ErrorContains(t, err, "certificate or CSR")
+	_, err = pki.ParseCSR(input)
+	require.ErrorContains(t, err, "certificate or CSR")
+	_, err = pki.ParseKeyPEM(input[:(64<<10)+1], "")
+	require.ErrorContains(t, err, "private key")
 }

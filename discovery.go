@@ -2,7 +2,6 @@ package waysplice
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/netip"
 	"slices"
@@ -10,9 +9,9 @@ import (
 )
 
 type advert struct {
-	Observed netip.AddrPort     `json:"observed"`
-	Record   signedIntroduction `json:"record"`
-	Seen     int64              `json:"seen,omitempty"`
+	Observed netip.AddrPort
+	Record   []byte
+	Seen     int64
 }
 
 type observer struct {
@@ -40,8 +39,8 @@ func (n *Node) advert(s *session) (advert, time.Time) {
 	}
 	n.mu.Unlock()
 	intro := n.localIntroduction(p)
-	if s.acknowledgedIntro.Load() != intro.Expires.UnixNano() {
-		a.Record = intro.record
+	if intro.wire != nil && s.acknowledgedIntro.Load() != intro.Expires.UnixNano() {
+		a.Record = intro.wire.forSession(s)
 	}
 	return a, intro.Expires
 }
@@ -50,11 +49,11 @@ func (n *Node) advert(s *session) (advert, time.Time) {
 // Different paths may have last received different versions of the record.
 func (n *Node) exchangeAdvert(s *session) {
 	a, expires := n.advert(s)
-	body, _ := json.Marshal(a)
+	body := a.frame()
 	reply, err := s.request(s.ctx, opHello, body, maxControlFrame)
-	var remote advert
+	remote, ok := parseAdvert(reply)
 	var next time.Time
-	if err == nil && decodeControl(reply, &remote) && remote.Seen >= 0 {
+	if err == nil && ok {
 		n.receiveAdvert(s, remote)
 		next = expires.Add(-introductionRefreshLead)
 	}
@@ -90,7 +89,10 @@ func (n *Node) receiveAdvert(s *session, a advert) {
 	}
 	s.acknowledgedIntro.Store(a.Seen)
 	if len(a.Record) > 0 {
-		n.learnIntroduction(n.ctx, a.Record, nil)
+		record, err := s.restoreIntroduction(a.Record)
+		if err == nil {
+			n.learnIntroduction(n.ctx, record, nil)
+		}
 	}
 	if !n.o.Transport.HideEndpoints && s.q != nil && n.mayAdvertise(p, EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}) {
 		n.mu.Lock()

@@ -188,6 +188,14 @@ type Identity struct {
 	Scope
 }
 
+// Equal compares the member key, addresses and signed scope in certificate order.
+func (id Identity) Equal(other Identity) bool {
+	return id.ID == other.ID && id.Addresses == other.Addresses && id.Network == other.Network &&
+		id.Cluster == other.Cluster && slices.Equal(id.Groups, other.Groups) &&
+		slices.Equal(id.RoutedPrefixes, other.RoutedPrefixes) && slices.Equal(id.AnycastPools, other.AnycastPools) &&
+		slices.Equal(id.AnycastIPs, other.AnycastIPs)
+}
+
 // ReadIdentity extracts the address pair and mesh scope; VerifyGrant establishes trust.
 func ReadIdentity(c *x509.Certificate) (Identity, error) {
 	if c == nil || c.IsCA || c.Version != 3 || len(c.IPAddresses) != 2 || c.KeyUsage != 0 && c.KeyUsage&x509.KeyUsageDigitalSignature == 0 {

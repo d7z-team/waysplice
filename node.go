@@ -329,6 +329,52 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	return nil
 }
 
+// ValidateDeployment checks runtime options for a proposed member without
+// a private key or sockets and returns the initial interface prefixes.
+// With public chains, it also checks the member key, scope and handshake
+// and control frame sizes. The caller is responsible for trust verification.
+func (o Options) ValidateDeployment(cluster pki.Cluster, member pki.Identity) ([]netip.Prefix, error) {
+	view, _, err := o.prepareDeployment(cluster, member)
+	if err != nil {
+		return nil, err
+	}
+	n := Node{id: member.ID, o: o}
+	certs := o.Auth.Certificates
+	if len(certs.Grant)+len(certs.Node.Certificate) > 0 {
+		cred, err := certs.parseChains(cluster)
+		if err != nil {
+			return nil, err
+		}
+		if !cred.identity.Equal(member) || sha256.Sum256(cred.Node.Leaf.RawSubjectPublicKeyInfo) != member.ID {
+			return nil, errors.New("certificate chains do not match member")
+		}
+		if err := n.checkControlCapacity(view, cred); err != nil {
+			return nil, err
+		}
+	} else if _, _, err := n.introductionEndpoints(view, false); err != nil {
+		return nil, err
+	}
+	return view.interfacePrefixes(), nil
+}
+
+func (o *Options) prepareDeployment(cluster pki.Cluster, member pki.Identity) (*topologyView, *firewall.Policy, error) {
+	view, err := o.Topology.compile(cluster, member.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = o.PathPolicy.Validate(cluster, member.Addresses); err != nil {
+		return nil, nil, fmt.Errorf("path_policy: %w", err)
+	}
+	filter, err := firewall.Compile(o.Firewall)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = o.prepareRuntime(view); err != nil {
+		return nil, nil, err
+	}
+	return view, filter, nil
+}
+
 // New creates a node with the supplied credentials and topology. On success,
 // the node owns the supplied sockets and listeners. Close releases them even before Start.
 // With no sockets or listeners the node can still dial outbound TCP.
@@ -351,6 +397,10 @@ func New(parent context.Context, o Options) (*Node, error) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
+	o.Auth.ClusterCA, err = x509.ParseCertificate(slices.Clone(o.Auth.ClusterCA.Raw))
+	if err != nil {
+		return nil, err
+	}
 	cluster, err := pki.ReadClusterCA(o.Auth.ClusterCA)
 	if err != nil {
 		return nil, err
@@ -359,19 +409,11 @@ func New(parent context.Context, o Options) (*Node, error) {
 		return nil, errors.New("cluster CA must be issued directly by root")
 	}
 	fingerprint := sha256.Sum256(o.Auth.ClusterCA.Raw)
-	o.Auth.ClusterCA = nil
-	c, err := prepareCertificates(o.Auth.Certificates)
+	c, err := prepareCertificates(o.Auth.Certificates, cluster)
 	if err != nil {
 		return nil, err
 	}
-	view, err := o.Topology.compile(cluster, c.identity.ID)
-	if err != nil {
-		return nil, err
-	}
-	if err := o.PathPolicy.Validate(cluster, c.identity.Addresses); err != nil {
-		return nil, fmt.Errorf("path_policy: %w", err)
-	}
-	filter, err := firewall.Compile(o.Firewall)
+	view, filter, err := o.prepareDeployment(cluster, c.identity)
 	if err != nil {
 		return nil, err
 	}
@@ -381,9 +423,6 @@ func New(parent context.Context, o Options) (*Node, error) {
 	o.PathPolicy = PathPolicy{}
 	o.Topology = Topology{}
 	o.Auth.Certificates = LocalCertificates{}
-	if err := o.prepareRuntime(view); err != nil {
-		return nil, err
-	}
 	ctx, cancel := context.WithCancel(parent)
 	n := &Node{
 		roots: roots, clusterFingerprint: fingerprint,
@@ -427,7 +466,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		return nil, err
 	}
 	c.until, _ = n.credentialDeadline(ctx, view, c)
-	if err := n.checkLocalIntroductionBudget(view, c); err != nil {
+	if err := n.checkControlCapacity(view, c); err != nil {
 		cancel()
 		return nil, err
 	}

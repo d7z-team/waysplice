@@ -2,6 +2,8 @@
 package protocol
 
 const (
+	MaxControlFrame = 64 << 10
+
 	name    = "waysplice-mesh"
 	version = "1"
 

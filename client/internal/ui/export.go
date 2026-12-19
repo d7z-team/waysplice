@@ -8,7 +8,6 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -98,16 +97,17 @@ func (c *client) exportProfile(rec profile.Record) {
 			data, err = p.ExportYAML()
 		}
 		if err != nil {
-			message := c.Explain(err)
-			if errors.Is(err, service.ErrProfileTooLarge) {
-				message = c.T("error.archiveSize")
-			}
-			c.details(c.T("export.failed"), bodyText(message))
+			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
 			return
 		}
-		c.export(name, data, withKey, func() { c.showFeedback("export.success") })
+		c.saveFile(name, data, withKey)
 	}
 	d.show()
+}
+
+// saveFile takes ownership of data and clears it when the picker closes.
+func (c *client) saveFile(name string, data []byte, private bool) {
+	c.export(name, data, private, func() { c.showFeedback("export.success") })
 }
 
 func (c *client) export(filename string, data []byte, private bool, saved func()) {

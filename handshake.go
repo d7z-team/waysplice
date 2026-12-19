@@ -17,10 +17,7 @@ import (
 
 type credentialContextKey struct{}
 
-const (
-	maxCredentialBytes = 24 << 10
-	grantHeaderBytes   = 2 + len(InstanceID{})
-)
+const grantHeaderBytes = 2 + len(InstanceID{})
 
 func handshakeUsages(outgoing bool) (local, remote x509.ExtKeyUsage) {
 	if outgoing {
@@ -57,8 +54,11 @@ func (n *Node) tlsConfig(peer PeerID, outgoing bool, c *credentials) *tls.Config
 	// The node profile uses an explicit root and public key rather than a DNS name.
 	cfg.InsecureSkipVerify = outgoing
 	cfg.VerifyConnection = func(st tls.ConnectionState) error {
-		if st.NegotiatedProtocol != n.o.Transport.ALPN || len(st.PeerCertificates) == 0 || !n.ready(n.policy.Load()) {
+		if st.NegotiatedProtocol != n.o.Transport.ALPN || !n.ready(n.policy.Load()) {
 			return ErrPathPolicy
+		}
+		if err := CheckCredentialSize(st.PeerCertificates, nil); err != nil {
+			return err
 		}
 		_, usage := handshakeUsages(outgoing)
 		ctx, cancel := context.WithTimeout(n.ctx, n.o.DialTimeout)
@@ -139,14 +139,15 @@ func (s *session) writeGrant(ctx context.Context, w io.Writer, local *credential
 		close(done)
 		n.mu.Unlock()
 	}()
+	grant := local.Grant[:len(local.Grant)-1]
 	size := grantHeaderBytes
-	for _, der := range local.Grant {
+	for _, der := range grant {
 		size += len(der)
 	}
 	body := make([]byte, grantHeaderBytes, size)
 	binary.BigEndian.PutUint16(body, uint16(n.o.MaxIPSize))
 	copy(body[2:], n.instance[:])
-	for _, der := range local.Grant {
+	for _, der := range grant {
 		body = append(body, der...)
 	}
 	return writeFrame(w, body)
@@ -190,7 +191,8 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 	} else if _, err = c.Write(tx); err != nil {
 		return err
 	}
-	body, err := readFrame(c, maxCredentialBytes+grantHeaderBytes)
+	clusterCA := s.n.o.Auth.ClusterCA
+	body, err := readFrame(c, maxControlFrame-len(clusterCA.Raw))
 	if err != nil {
 		return err
 	}
@@ -206,6 +208,10 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 	if err != nil {
 		return err
 	}
+	if slices.ContainsFunc(s.remoteGrant, clusterCA.Equal) || slices.ContainsFunc(s.state.PeerCertificates, clusterCA.Equal) {
+		return errors.New("unexpected cluster CA in session credentials")
+	}
+	s.remoteGrant = append(s.remoteGrant, clusterCA)
 	s.remoteIdentity, err = pki.ReadIdentity(s.remoteGrant[0])
 	if err != nil || s.remoteIdentity.ID != id {
 		return errors.Join(ErrPathPolicy, err)

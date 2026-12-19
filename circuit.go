@@ -2,7 +2,6 @@ package waysplice
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"maps"
 	"net"
@@ -61,10 +60,6 @@ func (n *Node) SetTransitDraining(draining bool) error {
 	}
 	n.relay.Draining = draining
 	return nil
-}
-
-type circuitRequest struct {
-	Path []PeerID `json:"path"`
 }
 
 type circuitLease struct {
@@ -239,7 +234,7 @@ func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID) (net.Conn, 
 	if _, err = c.Write([]byte{opCircuit}); err != nil {
 		return nil, err
 	}
-	b, _ := json.Marshal(circuitRequest{l.path})
+	b := appendPath(make([]byte, 0, 1+len(l.path)*len(PeerID{})), l.path)
 	if err = writeFrame(c, b); err != nil {
 		return nil, err
 	}
@@ -282,26 +277,26 @@ func (l *circuitLease) attachEndpoint(ctx context.Context, c net.Conn, out bool)
 }
 
 func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
-	var req circuitRequest
-	if !decodeControl(b, &req) {
+	path, rest := parsePath(b)
+	if len(path) < 3 || len(rest) != 0 {
 		return false
 	}
-	pos := slices.Index(req.Path, n.id)
-	if pos <= 0 || s.peer != req.Path[pos-1] {
+	pos := slices.Index(path, n.id)
+	if pos <= 0 || s.peer != path[pos-1] {
 		return false
 	}
-	l := &circuitLease{n: n, path: req.Path, inbound: s.peer, transit: pos < len(req.Path)-1, ends: []net.Conn{c}, legs: []*session{s}}
+	l := &circuitLease{n: n, path: path, inbound: s.peer, transit: pos < len(path)-1, ends: []net.Conn{c}, legs: []*session{s}}
 	if !l.reserve() {
 		return false
 	}
 	var next net.Conn
 	if l.transit {
 		// The upstream ready reply waits for all remaining cold legs.
-		ctx, cancel := context.WithTimeout(l.ctx, n.o.DialTimeout*time.Duration(len(req.Path)-pos))
+		ctx, cancel := context.WithTimeout(l.ctx, n.o.DialTimeout*time.Duration(len(path)-pos))
 		deadline, _ := ctx.Deadline()
 		err := c.SetDeadline(deadline)
 		if err == nil {
-			next, err = l.openNextLeg(ctx, req.Path[pos+1])
+			next, err = l.openNextLeg(ctx, path[pos+1])
 		}
 		cancel()
 		if err != nil {
@@ -325,8 +320,8 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 		return true
 	}
 	// The lease owns both streams. Release the incoming request slot once ready.
-	n.wg.Go(func() { l.forward(next, c, relayDirection{s.peer, req.Path[pos+1]}) })
-	n.wg.Go(func() { l.forward(c, next, relayDirection{req.Path[pos+1], s.peer}) })
+	n.wg.Go(func() { l.forward(next, c, relayDirection{s.peer, path[pos+1]}) })
+	n.wg.Go(func() { l.forward(c, next, relayDirection{path[pos+1], s.peer}) })
 	return true
 }
 

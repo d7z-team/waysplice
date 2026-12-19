@@ -44,6 +44,7 @@ type valueList struct {
 	pending     *formEntry
 	placeholder string
 	ordered     bool
+	keepCommas  bool
 	changed     func()
 	normalize   func(string) (string, error)
 	c           *client
@@ -53,7 +54,7 @@ func (l *valueList) values() []string {
 	var values []string
 	seen := map[string]bool{}
 	for _, text := range slices.Concat(l.items, []string{l.pending.Text}) {
-		fields := strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '，' || unicode.IsSpace(r) })
+		fields := strings.FieldsFunc(text, func(r rune) bool { return unicode.IsSpace(r) || !l.keepCommas && (r == ',' || r == '，') })
 		for _, s := range fields {
 			if v, err := l.normalize(s); err == nil {
 				s = v

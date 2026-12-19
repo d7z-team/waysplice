@@ -101,7 +101,7 @@ go run ./examples/anycast
 
 ### 网关转发检查
 
-用 gVisor `83df8eae069e` 转发 IPv4 单播时，按[宿主构建步骤](develop/testing.md#gvisor-网关)应用网关补丁，确保 TTL 正确递减。
+使用 [`go.mod`](../go.mod) 指定的 gVisor 转发 IPv4 单播时，按[宿主构建步骤](develop/testing.md#gvisor-网关)应用网关补丁，确保 TTL 正确递减。
 
 1. 签发链、网关授权和 `Member.RoutedPrefixes` 均允许下游前缀。客户端已导入相应路由或在显式拓扑中批准并选择该网关。[签发参数](cli.md#角色参数组合)
 2. 网关的 mesh 和 LAN 两个 NIC 都有地址，使用 `SetNICForwarding` 为两端开启相应地址族的转发。

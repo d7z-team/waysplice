@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
 	"gopkg.d7z.net/waysplice/internal/atomicfile"
+	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/spf13/cobra"
@@ -88,18 +89,9 @@ func newKeyCommand(kind, short string) *cobra.Command {
 
 func readInput(path string, in io.Reader) ([]byte, error) {
 	if path != "-" {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close() //nolint:errcheck // The input file is read-only.
-		in = f
+		return limits.CertificateFile.ReadFile(path)
 	}
-	b, err := io.ReadAll(io.LimitReader(in, (4<<20)+1))
-	if len(b) > (4 << 20) {
-		return nil, errors.New("oversized input")
-	}
-	return b, err
+	return limits.CertificateFile.Read(in)
 }
 
 func writeOutput(path string, b []byte, out io.Writer) error {
@@ -120,7 +112,7 @@ func writeOutput(path string, b []byte, out io.Writer) error {
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {
-	b, err := os.ReadFile(path)
+	b, err := limits.CertificateFile.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

@@ -280,6 +280,9 @@ func (r Record) Deployment() *service.Profile {
 }
 
 func (r *Record) Inspect(ctx context.Context) error {
+	if err := r.Deployment().CheckArchiveSize(); err != nil {
+		return err
+	}
 	fresh := r.Base.Mode == ""
 	if fresh {
 		p := r.Profile

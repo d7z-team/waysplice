@@ -114,7 +114,12 @@ func (c *client) newNavigation(busy *widget.Activity) *navigation {
 	})
 	settings.Text, settings.dismiss = settings.title, n.dismiss
 	n.settings = newThemedCard(panel, 18, 0, 0, settings)
-	footer := container.NewVBox(widget.NewSeparator(), n.settings)
+	sign := newRowButton(c.T("ca.title"), theme.DocumentCreateIcon(), func() {
+		n.dismiss()
+		c.leave(nil, c.openSigning)
+	})
+	sign.Text, sign.dismiss = sign.title, n.dismiss
+	footer := container.NewVBox(widget.NewSeparator(), sign, n.settings)
 	// Let very short windows scroll the entire sidebar when the fixed parts no longer fit.
 	body := container.NewVScroll(container.NewBorder(top, footer, nil, nil, n.list))
 	n.sidebar = newThemedCard(panel, 0, 12, 12, body)
