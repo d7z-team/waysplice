@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"image/color"
+	"math"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 
@@ -251,7 +252,9 @@ func (l *pairLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 		text := o.(*widget.Label)
 		style := text.Theme()
 		fontSize := style.Size(cmp.Or(text.SizeName, theme.SizeNameText))
-		widths[i] = fyne.MeasureText(text.Text, fontSize, text.TextStyle).Width + 2*style.Size(theme.SizeNameInnerPadding)
+		textWidth := fyne.MeasureText(text.Text, fontSize, text.TextStyle).Width
+		// Fyne subtracts the padding again, and float32 roundoff can wrap the last glyph.
+		widths[i] = float32(math.Ceil(float64(textWidth) + 2*float64(style.Size(theme.SizeNameInnerPadding))))
 	}
 	l.stacked = size.Width < widths[0]+widths[1]
 	if l.stacked {

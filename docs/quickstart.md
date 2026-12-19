@@ -78,7 +78,7 @@ firewall:
   inbound:
     - {proto: tcp, port: 8080, groups: bob}
 forwards:
-  - direction: mesh_to_host
+  - direction: in
     protocol: tcp
     listen: ':8080'
     target: '127.0.0.1:18080'
@@ -94,7 +94,7 @@ firewall:
   outbound:
     - {proto: tcp, port: 8080, groups: alice}
 forwards:
-  - direction: host_to_mesh
+  - direction: out
     protocol: tcp
     listen: '127.0.0.1:28080'
     target: '[fd13::1]:8080'

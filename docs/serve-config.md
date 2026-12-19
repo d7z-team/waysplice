@@ -93,21 +93,21 @@
 
 ```yaml
 forwards:
-  - direction: mesh_to_host
+  - direction: in
     protocol: tcp
     listen: ':8080'
     target: '127.0.0.1:18080'
-  - direction: host_to_mesh
+  - direction: out
     protocol: udp
     listen: '127.0.0.1:5353'
     target: '[fd13::2]:53'
 ```
 
-每条规则须填齐四个字段，按声明顺序启动。
+每条规则须填齐四个字段，按声明顺序启动。方向可用短名或长名，配置导出和状态查询统一使用长名。
 
 | 字段 | 约束 |
 | --- | --- |
-| `direction` | `mesh_to_host` 在集群监听、向宿主拨号。`host_to_mesh` 在宿主监听、向集群拨号。 |
+| `direction` | `in`（`mesh_to_host`）在集群监听、向宿主拨号。`out`（`host_to_mesh`）在宿主监听、向集群拨号。 |
 | `protocol` | `tcp` 或 `udp`。 |
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
 | `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |

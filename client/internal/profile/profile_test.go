@@ -157,11 +157,12 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 
 func TestLocalNetworkSettings(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("forwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::3]:80'}]")
+	files["node.yml"] = []byte("forwards: [{direction: out, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::3]:80'}]")
 	rec, err := Import(t.Context(), archive(t, files), nil)
 	require.NoError(t, err)
 	require.Equal(t, service.ModeForward, rec.Profile.Mode)
 	require.Len(t, rec.Profile.Forwards, 1)
+	require.Equal(t, "host_to_mesh", rec.Profile.Forwards[0].Direction)
 	rec.Profile.Forwards[0].Listen = "127.0.0.1:9000"
 	rec.Profile.Mode = service.ModeVPN
 	rec.DNS = DNS{Servers: []string{"fd13:0::3", "10.13.0.200", "fd13::3"}, Search: []string{"Corp.Example.", "apps.example", "corp.example"}}

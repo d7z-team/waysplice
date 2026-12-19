@@ -26,7 +26,7 @@ func (c *client) forwardWarning(toHost bool, listen netip.Addr) string {
 }
 
 func (c *client) forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
-	toHost := rule.Direction == "mesh_to_host"
+	toHost := rule.Direction == service.ForwardMeshToHost
 	direction := c.T("forward.toMesh")
 	if toHost {
 		direction = c.T("forward.toHost")
@@ -45,7 +45,7 @@ func (c *client) forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
 
 func (c *client) editForward(rec profile.Record, index int, apply func(service.ForwardRule)) {
 	title := c.T("forward.add")
-	rule := service.ForwardRule{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0"}
+	rule := service.ForwardRule{Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0"}
 	if index >= 0 {
 		title = c.T("forward.edit")
 		rule = rec.Profile.Forwards[index]
@@ -114,7 +114,7 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 		mesh.OnChanged(mesh.Selected)
 	}
 	mesh.SetSelectedIndex(0)
-	if rule.Direction == "mesh_to_host" {
+	if rule.Direction == service.ForwardMeshToHost {
 		listen.ip.SetText("127.0.0.1")
 		direction.SetSelectedIndex(1)
 		if ap, err := netip.ParseAddrPort(rule.Listen); err == nil {
@@ -150,13 +150,13 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 			e.fail(c.T("forward.check"))
 			return
 		}
-		rule.Direction = "host_to_mesh"
+		rule.Direction = service.ForwardHostToMesh
 		address := strings.TrimSpace(listen.ip.Text)
 		if direction.SelectedIndex() == 1 {
-			rule.Direction = "mesh_to_host"
+			rule.Direction = service.ForwardMeshToHost
 			address = mesh.Selected
 		}
-		if rule.Direction == "mesh_to_host" && address == dual {
+		if rule.Direction == service.ForwardMeshToHost && address == dual {
 			rule.Listen = ":" + strconv.Itoa(int(port))
 		} else {
 			ip, err := netip.ParseAddr(address)

@@ -16,6 +16,12 @@ import (
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 )
 
+// Forwarding directions are relative to the local host.
+const (
+	ForwardMeshToHost = "mesh_to_host"
+	ForwardHostToMesh = "host_to_mesh"
+)
+
 // ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
 type ForwardRule struct{ Direction, Protocol, Listen, Target string }
 
@@ -74,9 +80,9 @@ func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []ne
 	bindings := make([]forwardBinding, 0, len(rules))
 	listeners := make(forwardListeners, len(rules))
 	for i, r := range rules {
-		mesh := r.Direction == "mesh_to_host"
-		if !mesh && r.Direction != "host_to_mesh" {
-			return nil, fmt.Errorf("forwards[%d].direction: expected mesh_to_host or host_to_mesh", i)
+		mesh := r.Direction == ForwardMeshToHost
+		if !mesh && r.Direction != ForwardHostToMesh {
+			return nil, fmt.Errorf("forwards[%d].direction: expected %s or %s", i, ForwardMeshToHost, ForwardHostToMesh)
 		}
 		if r.Protocol != "udp" && r.Protocol != "tcp" {
 			return nil, fmt.Errorf("forwards[%d].protocol: expected tcp or udp", i)
@@ -123,10 +129,10 @@ type boundForward struct {
 
 func openForward(ctx context.Context, b forwardBinding, n *waysplicegvisor.Network) (boundForward, error) {
 	dialContext := n.DialContext
-	direction := "host_to_mesh"
+	direction := ForwardHostToMesh
 	if b.ListenOnMesh {
 		dialContext = (&net.Dialer{}).DialContext
-		direction = "mesh_to_host"
+		direction = ForwardMeshToHost
 	}
 	target := b.Target.String()
 	dial := func(ctx context.Context) (net.Conn, error) {

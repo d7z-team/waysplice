@@ -221,9 +221,11 @@ func TestChaosForwardReload(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	short := strings.Replace(original, "direction: host_to_mesh", "direction: out", 1)
 	for _, content := range []string{
 		"forwards: [",
 		strings.Replace(original, "target: '[fd13::2]:80'", "target: '[fd13::2]:81'", 1),
+		short,
 		original,
 	} {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
@@ -232,7 +234,7 @@ func TestChaosForwardReload(t *testing.T) {
 		switch content {
 		case "forwards: [":
 			require.NotEmpty(t, report.Failed)
-		case original:
+		case short, original:
 			require.Empty(t, report.Restart)
 			require.Empty(t, report.Failed)
 		default:

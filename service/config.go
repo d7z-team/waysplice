@@ -186,6 +186,17 @@ func decodeSettings(path string, file io.Reader, profile *Profile) (*settings, e
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("%s: expected a single YAML document", path)
 	}
+	for i := range c.Forwards {
+		rule := &c.Forwards[i]
+		switch rule.Direction {
+		case "in", ForwardMeshToHost:
+			rule.Direction = ForwardMeshToHost
+		case "out", ForwardHostToMesh:
+			rule.Direction = ForwardHostToMesh
+		default:
+			return nil, fmt.Errorf("forwards[%d].direction: expected in (%s) or out (%s)", i, ForwardMeshToHost, ForwardHostToMesh)
+		}
+	}
 	if profile == nil {
 		c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
 	} else if err := c.configureProfile(profile); err != nil {

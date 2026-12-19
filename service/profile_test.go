@@ -36,7 +36,14 @@ func TestProfileDeployment(t *testing.T) {
 	require.Contains(t, info.Routes, netip.MustParsePrefix("192.0.2.0/24"))
 	require.Len(t, info.Root, 64)
 	require.NotEmpty(t, info.MTU)
-	for _, bad := range []string{"pki: {key: /etc/secret}", "transport: {listen: {udp: ['0.0.0.0:53']}}", "interface: {route_table: 254}", "management: true", "trust: {deny_certificates: [file.pem]}", "interface: {mode: tun}\nforwards: [{}]"} {
+	for _, bad := range []string{
+		"pki: {key: /etc/secret}",
+		"transport: {listen: {udp: ['0.0.0.0:53']}}",
+		"interface: {route_table: 254}",
+		"management: true",
+		"trust: {deny_certificates: [file.pem]}",
+		"interface: {mode: tun}\nforwards: [{direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]",
+	} {
 		p.Config = []byte(bad)
 		_, err = InspectProfile(t.Context(), p)
 		require.Error(t, err, bad)
@@ -58,7 +65,7 @@ func TestProfileInterfaceSelection(t *testing.T) {
 		require.Equal(t, tt.mode, info.Mode)
 	}
 	p.Config = []byte("{}")
-	p.Forwards = []ForwardRule{{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0", Target: "10.13.0.1:80"}}
+	p.Forwards = []ForwardRule{{Direction: ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0", Target: "10.13.0.1:80"}}
 	info, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
 	require.Equal(t, ModeForward, info.Mode)
@@ -67,6 +74,26 @@ func TestProfileInterfaceSelection(t *testing.T) {
 	vpn, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
 	require.Empty(t, info.StartupChanges(vpn))
+}
+
+func TestForwardDirectionAliases(t *testing.T) {
+	p := testProfile(t, `forwards:
+  - {direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}
+  - {direction: out, protocol: tcp, listen: '127.0.0.1:0', target: '10.13.0.1:80'}
+`)
+	info, err := InspectProfile(t.Context(), p)
+	require.NoError(t, err)
+	require.Len(t, info.Forwards, 2)
+	require.Equal(t, ForwardMeshToHost, info.Forwards[0].Direction)
+	require.Equal(t, ForwardHostToMesh, info.Forwards[1].Direction)
+	config, err := p.ExportYAML()
+	require.NoError(t, err)
+	require.Contains(t, string(config), "direction: mesh_to_host")
+	require.Contains(t, string(config), "direction: host_to_mesh")
+
+	p.Config = append(p.Config, []byte("  - {direction: mesh_to_host, protocol: udp, listen: '10.13.0.2:53', target: '127.0.0.1:5353'}\n")...)
+	_, err = InspectProfile(t.Context(), p)
+	require.ErrorContains(t, err, "forwards[2].listen: duplicate")
 }
 
 func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {

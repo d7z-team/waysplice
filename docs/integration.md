@@ -54,7 +54,8 @@ return svc.Wait()
 | --- | --- |
 | 选择模式 | `Mode` 留空时，非空 `Forwards` 先覆盖 YAML 规则，再按包内配置选择模式。`service.ModeForward` 只使用 `Profile.Forwards`，包括空列表。`service.ModeVPN` 要求该列表为空。 |
 | 覆盖部署 | `Entrypoints`、`Imports`、`PathPolicy` 和 `Firewall` 按类别整体替换。`nil` 表示继承，指向空列表表示清空。`&firewall.Config{}` 拒绝双向业务流量，`DisableFirewall` 优先关闭过滤。 |
-| 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
+| 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发，方向使用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[YAML 写法](serve-config.md#端口转发) |
+| 判断是否重启 | `info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
 
 导出前用 `InspectProfile` 校验完整部署。`profile.ExportYAML()` 输出合并覆盖值后的独立配置，`profile.ExportArchive()` 输出含明文私钥的完整 ZIP。由宿主限制文件访问权限并管理 DNS。[`examples/vpn`](../examples/vpn/main.go) 演示组装、校验和导出。
 
