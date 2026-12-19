@@ -41,6 +41,22 @@ func (m PathMode) String() string {
 	}
 }
 
+func (m PathMode) MarshalYAML() (any, error) { return m.String(), nil }
+
+func (m *PathMode) UnmarshalYAML(decode func(any) error) error {
+	var value string
+	if err := decode(&value); err != nil {
+		return err
+	}
+	for _, mode := range []PathMode{Auto, DirectOnly, RelayOnly, Blocked} {
+		if value == mode.String() {
+			*m = mode
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid path mode %q", value)
+}
+
 func (m PathMode) intersect(other PathMode) PathMode {
 	switch {
 	case m == Auto:

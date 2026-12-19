@@ -12,6 +12,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
@@ -22,7 +23,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-const prefLastNetwork = "last_network_id"
+const prefLastNetwork = "last_network:"
 
 type client struct {
 	homeDirty bool
@@ -42,6 +43,7 @@ type client struct {
 	records         []profile.Record
 	viewingID       string
 	activeID        string
+	sessionKey      []byte
 	update          platform.Update
 	cancel          context.CancelFunc
 	commands        chan platform.Command
@@ -59,7 +61,7 @@ type client struct {
 	page            *page
 }
 
-func New(a fyne.App) fyne.Window {
+func New(a fyne.App, dir string) fyne.Window {
 	w := a.NewWindow("Waysplice")
 	c := &client{
 		app:        a,
@@ -96,7 +98,10 @@ func New(a fyne.App) fyne.Window {
 			})
 		})
 	}
-	store, err := platform.Storage()
+	store, err := platform.Storage(dir)
+	if err == nil {
+		err = workspace.Init(store.Dir)
+	}
 	if err != nil {
 		w.SetContent(pad(24, 24, container.NewVScroll(bodyText(c.T("error.load")+"\n"+c.Explain(err)))))
 		return w
@@ -111,7 +116,7 @@ func New(a fyne.App) fyne.Window {
 			spinner.Stop()
 			c.records = records
 			c.sortRecords()
-			c.viewingID = a.Preferences().String(prefLastNetwork)
+			c.viewingID = a.Preferences().String(prefLastNetwork + c.store.Dir)
 			a.Settings().AddListener(func(fyne.Settings) {
 				fyne.Do(func() {
 					if content := c.window.Content(); content != nil {
@@ -292,18 +297,20 @@ func (c *client) showHome() {
 	if !ok {
 		add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { c.importFile(nil, false) })
 		request := action(c.T("request.new"), theme.DocumentCreateIcon(), c.newRequest)
+		sign := action(c.T("ca.title"), theme.DocumentCreateIcon(), c.openSigning)
 		var language *widget.Button
 		language = action(c.T("language.title"), languageIcon, func() { c.showLanguages(language) })
-		sign := action(c.T("ca.title"), theme.DocumentCreateIcon(), c.openSigning)
+		settings := action(c.T("preferences.title"), theme.SettingsIcon(), c.applicationSettings)
+		settings.Alignment = widget.ButtonAlignCenter
 		sign.Alignment = widget.ButtonAlignCenter
-		c.bindNetworkActions(busy, add, request, sign)
+		c.bindNetworkActions(busy, add, request, sign, settings)
 		add.Importance = widget.HighImportance
 		add.Alignment, request.Alignment = widget.ButtonAlignCenter, widget.ButtonAlignCenter
 		guide := bodyText(c.T("network.empty"))
 		guide.Alignment = fyne.TextAlignCenter
 		box := container.NewVBox(layout.NewSpacer(),
 			pad(0, 4, c.brand(76)), container.NewCenter(heading("Waysplice")),
-			pad(0, 8, guide), add, request, sign, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
+			pad(0, 8, guide), add, request, sign, settings, container.NewCenter(language), container.NewCenter(busy), layout.NewSpacer())
 		c.setHomeContent(container.NewVScroll(pad(24, 16, container.New(maxWidthLayout{max: 328}, box))))
 		c.refreshTray()
 		return
@@ -348,7 +355,7 @@ func (c *client) showHome() {
 			heading(c.T("request.waiting")),
 			bodyText(c.T("request.hint")),
 			c.fingerprint("SPKI", r.RequestFingerprint()),
-			c.copyAndExport(c.T("request.copy"), c.T("request.export"), sanitizeFilename(r.Name)+".csr", func() string { return string(r.CSR) }),
+			c.copyAndExport(c.T("request.copy"), c.T("request.export"), workspace.PortableName(r.Name)+".csr", func() string { return string(r.CSR) }),
 			pad(0, 4, activate),
 		)))
 	} else {
@@ -432,9 +439,14 @@ func (c *client) syncTicker(run bool) {
 	}()
 }
 
-func (c *client) start(rec profile.Record, afterSave bool) {
+func (c *client) start(rec profile.Record, key []byte, afterSave bool) {
 	if c.cancel != nil || c.busy {
+		clear(key)
 		return
+	}
+	c.sessionKey = key
+	if key != nil {
+		rec.Profile.Key = key
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	commands := make(chan platform.Command, 1)
@@ -455,6 +467,8 @@ func (c *client) start(rec profile.Record, afterSave bool) {
 			})
 		})
 		fyne.Do(func() {
+			clear(c.sessionKey)
+			c.sessionKey = nil
 			c.cancel = nil
 			c.commands = nil
 			c.activeID = ""
@@ -498,9 +512,9 @@ func (c *client) stop(after func()) {
 func (c *client) selectNetwork(id string) {
 	c.viewingID = id
 	if id == "" {
-		c.app.Preferences().RemoveValue(prefLastNetwork)
+		c.app.Preferences().RemoveValue(prefLastNetwork + c.store.Dir)
 	} else {
-		c.app.Preferences().SetString(prefLastNetwork, id)
+		c.app.Preferences().SetString(prefLastNetwork+c.store.Dir, id)
 	}
 	c.showHome()
 }
@@ -524,7 +538,7 @@ func (c *client) connectRecord(rec profile.Record) {
 		return
 	}
 	if c.cancel == nil {
-		c.start(rec, false)
+		c.unlockAndStart(rec)
 		return
 	}
 	if c.activeID == rec.ID {
@@ -535,10 +549,62 @@ func (c *client) connectRecord(rec profile.Record) {
 	d.submit.OnTapped = func() {
 		d.close()
 		if !c.busy && c.activeID == activeID && c.update.State != platform.Stopping {
-			c.stop(func() { c.start(rec, false) })
+			c.unlockAndStart(rec)
 		}
 	}
 	d.show()
+}
+
+func (c *client) unlockAndStart(rec profile.Record) {
+	if !rec.Locked() {
+		c.stop(func() { c.start(rec, nil, false) })
+		return
+	}
+	active := c.commands
+	pass := secretField(c.T("key.password"))
+	failure := bodyText("")
+	failure.Importance = widget.DangerImportance
+	failure.Hide()
+	d := c.newDialog(rec.Name, c.T("action.connect"), container.NewVBox(pass, failure))
+	pass.OnSubmitted = func(string) {
+		if !d.closed && !d.submit.Disabled() {
+			d.submit.OnTapped()
+		}
+	}
+	d.submit.OnTapped = func() {
+		if c.busy {
+			return
+		}
+		secret := pass.Text
+		pass.SetText("")
+		c.setBusy(true)
+		pass.Disable()
+		d.submit.Disable()
+		go func() {
+			key, err := rec.Unlock(context.Background(), secret)
+			fyne.Do(func() {
+				c.setBusy(false)
+				if d.closed || c.commands != active || c.update.State == platform.Stopping {
+					clear(key)
+					d.close()
+					return
+				}
+				if err != nil {
+					pass.Enable()
+					d.submit.Enable()
+					failure.SetText(c.T("key.failed"))
+					failure.Show()
+					d.reflow()
+					c.window.Canvas().Focus(pass)
+					return
+				}
+				d.close()
+				c.stop(func() { c.start(rec, key, false) })
+			})
+		}()
+	}
+	d.show()
+	c.window.Canvas().Focus(pass)
 }
 
 func (c *client) send(req platform.Request, reply func(platform.Result, error)) {

@@ -1,6 +1,6 @@
-# 节点 YAML 配置参考
+# 节点与客户端 YAML 配置参考
 
-`node.yml` 只接受一个 YAML 文档，未知字段会报错。文件路径相对配置文件所在目录解析，时长可写 `500ms`、`4s` 或 `5m`。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
+`node.yml` 描述节点部署，图形客户端的[本机设置](#客户端本机设置)单独保存在 `client.yml`。每个文件只接受一个 YAML 文档，未知字段会报错。路径相对配置文件所在目录，时长可写 `500ms`、`4s` 或 `5m`。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
 
 ## 节点配置
 
@@ -13,7 +13,7 @@
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
-| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与节点私钥。 |
+| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥。加密密钥的[口令由启动方提供](cli.md#run)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。格式为 `udp://IP:端口` 或 `tcp://[IPv6]:端口`，端口非零。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
@@ -78,6 +78,19 @@
 
 用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时会把省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 会明确写入模式，将自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
 
+## 客户端本机设置
+
+[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发申请只需 `name`。已签发网络可另外设置 DNS 和部署覆盖项。
+
+| 字段 | 含义 |
+| --- | --- |
+| `name` | 必填，网络显示名，最多 128 个字符。 |
+| `dns.servers`、`dns.search` | 按顺序填写 DNS 服务器 IP 和搜索域列表。[VPN DNS](client.md#vpn-dns) |
+| `overrides.mode` | `vpn` 或 `forward`。切换模式时保留另一模式的设置。 |
+| `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。省略时继承部署，`[]` 清空该列表。 |
+| `overrides.path_policy` | 整体替换[路径策略](#路径策略)。 |
+| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)。此处 `groups` 使用 YAML 列表，例如 `[Ops, Web]`。设 `disable_firewall: true` 可停用过滤并保留规则。 |
+
 ## 配置生效范围
 
 下表适用于 CLI 和 Go 的 `Service.Reload`。[查看重载结果](serve.md#在线重载) · [图形客户端保存与重连](client.md#编辑与生效)
@@ -114,7 +127,7 @@ forwards:
 
 转发仅限 `interface.mode: netstack`，修改需重启。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
 
-配置错误标出 `forwards[索引].字段`。[查看实际监听端口](serve.md#用户态端口映射)
+端口冲突按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
 
 TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 条连接，含正在拨号的连接，双向空闲 5 分钟释放。每个 UDP 监听器最多 1024 个客户端会话，双向空闲 2 分钟释放。
 

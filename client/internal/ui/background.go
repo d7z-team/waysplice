@@ -8,7 +8,6 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 )
 
 const prefBackgroundPrompt = "background_prompt_shown"
@@ -74,15 +73,12 @@ func (c *client) refreshBackground(body *fyne.Container, retry func()) {
 
 	rows := container.New(layout.NewCustomPaddedVBoxLayout(0))
 	add := func(target, value string, icon fyne.Resource) {
-		if len(rows.Objects) > 0 {
-			rows.Add(widget.NewSeparator())
-		}
 		row := newRowButton(c.T("background."+target), icon, func() {
 			if err := c.background.Open(target); err != nil {
 				c.details(c.T("background.title"), bodyText(c.T("background.unavailable")))
 			}
 		})
-		rows.Add(row.withLabel(widget.NewLabel(c.T(value))))
+		row.addSummaryTo(rows, c.T(value))
 	}
 	access := "action.open"
 	if status.Restricted != nil {

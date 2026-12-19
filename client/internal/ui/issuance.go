@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
@@ -343,7 +344,7 @@ func (s *signing) record(r issuer.Record) {
 				s.details(s.T("export.failed"), bodyText(s.Explain(err)))
 				return
 			}
-			s.saveFile(sanitizeFilename(r.Name)+".waysplice", data, false)
+			s.saveFile(workspace.PortableName(r.Name)+".waysplice", data, false)
 		})
 		export.Importance = widget.HighImportance
 		body.Add(export)

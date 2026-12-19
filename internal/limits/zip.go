@@ -8,7 +8,6 @@ import (
 	"maps"
 	"math"
 	"slices"
-	"strings"
 )
 
 // ReadEntry checks the cumulative size before decompression and reads through
@@ -53,9 +52,6 @@ func (f File) WriteZIP(files map[string][]byte) ([]byte, error) {
 	archive := zip.NewWriter(&buf)
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		h := &zip.FileHeader{Name: name, Method: zip.Deflate}
-		if strings.HasSuffix(name, ".der") {
-			h.Method = zip.Store
-		}
 		h.SetMode(0o600)
 		w, err := archive.CreateHeader(h)
 		if err != nil {

@@ -6,20 +6,20 @@
 
 可使用[客户端离线签发](client.md#ca-与证书)或 CLI。两者共用 PKCS#10 申请、PEM 证书链和 PKCS#8 密钥格式。
 
-1. 在节点上生成私钥和 CSR。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
+1. 在节点上生成私钥和 CSR，私钥留在节点。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
 2. 签发者维护地址占用、签发与吊销台账。使用外部 OCSP 时将签发序列号登记给响应者。集群 CA 由根直接签发，站点 CA 必须显式获得上级允许的 IPv4 和 IPv6 范围。路由、分组和服务地址按级委派。[角色参数](cli.md#角色参数组合) · [地址分配](addressing.md#签发和分配)
 3. 在节点部署下列文件。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
 
 | 默认文件 | 内容与顺序 |
 | --- | --- |
 | `pki/root.pem` | 普通自签根 |
-| `pki/node.key` | 节点明文 PKCS#8 私钥，限制为服务账户可读 |
+| `pki/node.key` | 节点 PKCS#8 私钥，可选口令，仅服务账户可读 |
 | `pki/node.pem` | 节点身份叶、可选身份中间 CA |
 | `pki/grant.pem` | 同钥授权叶、可选站点 CA、固定集群 CA |
 
 ### 部署检查
 
-- 每份证书链或 CSR 文件最多 4 MiB，单个 PKCS#8 私钥文件最多 64 KiB。部署私钥用单个 PEM 块，CA 私钥可[加密保存](cli.md#密钥口令)。[配置包](serve-config.md#客户端配置包)另有归档和解压限制。
+- 每份证书链或 CSR 文件最多 4 MiB，单个 PKCS#8 私钥文件最多 64 KiB。私钥用单个 PEM 块。客户端保存 CA 私钥时须设置口令。[CLI 口令选项](cli.md#密钥口令) · [配置包大小限制](serve-config.md#客户端配置包)
 - 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
 - 两条链分别合格后，含证书、端点、路由和签名的完整介绍仍须能装入控制帧。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
 
@@ -69,14 +69,14 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## Go 签发与验证
 
-- 用 `pki.GenerateKey` 或已有的 `crypto.Signer` 签发。`pki.EncodeKeyPEM` 和 `pki.ParseKeyPEM` 读写单个 PKCS#8 密钥，空口令对应明文。
+- 用 `pki.GenerateKey` 生成签名密钥，或直接提供 `crypto.Signer`。`pki.EncodeKeyPEM` 和 `pki.ParseKeyPEM` 读写单个 PKCS#8 密钥，空口令对应明文。`pki.ValidateEncryptedKeyPEM` 仅检查加密格式和参数，解锁后再用 `pki.MatchesKey` 核对证书。
 - `pki.ParseCSR` 读取 PEM 或 DER 并验证申请签名。独立核对公钥后，用 `pki.ValidateGrant` 预检已验证签发链的委派范围。`pki.IssuedChain` 按证书用途组链，再用 `pki.EncodeCertificatesPEM` 编码。
 - `pki.Issuer` 提供 `IssueCA`、`IssueNode` 和 `IssueGrant`。通过 `CRLURLs` 和 `OCSPURLs` 写入吊销端点。`CAProfile.MaxPathLen` 为零时只许签叶证书。`SignatureAlgorithm` 取零值时由 Go 按签发密钥选择。[站点 CA 示例](../examples/pki/main.go)
 - `pki.VerifyNode` 按用途返回身份公钥指纹和验证路径。用 `cluster.CheckPinnedCA(nodes, grants)` 核对部署链中集群 CA 的位置，再将身份指纹和固定集群传入 `pki.VerifyGrant`，核验同钥授权。[节点加载与复核](integration.md#热加载与宿主授权)
 
 ### 签发端预检与交付
 
-`waysplice.CheckCredentialSize` 分别检查[两条链的容量](#部署检查)。成员部署用 `service.InspectTemplate` 预检，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后还会核对固定集群 CA、成员公钥、授权范围和控制帧容量。签发者仍须独立验证信任链。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
+`waysplice.CheckCredentialSize` 分别检查[两条链的容量](#部署检查)。成员部署用 `service.InspectTemplate` 预检，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后还会核对固定集群 CA、成员公钥、授权范围和控制帧容量。再提供普通根时会检查两条链到根的签名和用途。调用者须独立确认根的可信性，运行时另行检查当前准入资格。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
 
 `profile.ExportTemplate(nil)` 合并部署配置，可传 `service.TemplateOptions` 调整监听端口、通告路由和 VIP。首次交付时设置 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`，换证时只设置 `Node` 和 `Grant`。`profile.ExportSigned()` 生成的归档不含私钥。[申请端导入](client.md#导入与换证)
 

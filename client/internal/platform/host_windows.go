@@ -18,30 +18,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func protect(raw []byte) ([]byte, error)   { return vault(raw, true) }
-func unprotect(raw []byte) ([]byte, error) { return vault(raw, false) }
-
-func vault(raw []byte, encrypt bool) ([]byte, error) {
-	if len(raw) == 0 {
-		return nil, errors.New("empty profile")
-	}
-	var out windows.DataBlob
-	in := windows.DataBlob{Size: uint32(len(raw)), Data: &raw[0]}
-	var err error
-	if encrypt {
-		err = windows.CryptProtectData(&in, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out)
-	} else {
-		err = windows.CryptUnprotectData(&in, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &out)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _, _ = windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data))) }()
-	data := unsafe.Slice(out.Data, out.Size)
-	defer clear(data)
-	return append([]byte(nil), data...), nil
-}
-
 const pipePrefix = "\\\\.\\pipe\\waysplice-"
 
 func listen() (net.Listener, func(), error) {

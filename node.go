@@ -332,7 +332,8 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 // ValidateDeployment checks runtime options for a proposed member without
 // a private key or sockets and returns the initial interface prefixes.
 // With public chains, it also checks the member key, scope and handshake
-// and control frame sizes. The caller is responsible for trust verification.
+// and control frame sizes. A supplied RootCA also verifies the chains for
+// offline inspection. Current authorization is checked only by a running node.
 func (o Options) ValidateDeployment(cluster pki.Cluster, member pki.Identity) ([]netip.Prefix, error) {
 	view, _, err := o.prepareDeployment(cluster, member)
 	if err != nil {
@@ -347,6 +348,17 @@ func (o Options) ValidateDeployment(cluster pki.Cluster, member pki.Identity) ([
 		}
 		if !cred.identity.Equal(member) || sha256.Sum256(cred.Node.Leaf.RawSubjectPublicKeyInfo) != member.ID {
 			return nil, errors.New("certificate chains do not match member")
+		}
+		if root := o.Auth.RootCA; root != nil {
+			ca := cred.grantChain[len(cred.grantChain)-1]
+			if err := ca.CheckSignatureFrom(root); err != nil {
+				return nil, fmt.Errorf("cluster CA signature: %w", err)
+			}
+			n.roots = x509.NewCertPool()
+			n.roots.AddCert(root)
+			if err := n.validateCredentialStructure(view, cred); err != nil {
+				return nil, err
+			}
 		}
 		if err := n.checkControlCapacity(view, cred); err != nil {
 			return nil, err

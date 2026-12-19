@@ -119,10 +119,9 @@ func (c *client) routeRow(r waysplice.ImportedRoute) fyne.CanvasObject {
 func (c *client) routes(rec profile.Record, title string) {
 	draft := rec
 	list := container.NewVBox()
-	exits := bodyText("")
-	current := kvRow(c.T("route.current"), exits)
+	exits := dynamicKVRow(c.T("route.current"))
 	scope := bodyText("")
-	body := container.NewVBox(scope, current, c.fixedRouteRows(rec))
+	body := container.NewVBox(scope, exits.row, c.fixedRouteRows(rec))
 	body.Add(heading(c.T("route.accept")))
 	body.Add(list)
 	e := c.edit(title, body)
@@ -130,7 +129,7 @@ func (c *client) routes(rec profile.Record, title string) {
 	c.subscribe(func() {
 		routes := c.update.Result.Snapshot.Exits
 		if c.activeID != rec.ID || len(routes) == 0 {
-			current.Hide()
+			exits.row.Hide()
 			return
 		}
 		lines := make([]string, len(routes))
@@ -143,8 +142,12 @@ func (c *client) routes(rec profile.Record, title string) {
 			}
 			lines[i] = exit.Prefix.String() + "  " + state
 		}
-		setLabelText(exits, strings.Join(lines, "\n"))
-		current.Show()
+		exits.setText(strings.Join(lines, "\n"))
+		if !exits.row.Visible() {
+			exits.row.Show()
+			// A row hidden on first paint has no cached canvas for Refresh.
+			c.window.Canvas().Refresh(exits.row)
+		}
 	})
 	dns, validate := c.dnsFields(&draft, draft.InterfaceRoutes, changed)
 	body.Add(dns)

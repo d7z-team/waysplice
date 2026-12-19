@@ -1,12 +1,10 @@
 package issuer
 
 import (
-	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -16,6 +14,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -57,7 +56,7 @@ func identityCA(t testing.TB, v *Vault, root Authority, algorithm string) Author
 
 func request(t testing.TB, v *Vault, grant, node Authority, algorithm string) (Request, profile.Record) {
 	t.Helper()
-	rec, err := profile.NewRequest("Alice", algorithm)
+	rec, err := profile.NewRequest("Alice", algorithm, "")
 	require.NoError(t, err)
 	csr, err := pki.ParseCSR(rec.CSR)
 	require.NoError(t, err)
@@ -184,7 +183,14 @@ func TestEnrollAndReplace(t *testing.T) {
 	restored := &Vault{CAs: map[string]Authority{}}
 	require.Error(t, restored.Restore(archive, map[string]string{"": "incorrect"}))
 	require.NoError(t, restored.Restore(archive, map[string]string{"": "secret"}))
-	data, err = restored.History[0].Inspection(restored).Profile(false).ExportSigned()
+	var match Record
+	for _, r := range restored.History {
+		if r.ID() == first.ID() {
+			match = r
+		}
+	}
+	require.NotNil(t, match.Grant)
+	data, err = match.Inspection(restored).Profile(false).ExportSigned()
 	require.NoError(t, err)
 	pkg, err := service.ReadProfile(bytes.NewReader(data))
 	require.NoError(t, err)
@@ -285,11 +291,14 @@ func TestChaosIssuerCommit(t *testing.T) {
 	require.NoError(t, err)
 	req, _ := request(t, v, cluster, node, "ed25519")
 	save := func(v *Vault) error { _, err := v.Issue(req, "secret", "secret"); return err }
-	fail := errors.New("protected storage unavailable")
-	store.Protect = func([]byte) ([]byte, error) { return nil, fail }
-	_, err = store.Update(save)
+	fail := errors.New("cancel commit")
+	_, err = store.Update(func(v *Vault) error {
+		if err := save(v); err != nil {
+			return err
+		}
+		return fail
+	})
 	require.ErrorIs(t, err, fail)
-	store.Protect = nil
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	for range 4 {
@@ -422,6 +431,13 @@ func TestTemplateAndDelegation(t *testing.T) {
 	require.NoError(t, v.Remove(second.ID()))
 	require.Len(t, v.History, 1)
 	require.Equal(t, "Remote", v.History[0].Name)
+	backup, err := v.Backup()
+	require.NoError(t, err)
+	stored, err := ReadBackup(backup)
+	require.NoError(t, err)
+	require.Len(t, stored.History, 1)
+	require.Equal(t, req.Member.Addresses, stored.History[0].Member.Addresses)
+	require.Error(t, stored.Reserve(cluster.ID(), "Conflict", req.Member.Addresses))
 }
 
 func BenchmarkIssuerBackup(b *testing.B) {
@@ -456,31 +472,16 @@ func TestBackupReferences(t *testing.T) {
 	req.Config[0] = '!'
 	data, err := v.Backup()
 	require.NoError(t, err)
-	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	files, err := workspace.Unzip(data)
 	require.NoError(t, err)
-	counts := map[string]int{}
-	var changed bytes.Buffer
-	writer := zip.NewWriter(&changed)
-	for _, file := range reader.File {
-		dir, _, _ := strings.Cut(file.Name, "/")
-		counts[dir]++
-		src, err := file.Open()
-		require.NoError(t, err)
-		raw, err := io.ReadAll(src)
-		require.NoError(t, err)
-		require.NoError(t, src.Close())
-		if dir == "requests" {
+	for name, raw := range files {
+		if strings.HasSuffix(name, "/node.csr") {
 			raw[0] ^= 1
+			break
 		}
-		dst, err := writer.Create(file.Name)
-		require.NoError(t, err)
-		_, err = dst.Write(raw)
-		require.NoError(t, err)
 	}
-	require.NoError(t, writer.Close())
-	require.Equal(t, map[string]int{"ca": 2, "keys": 2, "requests": 1, "configs": 1, "certificates": 6, "issuers.json": 1}, counts)
-	_, err = ReadBackup(changed.Bytes())
-	require.ErrorIs(t, err, zip.ErrFormat)
+	_, err = ReadFiles(files.Sub("authorities"))
+	require.Error(t, err)
 	restored, err := ReadBackup(data)
 	require.NoError(t, err)
 	require.Equal(t, cluster.Config, restored.History[0].Config)

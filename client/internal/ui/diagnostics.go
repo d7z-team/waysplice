@@ -12,6 +12,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"fyne.io/fyne/v2"
@@ -275,12 +276,11 @@ func (c *client) diagnostics(rec profile.Record) {
 	paths := action(c.T("network.paths"), theme.ListIcon(), func() { c.paths(rec.ID) })
 	identity := action(c.T("network.identity"), theme.AccountIcon(), func() { c.identityDetails(rec) })
 	statusCard := card(panel, container.NewVBox(session, problem, retry, paths, identity, details))
-	traffic, routes, failures, denied := bodyText(""), bodyText(""), bodyText(""), bodyText("")
-	counters := card(panel, container.NewVBox(
-		kvRow(c.T("diagnostics.traffic"), traffic),
-		kvRow(c.T("network.paths"), routes),
-		kvRow(c.T("diagnostics.failures"), failures),
-		kvRow(c.T("diagnostics.dropped"), denied)))
+	traffic := dynamicKVRow(c.T("diagnostics.traffic"))
+	pathCounts := dynamicKVRow(c.T("network.paths"))
+	failures := dynamicKVRow(c.T("diagnostics.failures"))
+	denied := dynamicKVRow(c.T("diagnostics.dropped"))
+	counters := card(panel, container.NewVBox(traffic.row, pathCounts.row, failures.row, denied.row))
 	evidence, events := bodyText(""), bodyText("")
 	checks := card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("diagnostics.revocation"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), evidence))
 	logs := widget.NewAccordion(widget.NewAccordionItem(c.T("diagnostics.events"), events))
@@ -295,7 +295,7 @@ func (c *client) diagnostics(rec profile.Record) {
 	}
 	var shown sessionHistory
 	view := container.NewVBox(statusCard, counters, checks, logs,
-		c.copyAndExport(c.T("diagnostics.copy"), c.T("diagnostics.export"), sanitizeFilename(rec.Name)+".log", shown.exportLog))
+		c.copyAndExport(c.T("diagnostics.copy"), c.T("diagnostics.export"), workspace.PortableName(rec.Name)+".log", shown.exportLog))
 	e := c.openPage(c.T("network.diagnostics"), view, false)
 	e.onSaved = func(next profile.Record) { rec = next }
 	c.subscribe(func() {
@@ -321,10 +321,10 @@ func (c *client) diagnostics(rec profile.Record) {
 				stamp = c.T("diagnostics.last", when)
 			}
 			t := snapshot.Traffic
-			setLabelText(traffic, "↑ "+formatBytes(t.SentBytes)+"  ·  ↓ "+formatBytes(t.ReceivedBytes))
-			setLabelText(routes, c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
-			setLabelText(failures, c.T("diagnostics.attempts", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes))
-			setLabelText(denied, c.T("firewall.summary", t.FirewallInbound, t.FirewallOutbound))
+			traffic.setText("↑ " + formatBytes(t.SentBytes) + "  ·  ↓ " + formatBytes(t.ReceivedBytes))
+			pathCounts.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
+			failures.setText(c.T("diagnostics.attempts", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes))
+			denied.setText(c.T("firewall.summary", t.FirewallInbound, t.FirewallOutbound))
 			counters.Show()
 		} else {
 			counters.Hide()

@@ -89,7 +89,7 @@ func (c *client) deleteNetwork(rec profile.Record) {
 		if c.busy || c.activeID == rec.ID {
 			return
 		}
-		if err := c.store.Delete(rec.ID); err != nil {
+		if err := c.store.Delete(rec); err != nil {
 			c.details(c.T("network.deleteFailed"), bodyText(c.Explain(err)))
 			return
 		}
@@ -147,6 +147,7 @@ func (c *client) requestForm(saved func(profile.Record)) {
 	name := newFormEntry()
 	name.SetPlaceHolder(c.T("network.example"))
 	key := c.algorithmField("ml-dsa-44")
+	pass, repeat := secretField(c.T("key.optional")), secretField(c.T("key.repeat"))
 	errLabel := bodyText("")
 	errLabel.Importance = widget.DangerImportance
 	errLabel.Hide()
@@ -156,6 +157,7 @@ func (c *client) requestForm(saved func(profile.Record)) {
 		name,
 		widget.NewLabel(c.T("request.algorithm")),
 		key,
+		pass, repeat,
 		errLabel,
 	)
 	d := c.newDialog(c.T("request.new"), c.T("action.create"), form)
@@ -164,10 +166,16 @@ func (c *client) requestForm(saved func(profile.Record)) {
 		if index < 0 {
 			return
 		}
-		network, algorithm := name.Text, algorithms[index].id
+		if pass.Text != repeat.Text {
+			errLabel.SetText(c.T("key.mismatch"))
+			errLabel.Show()
+			d.reflow()
+			return
+		}
+		network, algorithm, password := name.Text, algorithms[index].id, pass.Text
 		c.saveForm(d, errLabel, c.T("error.requestFailed"), func() (profile.Record, error) {
-			return profile.NewRequest(network, algorithm)
-		}, saved, name, key)
+			return profile.NewRequest(network, algorithm, password)
+		}, saved, name, key, pass, repeat)
 	}
 	c.validateNetworkName(name, d.submit, "")
 	d.show()
@@ -188,7 +196,7 @@ func (c *client) saveForm(d *modal, failure *widget.Label, message string, prepa
 	go func() {
 		rec, err := prepare()
 		if err == nil {
-			err = c.store.Save(rec)
+			err = c.store.Save(&rec)
 		}
 		fyne.Do(func() {
 			if !d.closed && err == nil {
@@ -247,7 +255,8 @@ func (c *client) applyAndSave(rec profile.Record) {
 		if err == nil {
 			c.recordSaved(rec)
 			if active && change == profile.Reconnect && c.update.State != platform.Stopping {
-				c.stop(func() { c.start(rec, true) })
+				key := slices.Clone(c.sessionKey)
+				c.stop(func() { c.start(rec, key, true) })
 			}
 			return
 		}
@@ -270,7 +279,7 @@ func (c *client) applyAndSave(rec profile.Record) {
 		c.send(restore, rollback)
 	}
 	persist := func() {
-		err := c.store.Save(rec)
+		err := c.store.Save(&rec)
 		fyne.Do(func() { finish(err) })
 	}
 	if !live {

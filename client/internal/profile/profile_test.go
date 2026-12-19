@@ -15,8 +15,10 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
 	"github.com/stretchr/testify/require"
@@ -46,10 +48,10 @@ func archive(t *testing.T, files map[string][]byte) *bytes.Buffer {
 }
 
 func TestEnrollmentAndReplacement(t *testing.T) {
-	pending, err := NewRequest("开发网络", "ed25519")
+	pending, err := NewRequest("开发网络", "ed25519", "")
 	require.NoError(t, err)
 	store := Store{Dir: t.TempDir()}
-	require.NoError(t, store.Save(pending))
+	require.NoError(t, store.Save(&pending))
 	entries, err := store.Load(t.Context())
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
@@ -104,14 +106,14 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	require.Equal(t, rec.Profile.Forwards, next.Info.Forwards)
 	require.Equal(t, service.ModeForward, next.Info.Mode)
 	require.Equal(t, rec.Profile.Root, next.Profile.Root)
-	require.NoError(t, store.Save(next))
+	require.NoError(t, store.Save(&next))
 	loaded, err := store.Load(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, loaded[0].Info.Member.Groups)
 	files["node.yml"] = []byte("relay: true")
 	_, err = Import(t.Context(), archive(t, files), &next)
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.configChanged"})
-	require.NoError(t, store.Delete(next.ID))
+	require.NoError(t, store.Delete(next))
 	loaded, err = store.Load(t.Context())
 	require.NoError(t, err)
 	require.Empty(t, loaded)
@@ -128,10 +130,12 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	require.Equal(t, "demo", rec.Name)
 	store := Store{Dir: t.TempDir()}
 	rec.Name = strings.Repeat("a", 128)
-	require.NoError(t, store.Save(rec))
-	broken, err := NewRequest("broken", "p256")
+	require.NoError(t, store.Save(&rec))
+	broken, err := NewRequest("broken", "p256", "")
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(store.Dir, broken.ID+".vpn"), []byte("!"), 0o600))
+	require.NoError(t, store.Save(&broken))
+	keyFile := filepath.Join(store.Dir, "networks", broken.ID, "pki", "node.key")
+	require.NoError(t, os.WriteFile(keyFile, []byte("!"), 0o600))
 	records, err := store.Load(t.Context())
 	require.Error(t, err)
 	require.Len(t, records, 1)
@@ -154,8 +158,7 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	require.ErrorIs(t, err, service.ErrProfileTooLarge)
 	wrong := rec
 	wrong.Profile.Key = broken.Profile.Key
-	broken.Profile.Key = rec.Profile.Key
-	require.NoError(t, store.Save(broken))
+	require.NoError(t, os.WriteFile(keyFile, rec.Profile.Key, 0o600))
 	records, err = store.Load(t.Context())
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.keyMismatch"})
 	require.Len(t, records, 1)
@@ -181,7 +184,7 @@ func TestLocalNetworkSettings(t *testing.T) {
 	require.Empty(t, rec.Deployment().Forwards)
 	require.Equal(t, files["node.yml"], rec.Profile.Config)
 	store := Store{Dir: t.TempDir()}
-	require.NoError(t, store.Save(rec))
+	require.NoError(t, store.Save(&rec))
 	loaded, err := store.Load(t.Context())
 	require.NoError(t, err)
 	require.Len(t, loaded, 1)
@@ -203,6 +206,55 @@ func TestLocalNetworkSettings(t *testing.T) {
 	r.Profile.Forwards = nil
 	require.NoError(t, r.Inspect(t.Context()))
 	require.Empty(t, r.Info.Forwards)
+}
+
+func TestVPNRetainsForwardRules(t *testing.T) {
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("interface: {mode: tun}")
+	r, err := Import(t.Context(), archive(t, files), nil)
+	require.NoError(t, err)
+	r.Profile.Forwards = []service.ForwardRule{{
+		Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:9000", Target: "[fd13::3]:80",
+	}}
+	require.NoError(t, r.Inspect(t.Context()))
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, store.Save(&r))
+	records, err := store.Load(t.Context())
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	got := records[0]
+	require.Equal(t, service.ModeVPN, got.Info.Mode)
+	require.Empty(t, got.Deployment().Forwards)
+	got.Profile.Mode = service.ModeForward
+	require.NoError(t, got.Inspect(t.Context()))
+	require.Equal(t, r.Profile.Forwards, got.Info.Forwards)
+}
+
+func TestLocalOverrideOrder(t *testing.T) {
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443, tcp://192.0.2.2:443]")
+	r, err := Import(t.Context(), archive(t, files), nil)
+	require.NoError(t, err)
+	edit := r
+	edit.Profile.Entrypoints = &[]string{r.Base.Entrypoints[1], r.Base.Entrypoints[0]}
+	require.NoError(t, edit.Inspect(t.Context()))
+	require.Equal(t, SaveOnly, r.ChangeTo(edit))
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, store.Save(&edit))
+	records, err := store.Load(t.Context())
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.Equal(t, edit.Entrypoints(), records[0].Entrypoints())
+}
+
+func TestLocalForwardAliases(t *testing.T) {
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("interface: {mode: netstack}")
+	files["client.yml"] = []byte("name: Office\noverrides:\n  forwards: [{direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]")
+	r, err := ReadNetwork(t.Context(), "Office", files)
+	require.NoError(t, err)
+	require.Len(t, r.Info.Forwards, 1)
+	require.Equal(t, service.ForwardMeshToHost, r.Info.Forwards[0].Direction)
 }
 
 func TestDNSRouteCoverage(t *testing.T) {
@@ -259,7 +311,7 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	require.Equal(t, local.Profile.Firewall, next.Info.Firewall)
 	require.Equal(t, waysplice.DirectOnly, next.Info.PathPolicy.Default)
 	store := Store{Dir: t.TempDir()}
-	require.NoError(t, store.Save(next))
+	require.NoError(t, store.Save(&next))
 	records, err := store.Load(ctx)
 	require.NoError(t, err)
 	require.Len(t, records, 1)
@@ -288,7 +340,7 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	rec.Profile.DisableFirewall = true
 	rec.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
 	store := Store{Dir: t.TempDir()}
-	require.NoError(t, store.Save(rec))
+	require.NoError(t, store.Save(&rec))
 	records, err := store.Load(t.Context())
 	require.NoError(t, err)
 	require.Len(t, records, 1)
@@ -434,4 +486,106 @@ firewall: {}`)
 	last, err := next.Update(t.Context(), archive(t, files))
 	require.NoError(t, err)
 	require.Empty(t, last.Differences(last.Imported()))
+}
+
+func TestEncryptedNetwork(t *testing.T) {
+	ctx := t.Context()
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("interface: {mode: netstack}\nforwards: [{direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]")
+	key, err := pki.ParseKeyPEM(files["pki/node.key"], "")
+	require.NoError(t, err)
+	encrypted, err := pki.EncodeKeyPEM(key, "secret")
+	require.NoError(t, err)
+	files["pki/node.key"] = encrypted
+	rec, err := Import(ctx, archive(t, files), nil)
+	require.NoError(t, err)
+	require.True(t, rec.Locked())
+	original := rec.Info
+	unrelated := deploymentFiles(t)
+	bad := rec.Profile
+	bad.Root = unrelated["pki/root.pem"]
+	_, err = ImportProfile(ctx, bad, nil)
+	require.Error(t, err)
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, store.Save(&rec))
+	dir := filepath.Join(store.Dir, "networks", rec.ID)
+	onDisk, err := workspace.Read(dir)
+	require.NoError(t, err)
+	var cfg settings
+	require.NoError(t, workspace.Decode(onDisk["client.yml"], &cfg))
+	require.Equal(t, settings{Name: rec.Name}, cfg)
+	require.Equal(t, encrypted, onDisk["pki/node.key"])
+	keyPath := filepath.Join(dir, "pki", "node.key")
+	old, err := os.Stat(keyPath)
+	require.NoError(t, err)
+	rec.Profile.Forwards = nil
+	rec.Name = "Renamed"
+	rec.DNS = DNS{Servers: []string{"10.13.0.3"}}
+	rec.Profile.PathPolicy = &waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{netip.MustParseAddr("10.13.0.1"): waysplice.RelayOnly}}
+	require.NoError(t, rec.Inspect(ctx))
+	require.NoError(t, store.Save(&rec))
+	after, err := os.Stat(keyPath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(old, after))
+	records, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	stored := records[0]
+	require.Equal(t, "demo", stored.ID)
+	require.Equal(t, "Renamed", stored.Name)
+	require.Equal(t, original.Member, stored.Info.Member)
+	require.Equal(t, rec.DNS, stored.DNS)
+	require.Empty(t, stored.Info.Forwards)
+	require.Len(t, stored.Base.Forwards, 1)
+	require.Equal(t, rec.Profile.PathPolicy, stored.Profile.PathPolicy)
+	_, err = stored.Unlock(ctx, "incorrect")
+	require.Error(t, err)
+	plain, err := stored.Unlock(ctx, "secret")
+	require.NoError(t, err)
+	running := stored.Deployment()
+	running.Key = plain
+	info, err := service.InspectProfile(ctx, running)
+	require.NoError(t, err)
+	require.Equal(t, stored.Info.Cluster, info.Cluster)
+	require.Equal(t, stored.Info.Root, info.Root)
+	require.Equal(t, stored.Info.Member, info.Member)
+	clear(plain)
+	exported, err := stored.Deployment().ExportArchive()
+	require.NoError(t, err)
+	p, err := service.ReadProfile(bytes.NewReader(exported))
+	require.NoError(t, err)
+	require.Equal(t, encrypted, p.Key)
+	other, err := NewRequest("other", "ed25519", "secret")
+	require.NoError(t, err)
+	p.Key = nil
+	_, err = ImportProfile(ctx, *p, &other)
+	require.ErrorIs(t, err, i18n.Problem{Code: "error.keyMismatch"})
+	stored.Profile.Key = other.Profile.Key
+	_, err = stored.Unlock(ctx, "secret")
+	require.ErrorContains(t, err, "match")
+}
+
+func TestDirectoryNamesAndExternalEdits(t *testing.T) {
+	store := Store{Dir: t.TempDir()}
+	for _, name := range []string{"CON:office", "con/office", "NUL"} {
+		rec, err := NewRequest(name, "ed25519", "secret")
+		require.NoError(t, err)
+		require.NoError(t, store.Save(&rec))
+	}
+	records, err := store.Load(t.Context())
+	require.NoError(t, err)
+	require.Len(t, records, 3)
+	require.Equal(t, "CON-office", records[0].ID)
+	require.Equal(t, "_NUL", records[1].ID)
+	require.Equal(t, "con-office-2", records[2].ID)
+	stale := records[0]
+	require.True(t, stale.Locked())
+	file := filepath.Join(store.Dir, "networks", stale.ID, "client.yml")
+	require.NoError(t, os.WriteFile(file, []byte("name: External\n"), 0o600))
+	stale.Name = "Local"
+	require.ErrorIs(t, store.Save(&stale), i18n.Problem{Code: "workspace.changed"})
+	require.ErrorIs(t, store.Delete(stale), i18n.Problem{Code: "workspace.changed"})
+	records, err = store.Load(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "External", records[0].Name)
 }

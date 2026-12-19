@@ -92,16 +92,12 @@ func native(op string, input []byte) ([]byte, error) {
 	return data, err
 }
 
-func Storage() (profile.Store, error) {
+func Storage(_ string) (profile.Store, error) {
 	dir := os.Getenv("FILESDIR")
 	if dir == "" {
 		return profile.Store{}, i18n.Problem{Code: "error.storage"}
 	}
-	return profile.Store{
-		Dir:       filepath.Join(dir, "profiles"),
-		Protect:   func(data []byte) ([]byte, error) { return native("encrypt", data) },
-		Unprotect: func(data []byte) ([]byte, error) { return native("decrypt", data) },
-	}, nil
+	return profile.Store{Dir: filepath.Join(dir, "waysplice")}, nil
 }
 
 type lifetime struct {

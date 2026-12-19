@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -56,7 +57,7 @@ type deploymentCredentials struct {
 	identity             pki.Identity
 }
 
-func (c credentialFiles) load(profile *Profile) (deploymentCredentials, error) {
+func (c credentialFiles) load(profile *Profile, password func() (string, error)) (deploymentCredentials, error) {
 	var set deploymentCredentials
 	var err error
 	if profile == nil {
@@ -79,7 +80,13 @@ func (c credentialFiles) load(profile *Profile) (deploymentCredentials, error) {
 	if err != nil {
 		return set, err
 	}
-	key, err := pki.ParseKeyPEM(profile.Key, "")
+	var pass string
+	if keyfile.Encrypted(profile.Key) && password != nil {
+		if pass, err = password(); err != nil {
+			return set, err
+		}
+	}
+	key, err := pki.ParseKeyPEM(profile.Key, pass)
 	if err != nil {
 		return set, fmt.Errorf("%s: %w", c.Key, err)
 	}
@@ -196,17 +203,6 @@ func decodeSettings(path string, file io.Reader, profile *Profile) (*settings, e
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return nil, fmt.Errorf("%s: expected a single YAML document", path)
 	}
-	for i := range c.Forwards {
-		rule := &c.Forwards[i]
-		switch rule.Direction {
-		case "in", ForwardMeshToHost:
-			rule.Direction = ForwardMeshToHost
-		case "out", ForwardHostToMesh:
-			rule.Direction = ForwardHostToMesh
-		default:
-			return nil, fmt.Errorf("forwards[%d].direction: expected in (%s) or out (%s)", i, ForwardMeshToHost, ForwardHostToMesh)
-		}
-	}
 	if profile == nil {
 		c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
 	} else if err := c.configureProfile(profile); err != nil {
@@ -237,7 +233,7 @@ func loadConfig(path string, opts Options) (*config, error) {
 		return nil, err
 	}
 	c := &config{settings: file, host: opts, logger: log.New(cmp.Or(opts.Diagnostics, io.Discard), "", 0)}
-	set, err := c.PKI.load(profile)
+	set, err := c.PKI.load(profile, opts.KeyPassword)
 	if err != nil {
 		return nil, err
 	}

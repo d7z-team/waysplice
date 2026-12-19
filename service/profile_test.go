@@ -13,6 +13,7 @@ import (
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
+	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
 )
@@ -135,10 +136,23 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 		}
 	}
 	current := issue("Dev")
-	svc, err := Start(t.Context(), "", Options{Profile: func() *Profile { return current }})
+	password := "wrong"
+	var requests int
+	svc, err := Start(t.Context(), "", Options{
+		Profile: func() *Profile { return current },
+		KeyPassword: func() (string, error) {
+			requests++
+			return password, nil
+		},
+	})
 	require.NoError(t, err)
+	require.Zero(t, requests)
 	defer func() { require.NoError(t, svc.Close()) }()
 	next := issue("Ops")
+	key, err := pki.ParseKeyPEM(next.Key, "")
+	require.NoError(t, err)
+	next.Key, err = pki.EncodeKeyPEM(key, "secret")
+	require.NoError(t, err)
 	next.Firewall = &firewall.Config{}
 	incomplete := *next
 	incomplete.Config = []byte("transport: {")
@@ -152,8 +166,17 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	current = next
 	report, err = svc.Reload(t.Context())
 	require.NoError(t, err)
-	require.Contains(t, report.Applied, "credentials")
+	require.Equal(t, 1, requests)
+	require.Contains(t, strings.Join(report.Failed, " "), "credentials")
 	require.Contains(t, report.Applied, "firewall")
+	status, err = svc.Status(t.Context(), netip.Addr{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"Dev"}, status.Node.Groups)
+
+	password = "secret"
+	report, err = svc.Reload(t.Context())
+	require.NoError(t, err)
+	require.Contains(t, report.Applied, "credentials")
 	status, err = svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, status.Node.Groups)

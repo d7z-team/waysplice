@@ -110,7 +110,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		record("trust", trustChanged, err)
 	}
 	// A replacement may be incomplete while an unrelated denial must take effect.
-	set, err := c.PKI.load(profile)
+	set, err := c.PKI.load(profile, c.host.KeyPassword)
 	if err == nil && profile != nil {
 		// A portable replacement must also be usable on the next cold start.
 		err = c.checkAdvertisements(set.identity)

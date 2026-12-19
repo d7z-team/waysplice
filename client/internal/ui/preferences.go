@@ -7,7 +7,6 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 )
 
 func (c *client) applicationSettings() {
@@ -15,15 +14,15 @@ func (c *client) applicationSettings() {
 	body := container.NewVBox()
 	page := c.openPage(c.T("preferences.title"), body, false)
 	c.nav.selectSettings(true)
-	lang := widget.NewLabel("")
-	var language *rowButton
-	language = newRowButton(c.T("language.title"), languageIcon, func() { c.showLanguages(language) })
-	rows := container.New(layout.NewCustomPaddedVBoxLayout(0), language.withLabel(lang))
+	var languageButton *rowButton
+	languageButton = newRowButton(c.T("language.title"), languageIcon, func() { c.showLanguages(languageButton) })
+	rows := container.New(layout.NewCustomPaddedVBoxLayout(0))
+	language := languageButton.addSummaryTo(rows, "")
 	body.Add(card(panel, rows))
+	body.Add(c.workspaceSettings())
 
-	var closeAction *widget.Label
+	var closeAction pairedLabel
 	if c.tray != nil {
-		closeAction = widget.NewLabel("")
 		var closeWindow *rowButton
 		closeWindow = newRowButton(c.T("preferences.close"), theme.ComputerIcon(), func() {
 			current := c.app.Preferences().String(prefCloseAction)
@@ -35,8 +34,7 @@ func (c *client) applicationSettings() {
 			}
 			c.showMenu(closeWindow, options, false)
 		})
-		rows.Add(widget.NewSeparator())
-		rows.Add(closeWindow.withLabel(closeAction))
+		closeAction = closeWindow.addSummaryTo(rows, "")
 	}
 	background := container.NewVBox()
 	if c.background != nil {
@@ -51,9 +49,9 @@ func (c *client) applicationSettings() {
 				break
 			}
 		}
-		lang.SetText(name)
-		if closeAction != nil {
-			closeAction.SetText(c.closeActionText(c.app.Preferences().String(prefCloseAction)))
+		language.setText(name)
+		if closeAction.label != nil {
+			closeAction.setText(c.closeActionText(c.app.Preferences().String(prefCloseAction)))
 		}
 		if c.background != nil {
 			c.refreshBackground(background, page.refreshPreferences)

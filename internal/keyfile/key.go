@@ -12,6 +12,11 @@ import (
 	"gopkg.d7z.net/waysplice/internal/limits"
 )
 
+// Encrypted identifies a PKCS#8 encrypted PEM block before requesting a password.
+func Encrypted(data []byte) bool {
+	return bytes.HasPrefix(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----"))
+}
+
 func Decode(data []byte, label string) ([]byte, error) {
 	if err := limits.KeyFile.Check(len(data)); err != nil {
 		return nil, err

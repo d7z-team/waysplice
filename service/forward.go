@@ -25,6 +25,23 @@ const (
 // ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
 type ForwardRule struct{ Direction, Protocol, Listen, Target string }
 
+// UnmarshalYAML normalizes direction aliases at the configuration boundary.
+func (r *ForwardRule) UnmarshalYAML(decode func(any) error) error {
+	type rule ForwardRule
+	if err := decode((*rule)(r)); err != nil {
+		return err
+	}
+	switch r.Direction {
+	case "in", ForwardMeshToHost:
+		r.Direction = ForwardMeshToHost
+	case "out", ForwardHostToMesh:
+		r.Direction = ForwardHostToMesh
+	default:
+		return fmt.Errorf("forward direction: expected in (%s) or out (%s)", ForwardMeshToHost, ForwardHostToMesh)
+	}
+	return nil
+}
+
 type forwardBinding struct {
 	ListenOnMesh   bool
 	Protocol       string

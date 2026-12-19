@@ -58,7 +58,7 @@ func (p *Profile) MissingFile() string {
 
 // ReadProfile accepts complete or partial ZIP archives. Standalone YAML sets
 // only Profile.Config, with the standalone mode and listener defaults made explicit.
-// Supply any missing files before calling InspectProfile.
+// Complete the profile before validation. Encrypted keys remain encrypted.
 func ReadProfile(in io.Reader) (*Profile, error) {
 	raw, err := limits.Profile.Read(in)
 	if err != nil {
@@ -226,7 +226,7 @@ func (p Profile) checkZIPSize() error {
 	return err
 }
 
-// ExportArchive returns a portable deployment including its plaintext node key.
+// ExportArchive returns a portable deployment preserving the node key as supplied.
 func (p Profile) ExportArchive() ([]byte, error) {
 	config, err := p.exportConfig(false, nil)
 	if err != nil {

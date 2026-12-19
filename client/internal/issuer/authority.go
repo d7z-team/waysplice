@@ -18,7 +18,6 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -34,6 +33,7 @@ const (
 
 type Authority struct {
 	Name      string
+	directory string
 	Chain     []*x509.Certificate
 	Key       []byte
 	Config    []byte
@@ -42,14 +42,13 @@ type Authority struct {
 	ClusterID string
 }
 
-func digest(data []byte) string {
-	sum := sha256.Sum256(data)
+func Fingerprint(c *x509.Certificate) string {
+	sum := sha256.Sum256(c.Raw)
 	return hex.EncodeToString(sum[:])
 }
 
-func Fingerprint(c *x509.Certificate) string { return digest(c.Raw) }
-func (a Authority) ID() string               { return Fingerprint(a.Chain[0]) }
-func (a Authority) RootID() string           { return Fingerprint(a.Chain[len(a.Chain)-1]) }
+func (a Authority) ID() string     { return Fingerprint(a.Chain[0]) }
+func (a Authority) RootID() string { return Fingerprint(a.Chain[len(a.Chain)-1]) }
 
 func (a Authority) ParentID() string {
 	if len(a.Chain) < 2 {
@@ -185,7 +184,7 @@ func (a Authority) checkMetadata() error {
 		return i18n.Problem{Code: "error.name"}
 	}
 	if len(a.Key) > 0 {
-		if _, err := keyfile.Decode(a.Key, "ENCRYPTED PRIVATE KEY"); err != nil {
+		if err := pki.ValidateEncryptedKeyPEM(a.Key); err != nil {
 			return err
 		}
 	}

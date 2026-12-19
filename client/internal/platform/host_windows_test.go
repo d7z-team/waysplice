@@ -11,19 +11,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestWindowsProfileVault(t *testing.T) {
-	raw := []byte("profile with a local key")
-	encrypted, err := protect(raw)
-	require.NoError(t, err)
-	require.NotEqual(t, raw, encrypted)
-	decrypted, err := unprotect(encrypted)
-	require.NoError(t, err)
-	require.Equal(t, raw, decrypted)
-	encrypted[len(encrypted)/2] ^= 1
-	_, err = unprotect(encrypted)
-	require.Error(t, err)
-}
-
 func TestWindowsPipePeer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

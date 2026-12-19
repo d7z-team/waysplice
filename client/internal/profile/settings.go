@@ -16,10 +16,10 @@ import (
 	"gopkg.d7z.net/waysplice/service"
 )
 
-// DNS belongs to this device and is never read from a deployment archive.
+// DNS is a client override and is excluded from single-node deployments.
 type DNS struct {
 	Servers []string
-	Search  []string
+	Search  []string `yaml:",omitempty"`
 }
 
 var domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
@@ -100,38 +100,31 @@ func SamePaths(a, b waysplice.PathPolicy) bool {
 
 // ChangeTo reports how a running network must apply the draft's effective settings.
 func (r Record) ChangeTo(next Record) Change {
-	if len(r.Info.StartupChanges(next.Info)) != 0 {
+	if len(r.Info.StartupChanges(next.Info)) != 0 || r.Profile.Mode != next.Profile.Mode ||
+		!sets.Equal(r.Entrypoints(), next.Entrypoints()) || !sets.Equal(r.Imports(), next.Imports()) {
 		return Reconnect
 	}
+	if next.Profile.Mode == service.ModeVPN && !r.DNS.equal(next.DNS) ||
+		next.Profile.Mode == service.ModeForward && !slices.Equal(r.Profile.Forwards, next.Profile.Forwards) {
+		return Reconnect
+	}
+
+	// The host can apply one live change at a time.
 	change := SaveOnly
 	if !bytes.Equal(r.Profile.Node, next.Profile.Node) || !bytes.Equal(r.Profile.Grant, next.Profile.Grant) {
 		change = ReplaceCertificates
 	}
-	for _, category := range categories {
-		if !r.differs(category, &next) {
-			continue
-		}
-		switch category {
-		case Forwards:
-			if next.Profile.Mode == service.ModeForward {
-				return Reconnect
-			}
-		case Paths:
-			if change != SaveOnly {
-				return Reconnect
-			}
-			change = ApplyPaths
-		case Firewall:
-			if change != SaveOnly || next.Filter() == nil {
-				return Reconnect
-			}
-			change = ApplyFirewall
-		default:
+	if !SamePaths(r.Paths(), next.Paths()) {
+		if change != SaveOnly {
 			return Reconnect
 		}
+		change = ApplyPaths
 	}
-	if next.Profile.Mode == service.ModeVPN && !r.DNS.equal(next.DNS) {
-		return Reconnect
+	if !r.Filter().Equal(next.Filter()) {
+		if change != SaveOnly || next.Filter() == nil {
+			return Reconnect
+		}
+		change = ApplyFirewall
 	}
 	return change
 }
@@ -207,9 +200,9 @@ func (r *Record) differs(category Category, next *Record) bool {
 	case Forwards:
 		return !slices.Equal(r.Profile.Forwards, next.Profile.Forwards)
 	case Entrypoints:
-		return !sets.Equal(r.Entrypoints(), next.Entrypoints())
+		return !slices.Equal(r.Entrypoints(), next.Entrypoints())
 	case Routes:
-		return !sets.Equal(r.Imports(), next.Imports())
+		return !slices.Equal(r.Imports(), next.Imports())
 	case Paths:
 		return !SamePaths(r.Paths(), next.Paths())
 	case Firewall:
@@ -255,21 +248,16 @@ func (r *Record) Restore(category Category) {
 	}
 }
 
-// JSON null would turn an explicitly cleared list into an inherited value.
-func (r Record) portableProfile() service.Profile {
+// Deployment excludes dormant settings from the privileged channel.
+func (r Record) Deployment() *service.Profile {
 	p := r.Profile
+	// JSON null would turn an explicitly cleared list into an inherited value.
 	if p.Entrypoints != nil && *p.Entrypoints == nil {
 		p.Entrypoints = &[]string{}
 	}
 	if p.Imports != nil && *p.Imports == nil {
 		p.Imports = &waysplice.ImportedRoutes{}
 	}
-	return p
-}
-
-// Deployment excludes dormant forwarding targets from the privileged channel.
-func (r Record) Deployment() *service.Profile {
-	p := r.portableProfile()
 	if p.Mode == service.ModeVPN {
 		p.Forwards = nil
 	}
@@ -279,28 +267,34 @@ func (r Record) Deployment() *service.Profile {
 	return &p
 }
 
-func (r *Record) Inspect(ctx context.Context) error {
-	if err := r.Deployment().CheckArchiveSize(); err != nil {
-		return err
-	}
+func (r *Record) Inspect(ctx context.Context) error { return r.inspect(ctx, r.Profile.Mode == "") }
+
+func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 	fresh := r.Base.Mode == ""
 	if fresh {
 		p := r.Profile
-		base, err := service.InspectProfile(ctx, &service.Profile{Config: p.Config, Root: p.Root, Node: p.Node, Grant: p.Grant, Key: p.Key})
+		base, err := inspectProfile(ctx, &service.Profile{Config: p.Config, Root: p.Root, Node: p.Node, Grant: p.Grant, Key: p.Key})
 		if err != nil {
 			return err
 		}
 		r.Base = base
 		if p.Mode == "" {
 			r.Restore(Mode)
+		}
+		if inheritForwards {
 			r.Restore(Forwards)
 		}
+	}
+	// Resolve the mode before excluding dormant forwarding rules from the archive.
+	deployment := r.Deployment()
+	if err := deployment.CheckArchiveSize(); err != nil {
+		return err
 	}
 	p, info := r.Profile, r.Base
 	if !fresh || p.Mode != info.Mode || !slices.Equal(p.Forwards, info.Forwards) || p.Entrypoints != nil || p.Imports != nil ||
 		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall {
 		var err error
-		info, err = service.InspectProfile(ctx, r.Deployment())
+		info, err = inspectProfile(ctx, deployment)
 		if err != nil {
 			return err
 		}

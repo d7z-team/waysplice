@@ -19,9 +19,16 @@ import (
 	"gopkg.d7z.net/waysplice/service"
 )
 
-func Storage() (profile.Store, error) {
-	dir, err := os.UserConfigDir()
-	return profile.Store{Dir: filepath.Join(dir, "waysplice", "profiles"), Protect: protect, Unprotect: unprotect}, err
+func Storage(dir string) (profile.Store, error) {
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return profile.Store{}, err
+		}
+		dir = filepath.Join(base, "waysplice")
+	}
+	path, err := filepath.Abs(dir)
+	return profile.Store{Dir: path}, err
 }
 
 func (s session) run(ctx context.Context) error {

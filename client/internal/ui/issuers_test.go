@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"net/netip"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,11 +115,17 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		tap("ca.enroll")
 		tap("ca.local")
 		popup := c.window.Canvas().Overlays().Top()
-		controls[*formEntry](popup)[0].SetText("Alice")
+		requestFields := controls[*formEntry](popup)
+		requestFields[0].SetText("Alice")
+		requestFields[1].SetText("alice secret")
+		test.Tap(button(t, popup, c.T("action.create")))
+		require.Empty(t, c.records)
+		requestFields[2].SetText("alice secret")
 		test.Tap(button(t, popup, c.T("action.create")))
 		synctest.Wait()
 		require.Len(t, c.records, 1)
 		pending := c.records[0]
+		require.True(t, pending.Locked())
 		csr, err := pki.ParseCSR(pending.CSR)
 		require.NoError(t, err)
 		require.Equal(t, x509.MLDSA44, csr.SignatureAlgorithm)
@@ -149,7 +156,7 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		require.Equal(t, "HQ", vault.CAs[vault.History[0].IdentityID].Name)
 		require.Equal(t, "Office", vault.CAs[vault.History[0].GrantID].Name)
 		require.Equal(t, vault.History[0].Member, saved[0].Info.Member)
-		req, err := profile.NewRequest("External", "ed25519")
+		req, err := profile.NewRequest("External", "ed25519", "")
 		require.NoError(t, err)
 		tapRow(t, c.nav.sidebar, c.T("ca.title"))
 		synctest.Wait()
@@ -171,7 +178,19 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		vault, err = (issuer.Store{Store: c.store}).Load()
 		require.NoError(t, err)
 		require.Len(t, vault.History, 2)
-		require.Equal(t, req.RequestFingerprint(), vault.History[1].Member.ID.String())
+		require.True(t, slices.ContainsFunc(vault.History, func(r issuer.Record) bool { return req.RequestFingerprint() == r.Member.ID.String() }))
+		data, err := exportWorkspace(t.Context(), c.store.Dir)
+		require.NoError(t, err)
+		dest := profile.Store{Dir: t.TempDir()}
+		networks, err := importWorkspace(t.Context(), dest.Dir, data)
+		require.NoError(t, err)
+		require.Len(t, networks, 1)
+		require.Equal(t, pending.Profile.Key, networks[0].Profile.Key)
+		require.Equal(t, saved[0].Info.Member, networks[0].Info.Member)
+		clone, err := (issuer.Store{Store: dest}).Load()
+		require.NoError(t, err)
+		require.Len(t, clone.History, 2)
+		require.Equal(t, vault.CAs[vault.History[0].IdentityID].Key, clone.CAs[vault.History[0].IdentityID].Key)
 		require.Len(t, c.records, 1)
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
@@ -239,7 +258,7 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		c.popPages(c.page.parent)
 		tapRow(t, c.page.content, "Branch")
 		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
-		req, err := profile.NewRequest("External", "ml-dsa-44")
+		req, err := profile.NewRequest("External", "ml-dsa-44", "")
 		require.NoError(t, err)
 		controls[*formEntry](c.page.content)[0].SetText(string(req.CSR))
 		submitPage(t, c)

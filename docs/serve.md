@@ -5,7 +5,7 @@
 | 部署方式 | 启动前检查 |
 | --- | --- |
 | 独立 YAML | 按[最小配置](../examples/config/minimal.yml)准备 `node.yml` 和[节点凭据](pki.md#签发证书)，默认从配置所在目录的 `pki/` 读取凭据。 |
-| 完整配置包 | [从客户端导出](client.md#导出配置)后可直接运行。包内含明文私钥，迁移时先停用原实例。 |
+| 完整配置包 | [从客户端导出](client.md#导出配置)后可直接运行。包内含节点私钥，迁移时先停用原实例。 |
 
 两种输入的[默认模式、监听端口和 Linux 策略路由](serve-config.md#客户端配置包)不同。确认接口权限和路由后，用同一文件[离线校验并启动](cli.md#run)。
 
@@ -22,6 +22,8 @@
 ```sh
 sudo waysplice run --check -c /etc/waysplice/node.yml
 ```
+
+节点私钥加密时，手动检查可在终端输入口令。后台运行时，在服务启动命令中追加 [`--password-file FILE`](cli.md#密钥口令)，并将口令文件设为仅 root 可读。启动前用同一口令文件执行上述检查。
 
 **systemd** 使用单个 `waysplice.service`。校验通过后启用服务。[服务单元](../packaging/waysplice.service)
 
@@ -50,7 +52,7 @@ sudo waysplice status
 .\waysplice.exe run -c node.yml
 ```
 
-服务按地址族选择物理默认接口，将外层流量绑定到该接口。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，服务会报告路由冲突。更改文件后重启进程。需要按网络设置 DNS 时使用[网络客户端](client.md#vpn-dns)。
+服务按地址族选择物理默认接口，将外层流量绑定到该接口。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，服务会报告路由冲突。调整物理接口或路由后重新启动。需要按网络设置 DNS 时使用[网络客户端](client.md#vpn-dns)。
 
 ## 查询正在运行的节点
 
@@ -253,9 +255,9 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-使用独立 YAML 时，可修改配置或替换原路径的凭据。使用[完整配置包](serve-config.md#客户端配置包)时，在原路径替换整个包。所有文件就位后触发一次重载。配置读取成功后，凭据、防火墙、路径策略和本地拒绝名单分别处理，某一项失败时其他项仍可生效。[可重载字段](serve-config.md#配置生效范围)
+使用独立 YAML 时，可修改配置或替换原路径的凭据。使用[完整配置包](serve-config.md#客户端配置包)时，在原路径替换整个包。使用 `--password-file` 时可一并更新口令文件。所有文件就位后再重载。通过[其他方式](cli.md#密钥口令)提供口令时，改口令需重启进程。
 
-需确认结果时，通过本机管理接口提交。即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
+凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
 
 ```sh
 sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/reload
@@ -267,11 +269,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包读取或解析失败时，服务保留当前部署。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
 
-也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志，`ready` 表示此时的本机资格。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
-
-```text
-reload applied=["credentials"] failed=[] restart=[] ready=true
-```
+也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志中的 `failed`、`restart` 和 `ready`。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
 
 同钥换证并保留双栈主地址和信任锚时，新握手和签名使用新凭据。已有会话仍按握手时的证书复核，超出新授权范围的会话关闭。新增分组在重新握手后生效。要立即拒绝仍在有效期内的旧授权，需[吊销或在验证方禁用旧证书](#证书吊销)。
 

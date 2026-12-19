@@ -18,7 +18,7 @@ var (
 	CertificateFile    = File{Object: "certificate or CSR", Max: 4 << 20}
 	KeyFile            = File{Object: "private key", Max: 64 << 10}
 	Profile            = File{Object: "deployment", Max: 2 << 20, cause: ErrProfileTooLarge}
-	Backup             = File{Object: "issuer backup", Max: 64 << 20}
+	Backup             = File{Object: "backup", Max: 64 << 20}
 	ErrProfileTooLarge = errors.New("deployment exceeds 2 MiB")
 )
 

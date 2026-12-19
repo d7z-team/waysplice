@@ -8,6 +8,7 @@ waysplice status [flags]
 waysplice version
 waysplice completion <shell>
 waysplice pki <command> [flags]
+waysplice-client [--data-dir DIR]
 ```
 
 `waysplice --help` 列出命令，`waysplice pki --help` 列出证书命令，每个子命令支持 `--help`。`--help` 可简写为 `-h`。带值的长参数支持 `--name value` 和 `--name=value`。
@@ -20,6 +21,29 @@ waysplice pki <command> [flags]
 - 标准输出承载命令结果，标准错误承载诊断和服务日志。成功退出码为 0，启动、运行及关闭错误为 1。`run` 收到 SIGINT 或 SIGTERM 后正常关闭并返回 0。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
 
+## 密钥口令
+
+`run`、`pki keygen`、`pki request`、`pki root` 和各 `pki issue` 子命令共用以下参数，每次最多指定一种。
+
+| 参数 | 输入方式 |
+| --- | --- |
+| `--password VALUE` | 原样使用参数值，包括空白和换行。值须非空。口令会出现在进程参数中，也可能留在 shell 历史中。 |
+| `--password-file FILE` | 读取文件，去掉末尾 CR/LF 后须非空。 |
+| `--password-stdin` | 终端隐藏输入。`keygen` 输入两次确认，解锁输入一次。管道或重定向读取至 EOF，去掉末尾 CR/LF 后须非空，无提示和确认。 |
+
+`run` 遇到加密私钥时，默认在终端提示输入口令。使用 `--password-file` 时，重载会重新读取文件。其他来源的口令在进程内复用，更换口令需重启。
+
+`pki keygen` 默认生成明文 PKCS#8。PKI 命令读取加密密钥时须显式指定口令来源。签发时若用 `--password-stdin`，须用 `--in FILE` 单独提供 CSR。
+
+```sh
+waysplice pki keygen --password-stdin --out root.key
+waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out root.pem
+```
+
+## waysplice-client
+
+桌面端使用 `waysplice-client --data-dir DIR` 指定[工作目录](client.md#工作目录)。相对路径从当前目录解析，目录不存在时创建。省略参数使用系统用户配置目录下的 `waysplice`。
+
 ## run
 
 先校验部署，再运行节点。[Linux 服务管理](serve.md#安装-linux-服务) · [管理套接字路径与权限](serve.md#查询正在运行的节点)
@@ -29,7 +53,7 @@ waysplice run --check -c node.yml
 waysplice run -c node.yml
 ```
 
-使用完整配置包时，两条命令都改用 `-c office.waysplice`。
+使用完整配置包时，两条命令都改用 `-c office.waysplice`。加密节点私钥的离线检查和启动使用同一组[口令参数](#密钥口令)。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -82,23 +106,6 @@ Linux 软件包自动安装 Bash、Fish 和 Zsh 补全，并提供 `man waysplic
 
 `--ca CHAIN` 使用直属签发者在前、普通根在后的完整链。签发者须独立核对申请方公钥指纹，在外部记录签发历史和地址分配。签发过程离线完成。
 
-### 密钥口令
-
-`keygen`、`request`、`root` 和各 `issue` 子命令均可选择一种口令来源。
-
-| 参数 | 输入方式 |
-| --- | --- |
-| `--password VALUE` | 原样使用参数值，包括空白和换行。值须非空。口令会出现在进程参数中，也可能留在 shell 历史中。 |
-| `--password-file FILE` | 读取文件，去掉末尾 CR/LF 后须非空。 |
-| `--password-stdin` | 终端隐藏输入。`keygen` 输入两次确认，解锁输入一次。管道或重定向读取至 EOF，去掉末尾 CR/LF 后须非空，无提示和确认。 |
-
-未指定口令来源时，`keygen` 输出未加密 PKCS#8。使用加密密钥的命令须显式选择一个来源。终端提示写到标准错误。`issue --password-stdin` 必须用 `--in FILE` 单独提供 CSR。
-
-```sh
-waysplice pki keygen --password-stdin --out root.key
-waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out root.pem
-```
-
 ### 两类指纹
 
 ```sh
@@ -115,7 +122,7 @@ waysplice pki inspect --in node.pem --format json
 waysplice pki keygen --algorithm ed25519 --out node.key
 ```
 
-`--out` 必须指定新文件。`--algorithm` 支持 `ed25519`、`p256`、`rsa`（3072 位）、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。`waysplice run` 加载的节点私钥须为未加密的 PKCS#8 PEM。
+`--out` 必须指定新文件。`--algorithm` 支持 `ed25519`、`p256`、`rsa`（3072 位）、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
 
 ## pki root
 

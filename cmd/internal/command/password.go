@@ -1,7 +1,6 @@
-package pki
+package command
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"errors"
@@ -9,8 +8,9 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
-	"gopkg.d7z.net/waysplice/cmd/internal/command"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -18,22 +18,23 @@ import (
 	"golang.org/x/term"
 )
 
-type passwordInput struct {
+// PasswordInput binds mutually exclusive PKCS#8 password sources.
+type PasswordInput struct {
 	literal string
 	file    string
-	stdin   bool
+	Stdin   bool
 }
 
-func (p *passwordInput) bind(cmd *cobra.Command) {
+func (p *PasswordInput) Bind(cmd *cobra.Command) {
 	flags := cmd.Flags()
 	flags.StringVar(&p.literal, "password", "", "PKCS#8 key password")
 	flags.StringVar(&p.file, "password-file", "", "PKCS#8 key password file")
-	flags.BoolVar(&p.stdin, "password-stdin", false, "read key password from stdin; hide terminal input")
+	flags.BoolVar(&p.Stdin, "password-stdin", false, "read key password from stdin; hide terminal input")
 	cmd.MarkFlagsMutuallyExclusive("password", "password-file", "password-stdin")
-	command.Files(cmd, "password-file")
+	Files(cmd, "password-file")
 }
 
-func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string, err error) {
+func (p *PasswordInput) Read(cmd *cobra.Command, confirm bool) (password string, err error) {
 	switch {
 	case cmd.Flags().Changed("password"):
 		if p.literal == "" {
@@ -51,7 +52,7 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 			return "", errors.New("password file must not be empty")
 		}
 		return value, nil
-	case !p.stdin:
+	case !p.Stdin:
 		return "", nil
 	}
 
@@ -120,17 +121,35 @@ func (p *passwordInput) read(cmd *cobra.Command, confirm bool) (password string,
 	}
 }
 
-func (p *passwordInput) readKey(cmd *cobra.Command, path string) (crypto.Signer, error) {
+// NodeKeyPassword rereads a password file after rotation. Interactive and
+// piped input can only be consumed once across reloads and interface retries.
+func (p PasswordInput) NodeKeyPassword(cmd *cobra.Command) func() (string, error) {
+	if cmd.Flags().Changed("password-file") {
+		return func() (string, error) { return p.Read(cmd, false) }
+	}
+	return sync.OnceValues(func() (string, error) {
+		if !cmd.Flags().Changed("password") && !p.Stdin {
+			input, ok := cmd.InOrStdin().(*os.File)
+			if !ok || !term.IsTerminal(int(input.Fd())) {
+				return "", errors.New("encrypted node key requires --password-file or --password-stdin")
+			}
+			p.Stdin = true
+		}
+		return p.Read(cmd, false)
+	})
+}
+
+func (p *PasswordInput) ReadKey(cmd *cobra.Command, path string) (crypto.Signer, error) {
 	data, err := limits.KeyFile.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(data)
-	password, err := p.read(cmd, false)
+	password, err := p.Read(cmd, false)
 	if err != nil {
 		return nil, err
 	}
-	if password == "" && bytes.HasPrefix(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+	if password == "" && keyfile.Encrypted(data) {
 		return nil, errors.New("encrypted private key requires --password, --password-file or --password-stdin")
 	}
 	return pki.ParseKeyPEM(data, password)

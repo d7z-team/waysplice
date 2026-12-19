@@ -117,7 +117,8 @@ func (c *settings) configureProfile(p *Profile) error {
 	return nil
 }
 
-// InspectProfile checks an in-memory deployment without changing the host or starting I/O.
+// InspectProfile returns offline deployment details for an unencrypted node key.
+// For encrypted keys, use Check with Options.KeyPassword.
 func InspectProfile(ctx context.Context, profile *Profile) (ProfileInfo, error) {
 	var info ProfileInfo
 	c, err := loadConfig("", Options{Profile: func() *Profile { return profile }})
@@ -144,8 +145,9 @@ func InspectProfile(ctx context.Context, profile *Profile) (ProfileInfo, error) 
 }
 
 // InspectTemplate validates a portable deployment against a proposed member
-// without the applicant's private key or a network device. The caller must
-// verify the supplied certificate chains against its trust policy.
+// without the applicant's private key or a network device. With both chains
+// and Root, it also validates their structure against that root. The caller
+// decides whether to trust the root.
 func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (ProfileInfo, error) {
 	var info ProfileInfo
 	opts := Options{Profile: func() *Profile { return p }}
@@ -157,12 +159,17 @@ func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (Prof
 	if err = c.configure(p); err != nil {
 		return info, err
 	}
+	var set deploymentCredentials
 	if len(p.Node)+len(p.Grant) > 0 {
-		var set deploymentCredentials
 		if err := set.readChains(settings.PKI, p); err != nil {
 			return info, err
 		}
 		if len(p.Root) > 0 {
+			set.root, err = parseCertificate(settings.PKI.RootCA, p.Root)
+			if err != nil {
+				return info, err
+			}
+			c.opts.Auth.RootCA = set.root
 			if err := p.checkZIPSize(); err != nil {
 				return info, err
 			}
@@ -174,6 +181,11 @@ func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (Prof
 		return info, err
 	}
 	info = c.profileInfo()
+	if set.root != nil {
+		info.Root = fmt.Sprintf("%x", sha256.Sum256(set.root.Raw))
+		info.Cluster = fmt.Sprintf("%x", sha256.Sum256(set.cluster.Raw))
+		info.NodeExpires, info.GrantExpires = set.Node.Leaf.NotAfter, set.grant.NotAfter
+	}
 	info.MTU = cmp.Or(c.Interface.MTU, waysplice.DefaultMTU)
 	if info.MTU < waysplice.MinMTU || info.MTU > waysplice.MaxIPPacketSize {
 		return ProfileInfo{}, fmt.Errorf("MTU must be between %d and %d", waysplice.MinMTU, waysplice.MaxIPPacketSize)

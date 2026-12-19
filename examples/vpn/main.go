@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 )
 
@@ -20,6 +22,7 @@ func main() {
 
 func run() (result error) {
 	forward := flag.Bool("forward", false, "create a user-space forwarding profile")
+	passwordFile := flag.String("password-file", "", "encrypt the node key with a password from this file")
 	flag.Parse()
 	host := demo.NewHost(2)
 	host.Groups = []string{"Dev"}
@@ -48,6 +51,31 @@ forwards:
 	info, err := service.InspectProfile(context.Background(), &p)
 	if err != nil {
 		return err
+	}
+	if *passwordFile != "" {
+		raw, err := os.ReadFile(*passwordFile)
+		if err != nil {
+			return err
+		}
+		defer clear(raw)
+		password := bytes.TrimRight(raw, "\r\n")
+		if len(password) == 0 {
+			return fmt.Errorf("empty password file")
+		}
+		key, err := pki.ParseKeyPEM(p.Key, "")
+		if err != nil {
+			return err
+		}
+		p.Key, err = pki.EncodeKeyPEM(key, string(password))
+		if err != nil {
+			return err
+		}
+		if err = service.Check(context.Background(), "", service.Options{
+			Profile:     func() *service.Profile { return &p },
+			KeyPassword: func() (string, error) { return string(password), nil },
+		}); err != nil {
+			return err
+		}
 	}
 	data, err := p.ExportArchive()
 	if err != nil {

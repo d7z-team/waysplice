@@ -1,4 +1,4 @@
-package issuer
+package workspace
 
 import (
 	"os"

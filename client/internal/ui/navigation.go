@@ -12,7 +12,6 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/driver/mobile"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -140,20 +139,23 @@ func (n *navigation) networkRow(rec profile.Record) *themedCard {
 	if len(rec.CSR) != 0 {
 		row.Icon = theme.DocumentCreateIcon()
 	} else {
-		modeLabel, status := bodyText(""), bodyText("")
-		modeLabel.SizeName, status.SizeName = theme.SizeNameCaptionText, theme.SizeNameCaptionText
+		modeLabel, statusLabel := bodyText(""), bodyText("")
+		modeLabel.SizeName, statusLabel.SizeName = theme.SizeNameCaptionText, theme.SizeNameCaptionText
 		modeLabel.Importance = widget.LowImportance
-		caption := container.New(&pairLayout{}, modeLabel, status)
+		caption := container.New(&pairLayout{}, modeLabel, statusLabel)
 		lines.Add(caption)
+		mode := pairedLabel{caption, modeLabel}
+		status := pairedLabel{caption, statusLabel}
 		var expiry time.Time
 		update := func(r profile.Record) {
 			expiry = minExpiry(r)
+			modeName, icon := "VPN", vpnIcon
 			if r.Profile.Mode == service.ModeForward {
-				modeLabel.SetText(c.T("network.forward"))
-				row.SetIcon(forwardIcon)
-			} else {
-				modeLabel.SetText("VPN")
-				row.SetIcon(vpnIcon)
+				modeName, icon = c.T("network.forward"), forwardIcon
+			}
+			mode.setText(modeName)
+			if row.Icon != icon {
+				row.SetIcon(icon)
 			}
 		}
 		update(rec)
@@ -175,15 +177,7 @@ func (n *navigation) networkRow(rec profile.Record) *themedCard {
 					}
 				}
 			}
-			if status.Text != text || status.Importance != importance {
-				height := caption.MinSize().Height
-				status.Importance = importance
-				status.SetText(text)
-				caption.Refresh()
-				if n.list != nil && height != caption.MinSize().Height {
-					n.list.Refresh()
-				}
-			}
+			status.setStatus(text, importance)
 		})
 	}
 	text := container.NewThemeOverride(lines, compactTextTheme{c.app.Settings().Theme()})
@@ -225,6 +219,9 @@ func (n *navigation) scheduleExpiry(since time.Time) {
 }
 
 func (n *navigation) selectSettings(on bool) {
+	if n == nil {
+		return
+	}
 	n.current.bg, n.settings.bg = selected, panel
 	if on {
 		n.current.bg, n.settings.bg = panel, selected
@@ -337,20 +334,6 @@ func (n *navigation) dismiss() {
 	}
 	if !n.client.applyPendingSettings() && !n.client.mobile {
 		n.client.window.Canvas().Focus(n.menu)
-	}
-}
-
-// Fyne sends key events directly to the focused control instead of the canvas.
-func (b *rowButton) TypedKey(e *fyne.KeyEvent) {
-	switch e.Name {
-	case fyne.KeyEscape, mobile.KeyBack:
-		if b.dismiss != nil {
-			b.dismiss()
-		}
-	case fyne.KeyReturn, fyne.KeyEnter:
-		b.Tapped(nil)
-	default:
-		b.Button.TypedKey(e)
 	}
 }
 

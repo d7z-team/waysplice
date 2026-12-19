@@ -28,7 +28,7 @@ type issueOptions struct {
 	name, signature, network, groups     string
 	days, depth                          int
 	cluster                              bool
-	password                             passwordInput
+	password                             command.PasswordInput
 	approved                             pki.PeerID
 	v4, v6                               netip.Addr
 	routes, anycastIPs, pools, permitted []string
@@ -39,7 +39,7 @@ func newIssueCommand(role, short string) *cobra.Command {
 	cmd := command.New(role, short)
 	flags := cmd.Flags()
 	o := issueOptions{role: role}
-	o.password.bind(cmd)
+	o.password.Bind(cmd)
 	flags.IntVar(&o.days, "days", 30, "validity in days")
 	command.Output(cmd, &o.dst, true)
 	if role == "root" {
@@ -95,7 +95,7 @@ func newIssueCommand(role, short string) *cobra.Command {
 }
 
 func (o *issueOptions) run(cmd *cobra.Command, _ []string) error {
-	if o.password.stdin && o.src == "-" {
+	if o.password.Stdin && o.src == "-" {
 		return errors.New("--password-stdin requires --in FILE so the CSR has a separate input")
 	}
 	if o.days <= 0 {
@@ -146,7 +146,7 @@ func (o *issueOptions) run(cmd *cobra.Command, _ []string) error {
 
 func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pki.Scope) ([]*x509.Certificate, error) {
 	if o.role == "root" {
-		signer, err := o.password.readKey(cmd, o.keyFile)
+		signer, err := o.password.ReadKey(cmd, o.keyFile)
 		if err != nil {
 			return nil, err
 		}
@@ -181,7 +181,7 @@ func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pk
 	if o.role == "ca" && (scope.Network != "" || len(scope.RoutedPrefixes)+len(scope.AnycastPools) != 0) {
 		profile.Scope = &scope
 	}
-	signer, err := o.password.readKey(cmd, o.keyFile)
+	signer, err := o.password.ReadKey(cmd, o.keyFile)
 	if err != nil {
 		return nil, err
 	}

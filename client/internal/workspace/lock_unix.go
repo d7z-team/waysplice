@@ -1,6 +1,6 @@
 //go:build !windows
 
-package issuer
+package workspace
 
 import (
 	"os"

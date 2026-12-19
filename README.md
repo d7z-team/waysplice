@@ -13,7 +13,7 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 [Linux packages](docs/serve.md#安装-linux-服务) include the CLI and node service. For source builds, see the [CLI](docs/develop/testing.md#cli-构建与打包) and [graphical client](docs/develop/testing.md#网络客户端) instructions.
 
-The CLI and client can share a [complete `.waysplice` archive](docs/serve-config.md#客户端配置包). It contains a plaintext private key. Transfer it securely and stop the original node before starting the same identity elsewhere.
+Use a [complete `.waysplice` archive](docs/serve-config.md#客户端配置包) to run one identity in the CLI or the graphical client. To move all networks, their settings and CA records, use the [workspace backup](docs/client.md#导出配置). Transfer both formats securely. Node keys are plaintext by default.
 
 For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with the published commit matching your checkout.
 
@@ -43,7 +43,7 @@ The guides are in Chinese. Use `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 ## Examples
 
-Run `go run ./examples/<name>` from the repository root. The `tun` example requires [Linux TUN privileges](docs/serve.md#linux-主机与站点网关) or a [Windows administrator shell with Wintun](docs/serve.md#windows-原生-tun). The `vpn` example writes a profile with short-lived credentials to a temporary file. Add `-forward` for port forwarding. Delete the file after use because it contains the node's private key.
+Run `go run ./examples/<name>` from the repository root. The `tun` example requires [Linux TUN privileges](docs/serve.md#linux-主机与站点网关) or a [Windows administrator shell with Wintun](docs/serve.md#windows-原生-tun). The `vpn` example writes a temporary profile. Use `-forward` for port forwarding and `-password-file FILE` to encrypt the node key. Delete the profile after use.
 
 | Scenario | Examples |
 | --- | --- |

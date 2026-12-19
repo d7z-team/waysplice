@@ -40,9 +40,9 @@ func NewCommand() *cobra.Command {
 func newKeyCommand(kind, short string) *cobra.Command {
 	cmd := command.New(kind, short)
 	var keyFile, algorithm, name, dst string
-	var password passwordInput
+	var password command.PasswordInput
 	flags := cmd.Flags()
-	password.bind(cmd)
+	password.Bind(cmd)
 	command.Output(cmd, &dst, kind != "keygen")
 	if kind == "keygen" {
 		command.Enum(cmd, &algorithm, "algorithm", "ed25519", "private key algorithm", "ed25519", "p256", "rsa", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87")
@@ -58,7 +58,7 @@ func newKeyCommand(kind, short string) *cobra.Command {
 			if dst == "-" {
 				return errors.New("--out must name a private key file")
 			}
-			secret, err := password.read(cmd, true)
+			secret, err := password.Read(cmd, true)
 			if err != nil {
 				return err
 			}
@@ -72,7 +72,7 @@ func newKeyCommand(kind, short string) *cobra.Command {
 				return err
 			}
 		} else {
-			signer, err := password.readKey(cmd, keyFile)
+			signer, err := password.ReadKey(cmd, keyFile)
 			if err != nil {
 				return err
 			}

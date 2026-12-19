@@ -20,6 +20,8 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/cmd/internal/cli"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"github.com/stretchr/testify/require"
@@ -295,4 +297,45 @@ func TestRunCheckConfiguration(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "pki", "root.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: foreign.Chain[0].Raw}), 0o600))
 	require.NoError(t, os.WriteFile(path, minimal, 0o600))
 	require.ErrorContains(t, executeCLI(t.Context(), []string{"run", "--check", "--config", path}, io.Discard), "cluster CA signature")
+}
+
+func TestRunEncryptedKey(t *testing.T) {
+	opts, err := demo.NodeOptions(demo.NewHost(2))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "pki"), 0o700))
+	files, err := demo.CredentialFiles(opts[0].Auth)
+	require.NoError(t, err)
+	key, err := pki.ParseKeyPEM(files["pki/node.key"], "")
+	require.NoError(t, err)
+	encrypted, err := pki.EncodeKeyPEM(key, "node secret")
+	require.NoError(t, err)
+	files["pki/node.key"] = encrypted
+	for name, data := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
+	}
+	p := service.Profile{
+		Config: []byte("interface: {mode: netstack}"), Root: files["pki/root.pem"],
+		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"], Key: encrypted,
+	}
+	data, err := p.ExportArchive()
+	require.NoError(t, err)
+	secret := filepath.Join(dir, "pass")
+	require.NoError(t, os.WriteFile(secret, []byte("node secret\n"), 0o600))
+	for name, content := range map[string][]byte{"node.yml": p.Config, "node.waysplice": data} {
+		file := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(file, content, 0o600))
+		run := func(stdin string, flags ...string) error {
+			c := cli.New("test")
+			c.SetIn(strings.NewReader(stdin))
+			c.SetErr(io.Discard)
+			c.SetOut(io.Discard)
+			c.SetArgs(append([]string{"run", "--check", "-c", file}, flags...))
+			return c.ExecuteContext(t.Context())
+		}
+		require.ErrorContains(t, run(""), "--password-stdin")
+		require.Error(t, run("invalid", "--password-stdin"))
+		require.NoError(t, run("node secret\n", "--password-stdin"))
+		require.NoError(t, run("", "--password-file", secret))
+	}
 }

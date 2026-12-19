@@ -19,8 +19,8 @@ import (
 
 type Record struct {
 	Name, ClusterID, IdentityID, GrantID string
-	CSR, Config                          []byte            `json:"-"`
-	Node, Grant                          *x509.Certificate `json:"-"`
+	CSR, Config                          []byte
+	Node, Grant                          *x509.Certificate
 	Member                               pki.Identity
 	Issued, Expires                      time.Time
 	Previous                             string

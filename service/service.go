@@ -27,6 +27,8 @@ type Options struct {
 	// Profile supplies an immutable, self-contained deployment at start and reload.
 	// In this mode path is unused and no paths from the deployment are opened.
 	Profile func() *Profile
+	// KeyPassword is called when Check, Start or Reload loads an encrypted node key.
+	KeyPassword func() (string, error)
 	// DialTCP overrides physical TCP dialing, including hostname resolution
 	// for revocation requests. The dialer carries the host socket policy.
 	DialTCP func(context.Context, *net.Dialer, string, string) (net.Conn, error)

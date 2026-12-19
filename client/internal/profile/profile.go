@@ -1,52 +1,41 @@
-// Package profile stores portable network deployments as private, atomic records.
+// Package profile combines node deployments with local network settings.
 package profile
 
 import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
-	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
-	"gopkg.d7z.net/waysplice/internal/atomicfile"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 )
 
 type Record struct {
 	ID, Name   string
+	revision   [32]byte
 	Profile    service.Profile
 	DNS        DNS
 	CSR        []byte
-	Base, Info service.ProfileInfo `json:"-"`
+	Base, Info service.ProfileInfo
 }
 
-type Store struct {
-	Dir string
-	// Protect and Unprotect are supplied by the platform vault.
-	Protect, Unprotect func([]byte) ([]byte, error)
-}
-
-// ValidName checks a trimmed, local network display name.
 func ValidName(name string) bool {
 	return name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
-func NewRequest(name, algorithm string) (Record, error) {
+func NewRequest(name, algorithm, password string) (Record, error) {
 	name = strings.TrimSpace(name)
 	if !ValidName(name) {
 		return Record{}, i18n.Problem{Code: "error.name"}
@@ -59,12 +48,12 @@ func NewRequest(name, algorithm string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	secret, err := pki.EncodeKeyPEM(key, "")
+	secret, err := pki.EncodeKeyPEM(key, password)
 	if err != nil {
 		return Record{}, err
 	}
 	return Record{
-		ID: rand.Text(), Name: name,
+		Name:    name,
 		CSR:     pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw}),
 		Profile: service.Profile{Key: secret},
 	}, nil
@@ -126,7 +115,7 @@ func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Re
 		if err := previous.complete(&p); err != nil {
 			return Record{}, err
 		}
-		rec.ID, rec.Name = previous.ID, previous.Name
+		rec.ID, rec.Name, rec.revision = previous.ID, previous.Name, previous.revision
 	}
 	rec.Profile = p
 	replacing := previous != nil && len(previous.CSR) == 0
@@ -144,8 +133,12 @@ func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Re
 		return Record{}, err
 	}
 	if previous == nil {
-		rec.ID, rec.Name = rand.Text(), rec.Info.Member.Network
-	} else if replacing {
+		rec.Name = rec.Info.Member.Network
+	} else if len(previous.CSR) > 0 {
+		if previous.RequestFingerprint() != rec.Info.Member.ID.String() {
+			return Record{}, i18n.Problem{Code: "error.keyMismatch"}
+		}
+	} else {
 		if err := previous.checkIdentity(rec.Info); err != nil {
 			return Record{}, err
 		}
@@ -172,7 +165,7 @@ func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
 	} else if p.Node == nil || p.Grant == nil {
 		return Record{}, i18n.Problem{Code: "error.pair"}
 	}
-	base, err := service.InspectProfile(ctx, p)
+	base, err := inspectProfile(ctx, p)
 	if err != nil {
 		return Record{}, err
 	}
@@ -203,106 +196,51 @@ func (r Record) checkIdentity(next service.ProfileInfo) error {
 	return nil
 }
 
-func (s Store) Save(rec Record) error {
-	name := strings.TrimSpace(rec.Name)
-	if !ValidName(name) || !validID(rec.ID) {
-		return i18n.Problem{Code: "error.identity"}
-	}
-	rec.Name = name
-	rec.Profile = rec.portableProfile()
-	if len(rec.CSR) == 0 {
-		if err := rec.Deployment().CheckArchiveSize(); err != nil {
-			return err
-		}
-	}
-	raw, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	defer clear(raw)
-	if s.Protect != nil {
-		raw, err = s.Protect(raw)
-		if err != nil {
-			return err
-		}
-	}
-	return atomicfile.Write(filepath.Join(s.Dir, rec.ID+".vpn"), raw)
-}
+func (r Record) Locked() bool { return keyfile.Encrypted(r.Profile.Key) }
 
-func validID(id string) bool {
-	return len(id) == 26 && strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") == ""
-}
-
-func (s Store) Delete(id string) error {
-	if !validID(id) {
-		return i18n.Problem{Code: "error.id"}
-	}
-	return os.Remove(filepath.Join(s.Dir, id+".vpn"))
-}
-
-func (s Store) Load(ctx context.Context) ([]Record, error) {
-	entries, err := os.ReadDir(s.Dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+// Unlock returns a session-owned key. The stored profile retains the original PEM.
+func (r Record) Unlock(ctx context.Context, password string) ([]byte, error) {
+	key, err := pki.ParseKeyPEM(r.Profile.Key, password)
 	if err != nil {
 		return nil, err
 	}
-	var records []Record
-	var issues []error
-	for _, entry := range entries {
-		id, ok := strings.CutSuffix(entry.Name(), ".vpn")
-		if !ok || !validID(id) || !entry.Type().IsRegular() {
-			continue
-		}
-		rec, e := s.read(ctx, id)
-		if e != nil {
-			issues = append(issues, fmt.Errorf("%s: %w", id, e))
-			continue
-		}
-		records = append(records, rec)
+	p := r.Deployment()
+	p.Key, err = pki.EncodeKeyPEM(key, "")
+	if err != nil {
+		return nil, err
 	}
-	return records, errors.Join(issues...)
+	if _, err = service.InspectProfile(ctx, p); err != nil {
+		clear(p.Key)
+		return nil, err
+	}
+	return p.Key, nil
 }
 
-func (s Store) read(ctx context.Context, id string) (Record, error) {
-	var r Record
-	raw, err := os.ReadFile(filepath.Join(s.Dir, id+".vpn"))
+// Locked profiles still need authenticated public metadata, including when
+// expired certificates are being replaced. The session checks the key at unlock.
+func inspectProfile(ctx context.Context, p *service.Profile) (service.ProfileInfo, error) {
+	var info service.ProfileInfo
+	if !keyfile.Encrypted(p.Key) {
+		return service.InspectProfile(ctx, p)
+	}
+	if err := pki.ValidateEncryptedKeyPEM(p.Key); err != nil {
+		return info, err
+	}
+	grants, err := pki.ParseCertificatesPEM(p.Grant)
+	if err != nil || len(grants) < 2 {
+		return info, errors.New("grant requires a cluster CA")
+	}
+	ca := grants[len(grants)-1]
+	cluster, err := pki.ReadClusterCA(ca)
 	if err != nil {
-		return r, err
+		return info, err
 	}
-	if s.Unprotect != nil {
-		raw, err = s.Unprotect(raw)
-		if err != nil {
-			return r, err
-		}
-	}
-	defer clear(raw)
-	if err = json.Unmarshal(raw, &r); err != nil {
-		return r, err
-	}
-	if r.ID != id || !ValidName(r.Name) {
-		return r, i18n.Problem{Code: "error.identity"}
-	}
-	if len(r.CSR) == 0 {
-		err = r.Inspect(ctx)
-		return r, err
-	}
-	block, rest := pem.Decode(r.CSR)
-	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(rest) != 0 {
-		return r, i18n.Problem{Code: "error.request"}
-	}
-	csr, err := pki.ParseCSR(block.Bytes)
+	member, err := pki.ReadIdentity(grants[0])
 	if err != nil {
-		return r, i18n.Problem{Code: "error.signature"}
+		return info, err
 	}
-	key, err := pki.ParseKeyPEM(r.Profile.Key, "")
-	if err != nil {
-		return r, err
+	if err = ctx.Err(); err != nil {
+		return info, err
 	}
-	pub, err := x509.MarshalPKIXPublicKey(key.Public())
-	if err != nil || !bytes.Equal(pub, csr.RawSubjectPublicKeyInfo) {
-		return r, i18n.Problem{Code: "error.keyMismatch"}
-	}
-	return r, nil
+	return service.InspectTemplate(p, cluster, member)
 }

@@ -22,7 +22,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/driver/mobile"
 	"fyne.io/fyne/v2/storage"
@@ -134,20 +133,9 @@ func copyValues(t *testing.T, app fyne.App, root fyne.CanvasObject) []string {
 	return values
 }
 
-func TestClientActions(t *testing.T) {
-	app := testApp(t)
-	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice")}
-	r := profile.Record{ID: "demo-id", Name: "demo"}
-	r.Info.Member.IPv4 = netip.MustParseAddr("10.13.0.2")
-	r.Info.Member.IPv6 = netip.MustParseAddr("fd13::2")
-	r.Info.NodeExpires = time.Now().Add(30 * 24 * time.Hour)
-	r.Info.GrantExpires = r.Info.NodeExpires
-
-	content := container.NewVBox()
-	c.dashboard(content, r)
-	c.window.SetContent(content)
-
-	require.ElementsMatch(t, []string{"10.13.0.2", "fd13::2"}, copyValues(t, app, content))
+func TestDashboardConnectionActions(t *testing.T) {
+	c := editingClient(t)
+	content := c.window.Content()
 	lookup := button(t, content, c.T("network.lookup"))
 	toggle := connectionAction(t, content, c.T("action.connect"))
 	require.True(t, lookup.Disabled())
@@ -157,12 +145,13 @@ func TestClientActions(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	c.cancel = cancel
-	c.activeID = r.ID
+	c.activeID = c.viewingID
 	update := platform.Update{State: platform.Waiting}
 	update.Result.Snapshot.Node.Started = true
 	c.showState(update)
 	require.False(t, lookup.Disabled())
 	require.Contains(t, labelText(content), c.T("identity.passive"))
+	require.Contains(t, labelText(content), c.T("paths.summary", 0, 0))
 	toggle.TouchUp(touch)
 	test.Tap(toggle)
 	require.NoError(t, ctx.Err())
@@ -176,24 +165,33 @@ func TestClientActions(t *testing.T) {
 	test.Tap(toggle)
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 	require.True(t, toggle.Disabled())
+	require.True(t, lookup.Disabled())
+	require.Contains(t, labelText(content), c.T("paths.none"))
+}
 
+func TestDashboardForwardListeners(t *testing.T) {
+	c := editingClient(t)
+	r := &c.records[0]
 	r.Profile.Mode = service.ModeForward
 	r.Info.Entrypoints = []string{"tcp://192.0.2.1:443"}
-	view := container.NewVBox()
-	c.dashboard(view, r)
-	c.window.SetContent(view)
+	c.activeID, c.cancel = r.ID, func() {}
+	c.showHome()
+	view := c.window.Content()
+	update := platform.Update{State: platform.Waiting}
+	update.Result.Snapshot.Node.Started = true
 	update.Result.Snapshot.Forwards = []localapi.ForwardStatus{{
-		Direction: "host_to_mesh",
+		Direction: service.ForwardHostToMesh,
 		Protocol:  "tcp",
 		Listen:    netip.MustParseAddrPort("127.0.0.1:44110"),
 		Target:    netip.MustParseAddrPort("[fd13::3]:80"),
 	}}
 	c.showState(update)
-	require.Contains(t, copyValues(t, app, view), "127.0.0.1:44110")
+	require.Contains(t, copyValues(t, c.app, view), "127.0.0.1:44110")
 	require.Contains(t, labelText(view), c.T("forward.waiting"))
 	update.Result.Snapshot.Forwards = nil
 	c.showState(update)
 	require.Contains(t, labelText(view), c.T("paths.check"))
+	require.ElementsMatch(t, []string{"10.13.0.2", "fd13::2"}, copyValues(t, c.app, view))
 }
 
 func TestConnectionCardActivation(t *testing.T) {
@@ -310,7 +308,7 @@ func TestSwitchNetworkPreservesActiveConnection(t *testing.T) {
 	tapRow(t, c.window.Content(), c.T("network.list"))
 	tapRow(t, c.window.Canvas().Overlays().Top(), "one")
 	require.Nil(t, c.window.Canvas().Overlays().Top())
-	require.Equal(t, "id-1", app.Preferences().String(prefLastNetwork))
+	require.Equal(t, "id-1", app.Preferences().String(prefLastNetwork+c.store.Dir))
 	require.Equal(t, c.activeID, c.viewingID)
 	require.NoError(t, ctx.Err())
 	c.switchTo("id-2")

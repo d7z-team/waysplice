@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -294,13 +295,13 @@ func (s *signing) authorityMenu(anchor fyne.CanvasObject, a issuer.Authority) {
 	items := []*fyne.MenuItem{
 		fyne.NewMenuItemWithIcon(s.T("action.details"), theme.InfoIcon(), func() { s.inspect(issuer.Inspection{CA: a.Chain}) }),
 		fyne.NewMenuItemWithIcon(s.T("ca.chain"), theme.DocumentSaveIcon(), func() {
-			s.saveFile(sanitizeFilename(a.Name)+".pem", pki.EncodeCertificatesPEM(a.Chain), false)
+			s.saveFile(workspace.PortableName(a.Name)+".pem", pki.EncodeCertificatesPEM(a.Chain), false)
 		}),
 	}
 	if len(a.Key) > 0 {
 		items = append(items,
 			fyne.NewMenuItemWithIcon(s.T("ca.exportKey"), theme.DocumentSaveIcon(), func() {
-				s.saveFile(sanitizeFilename(a.Name)+".key", bytes.Clone(a.Key), true)
+				s.saveFile(workspace.PortableName(a.Name)+".key", bytes.Clone(a.Key), true)
 			}),
 			fyne.NewMenuItemWithIcon(s.T("ca.passwordChange"), theme.LoginIcon(), func() { s.keyForm(a, false) }),
 			fyne.NewMenuItemWithIcon(s.T("ca.removeKey"), theme.ContentRemoveIcon(), func() {

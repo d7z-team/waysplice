@@ -54,31 +54,19 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		settingValue = c.T("count.servers", n)
 	}
 
-	paths := widget.NewLabel("")
-	routes := widget.NewLabel(c.T("count.subnets", len(r.Info.Routes)))
-	valid := widget.NewLabel("")
-	fw := widget.NewLabel(c.T("firewall.disabled"))
+	firewall := c.T("firewall.disabled")
 	if rules := r.Info.Firewall; rules != nil {
-		fw.SetText(c.T("firewall.summary", len(rules.Inbound), len(rules.Outbound)))
+		firewall = c.T("firewall.summary", len(rules.Inbound), len(rules.Outbound))
 	}
 	list := container.New(layout.NewCustomPaddedVBoxLayout(0))
-	for _, item := range []struct {
-		name string
-		icon fyne.Resource
-		info *widget.Label
-		open func()
-	}{
-		{settingName, theme.SettingsIcon(), widget.NewLabel(settingValue), func() { c.connectionSettings(r) }},
-		{c.T("network.paths"), theme.ListIcon(), paths, func() { c.paths(r.ID) }},
-		{routeName, theme.StorageIcon(), routes, func() { c.routes(r, routeName) }},
-		{c.T("network.identity"), theme.AccountIcon(), valid, func() { c.identityDetails(r) }},
-		{c.T("network.firewall"), theme.ConfirmIcon(), fw, func() { c.firewall(r) }},
-	} {
-		if len(list.Objects) > 0 {
-			list.Add(widget.NewSeparator())
-		}
-		list.Add(newRowButton(item.name, item.icon, item.open).withLabel(item.info))
+	add := func(title, summary string, icon fyne.Resource, open func()) pairedLabel {
+		return newRowButton(title, icon, open).addSummaryTo(list, summary)
 	}
+	add(settingName, settingValue, theme.SettingsIcon(), func() { c.connectionSettings(r) })
+	paths := add(c.T("network.paths"), "", theme.ListIcon(), func() { c.paths(r.ID) })
+	add(routeName, c.T("count.subnets", len(r.Info.Routes)), theme.StorageIcon(), func() { c.routes(r, routeName) })
+	validity := add(c.T("network.identity"), "", theme.AccountIcon(), func() { c.identityDetails(r) })
+	add(c.T("network.firewall"), firewall, theme.ConfirmIcon(), func() { c.firewall(r) })
 	content.Add(card(panel, list))
 
 	lookup := widget.NewButtonWithIcon(c.T("network.lookup"), theme.SearchIcon(), func() { c.lookup(r.ID, netip.Addr{}) })
@@ -90,14 +78,11 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		remaining := time.Until(expiry)
 		switch {
 		case remaining <= 0:
-			valid.Importance = widget.DangerImportance
-			setLabelText(valid, c.T("label.expired"))
+			validity.setStatus(c.T("label.expired"), widget.DangerImportance)
 		case remaining <= 7*24*time.Hour:
-			valid.Importance = widget.WarningImportance
-			setLabelText(valid, c.T("count.days", int((remaining-1)/(24*time.Hour))+1))
+			validity.setStatus(c.T("count.days", int((remaining-1)/(24*time.Hour))+1), widget.WarningImportance)
 		default:
-			valid.Importance = widget.MediumImportance
-			setLabelText(valid, expiry.Local().Format(time.DateOnly))
+			validity.setStatus(expiry.Local().Format(time.DateOnly), widget.MediumImportance)
 		}
 		active := c.cancel != nil && c.activeID == r.ID
 		var snapshot localapi.Snapshot
@@ -116,10 +101,10 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		}
 		if snapshot.Node.Started && c.update.State != platform.Stopping {
 			lookup.Enable()
-			setLabelText(paths, c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
+			paths.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
 		} else {
 			lookup.Disable()
-			setLabelText(paths, c.T("paths.none"))
+			paths.setText(c.T("paths.none"))
 		}
 		if active || c.history.networkID == r.ID {
 			diag.Enable()
@@ -175,10 +160,7 @@ func (c *client) statusCard(r profile.Record) *connectionCard {
 		if state == platform.Failed || state == platform.Unauthorized {
 			importance = widget.DangerImportance
 		}
-		if hint.Text != text || hint.Importance != importance {
-			hint.Importance = importance
-			hint.SetText(text)
-		}
+		setLabelStatus(hint, text, importance)
 	}
 	c.refreshTime = func() {
 		if c.activeID == r.ID && c.update.State == platform.Online {
@@ -236,10 +218,7 @@ func (c *client) statusCard(r profile.Record) *connectionCard {
 		} else {
 			hero.Enable()
 		}
-		if action.Text != caption || action.Importance != importance {
-			action.Importance = importance
-			action.SetText(caption)
-		}
+		setLabelStatus(action, caption, importance)
 	})
 	return hero
 }

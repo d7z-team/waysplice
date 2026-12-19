@@ -14,15 +14,19 @@ import (
 
 // Config denies new traffic in each direction unless a rule matches.
 type Config struct {
-	Inbound, Outbound []Rule
+	Inbound  []Rule `yaml:",omitempty"`
+	Outbound []Rule `yaml:",omitempty"`
 }
 
 // Rule requires every specified condition, including every group. Port is
 // the destination port. LocalCIDR defaults to the two local primary addresses.
 type Rule struct {
-	Proto, Port           string
-	Groups                []string
-	Peer, CIDR, LocalCIDR string
+	Proto     string   `yaml:",omitempty"`
+	Port      string   `yaml:",omitempty"`
+	Groups    []string `yaml:",omitempty"`
+	Peer      string   `yaml:",omitempty"`
+	CIDR      string   `yaml:",omitempty"`
+	LocalCIDR string   `yaml:"local_cidr,omitempty"`
 }
 
 // Equal compares rule lists in order. A nil configuration disables filtering,

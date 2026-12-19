@@ -68,7 +68,7 @@ func EncodeKeyPEM(key crypto.Signer, password string) ([]byte, error) {
 
 // ParseKeyPEM decodes one plain or PBES2-encrypted PKCS#8 PEM signing key.
 func ParseKeyPEM(data []byte, password string) (crypto.Signer, error) {
-	if !bytes.HasPrefix(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+	if !keyfile.Encrypted(data) {
 		der, err := keyfile.Decode(data, "PRIVATE KEY")
 		if err != nil {
 			return nil, err
@@ -81,23 +81,11 @@ func ParseKeyPEM(data []byte, password string) (crypto.Signer, error) {
 		return nil, err
 	}
 	defer clear(der)
-	var envelope encryptedPrivateKey
-	if rest, err := asn1.Unmarshal(der, &envelope); err != nil || len(rest) != 0 || !envelope.Algorithm.OID.Equal(oidPBES2) {
-		return nil, errors.New("expected a PBES2 encrypted private key")
+	if err := validateEncryptedDER(der); err != nil {
+		return nil, err
 	}
-	params := &envelope.Algorithm.Params
-	if !params.KDF.OID.Equal(signingKDF.OID()) || !params.Cipher.OID.Equal(pkcs8.AES256CBC.OID()) {
-		return nil, errors.New("expected PBKDF2 and AES-256-CBC for the key")
-	}
-	kdf := &params.KDF.Params
-	canonical, err := asn1.Marshal(envelope)
-	if err != nil || !bytes.Equal(canonical, der) || len(password) == 0 ||
-		len(kdf.Salt) != signingKDF.SaltSize || kdf.Iterations < signingKDF.IterationCount || kdf.Iterations > 2_000_000 ||
-		!kdf.PRF.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}) || !bytes.Equal(kdf.PRF.Parameters.FullBytes, asn1.NullBytes) {
-		return nil, errors.New("invalid key derivation parameters")
-	}
-	if len(params.Cipher.IV) != aes.BlockSize || len(envelope.Data) == 0 || len(envelope.Data)%aes.BlockSize != 0 {
-		return nil, errors.New("invalid AES-CBC parameters for the key")
+	if password == "" {
+		return nil, errors.New("encrypted private key requires a password")
 	}
 	secret := []byte(password)
 	defer clear(secret)
@@ -110,4 +98,36 @@ func ParseKeyPEM(data []byte, password string) (crypto.Signer, error) {
 		return nil, errors.New("signing key required")
 	}
 	return signer, nil
+}
+
+// ValidateEncryptedKeyPEM checks the encrypted PKCS#8 envelope without unlocking the key.
+func ValidateEncryptedKeyPEM(data []byte) error {
+	der, err := keyfile.Decode(data, encryptedKeyLabel)
+	if err != nil {
+		return err
+	}
+	defer clear(der)
+	return validateEncryptedDER(der)
+}
+
+func validateEncryptedDER(der []byte) error {
+	var envelope encryptedPrivateKey
+	if rest, err := asn1.Unmarshal(der, &envelope); err != nil || len(rest) != 0 || !envelope.Algorithm.OID.Equal(oidPBES2) {
+		return errors.New("expected a PBES2 encrypted private key")
+	}
+	params := &envelope.Algorithm.Params
+	if !params.KDF.OID.Equal(signingKDF.OID()) || !params.Cipher.OID.Equal(pkcs8.AES256CBC.OID()) {
+		return errors.New("expected PBKDF2 and AES-256-CBC for the key")
+	}
+	kdf := &params.KDF.Params
+	canonical, err := asn1.Marshal(envelope)
+	if err != nil || !bytes.Equal(canonical, der) ||
+		len(kdf.Salt) != signingKDF.SaltSize || kdf.Iterations < signingKDF.IterationCount || kdf.Iterations > 2_000_000 ||
+		!kdf.PRF.Algorithm.Equal(asn1.ObjectIdentifier{1, 2, 840, 113549, 2, 9}) || !bytes.Equal(kdf.PRF.Parameters.FullBytes, asn1.NullBytes) {
+		return errors.New("invalid key derivation parameters")
+	}
+	if len(params.Cipher.IV) != aes.BlockSize || len(envelope.Data) == 0 || len(envelope.Data)%aes.BlockSize != 0 {
+		return errors.New("invalid AES-CBC parameters for the key")
+	}
+	return nil
 }

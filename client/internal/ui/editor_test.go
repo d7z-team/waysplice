@@ -3,6 +3,8 @@ package ui
 import (
 	"errors"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -37,6 +39,11 @@ func editingClient(t *testing.T) *client {
 	c.window.Resize(fyne.NewSize(410, 700))
 	c.records = []profile.Record{r}
 	c.showHome()
+	t.Cleanup(func() {
+		if c.nav != nil && c.nav.cancelExpiry != nil {
+			c.nav.cancelExpiry()
+		}
+	})
 	return c
 }
 
@@ -217,12 +224,16 @@ func TestDefaultRouteStatusWhileEditing(t *testing.T) {
 	require.Contains(t, labelText(e.content), c.T("route.waiting"))
 	test.Tap(button(t, e.content, c.T("action.delete")))
 	require.Contains(t, labelText(e.content), c.T("scope.split"))
-	u.Result.Snapshot.Exits[0].Advertised = 1
-	c.showState(u)
-	require.Contains(t, labelText(e.content), c.T("label.discovered"))
-	u.Result.Snapshot.Exits[0].Established = 1
+	u.Result.Snapshot.Exits = []waysplice.ExitStatus{{Prefix: prefix, Advertised: 1, Established: 1}}
 	c.showState(u)
 	require.Contains(t, labelText(e.content), c.T("route.established"))
+	u.Result.Snapshot.Exits = []waysplice.ExitStatus{{Prefix: prefix, Advertised: 1}}
+	c.showState(u)
+	require.Contains(t, labelText(e.content), c.T("label.discovered"))
+	c.showState(platform.Update{State: platform.Recovering})
+	require.NotContains(t, labelText(e.content), c.T("route.current"))
+	c.showState(u)
+	require.Contains(t, labelText(e.content), c.T("label.discovered"))
 	require.True(t, e.dirty())
 	test.Tap(e.undo)
 	require.Contains(t, labelText(e.content), c.T("scope.default", "IPv4"))
@@ -246,7 +257,8 @@ func TestPolicyWriteFailure(t *testing.T) {
 			c.activeID = old.ID
 			stopped := false
 			c.cancel = func() { stopped = true }
-			c.store = profile.Store{Dir: t.TempDir(), Protect: func([]byte) ([]byte, error) { return nil, errors.New("disk full") }}
+			c.store = profile.Store{Dir: filepath.Join(t.TempDir(), "unwritable")}
+			require.NoError(t, os.WriteFile(c.store.Dir, []byte("file"), 0o600))
 			next := old
 			if category == profile.Firewall {
 				next.Profile.Firewall = &firewall.Config{}
@@ -289,7 +301,7 @@ func TestPolicyWriteFailure(t *testing.T) {
 				c.showState(platform.Update{State: platform.Idle})
 				require.False(t, c.page.submit.Disabled())
 			}
-			require.Contains(t, c.page.message.Text, "disk full")
+			require.Contains(t, c.page.message.Text, "unwritable")
 			require.False(t, c.busy)
 			require.Equal(t, old, c.records[0])
 		})
@@ -299,21 +311,29 @@ func TestPolicyWriteFailure(t *testing.T) {
 func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	c := editingClient(t)
 	r := c.records[0]
-	c.activeID, c.history.networkID = r.ID, r.ID
-	u := platform.Update{State: platform.Waiting}
+	c.activeID, c.history.networkID, c.cancel = r.ID, r.ID, func() {}
+	u := platform.Update{State: platform.Online}
+	defer c.syncTicker(false)
 	u.Result.Snapshot.Node.Started = true
+	u.Result.Snapshot.DirectPaths, u.Result.Snapshot.RelayPaths = 12, 3
 	u.Result.Snapshot.Traffic.ReceivedBytes = 12345
 	u.Result.Snapshot.Node.LastError = "dial tcp 192.0.2.3:8443: timeout"
 	u.Result.Snapshot.Node.ListenerErrors = map[string]string{"udp4": "bind 192.0.2.3:4242: address in use"}
 	c.showState(u)
+	require.Contains(t, labelText(c.window.Content()), c.T("paths.summary", 12, 3))
+	u.Result.Snapshot.DirectPaths = 1
+	c.showState(u)
 	c.showState(platform.Update{State: platform.Recovering})
-	c.activeID = ""
+	c.cancel, c.activeID = nil, ""
 	c.showState(platform.Update{State: platform.Idle})
-	c.diagnostics(r)
+	require.Contains(t, labelText(c.window.Content()), c.T("paths.none"))
+	test.Tap(button(t, c.window.Content(), c.T("network.diagnostics")))
+	require.Contains(t, labelText(c.page.content), c.T("paths.summary", 1, 3))
 	copyLog := button(t, c.page.content, c.T("diagnostics.copy"))
 	runWithFeedback(t, func() { test.Tap(copyLog) })
 	log := c.app.Clipboard().Content()
 	require.Contains(t, log, "received_bytes=12345")
+	require.Contains(t, log, "direct_paths=1 relay_paths=3")
 	require.Contains(t, log, "snapshot=")
 	require.Contains(t, log, "last_dial_failed=true")
 	require.Contains(t, log, "listener_errors=1")

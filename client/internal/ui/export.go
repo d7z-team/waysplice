@@ -3,11 +3,11 @@ package ui
 import (
 	"errors"
 	"io"
-	"strings"
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -56,20 +56,14 @@ func (c *client) copyAndExport(copyLabel, exportLabel, filename string, value fu
 	return container.New(&actionLayout{equal: true}, copyButton, export)
 }
 
-func sanitizeFilename(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return "node"
-	}
-	replacer := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "-", "?", "-", "\"", "-", "<", "-", ">", "-", "|", "-")
-	return replacer.Replace(name)
-}
-
 func (c *client) exportProfile(rec profile.Record) {
 	options := widget.NewRadioGroup([]string{c.T("export.yaml"), c.T("export.archive")}, nil)
 	options.Required = true
 	options.SetSelected(options.Options[0])
 	warning := bodyText(c.T("export.secret"))
+	if rec.Locked() {
+		warning.SetText(c.T("export.encrypted"))
+	}
 	warning.Importance = widget.WarningImportance
 	warning.Hide()
 	d := c.newDialog(c.T("export.title"), c.T("action.save"), container.NewVBox(options, warning))
@@ -91,7 +85,7 @@ func (c *client) exportProfile(rec profile.Record) {
 		var err error
 		withKey := options.Selected == options.Options[1]
 		if withKey {
-			name = sanitizeFilename(rec.Name) + ".waysplice"
+			name = workspace.PortableName(rec.Name) + ".waysplice"
 			data, err = p.ExportArchive()
 		} else {
 			data, err = p.ExportYAML()

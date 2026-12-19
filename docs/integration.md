@@ -3,7 +3,7 @@
 | 宿主已有的输入 | 接入方式 |
 | --- | --- |
 | 独立 `node.yml` 或完整配置包 | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
-| 内存中的 YAML 和 PEM | 用 `service.InspectProfile` 预检，`service.Options.Profile` 提供[部署快照](#内存部署)。 |
+| 内存中的 YAML 和 PEM | 用 `service.Options.Profile` 提供[部署快照](#内存部署)，由 `service.Check` 或 `service.Start` 加载。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
 
 ## 通过 service 运行节点
@@ -34,19 +34,19 @@ return svc.Wait()
 
 ### 内存部署
 
-[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。可传入部分归档，独立 YAML 只设置 `Config`，并补上模式和监听默认值。用 `profile.MissingFile()` 检查缺件，补齐 [`service.Profile`](../service/profile.go) 的 YAML 和四份 PEM 后，用 `info, err := service.InspectProfile(ctx, profile)` 离线校验。
+[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。独立 YAML 只设置 `Config`，并补上模式和监听默认值。部分归档用 `profile.MissingFile()` 检查缺件，启动前补齐 YAML 和四份 PEM。
+
+设置 `Options.Profile` 后，服务忽略路径，预检、启动和重载各读取一次不可变快照。加载加密私钥时，每次都调用宿主提供的 `readPassword() (string, error)`。
 
 ```go
-opts := service.Options{Profile: func() *service.Profile { return profile }}
-svc, err := service.Start(ctx, "", opts)
-if err != nil {
-    return err
+opts := service.Options{
+    Profile:     func() *service.Profile { return profile },
+    KeyPassword: readPassword,
 }
-defer svc.Close()
-return svc.Wait()
+return service.Check(ctx, "", opts)
 ```
 
-`Options.Profile` 覆盖文件路径，启动和每次重载各调用一次。需要重载时，由宿主同步发布新的不可变快照。解析失败时保留当前部署，解析成功后[逐项应用变更](serve-config.md#配置生效范围)。
+启动时将同一组选项传给 `service.Start(ctx, "", opts)`。明文私钥可省略 `KeyPassword`，并用 `service.InspectProfile(ctx, profile)` 读取部署详情。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[加密配置包示例](../examples/vpn/main.go)
 
 | 宿主操作 | API 语义 |
 | --- | --- |
@@ -55,7 +55,7 @@ return svc.Wait()
 | 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发，方向使用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[YAML 写法](serve-config.md#端口转发) |
 | 判断是否重启 | `info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
 
-保存前用 `profile.CheckArchiveSize()` 检查导出大小。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断归档是否超限。`profile.ExportYAML()` 输出合并本机设置的独立配置，`profile.ExportArchive()` 输出含明文私钥的完整 ZIP。由宿主保护文件并管理 DNS。[导出示例](../examples/vpn/main.go) · [签发端预检与交付](pki.md#签发端预检与交付)
+保存前用 `profile.CheckArchiveSize()` 检查导出大小。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断归档是否超限。`profile.ExportYAML()` 输出合并本机设置的独立配置，`profile.ExportArchive()` 原样保留节点私钥及其加密状态。由宿主保护文件并管理 DNS。
 
 ### 接入宿主 VPN 接口
 
@@ -75,7 +75,7 @@ return svc.Wait()
 ### 节点生命周期
 
 1. `waysplice.New(ctx, opts)` 成功后节点接管传入的套接字和监听器，失败时由宿主关闭。创建成功即安排 `defer node.Close()`。
-2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能连接、查询和写包。`ControlStatus().Ready` 表示本机获准收发，连接状态另看[路径](#运行状态)。
+2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。`ControlStatus().Ready` 表示本机获准收发，连接状态另看[路径](#运行状态)。
 3. 单次拨号使用独立超时。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
 
 [双节点示例](../examples/quickstart/main.go)可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
@@ -95,7 +95,7 @@ return svc.Wait()
 
 ### 按分组放行
 
-签发时填写 `pki.GrantProfile` 中的 `Scope.Groups`。在服务端导入 `gopkg.d7z.net/waysplice/firewall`，用以下配置只允许 `Clients` 访问本机 UDP 8053。回包自动放行。[可运行示例](../examples/netstack/main.go)
+签发时填写 `pki.GrantProfile` 中的 `Scope.Groups`。在接收端导入 `gopkg.d7z.net/waysplice/firewall`，用以下配置只允许 `Clients` 访问本机 UDP 8053。回包自动放行。[可运行示例](../examples/netstack/main.go)
 
 ```go
 opts.Firewall = &firewall.Config{
@@ -111,7 +111,7 @@ opts.Firewall = &firewall.Config{
 
 ### 只通告指定物理端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经过筛选、去重后合计最多 16 项。监听地址和 NAT 观测只占用剩余空间。可在启动前将两条证书链传给 `Options.ValidateDeployment` 检查[通告容量](pki.md#签名对象-api)。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经过筛选、去重后合计最多 16 项。监听地址和 NAT 观测只占用剩余空间。启动前将两条链放入 `Options.Auth.Certificates`，再用 `Options.ValidateDeployment` 检查[通告容量](pki.md#签发端预检与交付)。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -126,8 +126,9 @@ opts.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool
 
 ## 热加载与宿主授权
 
-1. 用 `tls.LoadX509KeyPair` 将身份叶、中间 CA 和对应私钥载入 `LocalCertificates.Node`。用 `pki.ParseCertificatesPEM` 读取授权链，按授权叶、可选站点 CA、集群 CA 的顺序把各证书的 `Raw` 放入 `LocalCertificates.Grant`。[签发与验证](pki.md#go-签发与验证)
-2. 换证时调用 `node.ReloadCertificates(ctx, set)` 提交整组材料，验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对双方的身份与授权序列号。
+1. 将[身份链](pki.md#签发证书)和私钥放入 `LocalCertificates.Node`。明文私钥可用 `tls.LoadX509KeyPair`。加密 PKCS#8 用 `pki.ParseKeyPEM` 解锁，将返回的签名器赋给 `Node.PrivateKey`，按顺序将身份链 DER 填入 `Node.Certificate`。
+2. 用 `pki.ParseCertificatesPEM` 读取授权链，按授权叶、可选站点 CA、集群 CA 的顺序把各证书的 `Raw` 放入 `LocalCertificates.Grant`。
+3. 换证时调用 `node.ReloadCertificates(ctx, set)` 提交整组材料，验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对双方的身份与授权序列号。
 
 `New` 离线校验证书，`Start` 后按两条链的声明取得[吊销证据](pki.md#吊销检查)。`Auth.RevocationCacheDir` 留空使用内存，指定私有目录可跨重启复用。自定义 `Transport.DialTCP` 应支持域名和 IP，并让 DNS 走同一物理路径。
 
@@ -171,9 +172,7 @@ if err := node.Revalidate(ctx); err != nil {
 
 拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。并发拨号可共享尝试，各调用方独立取消等待。连接成功表示本机已完成登记。对端尚未登记时，经该邻居查询可能返回 `ErrPeerUnavailable`，可在期限内重试。
 
-### 在首个业务包前预连接
-
-调用 `ConnectPeerID` 等待获准路径，用 `PreferredPath` 检查当前传输。按需连接丢失后，可再次连接或向主地址发包触发建链。物理入口用首次连接返回的 ID 和 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 `static_peers` 自动重拨。
+用 `PreferredPath` 检查当前传输，向主地址发包也会触发建链。物理入口用首次连接返回的 ID 和 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 `static_peers` 自动重拨。
 
 ### 按地址发现成员和下游网关
 
@@ -246,7 +245,7 @@ opts.InboundCircuitLimits = waysplice.InboundCircuitLimits{
 opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 ```
 
-入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务默认取总量的一半并向上取整。[配置参考](serve-config.md#连接与带宽上限)
+入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务另有[每邻居上限](serve-config.md#连接与带宽上限)。
 
 `BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
 

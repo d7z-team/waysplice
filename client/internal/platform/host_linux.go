@@ -19,8 +19,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var protect, unprotect func([]byte) ([]byte, error)
-
 func listen() (net.Listener, func(), error) {
 	dir, err := os.MkdirTemp("/tmp", "waysplice-")
 	if err != nil {
