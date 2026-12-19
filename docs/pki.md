@@ -19,9 +19,9 @@
 
 ### 部署检查
 
-- 每份证书链或 CSR 文件最多 4 MiB，单个 PKCS#8 私钥文件最多 64 KiB。私钥用单个 PEM 块。客户端保存 CA 私钥时须设置口令。[CLI 口令选项](cli.md#密钥口令) · [配置包大小限制](serve-config.md#客户端配置包)
+- 单独读取的证书链或 CSR 文件最多 4 MiB，PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。打包时还须满足[整包大小限制](serve-config.md#客户端配置包)。[CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
 - 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
-- 两条链分别合格后，含证书、端点、路由和签名的完整介绍仍须能装入控制帧。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
+- 完整的签名介绍还须为转发路径和查询签名留出空间。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
 
 ### 为客户端打包
 
@@ -78,7 +78,9 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 `waysplice.CheckCredentialSize` 分别检查[两条链的容量](#部署检查)。成员部署用 `service.InspectTemplate` 预检，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后还会核对固定集群 CA、成员公钥、授权范围和控制帧容量。再提供普通根时会检查两条链到根的签名和用途。调用者须独立确认根的可信性，运行时另行检查当前准入资格。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
 
-`profile.ExportTemplate(nil)` 合并部署配置，可传 `service.TemplateOptions` 调整监听端口、通告路由和 VIP。首次交付时设置 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`，换证时只设置 `Node` 和 `Grant`。`profile.ExportSigned()` 生成的归档不含私钥。[申请端导入](client.md#导入与换证)
+`profile.ExportTemplate(nil)` 合并部署配置。传入 `service.TemplateOptions` 时，`Advertise` 和 `AnycastIPs` 替换原列表，留空会清空通告。`UDPPort` 留空保留原监听，指定端口则改用 UDP 监听，0 恢复自动监听。
+
+首次交付时设置 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`，换证时只设置 `Node` 和 `Grant`。`profile.ExportSigned()` 生成的归档不含私钥。[申请端导入](client.md#导入与换证)
 
 ## 证书规范
 

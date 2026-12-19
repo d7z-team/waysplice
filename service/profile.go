@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/policyyaml"
 	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/pki"
 )
@@ -159,6 +160,9 @@ func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (Prof
 	if err = c.configure(p); err != nil {
 		return info, err
 	}
+	if _, err := settings.Trust.deniedPeers(); err != nil {
+		return info, err
+	}
 	var set deploymentCredentials
 	if len(p.Node)+len(p.Grant) > 0 {
 		if err := set.readChains(settings.PKI, p); err != nil {
@@ -237,7 +241,7 @@ func (info ProfileInfo) StartupChanges(next ProfileInfo) []string {
 
 func (p *Profile) pathPolicy(c *settings) (waysplice.PathPolicy, error) {
 	if p == nil || p.PathPolicy == nil {
-		return c.PathPolicy.parse()
+		return policyyaml.DecodePaths(c.PathPolicy)
 	}
 	policy := *p.PathPolicy
 	policy.Peers = maps.Clone(policy.Peers)
@@ -246,7 +250,7 @@ func (p *Profile) pathPolicy(c *settings) (waysplice.PathPolicy, error) {
 
 func (p *Profile) firewall(c *settings) (*firewall.Config, error) {
 	if p == nil || (!p.DisableFirewall && p.Firewall == nil) {
-		return parseFirewall(c.Firewall)
+		return policyyaml.DecodeFirewall(c.Firewall, policyyaml.GroupCSV)
 	}
 	if p.DisableFirewall {
 		return nil, nil //nolint:nilnil // An absent filter allows all authenticated IP traffic.

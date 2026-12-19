@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/ipdevice"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -28,13 +29,12 @@ func (o Options) openNative(n *waysplice.Node, mtu uint32, routes []netip.Prefix
 	}
 	req.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_TUN_EXCL)
 	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, req); err != nil {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("create %s: %w", req.Name(), err)
+		return nil, errors.Join(fmt.Errorf("create %s: %w", req.Name(), err), ipdevice.WrapCleanupError(unix.Close(fd)))
 	}
 	f := &linuxDevice{File: os.NewFile(uintptr(fd), req.Name())}
 	defer func() {
 		if result != nil {
-			result = errors.Join(result, f.Close())
+			result = errors.Join(result, ipdevice.WrapCleanupError(f.Close()))
 		}
 	}()
 	if o.PolicyMark != 0 {

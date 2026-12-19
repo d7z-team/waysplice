@@ -41,22 +41,6 @@ func (m PathMode) String() string {
 	}
 }
 
-func (m PathMode) MarshalYAML() (any, error) { return m.String(), nil }
-
-func (m *PathMode) UnmarshalYAML(decode func(any) error) error {
-	var value string
-	if err := decode(&value); err != nil {
-		return err
-	}
-	for _, mode := range []PathMode{Auto, DirectOnly, RelayOnly, Blocked} {
-		if value == mode.String() {
-			*m = mode
-			return nil
-		}
-	}
-	return fmt.Errorf("invalid path mode %q", value)
-}
-
 func (m PathMode) intersect(other PathMode) PathMode {
 	switch {
 	case m == Auto:
@@ -74,6 +58,11 @@ func (m PathMode) intersect(other PathMode) PathMode {
 type PathPolicy struct {
 	Default PathMode
 	Peers   map[netip.Addr]PathMode
+}
+
+// Equal compares the default mode and all configured exceptions.
+func (p PathPolicy) Equal(other PathPolicy) bool {
+	return p.Default == other.Default && maps.Equal(p.Peers, other.Peers)
 }
 
 // Validate checks the policy against the cluster's primary address plan.
@@ -150,7 +139,7 @@ func (n *Node) peerPathModesLocked(peer PeerID, addresses pki.Addresses) (config
 			addresses = member.addresses()
 		} else {
 			now := time.Now()
-			if intro := n.discovered[peer]; now.Before(intro.authorizedUntil) {
+			if intro := n.introductions.byPeer[peer]; now.Before(intro.authorizedUntil) {
 				addresses = intro.Addresses
 			} else if paths := n.peers[peer]; paths != nil {
 				for _, s := range paths.sessions {
@@ -273,9 +262,9 @@ type deniedEndpoint struct {
 func (n *Node) prunePaths() {
 	n.mu.Lock()
 	now := time.Now()
-	for peer, intro := range n.discovered {
+	for peer, intro := range n.introductions.byPeer {
 		if !now.Before(intro.authorizedUntil) {
-			n.forgetIntroductionLocked(peer, intro)
+			n.introductions.remove(peer, intro)
 		}
 	}
 	for ep, entry := range n.deniedUDP {
@@ -393,7 +382,7 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 	if restricted {
 		return false
 	}
-	for a, until := range n.introduced[key] {
+	for a, until := range n.introductions.byEndpoint[key] {
 		mode := n.peerPathModeLocked(a)
 		if time.Now().Before(until) && !mode.allowsDirect() {
 			return false

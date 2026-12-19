@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
-	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -146,7 +146,7 @@ func (v *Vault) checkRecord(r Record) error {
 }
 
 func (v *Vault) Reserve(cluster, name string, pair pki.Addresses) error {
-	if !profile.ValidName(name) {
+	if !workspace.ValidDisplayName(name) {
 		return i18n.Problem{Code: "error.name"}
 	}
 	r := Record{ClusterID: cluster, GrantID: cluster, Name: name, Issued: time.Now(), Member: pki.Identity{Addresses: pair}}
@@ -164,7 +164,7 @@ type Request struct {
 
 func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	r := req.Record
-	if !profile.ValidName(r.Name) {
+	if !workspace.ValidDisplayName(r.Name) {
 		return Record{}, nil, i18n.Problem{Code: "error.name"}
 	}
 	csr, err := pki.ParseCSR(r.CSR)
@@ -261,7 +261,7 @@ func (v *Vault) Issue(req Request, nodePass, grantPass string) (Record, error) {
 }
 
 func (r Record) checkReferences(cas map[string]Authority) error {
-	if !profile.ValidName(r.Name) || r.Issued.IsZero() {
+	if !workspace.ValidDisplayName(r.Name) || r.Issued.IsZero() {
 		return zip.ErrFormat
 	}
 	if len(r.CSR) == 0 {

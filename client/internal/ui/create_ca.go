@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
+	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -89,7 +90,7 @@ func (s *signing) grantGroups(body *fyne.Container, a issuer.Authority, initial 
 			known = append(known, old.Member.Groups...)
 		}
 	}
-	suggestions, list := s.ruleGroups(emptyTemplate, initial, known...)
+	suggestions, list := s.ruleGroups(profile.Record{}, initial, known...)
 	body.Add(suggestions)
 	body.Add(list.Container)
 	return list, list.values

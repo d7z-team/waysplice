@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
-	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 )
@@ -161,7 +161,7 @@ func ParseAuthority(chain []*x509.Certificate, now time.Time) (Authority, error)
 	}
 	a.Chain = chain
 	a.Name = chain[0].Subject.CommonName
-	if !profile.ValidName(a.Name) {
+	if !workspace.ValidDisplayName(a.Name) {
 		a.Name = "CA " + a.ID()[:12]
 	}
 	a.Role = Root
@@ -180,7 +180,7 @@ func ParseAuthority(chain []*x509.Certificate, now time.Time) (Authority, error)
 }
 
 func (a Authority) checkMetadata() error {
-	if !profile.ValidName(a.Name) {
+	if !workspace.ValidDisplayName(a.Name) {
 		return i18n.Problem{Code: "error.name"}
 	}
 	if len(a.Key) > 0 {
@@ -302,7 +302,7 @@ func (r CARequest) generateKey() (crypto.Signer, []byte, error) {
 }
 
 func (v *Vault) CreateRoot(root CARequest, cluster *CARequest) (Authority, error) {
-	if !profile.ValidName(root.Name) {
+	if !workspace.ValidDisplayName(root.Name) {
 		return Authority{}, i18n.Problem{Code: "error.name"}
 	}
 	if len(root.CSR) > 0 {
@@ -339,7 +339,7 @@ func (v *Vault) CreateRoot(root CARequest, cluster *CARequest) (Authority, error
 }
 
 func (v *Vault) CreateChild(parent pki.Issuer, r CARequest) (Authority, error) {
-	if !profile.ValidName(r.Name) {
+	if !workspace.ValidDisplayName(r.Name) {
 		return Authority{}, i18n.Problem{Code: "error.name"}
 	}
 	var csr *x509.CertificateRequest

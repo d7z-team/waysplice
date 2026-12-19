@@ -68,7 +68,7 @@ func Open(n *waysplice.Node, o Options) (_ *Device, result error) {
 	}
 	defer func() {
 		if result != nil {
-			result = errors.Join(result, link.Close())
+			result = errors.Join(result, ipdevice.WrapCleanupError(link.Close()))
 		}
 	}()
 	if o.Configure != nil {
@@ -99,5 +99,6 @@ type Device struct {
 // Run transfers datagrams until cancellation, Close or a device error.
 func (d *Device) Run(ctx context.Context) error { return d.device.Run(ctx) }
 
-// Close releases the interface and wakes pending I/O.
-func (d *Device) Close() { d.device.Close() }
+// Close releases the interface and wakes pending I/O. It returns the same
+// cleanup result on every call, even if Run has already stopped.
+func (d *Device) Close() error { return d.device.Close() }

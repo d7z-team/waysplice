@@ -8,10 +8,9 @@ import (
 	"io/fs"
 	"net/netip"
 	"slices"
-	"strings"
 
-	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
+	"gopkg.d7z.net/waysplice/internal/policyyaml"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -110,47 +109,23 @@ func ReadProfile(in io.Reader) (*Profile, error) {
 }
 
 func (c *settings) marshalConfig(p *Profile) ([]byte, error) {
-	if p != nil && p.PathPolicy != nil {
-		policy := p.PathPolicy
-		c.PathPolicy = pathSettings{Default: policy.Default.String(), Peers: make(map[string]string, len(policy.Peers))}
-		for ip, mode := range policy.Peers {
-			c.PathPolicy.Peers[ip.String()] = mode.String()
-		}
-	}
-	if _, err := c.PathPolicy.parse(); err != nil {
+	paths, err := p.pathPolicy(c)
+	if err != nil {
 		return nil, fmt.Errorf("path_policy: %w", err)
 	}
 	filter, err := p.firewall(c)
 	if err != nil {
 		return nil, err
 	}
-	type rule struct {
-		Proto, Port, Peer, Groups, CIDR string `yaml:",omitempty"`
-		LocalCIDR                       string `yaml:"local_cidr,omitempty"`
-	}
-	type rules struct {
-		Inbound, Outbound []rule `yaml:",omitempty"`
-	}
-	out := struct {
+	data, err := yaml.Marshal(struct {
 		nodeFields `yaml:",inline"`
-		Firewall   *rules `yaml:",omitempty"`
-	}{nodeFields: c.nodeFields}
-	if filter != nil {
-		// Validate before joining group names so a malformed selector cannot
-		// change meaning when another host reads the exported file.
-		if _, err := firewall.Compile(filter); err != nil {
-			return nil, err
-		}
-		encode := func(src []firewall.Rule) []rule {
-			dst := make([]rule, len(src))
-			for i, r := range src {
-				dst[i] = rule{Proto: r.Proto, Port: r.Port, Peer: r.Peer, Groups: strings.Join(r.Groups, ","), CIDR: r.CIDR, LocalCIDR: r.LocalCIDR}
-			}
-			return dst
-		}
-		out.Firewall = &rules{Inbound: encode(filter.Inbound), Outbound: encode(filter.Outbound)}
-	}
-	data, err := yaml.Marshal(out)
+		PathPolicy policyyaml.PathPolicy    `yaml:"path_policy,omitempty"`
+		Firewall   *policyyaml.NodeFirewall `yaml:",omitempty"`
+	}{
+		nodeFields: c.nodeFields,
+		PathPolicy: policyyaml.PathPolicy(paths),
+		Firewall:   (*policyyaml.NodeFirewall)(filter),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +174,7 @@ func (p *Profile) exportConfig(standalone bool, options *TemplateOptions) ([]byt
 	return c.marshalConfig(p)
 }
 
-// CheckArchiveSize verifies the original files and the deployment with local overrides.
+// CheckArchiveSize checks the size limit before and after applying local overrides.
 func (p Profile) CheckArchiveSize() error {
 	if err := limits.Profile.Check(p.size()); err != nil {
 		return err

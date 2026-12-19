@@ -232,11 +232,16 @@ func TestVPNRetainsForwardRules(t *testing.T) {
 
 func TestLocalOverrideOrder(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443, tcp://192.0.2.2:443]")
+	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443, 'tcp://[2001:db8::1]:443']")
 	r, err := Import(t.Context(), archive(t, files), nil)
 	require.NoError(t, err)
 	edit := r
-	edit.Profile.Entrypoints = &[]string{r.Base.Entrypoints[1], r.Base.Entrypoints[0]}
+	alias := "tcp://[2001:db8:0::1]:443"
+	edit.Profile.Entrypoints = &[]string{r.Base.Entrypoints[0], alias, alias}
+	require.NoError(t, edit.Inspect(t.Context()))
+	require.Nil(t, edit.Profile.Entrypoints)
+	require.Equal(t, SaveOnly, r.ChangeTo(edit))
+	edit.Profile.Entrypoints = &[]string{alias, r.Base.Entrypoints[0]}
 	require.NoError(t, edit.Inspect(t.Context()))
 	require.Equal(t, SaveOnly, r.ChangeTo(edit))
 	store := Store{Dir: t.TempDir()}
@@ -496,7 +501,14 @@ func TestEncryptedNetwork(t *testing.T) {
 	require.NoError(t, err)
 	encrypted, err := pki.EncodeKeyPEM(key, "secret")
 	require.NoError(t, err)
-	files["pki/node.key"] = encrypted
+	config := files["node.yml"]
+	files["node.yml"] = []byte("trust: {deny_peers: ['" + strings.Repeat("0", 64) + "']}")
+	for _, keyPEM := range [][]byte{files["pki/node.key"], encrypted} {
+		files["pki/node.key"] = keyPEM
+		_, err = Import(ctx, archive(t, files), nil)
+		require.ErrorContains(t, err, "trust.deny_peers")
+	}
+	files["node.yml"] = config
 	rec, err := Import(ctx, archive(t, files), nil)
 	require.NoError(t, err)
 	require.True(t, rec.Locked())
@@ -511,9 +523,9 @@ func TestEncryptedNetwork(t *testing.T) {
 	dir := filepath.Join(store.Dir, "networks", rec.ID)
 	onDisk, err := workspace.Read(dir)
 	require.NoError(t, err)
-	var cfg settings
+	var cfg struct{ Name string }
 	require.NoError(t, workspace.Decode(onDisk["client.yml"], &cfg))
-	require.Equal(t, settings{Name: rec.Name}, cfg)
+	require.Equal(t, rec.Name, cfg.Name)
 	require.Equal(t, encrypted, onDisk["pki/node.key"])
 	keyPath := filepath.Join(dir, "pki", "node.key")
 	old, err := os.Stat(keyPath)
@@ -588,4 +600,57 @@ func TestDirectoryNamesAndExternalEdits(t *testing.T) {
 	records, err = store.Load(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, "External", records[0].Name)
+}
+
+func TestLocalPolicyValidation(t *testing.T) {
+	ctx := t.Context()
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("{}")
+	for _, policy := range []string{
+		"path_policy: null",
+		"path_policy: {default: null}",
+		"path_policy: {peers: {'fd13::3': direct-only, 'fd13:0::3': relay-only}}",
+		"firewall: null",
+		"firewall: {inbound: [{proto: any, peer: any, groups: null}]}",
+		"firewall: {inbound: [{proto: any, peer: any, groups: []}]}",
+		"firewall: {inbound: [{proto: any, peer: any, groups: [null]}]}",
+		"firewall: {inbound: [{proto: any, peer: any, groups: [Ops], groups: [Dev]}]}",
+		"firewall: {inbound: [{proto: any, peer: any, cidr: ''}]}",
+		"firewall: {inbound: [{proto: any, peer: any, group: Ops}]}",
+		"disable_firewall: true\n  firewall: {inbound: [{proto: any, groups: ['bad group']}]}",
+	} {
+		files["client.yml"] = []byte("name: Lab\noverrides:\n  " + policy + "\n")
+		_, err := ReadNetwork(ctx, "lab", files)
+		require.Error(t, err, policy)
+	}
+
+	files["client.yml"] = []byte("name: ' Lab '\noverrides:\n  firewall: {inbound: [{proto: tcp, port: 53, groups: [007, Ops]}]}")
+	r, err := ReadNetwork(ctx, "lab", files)
+	require.NoError(t, err)
+	require.Equal(t, "Lab", r.Name)
+	require.Equal(t, []string{"007", "Ops"}, r.Info.Firewall.Inbound[0].Groups)
+	cfg, err := r.Deployment().ExportYAML()
+	require.NoError(t, err)
+	files["node.yml"] = cfg
+	files["client.yml"] = []byte("name: Lab")
+	inherited, err := ReadNetwork(ctx, "lab", files)
+	require.NoError(t, err)
+	require.True(t, r.Filter().Equal(inherited.Filter()))
+	files["node.yml"] = append(cfg, []byte("path_policy: {default: direct-only}\n")...)
+	files["client.yml"] = []byte("name: Lab\noverrides: {firewall: {}, path_policy: {}}")
+	empty, err := ReadNetwork(ctx, "lab", files)
+	require.NoError(t, err)
+	store := Store{Dir: t.TempDir()}
+	snapshot := workspace.Files{}
+	snapshot.Add("networks/lab", files)
+	require.NoError(t, workspace.Restore(store.Dir, snapshot))
+	require.NoError(t, store.Save(&empty))
+	loaded, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Len(t, loaded, 1)
+	require.Equal(t, &firewall.Config{}, loaded[0].Filter())
+	require.Equal(t, waysplice.Auto, loaded[0].Paths().Default)
+	files["client.yml"] = []byte("name: '  '")
+	_, err = ReadNetwork(ctx, "lab", files)
+	require.ErrorIs(t, err, i18n.Problem{Code: "error.identity"})
 }

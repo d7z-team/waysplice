@@ -247,7 +247,7 @@ func (n *Node) DefaultRoutes() []ExitStatus {
 			continue
 		}
 		status := ExitStatus{Prefix: r.Prefix}
-		for peer, intro := range n.discovered {
+		for peer, intro := range n.introductions.byPeer {
 			if r.Via.IsValid() && r.Via != intro.IPv4 && r.Via != intro.IPv6 {
 				continue
 			}

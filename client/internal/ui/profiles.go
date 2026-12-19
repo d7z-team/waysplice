@@ -8,6 +8,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -46,7 +47,7 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 
 func (c *client) validateNetworkName(name *formEntry, submit *widget.Button, previous string) {
 	name.Validator = func(value string) error {
-		if !profile.ValidName(strings.TrimSpace(value)) {
+		if !workspace.ValidDisplayName(strings.TrimSpace(value)) {
 			return errors.New(c.T("error.name"))
 		}
 		return nil
@@ -89,23 +90,30 @@ func (c *client) deleteNetwork(rec profile.Record) {
 		if c.busy || c.activeID == rec.ID {
 			return
 		}
-		if err := c.store.Delete(rec); err != nil {
-			c.details(c.T("network.deleteFailed"), bodyText(c.Explain(err)))
-			return
-		}
-		_, idx, found := c.recordByID(rec.ID)
-		if !found {
-			return
-		}
-		c.records = slices.Delete(c.records, idx, idx+1)
-		nextID := ""
-		if len(c.records) > 0 {
-			nextID = c.records[min(idx, len(c.records)-1)].ID
-		}
-		if c.history.networkID == rec.ID {
-			c.history = sessionHistory{}
-		}
-		c.selectNetwork(nextID)
+		c.setBusy(true)
+		go func() {
+			err := c.store.Delete(rec)
+			fyne.Do(func() {
+				c.setBusy(false)
+				if err != nil {
+					c.details(c.T("network.deleteFailed"), bodyText(c.Explain(err)))
+					return
+				}
+				_, idx, found := c.recordByID(rec.ID)
+				if !found {
+					return
+				}
+				c.records = slices.Delete(c.records, idx, idx+1)
+				nextID := ""
+				if len(c.records) > 0 {
+					nextID = c.records[min(idx, len(c.records)-1)].ID
+				}
+				if c.history.networkID == rec.ID {
+					c.history = sessionHistory{}
+				}
+				c.selectNetwork(nextID)
+			})
+		}()
 	}
 	d.show()
 }
@@ -230,69 +238,6 @@ func (c *client) saveFailed(err error) {
 		return
 	}
 	c.details(c.T("network.saveFailed"), bodyText(c.Explain(err)))
-}
-
-func (c *client) applyAndSave(rec profile.Record) {
-	previous, _, found := c.recordByID(rec.ID)
-	session := c.commands
-	change := profile.SaveOnly
-	if found && c.cancel != nil && rec.ID == c.activeID {
-		change = previous.ChangeTo(rec)
-	}
-	var update, restore platform.Request
-	switch change {
-	case profile.ApplyFirewall:
-		update.Firewall, restore.Firewall = rec.Filter(), previous.Filter()
-	case profile.ApplyPaths:
-		update.Paths, restore.Paths = new(rec.Paths()), new(previous.Paths())
-	case profile.ReplaceCertificates:
-		update.Node, update.Grant = rec.Profile.Node, rec.Profile.Grant
-		restore.Node, restore.Grant = previous.Profile.Node, previous.Profile.Grant
-	}
-	live := change != profile.SaveOnly && change != profile.Reconnect
-	finish := func(err error) {
-		active := session != nil && session == c.commands && c.activeID == rec.ID
-		if err == nil {
-			c.recordSaved(rec)
-			if active && change == profile.Reconnect && c.update.State != platform.Stopping {
-				key := slices.Clone(c.sessionKey)
-				c.stop(func() { c.start(rec, key, true) })
-			}
-			return
-		}
-		if !live || !active {
-			c.saveFailed(err)
-			return
-		}
-		rollback := func(_ platform.Result, restoreErr error) {
-			if restoreErr != nil && session == c.commands {
-				c.stop(nil)
-				err = errors.Join(err, errors.New(c.T("error.restore")), restoreErr)
-			}
-			c.saveFailed(err)
-		}
-		// Disabling a newly enabled firewall requires a restart.
-		if change == profile.ApplyFirewall && restore.Firewall == nil {
-			rollback(platform.Result{}, errors.New(c.T("error.reconnect")))
-			return
-		}
-		c.send(restore, rollback)
-	}
-	persist := func() {
-		err := c.store.Save(&rec)
-		fyne.Do(func() { finish(err) })
-	}
-	if !live {
-		go persist()
-		return
-	}
-	c.send(update, func(_ platform.Result, err error) {
-		if err != nil {
-			c.saveFailed(err)
-			return
-		}
-		go persist()
-	})
 }
 
 func (c *client) recordSaved(rec profile.Record) {

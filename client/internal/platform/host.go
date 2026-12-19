@@ -26,6 +26,21 @@ type Request struct {
 	Paths       *waysplice.PathPolicy `json:",omitempty"`
 }
 
+// LiveUpdate builds the same narrow request for applying an edit and rolling it back.
+func LiveUpdate(change profile.Change, r profile.Record) (Request, bool) {
+	switch change {
+	case profile.ApplyFirewall:
+		filter := r.Filter()
+		return Request{Firewall: filter}, filter != nil
+	case profile.ApplyPaths:
+		return Request{Paths: new(r.Paths())}, true
+	case profile.ReplaceCertificates:
+		return Request{Node: r.Profile.Node, Grant: r.Profile.Grant}, true
+	default:
+		return Request{}, false
+	}
+}
+
 type Result struct {
 	Snapshot   localapi.Snapshot
 	Paths      []waysplice.PathStatus
@@ -40,21 +55,28 @@ type host struct {
 	changes <-chan struct{}
 	active  *service.Profile
 	svc     *service.Service
-	ended   <-chan error
 	retry   <-chan time.Time
 	dns     profile.DNS
 }
 
-func (h *host) stop() {
-	if h.svc != nil {
-		_ = h.svc.Close()
-		h.svc, h.ended = nil, nil
+func (h *host) stop() error {
+	if h.svc == nil {
+		return nil
 	}
+	err := h.svc.Close()
+	h.svc = nil
+	if errors.Is(err, service.ErrDeviceCleanup) {
+		return err
+	}
+	return nil
 }
 
-func (h *host) retryUplink() {
-	h.stop()
+func (h *host) retryUplink() error {
+	if err := h.stop(); err != nil {
+		return err
+	}
 	h.retry = time.After(time.Second)
+	return nil
 }
 
 func (h *host) start(ctx context.Context) error {
@@ -67,16 +89,13 @@ func (h *host) start(ctx context.Context) error {
 		}
 	}
 	svc, err := service.Start(ctx, "", opts)
-	if errors.Is(err, service.ErrInterfaceUnavailable) {
-		h.retryUplink()
-		return nil
+	if errors.Is(err, service.ErrInterfaceUnavailable) && !errors.Is(err, service.ErrDeviceCleanup) {
+		return h.retryUplink()
 	}
 	if err != nil {
 		return err
 	}
-	done := make(chan error, 1)
-	h.svc, h.ended = svc, done
-	go func() { done <- svc.Wait() }()
+	h.svc = svc
 	return nil
 }
 
@@ -122,35 +141,44 @@ func (h *host) apply(ctx context.Context, req Request) error {
 	// A policy can take effect even if another part of revalidation fails.
 	if slices.Contains(report.Applied, field) {
 		if _, restoreErr := reload(); restoreErr != nil {
-			h.stop()
-			return errors.Join(err, i18n.Problem{Code: "error.restore"}, restoreErr)
+			return errors.Join(err, i18n.Problem{Code: "error.restore"}, restoreErr, h.stop())
 		}
 	}
 	return err
 }
 
 // serve serializes changes to the deployment with link recovery and queries.
-func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Result) error) error {
-	defer h.stop()
+func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Result) error) (result error) {
+	defer func() {
+		if err := h.stop(); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
 	var failure error
 	for {
+		var done <-chan struct{}
+		if h.svc != nil {
+			done = h.svc.Done()
+		}
 		var req Request
 		select {
 		case <-ctx.Done():
+			if errors.Is(failure, service.ErrDeviceCleanup) {
+				return failure
+			}
 			return nil
 		case _, ok := <-h.changes:
 			if !ok {
 				h.changes = nil
 			} else if h.svc != nil {
-				h.retryUplink()
+				failure = h.retryUplink()
 			}
 			continue
-		case err := <-h.ended:
-			h.svc, h.ended = nil, nil
-			if errors.Is(err, service.ErrInterfaceUnavailable) {
-				h.retryUplink()
-			} else {
-				failure = err
+		case <-done:
+			failure = h.svc.Wait()
+			h.svc = nil
+			if errors.Is(failure, service.ErrInterfaceUnavailable) && !errors.Is(failure, service.ErrDeviceCleanup) {
+				failure = h.retryUplink()
 			}
 			continue
 		case <-h.retry:
@@ -169,8 +197,8 @@ func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Re
 			out.Error = &problem
 		}
 		out.Recovering = h.retry != nil
-		if e := reply(out); e != nil {
-			return e
+		if replyErr := reply(out); replyErr != nil {
+			return errors.Join(err, replyErr)
 		}
 		if h.svc == nil && h.retry == nil {
 			return err
@@ -208,11 +236,10 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 	}
 	// A poll can see the uplink failure before Wait returns.
 	if errors.Is(err, service.ErrInterfaceUnavailable) {
-		h.retryUplink()
-		out, err = Result{}, nil
+		return Result{}, h.retryUplink()
 	}
 	if mutating && err != nil {
-		h.stop()
+		err = errors.Join(err, h.stop())
 	}
 	return out, err
 }

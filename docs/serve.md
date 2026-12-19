@@ -64,7 +64,7 @@ waysplice status --ip 10.13.0.8
 waysplice status --ip fd13::2 --json
 ```
 
-从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。服务端校验连接方的有效 UID。
+从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。只有同一有效 UID 的进程可访问。
 
 | 部署方式 | 默认套接字 |
 | --- | --- |
@@ -117,6 +117,10 @@ sudo waysplice status --json
 sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
   --data '{"enabled":false}' http://localhost/relay/drain
 ```
+
+## Linux 物理网卡绑定
+
+独立 YAML 可用 [`transport.interface`](serve-config.md#外层传输与探活) 指定外层网卡。网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。若设备清理失败，进程会报错退出，需检查残留路由和策略规则。
 
 ## 自动发现与中继
 
@@ -239,7 +243,7 @@ routes:
     - prefix: "::/0"
 ```
 
-`transport.interface` 可选。绑定的物理网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。恢复后需要重新建连。
+示例中的[物理网卡绑定](#linux-物理网卡绑定)可选。使用时将 `eth0` 换成实际网卡名。
 
 在运行节点的网络命名空间以管理员权限配置策略规则。表号、优先级和 mark 需与已有规则协调。示例为入口所在的物理网段保留主表路由，便于严格 IPv4 反向路径过滤通过校验。其他流量除 mark 42 外先查表 200。
 
@@ -255,9 +259,9 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-使用独立 YAML 时，可修改配置或替换原路径的凭据。使用[完整配置包](serve-config.md#客户端配置包)时，在原路径替换整个包。使用 `--password-file` 时可一并更新口令文件。所有文件就位后再重载。通过[其他方式](cli.md#密钥口令)提供口令时，改口令需重启进程。
+修改独立 YAML、替换原路径的凭据，或在原路径替换整个[配置包](serve-config.md#客户端配置包)。若同时更换私钥口令，先核对[口令来源与重启要求](cli.md#密钥口令)。所有文件就位后再重载。
 
-凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
+凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。某项失败时，其他已应用的更改仍然有效。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
 
 ```sh
 sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/reload
@@ -266,8 +270,8 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | 响应字段 | 处理方式 |
 | --- | --- |
 | `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
-| `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包读取或解析失败时，服务保留当前部署。 |
-| `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
+| `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包无法读取或 YAML 无法解码时，服务保留当前部署。 |
+| `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.root_ca` 和 `pki.cluster_ca` 分别对应普通根和集群 CA。 |
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志中的 `failed`、`restart` 和 `ready`。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
 

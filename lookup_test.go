@@ -152,6 +152,32 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 	}
 }
 
+func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp", "tcp")
+	f.startDiscovery()
+	n, a, b := f.nodes[0], f.nodes[1], f.nodes[2]
+	shared, moved := f.cfg.Members[1].Endpoints[0], f.cfg.Members[2].Endpoints[0]
+	publish := func(peer *Node, ep Endpoint) {
+		t.Helper()
+		intro := peer.localIntroduction(peer.policy.Load()).introduction
+		intro.Endpoints = []Endpoint{ep}
+		record, err := peer.signIntroduction(intro, peer.cred.Load().cmsSigner)
+		require.NoError(t, err)
+		_, accepted := n.learnIntroduction(t.Context(), record, nil)
+		require.True(t, accepted)
+	}
+	require.NoError(t, n.SetPeerPathPolicy(a.id, RelayOnly))
+	require.NoError(t, n.SetPeerPathPolicy(b.id, RelayOnly))
+	publish(a, shared)
+	publish(b, shared)
+	publish(a, moved)
+	require.False(t, n.endpointAllowed(shared.Network, shared.Address, false))
+	require.False(t, n.endpointAllowed(moved.Network, moved.Address, false))
+	require.NoError(t, n.SetPeerPathPolicy(b.id, Auto))
+	require.True(t, n.endpointAllowed(shared.Network, shared.Address, false))
+	require.False(t, n.endpointAllowed(moved.Network, moved.Address, false))
+}
+
 func TestHiddenIntroduction(t *testing.T) {
 	f := newFixture(t, "both", "both", "both")
 	target := f.cfg.Members[0].ID
@@ -196,7 +222,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	require.Equal(t, []netip.Prefix{prefix}, intro.RoutedPrefixes)
 	require.True(t, h.rendezvous(t.Context(), relay.id))
 	relay.mu.Lock()
-	origin := relay.discovered[target].record
+	origin := relay.introductions.byPeer[target].record
 	relay.mu.Unlock()
 	require.Equal(t, record, origin)
 	_, err = visitor.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[1])
@@ -206,7 +232,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	require.True(t, visitor.rendezvous(t.Context(), target))
 	require.Zero(t, f.sockets[0].count(f.cfg.Members[2].Endpoints[0].Address))
 	visitor.mu.Lock()
-	answer := visitor.discovered[target].record
+	answer := visitor.introductions.byPeer[target].record
 	visitor.mu.Unlock()
 	require.Equal(t, record, answer)
 
@@ -315,7 +341,7 @@ func TestDownstreamDiscoveryAcrossBranches(t *testing.T) {
 	require.Eventually(t, func() bool {
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
-		i := hub.discovered[g.id]
+		i := hub.introductions.byPeer[g.id]
 		return len(i.record) > 0 && len(i.RoutedPrefixes) == 0
 	}, 2*time.Second, 10*time.Millisecond)
 	got, err = a.RefreshIP(t.Context(), dst)

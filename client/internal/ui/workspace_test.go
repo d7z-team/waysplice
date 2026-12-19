@@ -1,12 +1,13 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
 
-	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
@@ -35,8 +36,9 @@ func TestSwitchEncryptedNetwork(t *testing.T) {
 		member.ID = "Alice"
 		c.records = append(c.records, member)
 		c.showHome()
-		stopped := false
-		c.cancel = func() { stopped = true }
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.cancel = cancel
 		c.commands = make(chan platform.Command)
 		c.activeID = c.records[0].ID
 		c.connectRecord(member)
@@ -46,13 +48,17 @@ func TestSwitchEncryptedNetwork(t *testing.T) {
 		field.SetText("wrong")
 		test.Tap(button(t, unlock, c.T("action.connect")))
 		synctest.Wait()
-		require.False(t, stopped)
+		require.NoError(t, ctx.Err())
 		require.Empty(t, field.Text)
 		field.SetText("alice secret")
 		test.Tap(button(t, unlock, c.T("action.connect")))
 		synctest.Wait()
-		require.True(t, stopped)
-		require.NotNil(t, c.afterStop)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		c.finishSession(ctx, errors.Join(ctx.Err(), service.ErrDeviceCleanup), false)
+		require.Equal(t, platform.Failed, c.update.State)
+		require.ErrorIs(t, c.history.failure, service.ErrDeviceCleanup)
+		require.Empty(t, c.activeID)
+		require.Nil(t, c.sessionKey)
 		require.Equal(t, encrypted, c.records[1].Profile.Key)
 	})
 }
@@ -94,21 +100,28 @@ func TestReloadWorkingDirectory(t *testing.T) {
 	})
 }
 
-func TestImportWorkspacePreservesLocalEdits(t *testing.T) {
-	src, dst := profile.Store{Dir: t.TempDir()}, profile.Store{Dir: t.TempDir()}
-	r, err := profile.NewRequest("Office", "ed25519", "")
-	require.NoError(t, err)
-	require.NoError(t, src.Save(&r))
-	data, err := exportWorkspace(t.Context(), src.Dir)
-	require.NoError(t, err)
-	imported, err := importWorkspace(t.Context(), dst.Dir, data)
-	require.NoError(t, err)
-	require.Len(t, imported, 1)
-	imported[0].Name = "Local"
-	require.NoError(t, dst.Save(&imported[0]))
-	_, err = importWorkspace(t.Context(), dst.Dir, data)
-	require.ErrorIs(t, err, i18n.Problem{Code: "workspace.conflict"})
-	loaded, err := dst.Load(t.Context())
-	require.NoError(t, err)
-	require.Equal(t, imported, loaded)
+func TestDeleteNetworkUpdatesSelectionAfterCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		first, err := profile.NewRequest("One", "ed25519", "")
+		require.NoError(t, err)
+		second, err := profile.NewRequest("Two", "ed25519", "")
+		require.NoError(t, err)
+		require.NoError(t, c.store.Save(&first))
+		require.NoError(t, c.store.Save(&second))
+		c.records = []profile.Record{first, second}
+		c.selectNetwork(first.ID)
+		c.history = sessionHistory{networkID: first.ID}
+		c.deleteNetwork(first)
+		test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.delete")))
+		synctest.Wait()
+		require.False(t, c.busy)
+		require.Equal(t, second.ID, c.viewingID)
+		require.Empty(t, c.history.networkID)
+		records, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, []profile.Record{second}, records)
+		require.Equal(t, records, c.records)
+	})
 }

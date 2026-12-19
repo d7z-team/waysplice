@@ -138,7 +138,7 @@ func (n *Node) InspectIP(ip netip.Addr) []IPObservation {
 			}
 		}
 	}
-	for peer, intro := range n.discovered {
+	for peer, intro := range n.introductions.byPeer {
 		prefix := prefixFor(peer, intro.Addresses, intro.RoutedPrefixes)
 		if cfg.automatic && slices.Contains(intro.AnycastIPs, ip) {
 			prefix = host

@@ -80,45 +80,63 @@ func (c *client) exportProfile(rec profile.Record) {
 	d.submit.OnTapped = func() {
 		d.close()
 		p := rec.Deployment()
-		name := "node.yml"
-		var data []byte
-		var err error
-		withKey := options.Selected == options.Options[1]
-		if withKey {
-			name = workspace.PortableName(rec.Name) + ".waysplice"
-			data, err = p.ExportArchive()
+		if options.Selected == options.Options[1] {
+			c.prepareExport(workspace.PortableName(rec.Name)+".waysplice", true, p.ExportArchive)
 		} else {
-			data, err = p.ExportYAML()
+			c.prepareExport("node.yml", false, p.ExportYAML)
 		}
-		if err != nil {
-			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
-			return
-		}
-		c.saveFile(name, data, withKey)
 	}
 	d.show()
 }
 
-// saveFile takes ownership of data and clears it when the picker closes.
+func (c *client) prepareExport(name string, private bool, build func() ([]byte, error)) {
+	if c.busy {
+		return
+	}
+	page := c.page
+	c.setBusy(true)
+	go func() {
+		data, err := build()
+		fyne.Do(func() {
+			c.setBusy(false)
+			if c.page == page && err == nil {
+				c.saveFile(name, data, private)
+				return
+			}
+			clear(data)
+			if c.page == page {
+				c.details(c.T("export.failed"), bodyText(c.Explain(err)))
+			}
+		})
+	}()
+}
+
+// saveFile takes ownership of data until cancellation or the last write.
 func (c *client) saveFile(name string, data []byte, private bool) {
 	c.export(name, data, private, func() { c.showFeedback("export.success") })
 }
 
 func (c *client) export(filename string, data []byte, private bool, saved func()) {
 	d := dialog.NewFileSave(func(out fyne.URIWriteCloser, err error) {
-		defer clear(data)
-		if err != nil {
-			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
+		if err != nil || out == nil {
+			clear(data)
+			if err != nil {
+				c.details(c.T("export.failed"), bodyText(c.Explain(err)))
+			}
 			return
 		}
-		if out == nil {
-			return
-		}
-		if err = writeExport(out, data, private); err != nil {
-			c.details(c.T("export.failed"), bodyText(c.Explain(err)))
-			return
-		}
-		saved()
+		c.setBusy(true)
+		go func() {
+			err := writeExport(out, data, private)
+			fyne.Do(func() {
+				c.setBusy(false)
+				if err != nil {
+					c.details(c.T("export.failed"), bodyText(c.Explain(err)))
+					return
+				}
+				saved()
+			})
+		}()
 	}, c.window)
 	d.SetTitleText(c.T("action.save"))
 	d.SetConfirmText(c.T("action.save"))
@@ -128,6 +146,7 @@ func (c *client) export(filename string, data []byte, private bool, saved func()
 }
 
 func writeExport(out fyne.URIWriteCloser, data []byte, private bool) error {
+	defer clear(data)
 	if private && out.URI().Scheme() == "file" {
 		if err := platform.RestrictExport(out.URI().Path()); err != nil {
 			return errors.Join(err, out.Close())

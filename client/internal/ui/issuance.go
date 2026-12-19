@@ -339,12 +339,7 @@ func (s *signing) record(r issuer.Record) {
 			label = s.T("ca.replacement")
 		}
 		export := action(label, theme.DocumentSaveIcon(), func() {
-			data, err := item.Profile(replacement).ExportSigned()
-			if err != nil {
-				s.details(s.T("export.failed"), bodyText(s.Explain(err)))
-				return
-			}
-			s.saveFile(workspace.PortableName(r.Name)+".waysplice", data, false)
+			s.prepareExport(workspace.PortableName(r.Name)+".waysplice", false, item.Profile(replacement).ExportSigned)
 		})
 		export.Importance = widget.HighImportance
 		body.Add(export)

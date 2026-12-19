@@ -331,10 +331,7 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	s.lastTraffic = s.registeredAt
 	s.lastAlive = s.registeredAt
 	s.lastProbe = s.registeredAt
-	if intro, ok := n.discovered[s.peer]; ok && !intro.retryAfter.IsZero() {
-		intro.retryAfter = time.Time{}
-		n.discovered[s.peer] = intro
-	}
+	n.introductions.setRetry(s.peer, time.Time{})
 	paths := n.peers[s.peer]
 	firstPath := paths == nil
 	if firstPath {

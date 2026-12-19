@@ -426,8 +426,15 @@ func TestNetworkDrawerNavigation(t *testing.T) {
 	require.Nil(t, cv.Overlays().Top())
 }
 
+type quitRecorder struct {
+	fyne.App
+	calls int
+}
+
+func (app *quitRecorder) Quit() { app.calls++ }
+
 func TestCloseWithUnavailableTray(t *testing.T) {
-	app := testApp(t)
+	app := &quitRecorder{App: testApp(t)}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	app.Preferences().SetString(prefCloseAction, "tray")
@@ -438,7 +445,10 @@ func TestCloseWithUnavailableTray(t *testing.T) {
 	c.handleClose()
 	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("close.quit")))
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	require.NotNil(t, c.afterStop)
+	c.quit()
+	require.Zero(t, app.calls)
+	c.finishSession(ctx, ctx.Err(), false)
+	require.Equal(t, 1, app.calls)
 }
 
 func TestNetworkMenuActions(t *testing.T) {
@@ -696,12 +706,16 @@ func (s *shortExport) Close() error                   { s.closed = true; return 
 
 func TestExportWrite(t *testing.T) {
 	out := new(shortExport)
-	require.ErrorIs(t, writeExport(out, []byte("yaml"), false), io.ErrShortWrite)
+	partial := []byte("yaml")
+	require.ErrorIs(t, writeExport(out, partial, false), io.ErrShortWrite)
+	require.Equal(t, make([]byte, len(partial)), partial)
 	require.True(t, out.closed)
 	path := filepath.Join(t.TempDir(), "office.waysplice")
 	writer, err := storage.Writer(storage.NewFileURI(path))
 	require.NoError(t, err)
-	require.NoError(t, writeExport(writer, []byte("deployment"), true))
+	secret := []byte("deployment")
+	require.NoError(t, writeExport(writer, secret, true))
+	require.Equal(t, make([]byte, len(secret)), secret)
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Equal(t, "deployment", string(data))

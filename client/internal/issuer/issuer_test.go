@@ -67,7 +67,7 @@ func request(t testing.TB, v *Vault, grant, node Authority, algorithm string) (R
 }
 
 func TestRootAndClusterCommit(t *testing.T) {
-	store := Store{profile.Store{Dir: t.TempDir()}}
+	store := Store{Dir: t.TempDir()}
 	now := time.Now().UTC().Truncate(time.Second)
 	root := CARequest{Name: "HQ", Algorithm: "ed25519", Password: "secret", Profile: pki.CAProfile{
 		NotBefore: now, NotAfter: now.AddDate(2, 0, 0), MaxPathLen: 1,
@@ -286,7 +286,7 @@ func TestCredentialBudget(t *testing.T) {
 
 func TestChaosIssuerCommit(t *testing.T) {
 	v, cluster, node := testAuthorities(t, "ed25519", 1)
-	store := Store{profile.Store{Dir: t.TempDir()}}
+	store := Store{Dir: t.TempDir()}
 	_, err := store.Update(func(dst *Vault) error { dst.CAs = v.CAs; return nil })
 	require.NoError(t, err)
 	req, _ := request(t, v, cluster, node, "ed25519")

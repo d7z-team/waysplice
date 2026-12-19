@@ -13,10 +13,9 @@ import (
 	"io"
 	"io/fs"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
@@ -31,13 +30,9 @@ type Record struct {
 	Base, Info service.ProfileInfo
 }
 
-func ValidName(name string) bool {
-	return name != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
-}
-
 func NewRequest(name, algorithm, password string) (Record, error) {
 	name = strings.TrimSpace(name)
-	if !ValidName(name) {
+	if !workspace.ValidDisplayName(name) {
 		return Record{}, i18n.Problem{Code: "error.name"}
 	}
 	key, err := pki.GenerateKey(algorithm)

@@ -12,11 +12,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/backup"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
@@ -75,7 +78,7 @@ func TestPublicCARevocationURLs(t *testing.T) {
 		require.True(t, c.page.dirty())
 		fields[1].SetText("https://example.org/ocsp")
 		submitPage(t, c)
-		v, err := (issuer.Store{Store: c.store}).Load()
+		v, err := (issuer.Store{Dir: c.store.Dir}).Load()
 		require.NoError(t, err)
 		a := v.CAs[issuer.Fingerprint(root)]
 		require.Equal(t, []string{crl}, a.CRL)
@@ -144,7 +147,7 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		require.Equal(t, pending.Profile.Key, saved[0].Profile.Key)
 		require.Equal(t, service.ModeForward, saved[0].Profile.Mode)
 		require.Equal(t, []string{"Ops", "QA"}, saved[0].Info.Member.Groups)
-		vault, err := (issuer.Store{Store: c.store}).Load()
+		vault, err := (issuer.Store{Dir: c.store.Dir}).Load()
 		require.NoError(t, err)
 		require.Len(t, vault.History, 1)
 		require.Len(t, vault.CAs, 2)
@@ -175,19 +178,19 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		require.False(t, c.page.submit.Disabled())
 		controls[*formEntry](c.page.content)[0].SetText("password")
 		submitPage(t, c)
-		vault, err = (issuer.Store{Store: c.store}).Load()
+		vault, err = (issuer.Store{Dir: c.store.Dir}).Load()
 		require.NoError(t, err)
 		require.Len(t, vault.History, 2)
 		require.True(t, slices.ContainsFunc(vault.History, func(r issuer.Record) bool { return req.RequestFingerprint() == r.Member.ID.String() }))
-		data, err := exportWorkspace(t.Context(), c.store.Dir)
+		data, err := backup.Export(t.Context(), c.store.Dir)
 		require.NoError(t, err)
 		dest := profile.Store{Dir: t.TempDir()}
-		networks, err := importWorkspace(t.Context(), dest.Dir, data)
+		networks, err := backup.Import(t.Context(), dest.Dir, data)
 		require.NoError(t, err)
 		require.Len(t, networks, 1)
 		require.Equal(t, pending.Profile.Key, networks[0].Profile.Key)
 		require.Equal(t, saved[0].Info.Member, networks[0].Info.Member)
-		clone, err := (issuer.Store{Store: dest}).Load()
+		clone, err := (issuer.Store{Dir: dest.Dir}).Load()
 		require.NoError(t, err)
 		require.Len(t, clone.History, 2)
 		require.Equal(t, vault.CAs[vault.History[0].IdentityID].Key, clone.CAs[vault.History[0].IdentityID].Key)
@@ -203,7 +206,7 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		c.store.Dir = t.TempDir()
 		c.openSigning()
 		synctest.Wait()
-		store := issuer.Store{Store: c.store}
+		store := issuer.Store{Dir: c.store.Dir}
 		create := func(role issuer.Role, name string) {
 			t.Helper()
 			title := c.T("ca.child", c.T("ca."+string(role)))
@@ -303,4 +306,23 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 	})
+}
+
+func TestGrantSuggestionsUseIssuanceHistory(t *testing.T) {
+	c := editingClient(t)
+	c.activeID = "template"
+	c.update.Result.Paths = []waysplice.PathStatus{{AuthorizedUntil: time.Now().Add(time.Hour), Groups: []string{"NetworkOnly"}}}
+	s := signing{client: c, Vault: &issuer.Vault{History: []issuer.Record{
+		{ClusterID: "lab", Member: pki.Identity{Groups: []string{"Ops"}}},
+		{ClusterID: "office", Member: pki.Identity{Groups: []string{"Other"}}},
+	}}}
+	body := container.NewVBox()
+	_, groups := s.grantGroups(body, issuer.Authority{Role: issuer.Cluster, ClusterID: "lab"}, nil)
+	suggestions := controls[*widget.Select](body)
+	require.Len(t, suggestions, 1)
+	require.Equal(t, []string{"Ops"}, suggestions[0].Options)
+	suggestions[0].SetSelected("Ops")
+	require.Equal(t, []string{"Ops"}, groups())
+	active, _ := c.ruleGroups(profile.Record{ID: c.activeID}, nil)
+	require.Equal(t, []string{"NetworkOnly"}, active.Options)
 }

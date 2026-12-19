@@ -3,6 +3,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
@@ -121,15 +122,16 @@ func (s session) poll(ctx context.Context, exchange func(Request) (Result, error
 
 // In-process sessions pass immutable requests and snapshots directly. The host
 // keeps watching for link changes while the UI is between polls.
-func (s session) runLocal(parent context.Context, changes <-chan struct{}) error {
+func (s session) runLocal(parent context.Context, changes <-chan struct{}) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	requests := make(chan Request)
 	results := make(chan Result)
+	var hostErr error
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		h := host{mode: s.initial.Profile.Mode, changes: changes}
-		_ = h.serve(ctx, requests, func(r Result) error {
+		hostErr = h.serve(ctx, requests, func(r Result) error {
 			results <- r
 			return nil
 		})
@@ -137,6 +139,9 @@ func (s session) runLocal(parent context.Context, changes <-chan struct{}) error
 	defer func() {
 		cancel()
 		<-done
+		if errors.Is(hostErr, service.ErrDeviceCleanup) {
+			result = hostErr
+		}
 	}()
 	return s.poll(ctx, func(req Request) (Result, error) {
 		select {

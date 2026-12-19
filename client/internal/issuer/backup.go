@@ -48,7 +48,7 @@ func (v *Vault) encodeFiles() (workspace.Files, error) {
 		}
 		if a.directory != "" {
 			name := strings.ToLower(a.directory)
-			if used[name] || !workspace.ValidName(a.directory) {
+			if used[name] || !workspace.ValidComponent(a.directory) {
 				return nil, zip.ErrFormat
 			}
 			used[name] = true

@@ -219,3 +219,37 @@ func TestControlMessageBoundary(t *testing.T) {
 	require.NoError(t, binary.Write(&buf, binary.BigEndian, uint32(maxMessage+1)))
 	require.ErrorContains(t, receive(&buf, &got), "VPN message")
 }
+
+type brokenLink struct{ net.Conn }
+
+func (l brokenLink) Close() error {
+	return errors.Join(l.Conn.Close(), errors.New("DNS cleanup failed"))
+}
+
+func TestHelperReportsCleanupDuringNetworkSwitch(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	h := host{mode: service.ModeVPN, options: service.Options{
+		OpenInterface: func(context.Context, service.InterfaceConfig) (io.ReadWriteCloser, error) { return brokenLink{b}, nil },
+	}}
+	_, err := h.handleRequest(t.Context(), Request{Profile: testProfile(t)})
+	require.NoError(t, err)
+	err = h.retryUplink()
+	require.ErrorIs(t, err, service.ErrDeviceCleanup)
+	require.ErrorContains(t, err, "DNS cleanup failed")
+	require.Nil(t, h.retry)
+}
+
+func TestStartupFailureSurvivesClosedControlChannel(t *testing.T) {
+	h := host{mode: service.ModeVPN, options: service.Options{
+		OpenInterface: func(context.Context, service.InterfaceConfig) (io.ReadWriteCloser, error) {
+			return nil, errors.Join(service.ErrInterfaceUnavailable, service.ErrDeviceCleanup)
+		},
+	}}
+	requests := make(chan Request, 1)
+	requests <- Request{Profile: testProfile(t)}
+	err := h.serve(t.Context(), requests, func(Result) error { return io.ErrClosedPipe })
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	require.ErrorIs(t, err, service.ErrDeviceCleanup)
+	require.Nil(t, h.retry)
+}

@@ -18,7 +18,7 @@ waysplice-client [--data-dir DIR]
 - CLI 路径相对当前工作目录，节点配置中的路径相对 YAML 所在目录。
 - 支持 `--in` 的命令默认从标准输入读取（`--in -`）。`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。[文件与证书链大小限制](pki.md#部署检查)
 - 支持 `--out` 的命令默认输出到标准输出（`--out -`）。`keygen` 必须指定文件。命令创建的新文件权限为 0600，文件须尚不存在。shell 的 `>` 重定向遵循 shell 自己的权限和覆盖规则。
-- 标准输出承载命令结果，标准错误承载诊断和服务日志。成功退出码为 0，启动、运行及关闭错误为 1。`run` 收到 SIGINT 或 SIGTERM 后正常关闭并返回 0。
+- 命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
 
 ## 密钥口令
@@ -61,7 +61,7 @@ waysplice run -c node.yml
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
 | `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由独立 YAML 的 `management` 决定，配置包默认关闭。 |
 
-Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。
+Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。Linux 绑定的[物理网卡失效](serve.md#linux-物理网卡绑定)时，`run` 会在清理成功后按名称重试。
 
 ## status
 

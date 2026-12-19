@@ -224,7 +224,7 @@ func (f prefixInput) read(c *client, warnings *[]string) (netip.Prefix, bool) {
 }
 
 func (c *client) knownPeers(id string) []waysplice.PathStatus {
-	if c.activeID != id {
+	if id == "" || c.activeID != id {
 		return nil
 	}
 	var peers []waysplice.PathStatus

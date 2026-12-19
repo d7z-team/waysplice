@@ -15,10 +15,9 @@ svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
 if err != nil {
     return err
 }
-defer svc.Close()
 status, err := svc.Status(ctx, netip.Addr{})
 if err != nil {
-    return err
+    return errors.Join(err, svc.Close())
 }
 log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
@@ -26,11 +25,11 @@ return svc.Wait()
 
 `status.Node.Ready` 表示本机具备数据面资格。即使凭据过期或仍在等待吊销证据，宿主仍可调用管理方法。用 `Paths` 确认与其他成员的连接。
 
-`Wait` 等待资源释放并返回取消原因或运行故障。`Close` 可重复调用并等待清理完成。绑定物理网卡时，若 `service.Start` 或 `svc.Wait` 返回的错误满足 `errors.Is(err, service.ErrInterfaceUnavailable)`，待同名网卡恢复后重新调用 `service.Start`。
+- `Close` 主动停止服务，`Wait` 等待退出。两者都在清理完成后返回相同结果。在 `select` 中可监听 `svc.Done()`，通道关闭后调用 `svc.Wait()` 取结果。
+- 主动关闭成功返回 `nil`。取消原因或运行故障可与清理错误同时返回。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败，再决定是否重试。仅遇到 `service.ErrInterfaceUnavailable` 时，待同名网卡恢复后重新调用 `service.Start`。
+- `Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
-`Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
-
-在 Linux 上，通过 Unix 套接字管理独立进程时，使用 `gopkg.d7z.net/waysplice/service/localapi` 中的 `Client`。它提供与 `Service` 相同的 `Status`、`Paths`、`Reload` 和 `SetRelayDraining`。零值使用 `localapi.DefaultSocket()`。若与服务实际路径不同，将 `SocketPath` 设为该绝对路径。[套接字路径与权限](serve.md#查询正在运行的节点) · [HTTP 接口](serve.md#unix-http-api)
+Linux 上可通过 [localapi.Client](../service/localapi) 调用独立进程的[管理接口](serve.md#unix-http-api)。零值使用 `localapi.DefaultSocket()`，需要时设置 `SocketPath` 指向[实际套接字](serve.md#查询正在运行的节点)。
 
 ### 内存部署
 
@@ -105,9 +104,7 @@ opts.Firewall = &firewall.Config{
 }
 ```
 
-`nil` 表示启动时关闭，`&firewall.Config{}` 拒绝双向新流量。`current.Equal(next)` 按顺序比较两个 `*firewall.Config` 的规则和分组，同一方向的空切片和 `nil` 切片等价。宿主可据此跳过重复应用，保留连接跟踪状态。
-
-`node.ApplyFirewall(cfg)` 接受 `firewall.Config` 值，校验后保存私有副本。`Options.InboundPolicy` 与防火墙均须通过，包括已有流的回包。`ControlStatus().Groups` 反映本机授权，`PathStatus.Groups` 来自该路径的对端证书。
+`nil` 表示启动时关闭过滤，`&firewall.Config{}` 拒绝双向新流量。运行中用 `node.ApplyFirewall(cfg)` 替换[双向规则](serve-config.md#防火墙)。入站包还须通过 `Options.InboundPolicy`，包括已有流的回包。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
 
 ### 只通告指定物理端点
 
@@ -230,7 +227,7 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 ### 拨号、探活与容量参数
 
-[`Options`](../node.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。用 `ControlStatus().Circuits` 查看占用。[共享端口容量](portshare.md#部署边界)
+[`Options`](../options.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。用 `ControlStatus().Circuits` 查看占用。[共享端口容量](portshare.md#部署边界)
 
 `DialTimeout` 影响建链和控制交换，中继按剩余跳数分配预算。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
 
@@ -269,7 +266,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 本机防火墙是否丢包 | `ObserveTransmit` 和 `port.Stats()` | 出站拒绝报告 `waysplice.ErrFirewallDenied`。`FirewallInbound` 和 `FirewallOutbound` 分别计入对应的拒绝总数。 |
 | 远端业务是否处理了请求 | 对端应用回执 | 用请求 ID 和预期成员关联回执。传输接受一个包后，远端仍可能丢弃它。 |
 
-原生 TUN 和 `service` 的 `external` 接口默认按中继数扣减单播的 TTL 或 Hop Limit。原始 IP 端口默认保留跳数，可设置 `IPPortOptions{CountRelayHops: true, Deliver: receive}` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路，`RejectedOutbound` 增加。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。这类报文不计入网络收包量。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
+原生 TUN 和 `service` 的 `external` 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
 
 ### 选择接入方式
 
@@ -277,7 +274,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | --- | --- |
 | 完整 IP 包 | `OpenIPPort`。关注入队与异步提交两阶段的结果。[示例](../example_test.go) |
 | Android 或 iOS 系统 VPN | `service.Options.OpenInterface`。[宿主接口](#接入宿主-vpn-接口) |
-| Linux 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时调用 `device.Close()`。[TUN 示例](../examples/tun/main.go) |
+| Linux 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时检查 `device.Close()` 返回的清理错误。[TUN 示例](../examples/tun/main.go) |
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
 

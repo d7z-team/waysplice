@@ -3,7 +3,6 @@ package profile
 import (
 	"bytes"
 	"context"
-	"maps"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -94,10 +93,6 @@ const (
 	Reconnect
 )
 
-func SamePaths(a, b waysplice.PathPolicy) bool {
-	return a.Default == b.Default && maps.Equal(a.Peers, b.Peers)
-}
-
 // ChangeTo reports how a running network must apply the draft's effective settings.
 func (r Record) ChangeTo(next Record) Change {
 	if len(r.Info.StartupChanges(next.Info)) != 0 || r.Profile.Mode != next.Profile.Mode ||
@@ -114,7 +109,7 @@ func (r Record) ChangeTo(next Record) Change {
 	if !bytes.Equal(r.Profile.Node, next.Profile.Node) || !bytes.Equal(r.Profile.Grant, next.Profile.Grant) {
 		change = ReplaceCertificates
 	}
-	if !SamePaths(r.Paths(), next.Paths()) {
+	if !r.Paths().Equal(next.Paths()) {
 		if change != SaveOnly {
 			return Reconnect
 		}
@@ -177,7 +172,7 @@ func (r Record) Edited(next Record) bool {
 		!slices.Equal(a.Forwards, b.Forwards) || !a.Firewall.Equal(b.Firewall) || a.DisableFirewall != b.DisableFirewall ||
 		(a.Entrypoints == nil) != (b.Entrypoints == nil) || !slices.Equal(r.Entrypoints(), next.Entrypoints()) ||
 		(a.Imports == nil) != (b.Imports == nil) || !slices.Equal(r.Imports(), next.Imports()) ||
-		(a.PathPolicy == nil) != (b.PathPolicy == nil) || !SamePaths(r.Paths(), next.Paths())
+		(a.PathPolicy == nil) != (b.PathPolicy == nil) || !r.Paths().Equal(next.Paths())
 }
 
 type Category string
@@ -204,7 +199,7 @@ func (r *Record) differs(category Category, next *Record) bool {
 	case Routes:
 		return !slices.Equal(r.Imports(), next.Imports())
 	case Paths:
-		return !SamePaths(r.Paths(), next.Paths())
+		return !r.Paths().Equal(next.Paths())
 	case Firewall:
 		return !r.Filter().Equal(next.Filter())
 	}
@@ -267,6 +262,20 @@ func (r Record) Deployment() *service.Profile {
 	return &p
 }
 
+// Inactive firewall rules are stored locally but omitted from the deployment.
+func (r Record) checkedDeployment() (*service.Profile, error) {
+	if r.Profile.DisableFirewall && r.Profile.Firewall != nil {
+		if _, err := firewall.Compile(r.Profile.Firewall); err != nil {
+			return nil, err
+		}
+	}
+	p := r.Deployment()
+	if err := p.CheckArchiveSize(); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
 func (r *Record) Inspect(ctx context.Context) error { return r.inspect(ctx, r.Profile.Mode == "") }
 
 func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
@@ -286,14 +295,13 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 		}
 	}
 	// Resolve the mode before excluding dormant forwarding rules from the archive.
-	deployment := r.Deployment()
-	if err := deployment.CheckArchiveSize(); err != nil {
+	deployment, err := r.checkedDeployment()
+	if err != nil {
 		return err
 	}
 	p, info := r.Profile, r.Base
 	if !fresh || p.Mode != info.Mode || !slices.Equal(p.Forwards, info.Forwards) || p.Entrypoints != nil || p.Imports != nil ||
 		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall {
-		var err error
 		info, err = inspectProfile(ctx, deployment)
 		if err != nil {
 			return err
@@ -307,6 +315,13 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 	dns, err := r.DNS.Validate(info.Routes)
 	if err != nil {
 		return err
+	}
+	if p.Entrypoints != nil {
+		if slices.Equal(info.Entrypoints, r.Base.Entrypoints) {
+			r.Profile.Entrypoints = nil
+		} else {
+			r.Profile.Entrypoints = new(slices.Clone(info.Entrypoints))
+		}
 	}
 	r.Info, r.DNS = info, dns
 	return nil

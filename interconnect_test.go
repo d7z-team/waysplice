@@ -164,7 +164,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 	for _, peer := range f.nodes[1:] {
 		require.True(t, hub.rendezvous(t.Context(), peer.id))
 		hub.mu.Lock()
-		learned := hub.discovered[peer.id]
+		learned := hub.introductions.byPeer[peer.id]
 		hub.mu.Unlock()
 		require.True(t, learned.authorizedUntil.Equal(until))
 		require.True(t, learned.Expires.After(until))
@@ -172,6 +172,17 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		require.Equal(t, learned.Expires.UnixNano(), ack.Seen)
 	}
 	peer := f.nodes[1]
+	ep := f.cfg.Members[1].Endpoints[0]
+	addresses := peer.Addresses()
+	shorter := time.Now().Add(10 * time.Second)
+	cutoff.Store(shorter.UnixNano())
+	require.NoError(t, hub.Revalidate(t.Context()))
+	hub.mu.Lock()
+	deadline := hub.introductions.byEndpoint[ep][peer.id]
+	owner := hub.introductions.byAddress[addresses.IPv6]
+	hub.mu.Unlock()
+	require.True(t, deadline.Equal(shorter))
+	require.Equal(t, peer.id, owner)
 	cutoff.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
 	_, ok := hub.learnIntroduction(t.Context(), peer.localIntroduction(peer.policy.Load()).record, nil)
 	require.True(t, ok)
@@ -179,9 +190,11 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		hub.prunePaths()
 		hub.mu.Lock()
 		defer hub.mu.Unlock()
-		_, known := hub.discovered[peer.id]
-		_, indexed := hub.introduced[f.cfg.Members[1].Endpoints[0]][peer.id]
-		return !known && !indexed
+		_, known := hub.introductions.byPeer[peer.id]
+		_, indexed := hub.introductions.byEndpoint[ep][peer.id]
+		_, v4 := hub.introductions.byAddress[addresses.IPv4]
+		_, v6 := hub.introductions.byAddress[addresses.IPv6]
+		return !known && !indexed && !v4 && !v6
 	}, time.Second, 10*time.Millisecond)
 }
 

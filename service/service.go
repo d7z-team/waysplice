@@ -69,6 +69,10 @@ type Service struct {
 	err      error
 }
 
+// ErrDeviceCleanup identifies a failure releasing an interface or its host
+// settings. It may accompany a cancellation or a transport failure.
+var ErrDeviceCleanup = ipdevice.ErrCleanup
+
 var errClosed = errors.New("service closed")
 
 // Check validates credential structure and deployment settings offline without
@@ -95,10 +99,9 @@ func Check(ctx context.Context, path string, opts Options) error {
 	return context.Cause(ctx)
 }
 
-// Start reads a complete archive for .waysplice and .zip paths or standalone YAML
-// for other paths. Options.Profile overrides path. Start returns once resources are
-// running. Check Snapshot.Node.Ready via Status for current authorization.
-// Canceling ctx stops the service.
+// Start returns once the service is running. Canceling ctx stops it.
+// It reads a complete archive for .waysplice and .zip paths and YAML otherwise.
+// Options.Profile overrides path. Check Status for the node's current authorization.
 func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	c, err := loadConfig(path, opts)
 	if err != nil {
@@ -123,17 +126,18 @@ func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	}
 }
 
-// Wait blocks until all owned resources have been released. It reports parent
-// cancellation or the first background failure. Explicit Close returns nil.
+// Done returns a channel that closes after cleanup. Call Wait for the result.
+func (s *Service) Done() <-chan struct{} { return s.done }
+
+// Wait blocks until cleanup completes and returns the cancellation cause or
+// first task failure joined with any device cleanup error. A clean Close returns nil.
 func (s *Service) Wait() error {
 	<-s.done
-	if errors.Is(s.err, errClosed) {
-		return nil
-	}
 	return s.err
 }
 
-// Close stops the service and waits for shutdown. It is safe to call concurrently.
+// Close stops the service and returns the same result as Wait.
+// It is safe to call concurrently.
 func (s *Service) Close() error {
 	s.cancel(errClosed)
 	return s.Wait()
@@ -175,7 +179,35 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 	return node, revoked, nil
 }
 
-func (s *Service) run(ready chan struct{}) error {
+func (s *Service) openExternal() (*ipdevice.Device, error) {
+	node := s.node
+	mtu, err := node.LinkMTU(s.config.Interface.MTU)
+	if err != nil {
+		return nil, err
+	}
+	addresses, cluster := node.Addresses(), node.Cluster()
+	plan := InterfaceConfig{
+		IPv4:       netip.PrefixFrom(addresses.IPv4, cluster.Subnet(addresses.IPv4).Bits()),
+		IPv6:       netip.PrefixFrom(addresses.IPv6, cluster.Subnet(addresses.IPv6).Bits()),
+		AnycastIPs: node.LocalAnycastIPs(),
+		Routes:     node.InterfacePrefixes(waysplice.RouteTable{}),
+		MTU:        mtu,
+	}
+	file, err := s.config.host.OpenInterface(s.ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	if file == nil {
+		return nil, errors.New("OpenInterface returned a nil device")
+	}
+	device, err := ipdevice.Attach(node, file, waysplice.IPPortOptions{CountRelayHops: true}, s.cancel)
+	if err != nil {
+		return nil, errors.Join(err, ipdevice.WrapCleanupError(file.Close()))
+	}
+	return device, nil
+}
+
+func (s *Service) run(ready chan struct{}) (result error) {
 	ctx, c := s.ctx, s.config
 	opts := c.host
 	node, revoked, err := c.prepare(ctx, false)
@@ -188,49 +220,37 @@ func (s *Service) run(ready chan struct{}) error {
 	s.node, s.trust = node, revoked
 	var tasks []func() error
 	var network *waysplicegvisor.Network
+	var device interface {
+		io.Closer
+		Run(context.Context) error
+	}
 	switch c.Interface.Mode {
 	case "tun":
 		tun := c.tunOptions()
 		tun.Configure = opts.ConfigureLink
-		device, err := waysplicetun.Open(node, tun)
+		device, err = waysplicetun.Open(node, tun)
 		if err != nil {
 			return err
 		}
-		defer device.Close()
-		tasks = append(tasks, func() error { return device.Run(ctx) })
 	case "external":
-		mtu, err := node.LinkMTU(c.Interface.MTU)
+		device, err = s.openExternal()
 		if err != nil {
 			return err
 		}
-		addresses, cluster := node.Addresses(), node.Cluster()
-		plan := InterfaceConfig{
-			IPv4:       netip.PrefixFrom(addresses.IPv4, cluster.Subnet(addresses.IPv4).Bits()),
-			IPv6:       netip.PrefixFrom(addresses.IPv6, cluster.Subnet(addresses.IPv6).Bits()),
-			AnycastIPs: node.LocalAnycastIPs(),
-			Routes:     node.InterfacePrefixes(waysplice.RouteTable{}),
-			MTU:        mtu,
-		}
-		file, err := opts.OpenInterface(ctx, plan)
-		if err != nil {
-			return err
-		}
-		if file == nil {
-			return errors.New("OpenInterface returned a nil device")
-		}
-		device, err := ipdevice.Attach(node, file, waysplice.IPPortOptions{CountRelayHops: true}, s.cancel)
-		if err != nil {
-			file.Close()
-			return err
-		}
-		defer device.Close()
-		tasks = append(tasks, func() error { return device.Run(ctx) })
 	case "netstack":
 		network, err = waysplicegvisor.NewNetwork(node, waysplicegvisor.Options{MTU: c.Interface.MTU}, waysplice.RouteTable{})
 		if err != nil {
 			return err
 		}
 		defer network.Close()
+	}
+	if device != nil {
+		defer func() {
+			if err := device.Close(); err != nil {
+				result = errors.Join(result, err)
+			}
+		}()
+		tasks = append(tasks, func() error { return device.Run(ctx) })
 	}
 	var bound []io.Closer
 	defer func() {
@@ -291,15 +311,17 @@ func (s *Service) run(ready chan struct{}) error {
 		defer timer.Stop()
 		poll = timer.C
 	}
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			return context.Cause(ctx)
 		case <-poll:
 			if err := c.checkUplink(); err != nil {
 				s.cancel(err)
-				return context.Cause(ctx)
 			}
 		}
 	}
+	if cause := context.Cause(ctx); cause != errClosed {
+		return cause
+	}
+	return nil
 }

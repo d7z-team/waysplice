@@ -34,14 +34,23 @@ func (r *trustPolicy) check(ctx context.Context, check waysplice.ChainCheck) (ti
 	return time.Time{}, ctx.Err()
 }
 
-func (r *trustPolicy) load(c *settings) (bool, error) {
-	list := denyList{peers: make(map[waysplice.PeerID]bool), certificates: make(map[string]bool)}
-	for _, peer := range c.Trust.DenyPeers {
+func (t trustSettings) deniedPeers() (map[waysplice.PeerID]bool, error) {
+	peers := make(map[waysplice.PeerID]bool, len(t.DenyPeers))
+	for _, peer := range t.DenyPeers {
 		if peer == (waysplice.PeerID{}) {
-			return false, errors.New("trust.deny_peers: empty PeerID")
+			return nil, errors.New("trust.deny_peers: empty PeerID")
 		}
-		list.peers[peer] = true
+		peers[peer] = true
 	}
+	return peers, nil
+}
+
+func (r *trustPolicy) load(c *settings) (bool, error) {
+	peers, err := c.Trust.deniedPeers()
+	if err != nil {
+		return false, err
+	}
+	list := denyList{peers: peers, certificates: make(map[string]bool)}
 	for _, name := range c.Trust.DenyCertificates {
 		path := c.resolve(name)
 		data, err := limits.CertificateFile.ReadFile(path)

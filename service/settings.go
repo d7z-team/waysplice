@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/waysplicetun"
 
@@ -30,14 +29,14 @@ type trustSettings struct {
 
 type settings struct {
 	nodeFields `yaml:",inline"`
+	PathPolicy yaml.Node `yaml:"path_policy"`
 	Firewall   yaml.Node
 	path       string
 	portable   bool
 	policyMark uint32
 }
 
-// The common YAML fields have the same representation on input and output.
-// Firewall input retains raw scalars until reload can validate it independently.
+// Raw policy fields stay separate so reload can validate each one independently.
 type nodeFields struct {
 	PKI                 credentialFiles `yaml:",omitempty"`
 	Trust               trustSettings   `yaml:",omitempty"`
@@ -48,7 +47,6 @@ type nodeFields struct {
 	Management          bool            `yaml:"management,omitempty"`
 	StaticPeers         []string        `yaml:"static_peers,omitempty"`
 	Relay               bool            `yaml:"relay,omitempty"`
-	PathPolicy          pathSettings    `yaml:"path_policy,omitempty"`
 	AnycastIPs          []netip.Addr    `yaml:"anycast_ips,omitempty"`
 	Broadcast           bool            `yaml:"broadcast,omitempty"`
 	Multicast           struct {
@@ -84,48 +82,6 @@ type nodeFields struct {
 
 func (c *settings) tunOptions() waysplicetun.Options {
 	return waysplicetun.Options{Name: c.Interface.Name, MTU: c.Interface.MTU, RouteTable: c.Interface.RouteTable, PolicyMark: c.policyMark}
-}
-
-type pathSettings struct {
-	Default string            `yaml:",omitempty"`
-	Peers   map[string]string `yaml:",omitempty"`
-}
-
-func (p pathSettings) parse() (waysplice.PathPolicy, error) {
-	var policy waysplice.PathPolicy
-	switch p.Default {
-	case "", waysplice.Auto.String():
-	case waysplice.DirectOnly.String():
-		policy.Default = waysplice.DirectOnly
-	default:
-		return policy, errors.New("default must be auto or direct-only")
-	}
-	if len(p.Peers) == 0 {
-		return policy, nil
-	}
-	policy.Peers = make(map[netip.Addr]waysplice.PathMode, len(p.Peers))
-	for raw, value := range p.Peers {
-		ip, err := netip.ParseAddr(raw)
-		if err != nil {
-			return policy, fmt.Errorf("peers: invalid address %q", raw)
-		}
-		if _, exists := policy.Peers[ip]; exists {
-			return policy, fmt.Errorf("peers: duplicate address %s", ip)
-		}
-		var mode waysplice.PathMode
-		switch value {
-		case waysplice.Auto.String():
-			mode = waysplice.Auto
-		case waysplice.DirectOnly.String():
-			mode = waysplice.DirectOnly
-		case waysplice.RelayOnly.String():
-			mode = waysplice.RelayOnly
-		default:
-			return policy, fmt.Errorf("peers: %s must use auto, direct-only or relay-only", ip)
-		}
-		policy.Peers[ip] = mode
-	}
-	return policy, nil
 }
 
 func (c *settings) checkAdvertisements(id pki.Identity) error {
@@ -207,52 +163,4 @@ func staticEndpoints(entries []string, cluster pki.Cluster) ([]waysplice.Endpoin
 		}
 	}
 	return peers, nil
-}
-
-// Decode raw scalars so names like 007 survive YAML type inference. Explicit
-// empty or null selectors must not silently broaden a rule.
-func parseFirewall(node yaml.Node) (*firewall.Config, error) {
-	if node.IsZero() {
-		return nil, nil //nolint:nilnil // Only an omitted firewall disables filtering.
-	}
-	if node.Kind != yaml.MappingNode {
-		return nil, errors.New("firewall must be a mapping")
-	}
-	var cfg firewall.Config
-	for i := 0; i < len(node.Content); i += 2 {
-		name, list := node.Content[i].Value, node.Content[i+1]
-		var rules *[]firewall.Rule
-		switch name {
-		case "inbound":
-			rules = &cfg.Inbound
-		case "outbound":
-			rules = &cfg.Outbound
-		default:
-			return nil, fmt.Errorf("unknown firewall field %q", name)
-		}
-		if *rules != nil || list.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("firewall.%s must be a single list", name)
-		}
-		*rules = make([]firewall.Rule, len(list.Content))
-		for j, row := range list.Content {
-			if row.Kind != yaml.MappingNode {
-				return nil, fmt.Errorf("firewall.%s[%d]: expected a rule", name, j)
-			}
-			r := &(*rules)[j]
-			var groups string
-			fields := map[string]*string{"proto": &r.Proto, "port": &r.Port, "groups": &groups, "peer": &r.Peer, "cidr": &r.CIDR, "local_cidr": &r.LocalCIDR}
-			for k := 0; k < len(row.Content); k += 2 {
-				key, value := row.Content[k].Value, row.Content[k+1]
-				target := fields[key]
-				if target == nil || *target != "" || value.Kind != yaml.ScalarNode || value.ShortTag() == "!!null" || value.Value == "" {
-					return nil, fmt.Errorf("firewall.%s[%d]: invalid or duplicate field %q", name, j, key)
-				}
-				*target = value.Value
-			}
-			if groups != "" {
-				r.Groups = strings.Split(groups, ",")
-			}
-		}
-	}
-	return &cfg, nil
 }

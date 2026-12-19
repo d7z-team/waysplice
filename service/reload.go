@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 
 	"gopkg.d7z.net/waysplice"
@@ -98,7 +97,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		}
 		policy, err := profile.pathPolicy(next)
 		active := &c.opts.PathPolicy
-		changed := err == nil && (active.Default != policy.Default || !maps.Equal(active.Peers, policy.Peers))
+		changed := err == nil && !active.Equal(policy)
 		if changed {
 			err = node.ApplyPathPolicy(policy)
 			if err == nil {

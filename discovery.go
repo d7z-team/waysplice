@@ -34,7 +34,7 @@ func (n *Node) advert(s *session) (advert, time.Time) {
 	}
 	now := time.Now()
 	n.mu.Lock()
-	if d := n.discovered[s.peer]; now.Before(d.authorizedUntil) {
+	if d := n.introductions.byPeer[s.peer]; now.Before(d.authorizedUntil) {
 		a.Seen = d.Expires.UnixNano()
 	}
 	n.mu.Unlock()
@@ -68,7 +68,7 @@ func (n *Node) exchangeAdvert(s *session) {
 
 func (n *Node) endpointsLocked(peer PeerID) []Endpoint {
 	var learned []Endpoint
-	if a := n.discovered[peer]; time.Now().Before(a.authorizedUntil) {
+	if a := n.introductions.byPeer[peer]; time.Now().Before(a.authorizedUntil) {
 		learned = a.Endpoints
 	}
 	eps := slices.Concat(n.policy.Load().members[peer].Endpoints, learned)

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
 )
@@ -81,7 +80,7 @@ func (v *Vault) addRecord(r Record) error {
 	return nil
 }
 
-type Store struct{ profile.Store }
+type Store struct{ Dir string }
 
 func (s Store) Load() (*Vault, error) {
 	return s.Update(nil)

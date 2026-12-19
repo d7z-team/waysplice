@@ -1,17 +1,13 @@
 package ui
 
 import (
-	"archive/zip"
 	"context"
 	"errors"
 	"io/fs"
-	"maps"
-	"slices"
 
+	"gopkg.d7z.net/waysplice/client/internal/backup"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
-	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/internal/limits"
 
 	"fyne.io/fyne/v2"
@@ -19,53 +15,6 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
-
-func inspectWorkspace(ctx context.Context, files workspace.Files) ([]profile.Record, error) {
-	networks, cas := files.Sub("networks"), files.Sub("authorities")
-	if len(files) == 0 || len(networks)+len(cas) != len(files) {
-		return nil, zip.ErrFormat
-	}
-	dirs, err := networks.Directories()
-	if err != nil {
-		return nil, err
-	}
-	records := make([]profile.Record, 0, len(dirs))
-	for _, name := range slices.Sorted(maps.Keys(dirs)) {
-		r, err := profile.ReadNetwork(ctx, name, dirs[name])
-		if err != nil {
-			return nil, err
-		}
-		records = append(records, r)
-	}
-	_, err = issuer.ReadFiles(cas)
-	return records, err
-}
-
-func exportWorkspace(ctx context.Context, dir string) ([]byte, error) {
-	files, err := workspace.Snapshot(dir)
-	if err != nil {
-		return nil, err
-	}
-	if _, err = inspectWorkspace(ctx, files); err != nil {
-		return nil, err
-	}
-	return limits.Backup.WriteZIP(files)
-}
-
-func importWorkspace(ctx context.Context, dir string, data []byte) ([]profile.Record, error) {
-	files, err := workspace.Unzip(data)
-	if err != nil {
-		return nil, err
-	}
-	records, err := inspectWorkspace(ctx, files)
-	if err != nil {
-		return nil, err
-	}
-	if err = workspace.Restore(dir, files); errors.Is(err, fs.ErrExist) {
-		return nil, i18n.Problem{Code: "workspace.conflict"}
-	}
-	return records, err
-}
 
 func (c *client) workspaceSettings() fyne.CanvasObject {
 	reload := action(c.T("workspace.reload"), theme.ViewRefreshIcon(), func() { c.reloadWorkspace(nil) })
@@ -75,31 +24,23 @@ func (c *client) workspaceSettings() fyne.CanvasObject {
 			return nil
 		})
 	})
-	backup := action(c.T("workspace.export"), theme.DocumentSaveIcon(), func() {
+	export := action(c.T("workspace.export"), theme.DocumentSaveIcon(), func() {
 		if c.busy {
 			return
 		}
 		c.confirm(c.T("workspace.secret"), c.T("workspace.export"), func() {
-			c.setBusy(true)
-			go func() {
-				data, err := exportWorkspace(context.Background(), c.store.Dir)
-				fyne.Do(func() {
-					c.setBusy(false)
-					if err != nil {
-						c.details(c.T("export.failed"), bodyText(c.Explain(err)))
-						return
-					}
-					c.saveFile("waysplice-workspace.zip", data, true)
-				})
-			}()
+			dir := c.store.Dir
+			c.prepareExport("waysplice-workspace.zip", true, func() ([]byte, error) {
+				return backup.Export(context.Background(), dir)
+			})
 		})
 	})
 	hint := bodyText(c.T("workspace.disconnect"))
 	c.subscribe(func() {
 		if c.busy {
-			backup.Disable()
+			export.Disable()
 		} else {
-			backup.Enable()
+			export.Enable()
 		}
 		if c.cancel != nil || c.busy {
 			reload.Disable()
@@ -116,7 +57,7 @@ func (c *client) workspaceSettings() fyne.CanvasObject {
 	})
 	dir := bodyText(c.store.Dir)
 	dir.Wrapping = fyne.TextWrapBreak
-	return container.NewVBox(pad(0, 4, bodyText(c.T("workspace.title"))), card(panel, container.NewVBox(dir, widget.NewSeparator(), reload, restore, backup, hint)))
+	return container.NewVBox(pad(0, 4, bodyText(c.T("workspace.title"))), card(panel, container.NewVBox(dir, widget.NewSeparator(), reload, restore, export, hint)))
 }
 
 func (c *client) reloadWorkspace(data []byte) {
@@ -131,7 +72,10 @@ func (c *client) reloadWorkspace(data []byte) {
 		if data == nil {
 			records, err = c.store.Load(ctx)
 		} else {
-			records, err = importWorkspace(ctx, c.store.Dir, data)
+			records, err = backup.Import(ctx, c.store.Dir, data)
+			if errors.Is(err, fs.ErrExist) {
+				err = i18n.Problem{Code: "workspace.conflict"}
+			}
 			clear(data)
 		}
 		fyne.Do(func() {

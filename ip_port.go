@@ -284,7 +284,7 @@ func (p *IPPort) enqueue(via PeerID, ip innerPacket, b []byte, allowAutomatic bo
 			configured := peers
 			peers = slices.Clone(peers)
 			now := time.Now()
-			for id, intro := range n.discovered {
+			for id, intro := range n.introductions.byPeer {
 				if _, known := slices.BinarySearchFunc(configured, id, comparePeer); !known && intro.subscribesToGroup(ip.destination, n.peerPathOverrides[id], now) {
 					peers = append(peers, id)
 				}

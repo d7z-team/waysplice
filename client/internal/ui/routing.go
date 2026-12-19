@@ -128,7 +128,7 @@ func (c *client) routes(rec profile.Record, title string) {
 	changed := e.bindDraft(rec, &draft)
 	c.subscribe(func() {
 		routes := c.update.Result.Snapshot.Exits
-		if c.activeID != rec.ID || len(routes) == 0 {
+		if rec.ID == "" || c.activeID != rec.ID || len(routes) == 0 {
 			exits.row.Hide()
 			return
 		}
@@ -281,7 +281,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 		defaults.SetSelectedIndex(int(policy.Default))
 		set := func(p waysplice.PathPolicy) {
 			draft.Profile.PathPolicy = &p
-			if profile.SamePaths(p, draft.Base.PathPolicy) {
+			if p.Equal(draft.Base.PathPolicy) {
 				draft.Restore(profile.Paths)
 			}
 			render()

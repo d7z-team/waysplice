@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/ipdevice"
 
 	"golang.org/x/sys/windows"
 	"golang.zx2c4.com/wintun"
@@ -52,7 +53,7 @@ func (o Options) openNative(n *waysplice.Node, mtu uint32, routes []netip.Prefix
 	}
 	defer func() {
 		if result != nil {
-			result = errors.Join(result, adapter.Close())
+			result = errors.Join(result, ipdevice.WrapCleanupError(adapter.Close()))
 		}
 	}()
 	luid := winipcfg.LUID(adapter.LUID())
@@ -109,8 +110,7 @@ func (o Options) openNative(n *waysplice.Node, mtu uint32, routes []netip.Prefix
 	}
 	session, err := adapter.StartSession(4 << 20)
 	if err != nil {
-		_ = windows.CloseHandle(stop)
-		return nil, err
+		return nil, errors.Join(err, ipdevice.WrapCleanupError(windows.CloseHandle(stop)))
 	}
 	file := &windowsDevice{adapter: adapter, session: session, stop: stop, ready: session.ReadWaitEvent()}
 	return &nativeLink{ReadWriteCloser: file, index: index}, nil

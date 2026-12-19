@@ -69,7 +69,7 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	old, creds := n.policy.Load(), n.cred.Load()
 	var introductions map[PeerID]learnedIntroduction
 	if next == nil {
-		introductions = maps.Clone(n.discovered)
+		introductions = maps.Clone(n.introductions.byPeer)
 	}
 	conflicts := maps.Clone(n.conflicts)
 	sessions := n.sessionListLocked()
@@ -148,24 +148,11 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	n.policy.Store(p)
 	if next != nil {
 		clear(n.routeCursors)
-		clear(n.introduced)
-		clear(n.discovered)
-		clear(n.discoveredOwners)
+		n.introductions.reset()
 		clear(n.observations)
 		n.shaper.setRate(n.ctx, p.members[n.id].BytesPerSecond)
 	} else {
-		for id, old := range n.discovered {
-			checked, ok := introductions[id]
-			if !ok || !slices.Equal(old.record, checked.record) {
-				n.forgetIntroductionLocked(id, old)
-				continue
-			}
-			old.authorizedUntil = checked.authorizedUntil
-			n.discovered[id] = old
-			for _, ep := range old.Endpoints {
-				n.introduced[ep][id] = old.authorizedUntil
-			}
-		}
+		n.introductions.applyReview(introductions)
 	}
 	return slices.Collect(maps.Keys(n.grantWrites)), nil
 }

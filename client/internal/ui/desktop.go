@@ -53,6 +53,16 @@ func (c *client) setCloseAction(value string) {
 	c.refreshTray()
 }
 
+func (c *client) quit() {
+	c.leave(nil, func() {
+		c.stop(func(error) {
+			if c.cancel == nil {
+				c.app.Quit()
+			}
+		})
+	})
+}
+
 func (c *client) handleClose() {
 	if c.nav != nil {
 		c.nav.dismiss()
@@ -64,7 +74,7 @@ func (c *client) handleClose() {
 		return
 	}
 	if c.cancel == nil {
-		c.leave(nil, c.app.Quit)
+		c.quit()
 		return
 	}
 	if c.closeDialogOpen {
@@ -77,7 +87,7 @@ func (c *client) handleClose() {
 			c.window.Hide()
 			return
 		case "quit":
-			c.leave(nil, func() { c.stop(c.app.Quit) })
+			c.quit()
 			return
 		}
 	}
@@ -108,7 +118,7 @@ func (c *client) handleClose() {
 			c.setCloseAction("quit")
 		}
 		d.close()
-		c.leave(nil, func() { c.stop(c.app.Quit) })
+		c.quit()
 	}
 	d.show(buttons...)
 }
@@ -143,7 +153,7 @@ func (c *client) refreshTray() {
 	quit := fyne.NewMenuItem(c.T("action.quit"), func() {
 		fyne.Do(func() {
 			if !c.busy {
-				c.leave(nil, func() { c.stop(c.app.Quit) })
+				c.quit()
 			}
 		})
 	})

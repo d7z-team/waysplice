@@ -364,7 +364,7 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro l
 	if peer == n.id {
 		return false
 	}
-	old := n.discovered[peer]
+	old := n.introductions.byPeer[peer]
 	oldValid := intro.lastSeen.Before(old.authorizedUntil)
 	if oldValid && old.Expires.After(intro.Expires) {
 		if old.Instance != intro.Instance {
@@ -376,37 +376,76 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro l
 	if old.Instance == intro.Instance && old.grantHash == intro.grantHash && old.nodeHash == intro.nodeHash {
 		intro.firstSeen = old.firstSeen
 		intro.retryAfter = old.retryAfter
-		if slices.Equal(old.record, intro.record) {
+		if bytes.Equal(old.record, intro.record) {
 			intro.lastSeen = old.lastSeen
 		}
 	} else if oldValid && old.Instance != intro.Instance {
 		n.recordObservationLocked(old.observation(peer, "different signed instance"), old.RoutedPrefixes)
 	}
-	n.forgetIntroductionLocked(peer, old)
-	for _, ep := range intro.Endpoints {
-		if n.introduced[ep] == nil {
-			n.introduced[ep] = make(map[PeerID]time.Time)
-		}
-		n.introduced[ep][peer] = intro.authorizedUntil
-	}
-	n.discovered[peer] = intro
-	n.discoveredOwners[intro.IPv4] = peer
-	n.discoveredOwners[intro.IPv6] = peer
+	n.introductions.store(peer, intro)
 	return true
 }
 
-// Remove the derived indexes together when replacing or expiring a signed introduction.
-func (n *Node) forgetIntroductionLocked(peer PeerID, old learnedIntroduction) {
-	delete(n.discovered, peer)
+// All three indexes are protected by Node.mu. A physical endpoint may be
+// shared, while a certified primary address has only one current owner.
+type introductionIndex struct {
+	byPeer     map[PeerID]learnedIntroduction
+	byAddress  map[netip.Addr]PeerID
+	byEndpoint map[Endpoint]map[PeerID]time.Time
+}
+
+func (idx *introductionIndex) store(peer PeerID, intro learnedIntroduction) {
+	if old, ok := idx.byPeer[peer]; ok && (old.Addresses != intro.Addresses || !slices.Equal(old.Endpoints, intro.Endpoints)) {
+		idx.remove(peer, old)
+	}
+	idx.byPeer[peer] = intro
+	idx.byAddress[intro.IPv4] = peer
+	idx.byAddress[intro.IPv6] = peer
+	for _, ep := range intro.Endpoints {
+		if idx.byEndpoint[ep] == nil {
+			idx.byEndpoint[ep] = make(map[PeerID]time.Time)
+		}
+		idx.byEndpoint[ep][peer] = intro.authorizedUntil
+	}
+}
+
+func (idx *introductionIndex) setRetry(peer PeerID, retry time.Time) {
+	if intro, ok := idx.byPeer[peer]; ok && !intro.retryAfter.Equal(retry) {
+		intro.retryAfter = retry
+		idx.byPeer[peer] = intro
+	}
+}
+
+func (idx *introductionIndex) applyReview(checked map[PeerID]learnedIntroduction) {
+	for id, old := range idx.byPeer {
+		next, ok := checked[id]
+		if !ok || !bytes.Equal(old.record, next.record) ||
+			idx.byAddress[old.IPv4] != id || idx.byAddress[old.IPv6] != id {
+			idx.remove(id, old)
+			continue
+		}
+		old.authorizedUntil = next.authorizedUntil
+		idx.store(id, old)
+	}
+}
+
+func (idx *introductionIndex) reset() {
+	clear(idx.byPeer)
+	clear(idx.byAddress)
+	clear(idx.byEndpoint)
+}
+
+func (idx *introductionIndex) remove(peer PeerID, old learnedIntroduction) {
+	delete(idx.byPeer, peer)
 	for _, addr := range []netip.Addr{old.IPv4, old.IPv6} {
-		if n.discoveredOwners[addr] == peer {
-			delete(n.discoveredOwners, addr)
+		if idx.byAddress[addr] == peer {
+			delete(idx.byAddress, addr)
 		}
 	}
 	for _, e := range old.Endpoints {
-		delete(n.introduced[e], peer)
-		if len(n.introduced[e]) == 0 {
-			delete(n.introduced, e)
+		delete(idx.byEndpoint[e], peer)
+		if len(idx.byEndpoint[e]) == 0 {
+			delete(idx.byEndpoint, e)
 		}
 	}
 }

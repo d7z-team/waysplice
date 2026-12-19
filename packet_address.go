@@ -40,7 +40,7 @@ func (n *Node) unicastNextHopLocked(via PeerID, dst netip.Addr) (PeerID, error) 
 		if owner := n.ownerLocked(dst); owner == via {
 			return via, nil
 		}
-		if !configured && n.peers[via] == nil && !time.Now().Before(n.discovered[via].authorizedUntil) {
+		if !configured && n.peers[via] == nil && !time.Now().Before(n.introductions.byPeer[via].authorizedUntil) {
 			return PeerID{}, ErrPeerUnavailable
 		}
 		if !n.allowsDestinationLocked(n.id, via, dst, nil) {
@@ -97,7 +97,7 @@ func (n *Node) allowsDestinationLocked(from, to PeerID, dst netip.Addr, cert *pk
 		if _, subscribed := slices.BinarySearchFunc(peers, to, comparePeer); subscribed || !cfg.automatic {
 			return subscribed
 		}
-		intro := n.discovered[to]
+		intro := n.introductions.byPeer[to]
 		return intro.subscribesToGroup(dst, n.peerPathOverrides[to], time.Now())
 	}
 	if from == n.id {

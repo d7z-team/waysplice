@@ -162,9 +162,8 @@ func (n *Node) startDialLocked(peer PeerID, reserved chan struct{}) *peerAttempt
 		a.err = err
 		if err != nil && n.preferredSessionLocked(n.peers[peer], false, nil) == nil {
 			n.lastConnectError = err.Error()
-			if intro, ok := n.discovered[peer]; ok && n.policy.Load().automatic {
-				intro.retryAfter = time.Now().Add(n.o.DialTimeout)
-				n.discovered[peer] = intro
+			if n.policy.Load().automatic {
+				n.introductions.setRetry(peer, time.Now().Add(n.o.DialTimeout))
 			}
 		}
 		delete(n.attempts, peer)

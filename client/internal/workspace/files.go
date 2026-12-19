@@ -65,7 +65,11 @@ func reserved(name string) bool {
 		(strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && len([]rune(base)) == 4 && strings.ContainsAny(base[3:], "0123456789¹²³")
 }
 
-func ValidName(name string) bool {
+func ValidDisplayName(name string) bool {
+	return strings.TrimSpace(name) != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 128 && strings.IndexFunc(name, unicode.IsControl) < 0
+}
+
+func ValidComponent(name string) bool {
 	return name != "" && len(name) <= 128 && utf8.ValidString(name) && !reserved(name) &&
 		!strings.HasPrefix(name, ".") && !strings.HasSuffix(name, ".") && strings.TrimSpace(name) == name &&
 		!strings.ContainsAny(name, `<>:"/\|?*`) && strings.IndexFunc(name, unicode.IsControl) < 0
@@ -92,7 +96,7 @@ func (files Files) Directories() (map[string]Files, error) {
 		}
 		if dirs[dir] == nil {
 			key := strings.ToLower(dir)
-			if !ValidName(dir) || names[key] {
+			if !ValidComponent(dir) || names[key] {
 				return nil, zip.ErrFormat
 			}
 			names[key] = true
@@ -135,7 +139,7 @@ func Read(dir string) (Files, error) {
 		if d.Type().IsRegular() && strings.HasPrefix(d.Name(), ".waysplice-") {
 			return nil
 		}
-		if file != dir && !ValidName(d.Name()) {
+		if file != dir && !ValidComponent(d.Name()) {
 			return fmt.Errorf("invalid file name: %s", file)
 		}
 		if d.IsDir() {
@@ -183,7 +187,7 @@ func Unzip(data []byte) (Files, error) {
 			return nil, zip.ErrFormat
 		}
 		for name := entry; name != "."; name = path.Dir(name) {
-			if !ValidName(path.Base(name)) {
+			if !ValidComponent(path.Base(name)) {
 				return nil, zip.ErrFormat
 			}
 			key := strings.ToLower(name)

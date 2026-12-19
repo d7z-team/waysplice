@@ -165,9 +165,9 @@ func (n *Node) admitSessionLocked(s *session) error {
 	for _, old := range n.detachOtherInstancesLocked(s.peer, s.instance) {
 		n.wg.Go(old.close)
 	}
-	if old := n.discovered[s.peer]; len(old.record) > 0 && old.Instance != s.instance {
+	if old := n.introductions.byPeer[s.peer]; len(old.record) > 0 && old.Instance != s.instance {
 		n.recordObservationLocked(old.observation(s.peer, "different signed instance"), old.RoutedPrefixes)
-		n.forgetIntroductionLocked(s.peer, old)
+		n.introductions.remove(s.peer, old)
 	}
 	return nil
 }
@@ -199,8 +199,8 @@ func (n *Node) ResolveInstanceConflict(peer PeerID, keep InstanceID) error {
 	if active := n.preferredSessionLocked(n.peers[peer], false, nil); active != nil && active.instance == keep {
 		delete(n.conflicts, peer)
 	}
-	if intro, ok := n.discovered[peer]; ok && intro.Instance != keep {
-		n.forgetIntroductionLocked(peer, intro)
+	if intro, ok := n.introductions.byPeer[peer]; ok && intro.Instance != keep {
+		n.introductions.remove(peer, intro)
 	}
 	port := n.port
 	n.mu.Unlock()

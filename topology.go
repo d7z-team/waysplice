@@ -312,7 +312,7 @@ func (n *Node) addressConflictLocked(identity pki.Identity) bool {
 		return true
 	}
 	id := identity.ID
-	if intro := n.discovered[id]; time.Now().Before(intro.authorizedUntil) && intro.Addresses != identity.Addresses {
+	if intro := n.introductions.byPeer[id]; time.Now().Before(intro.authorizedUntil) && intro.Addresses != identity.Addresses {
 		return true
 	}
 	if active := n.preferredSessionLocked(n.peers[id], false, nil); active != nil && active.remoteIdentity.Addresses != identity.Addresses {
@@ -345,7 +345,7 @@ func (n *Node) ownerLocked(addr netip.Addr) PeerID {
 			}
 		}
 	}
-	if id, ok := n.discoveredOwners[addr]; ok && time.Now().Before(n.discovered[id].authorizedUntil) {
+	if id, ok := n.introductions.byAddress[addr]; ok && time.Now().Before(n.introductions.byPeer[id].authorizedUntil) {
 		return id
 	}
 	for id, paths := range n.peers {
@@ -365,7 +365,7 @@ func (n *Node) AnycastMembers(vip netip.Addr) []PeerID {
 	out := slices.Clone(p.instances[vip])
 	if p.automatic && p.cluster.ValidAnycast(vip) {
 		now := time.Now()
-		for id, intro := range n.discovered {
+		for id, intro := range n.introductions.byPeer {
 			if intro.importedPrefix(p, vip, n.peerPathOverrides[id], now).IsValid() {
 				out = append(out, id)
 			}

@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/cli"
+	"gopkg.d7z.net/waysplice/service"
 )
 
 var buildVersion string
@@ -39,7 +40,7 @@ func main() {
 	root.SetErr(os.Stderr)
 	err := root.ExecuteContext(ctx)
 	stop()
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if err != nil && (!errors.Is(err, context.Canceled) || errors.Is(err, service.ErrDeviceCleanup)) {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

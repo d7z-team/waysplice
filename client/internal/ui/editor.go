@@ -144,7 +144,7 @@ func (e *page) bindDraft(rec profile.Record, next *profile.Record) func() {
 	refresh := func() {
 		caption := c.T("action.save")
 		edited := e.dirty()
-		if edited && c.activeID == rec.ID && c.cancel != nil {
+		if edited && rec.ID != "" && c.activeID == rec.ID && c.cancel != nil {
 			switch rec.ChangeTo(*next) {
 			case profile.Reconnect:
 				caption = c.T("settings.reconnect")

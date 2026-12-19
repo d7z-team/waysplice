@@ -266,10 +266,10 @@ func (c *config) configure(profile *Profile) error {
 	if c.opts.Firewall, err = profile.firewall(c.settings); err != nil {
 		return err
 	}
-	c.Firewall = yaml.Node{}
 	if c.opts.PathPolicy, err = profile.pathPolicy(c.settings); err != nil {
 		return fmt.Errorf("path_policy: %w", err)
 	}
+	c.Firewall, c.PathPolicy = yaml.Node{}, yaml.Node{}
 	if err := c.prepareTransport(); err != nil {
 		return err
 	}

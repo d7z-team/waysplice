@@ -42,19 +42,18 @@ func NewCommand() *cobra.Command {
 			svc, err := service.Start(ctx, path, opts)
 			if err == nil {
 				waiting = false
-				done := make(chan error, 1)
-				go func() { done <- svc.Wait() }()
 			running:
 				for {
 					select {
-					case err = <-done:
+					case <-svc.Done():
+						err = svc.Wait()
 						break running
 					case <-signals:
 						_, _ = svc.Reload(ctx)
 					}
 				}
 			}
-			if !errors.Is(err, service.ErrInterfaceUnavailable) {
+			if !errors.Is(err, service.ErrInterfaceUnavailable) || errors.Is(err, service.ErrDeviceCleanup) {
 				return err
 			}
 			if !waiting {

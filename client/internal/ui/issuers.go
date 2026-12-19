@@ -33,7 +33,7 @@ func (c *client) openSigning() {
 	}
 	c.setBusy(true)
 	go func() {
-		v, err := (issuer.Store{Store: c.store}).Load()
+		v, err := (issuer.Store{Dir: c.store.Dir}).Load()
 		fyne.Do(func() {
 			c.setBusy(false)
 			if err != nil {
@@ -59,7 +59,7 @@ func (s *signing) commit(change func(*issuer.Vault) error, done func()) {
 		s.setBusy(true)
 	}
 	go func() {
-		v, err := (issuer.Store{Store: s.store}).Update(change)
+		v, err := (issuer.Store{Dir: s.store.Dir}).Update(change)
 		fyne.Do(func() {
 			if err != nil {
 				s.saveFailed(err)
@@ -149,12 +149,7 @@ func (s *signing) home() {
 	if len(s.CAs) > 0 {
 		body.Add(action(s.T("ca.backup"), theme.DocumentSaveIcon(), func() {
 			s.confirm(s.T("ca.backupWarning"), s.T("ca.backup"), func() {
-				data, err := s.Backup()
-				if err != nil {
-					s.details(s.T("export.failed"), bodyText(s.Explain(err)))
-					return
-				}
-				s.saveFile("waysplice-ca.zip", data, true)
+				s.prepareExport("waysplice-ca.zip", true, s.Backup)
 			})
 		}))
 	}

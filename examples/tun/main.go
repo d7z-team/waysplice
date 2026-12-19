@@ -37,7 +37,7 @@ func run() (result error) {
 	if err != nil {
 		return err
 	}
-	defer device.Close()
+	defer func() { result = errors.Join(result, device.Close()) }()
 	service, err := waysplicegvisor.NewNetwork(nodes[1], waysplicegvisor.Options{}, waysplice.RouteTable{})
 	if err != nil {
 		return err

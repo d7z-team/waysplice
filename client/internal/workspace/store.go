@@ -106,11 +106,11 @@ func (files Files) deployments() (map[string]Files, error) {
 	for name, data := range files {
 		group, path, _ := strings.Cut(name, "/")
 		id, rel, ok := strings.Cut(path, "/")
-		if !ok || (group != "networks" && group != "authorities") || !ValidName(id) || len(data) == 0 {
+		if !ok || (group != "networks" && group != "authorities") || !ValidComponent(id) || len(data) == 0 {
 			return nil, fs.ErrInvalid
 		}
 		for part := range strings.SplitSeq(rel, "/") {
-			if !ValidName(part) {
+			if !ValidComponent(part) {
 				return nil, fs.ErrInvalid
 			}
 		}
@@ -264,7 +264,7 @@ func rollback(root string) error {
 		}
 		for _, entry := range entries {
 			id := entry.Name()
-			if !ValidName(id) {
+			if !ValidComponent(id) {
 				return fs.ErrInvalid
 			}
 			target := filepath.Join(root, group, id)

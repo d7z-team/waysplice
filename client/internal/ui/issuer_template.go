@@ -16,8 +16,6 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-var emptyTemplate = profile.Record{ID: "template"}
-
 func (s *signing) template(a issuer.Authority, member pki.Identity, config []byte, apply func([]byte)) {
 	cluster := a.Plan()
 	if apply == nil {
@@ -29,7 +27,7 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 		title = s.T("ca.override")
 	}
 	e := s.edit(title, body)
-	draft := emptyTemplate
+	var draft profile.Record
 	e.dirty = func() bool { return !bytes.Equal(config, draft.Profile.Config) }
 	draft.Profile.Config = config
 	var refresh func()

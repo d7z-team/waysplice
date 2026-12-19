@@ -15,6 +15,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/policyyaml"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
@@ -23,40 +24,40 @@ import (
 
 type Store struct{ Dir string }
 
-type settings struct {
+// Decode policies as raw YAML to distinguish omitted fields from explicit nulls.
+type settings[Paths, Filter any] struct {
 	Name      string
-	DNS       DNS       `yaml:",omitempty"`
-	Overrides overrides `yaml:",omitempty"`
-}
-
-type overrides struct {
-	Mode            string                    `yaml:",omitempty"`
-	Forwards        *[]service.ForwardRule    `yaml:",omitempty"`
-	Entrypoints     *[]string                 `yaml:",omitempty"`
-	Imports         *waysplice.ImportedRoutes `yaml:",omitempty"`
-	PathPolicy      *waysplice.PathPolicy     `yaml:"path_policy,omitempty"`
-	Firewall        *firewall.Config          `yaml:",omitempty"`
-	DisableFirewall bool                      `yaml:"disable_firewall,omitempty"`
+	DNS       DNS `yaml:",omitempty"`
+	Overrides struct {
+		Mode            string                    `yaml:",omitempty"`
+		Forwards        *[]service.ForwardRule    `yaml:",omitempty"`
+		Entrypoints     *[]string                 `yaml:",omitempty"`
+		Imports         *waysplice.ImportedRoutes `yaml:",omitempty"`
+		PathPolicy      Paths                     `yaml:"path_policy,omitempty"`
+		Firewall        Filter                    `yaml:",omitempty"`
+		DisableFirewall bool                      `yaml:"disable_firewall,omitempty"`
+	} `yaml:",omitempty"`
 }
 
 func (s Store) Save(r *Record) error {
 	name := strings.TrimSpace(r.Name)
-	if !ValidName(name) {
+	if !workspace.ValidDisplayName(name) {
 		return i18n.Problem{Code: "error.name"}
 	}
 	p := r.Profile
 	files := workspace.Files{"pki/node.key": p.Key}
-	cfg := settings{Name: name, DNS: r.DNS}
+	cfg := settings[*policyyaml.PathPolicy, *firewall.Config]{Name: name}
 	if len(r.CSR) > 0 {
 		files["pki/node.csr"] = r.CSR
 	} else {
-		if err := r.Deployment().CheckArchiveSize(); err != nil {
+		if _, err := r.checkedDeployment(); err != nil {
 			return err
 		}
 		files["node.yml"] = p.Config
 		files["pki/root.pem"] = p.Root
 		files["pki/node.pem"] = p.Node
 		files["pki/grant.pem"] = p.Grant
+		cfg.DNS = r.DNS
 		o := &cfg.Overrides
 		if p.Mode != r.Base.Mode {
 			o.Mode = p.Mode
@@ -70,10 +71,10 @@ func (s Store) Save(r *Record) error {
 		if !slices.Equal(r.Imports(), r.Base.Imports) {
 			o.Imports = p.Imports
 		}
-		if !SamePaths(r.Paths(), r.Base.PathPolicy) {
-			o.PathPolicy = p.PathPolicy
+		if !r.Paths().Equal(r.Base.PathPolicy) {
+			o.PathPolicy = (*policyyaml.PathPolicy)(p.PathPolicy)
 		}
-		if p.DisableFirewall || !p.Firewall.Equal(r.Base.Firewall) {
+		if p.Firewall != nil && (p.DisableFirewall || !p.Firewall.Equal(r.Base.Firewall)) {
 			o.Firewall = p.Firewall
 		}
 		o.DisableFirewall = p.DisableFirewall
@@ -91,12 +92,22 @@ func (s Store) Save(r *Record) error {
 }
 
 func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record, error) {
-	r := Record{ID: id, revision: files.Digest()}
-	var cfg settings
-	if err := workspace.Decode(files["client.yml"], &cfg); err != nil {
+	r := Record{ID: id, CSR: files["pki/node.csr"], revision: files.Digest()}
+	var cfg settings[yaml.Node, yaml.Node]
+	if r.CSR != nil {
+		if len(files) != 3 {
+			return r, i18n.Problem{Code: "error.request"}
+		}
+		var request struct{ Name string }
+		if err := workspace.Decode(files["client.yml"], &request); err != nil {
+			return r, err
+		}
+		cfg.Name = request.Name
+	} else if err := workspace.Decode(files["client.yml"], &cfg); err != nil {
 		return r, err
 	}
-	if !workspace.ValidName(id) || !ValidName(cfg.Name) {
+	cfg.Name = strings.TrimSpace(cfg.Name)
+	if !workspace.ValidComponent(id) || !workspace.ValidDisplayName(cfg.Name) {
 		return r, i18n.Problem{Code: "error.identity"}
 	}
 	r.Name, r.DNS = cfg.Name, cfg.DNS
@@ -104,11 +115,7 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 	if len(key) == 0 {
 		return r, i18n.Problem{Code: "error.missing", Value: "pki/node.key"}
 	}
-	o := cfg.Overrides
-	if r.CSR = files["pki/node.csr"]; r.CSR != nil {
-		if len(files) != 3 || o != (overrides{}) || !cfg.DNS.equal(DNS{}) {
-			return r, i18n.Problem{Code: "error.request"}
-		}
+	if r.CSR != nil {
 		r.Profile.Key = key
 		csr, err := pki.ParseCSR(r.CSR)
 		if err != nil {
@@ -127,11 +134,12 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 		}
 		return r, nil
 	}
+	o := &cfg.Overrides
 	r.Profile = service.Profile{
 		Config: files["node.yml"], Key: key, Root: files["pki/root.pem"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 		Mode: o.Mode, Entrypoints: o.Entrypoints, Imports: o.Imports,
-		PathPolicy: o.PathPolicy, Firewall: o.Firewall, DisableFirewall: o.DisableFirewall,
+		DisableFirewall: o.DisableFirewall,
 	}
 	if name := r.Profile.MissingFile(); name != "" {
 		return r, i18n.Problem{Code: "error.missing", Value: name}
@@ -142,7 +150,19 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 	if o.Forwards != nil {
 		r.Profile.Forwards = *o.Forwards
 	}
-	err := r.inspect(ctx, o.Forwards == nil)
+	if !o.PathPolicy.IsZero() {
+		policy, err := policyyaml.DecodePaths(o.PathPolicy)
+		if err != nil {
+			return r, fmt.Errorf("path_policy: %w", err)
+		}
+		r.Profile.PathPolicy = &policy
+	}
+	filter, err := policyyaml.DecodeFirewall(o.Firewall, policyyaml.GroupList)
+	if err != nil {
+		return r, err
+	}
+	r.Profile.Firewall = filter
+	err = r.inspect(ctx, o.Forwards == nil)
 	return r, err
 }
 
@@ -163,7 +183,7 @@ func (s Store) write(r *Record, files workspace.Files) error {
 			}
 			id = workspace.Unique(r.Name, used)
 		}
-		if !workspace.ValidName(id) {
+		if !workspace.ValidComponent(id) {
 			return i18n.Problem{Code: "error.id"}
 		}
 		old, err := workspace.Read(filepath.Join(dir, id))

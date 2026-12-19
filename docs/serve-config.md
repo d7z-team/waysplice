@@ -28,7 +28,7 @@
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式地址去重后最多 16 项，超出时配置无效。监听地址和 NAT 观测按剩余容量补充。 |
 | `transport.hide_endpoints` | `false` | 隐藏签名介绍中的所有物理端点，包括 `advertise`。直连邻居仍能看到套接字地址。 |
-| `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。同名网卡重建后 `run` 自动重开服务。 |
+| `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[网卡失效与恢复](serve.md#linux-物理网卡绑定) |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
@@ -47,7 +47,7 @@
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
 | `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址。external 模式交给宿主安装。 |
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
-| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 开启组播，列出本机订阅的具体组地址。普通组投递给已知订阅者，全节点组投递给已知成员。 |
+| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 填写订阅地址须先启用组播。[组播投递范围](addressing.md#广播与组播) |
 
 独立 YAML 中的 `external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 
@@ -74,22 +74,22 @@
 | 显式监听 | 仅监听列出的地址，`listen: {}` 仅向外拨 TCP | 同左。VPN 的物理监听端口须为 0 或至少 1024 |
 | Linux 原生 TUN | 导入默认路由需[配置路由表与策略规则](serve.md#配置默认路由) | 自动设置双栈策略路由，使用表 31842、优先级 11000 和外层 mark `0x5753`。冲突时启动失败，退出时清理 |
 
-包内凭据路径固定，可配置 [`trust.deny_peers`](#吊销)。省略 `trust.deny_certificates`、`management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。Linux CLI 可用 [`--socket`](cli.md#run) 开启本机管理接口。[VPN DNS](client.md#vpn-dns) 由客户端在本机设置。
+包内凭据路径固定，可配置 [`trust.deny_peers`](#吊销)。以下设置由宿主管理，包内应省略 `trust.deny_certificates`、`management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。Linux CLI 可用 [`--socket`](cli.md#run) 开启本机管理接口。[VPN DNS](client.md#vpn-dns) 由客户端在本机设置。
 
 用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时会把省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 会明确写入模式，将自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
 
 ## 客户端本机设置
 
-[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发申请只需 `name`。已签发网络可另外设置 DNS 和部署覆盖项。
+[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发时只允许 `name`。签发后可设置 DNS 和部署覆盖项，省略的覆盖项沿用 `node.yml`。
 
 | 字段 | 含义 |
 | --- | --- |
-| `name` | 必填，网络显示名，最多 128 个字符。 |
-| `dns.servers`、`dns.search` | 按顺序填写 DNS 服务器 IP 和搜索域列表。[VPN DNS](client.md#vpn-dns) |
+| `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符。 |
+| `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域列表。设置搜索域时至少需要一个服务器，服务器 IP 须由 VPN 路由覆盖。[VPN DNS](client.md#vpn-dns) |
 | `overrides.mode` | `vpn` 或 `forward`。切换模式时保留另一模式的设置。 |
-| `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。省略时继承部署，`[]` 清空该列表。 |
-| `overrides.path_policy` | 整体替换[路径策略](#路径策略)。 |
-| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)。此处 `groups` 使用 YAML 列表，例如 `[Ops, Web]`。设 `disable_firewall: true` 可停用过滤并保留规则。 |
+| `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
+| `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
+| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。此处 `groups` 用非空列表，如 `[Ops, Web]`。设 `disable_firewall: true` 停用过滤并保留规则。 |
 
 ## 配置生效范围
 
@@ -144,7 +144,7 @@ firewall:
     - {proto: icmp, peer: any}
 ```
 
-同一条规则的所有条件必须满足，多条规则匹配任一即可。CIDR 的主机位须为零，单个 IP 用 `/32` 或 `/128`。每条至少指定 `groups`、`peer`、`cidr` 之一。匹配对象是内层 IP 包及其端到端会话，任播和网关使用实际选中的成员身份。规则仍受证书、路由和路径策略约束。
+同一条规则的所有条件必须满足，多条规则匹配任一即可。省略不需要的条件，字段不能重复或留空。CIDR 的主机位须为零，单个 IP 用 `/32` 或 `/128`。每条至少指定 `groups`、`peer`、`cidr` 之一。匹配对象是内层 IP 包及其端到端会话，任播和网关使用实际选中的成员身份。规则仍受证书、路由和路径策略约束。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -155,16 +155,20 @@ firewall:
 | `cidr` | 对端网络前缀或 `any`。入站看源地址，出站看目的地址。 |
 | `local_cidr` | 本地地址前缀或 `any`。入站看目的地址，出站看源地址。默认仅匹配本机双栈主地址，VIP、下游地址和入站广播、组播需显式放行。 |
 
-拒绝时静默丢包。每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。TCP FIN 将期限缩短到 30 秒，RST 结束跟踪。ICMP 错误若要作为回包放行，须引用同一成员的有效流。广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，TCP 和 UDP 的端口条件须使用 `port: any`，也可用 `proto: any`。
+拒绝时静默丢包。握手、发现和中继密文由[路径策略](#路径策略)及成员授权管理。
 
-重载失败保留原规则。成功后已有流在下一包按原发起方向复核，空规则集立即清空连接状态。握手、发现和中继密文由[路径策略](#路径策略)及成员授权管理。
+- 每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。TCP FIN 将期限缩短到 30 秒，RST 结束跟踪。ICMP 错误须引用同一成员的有效流才能作为回包放行。
+- 广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，放行 TCP 或 UDP 非首片须用 `port: any` 或 `proto: any`。
+- 重载失败保留原规则。成功后已有流在下一包按原发起方向复核，空规则集立即清空连接状态。
 
 ## 路径策略
+
+省略字段时使用缺省值。用 `path_policy: {}` 恢复自动选路。显式空值（如 `default: null`）会导致该项重载失败，原策略继续生效。
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`direct-only`。 |
-| `path_policy.peers` | 空映射 | 按成员的集群 IPv4 或 IPv6 主地址配置例外，可选 `auto`、`direct-only`、`relay-only`。 |
+| `path_policy.peers` | 空映射 | 按成员的集群主地址配置例外，可选 `auto`、`direct-only`、`relay-only`。同一 IP 只能配置一次，IPv6 的不同缩写视为同一地址。 |
 
 ```yaml
 path_policy:

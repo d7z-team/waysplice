@@ -39,23 +39,31 @@ func TestNativeVPNPolicy(t *testing.T) {
 	ip("rule", "del", "priority", "11000", "lookup", "123")
 	var cleanup atomic.Int32
 	fail := true
+	var cleanupErr error
 	opts.ConfigureLink = func(index int, prefixes []netip.Prefix) (func() error, error) {
 		undo := func() error {
 			if _, err := net.InterfaceByIndex(index); err == nil {
 				cleanup.Add(1)
 			}
-			return nil
+			return cleanupErr
 		}
 		if fail {
 			return undo, errors.New("partial interface setup")
 		}
 		return undo, nil
 	}
+	cleanupErr = errors.New("link rollback failed")
 	_, err = Start(t.Context(), "", opts)
 	require.ErrorContains(t, err, "partial interface setup")
+	require.ErrorIs(t, err, ErrDeviceCleanup)
+	require.ErrorIs(t, err, cleanupErr)
+	cleanupErr = nil
 	require.EqualValues(t, 1, cleanup.Load())
 	fail = false
 	for i := range 2 {
+		if i == 1 {
+			cleanupErr = errors.New("link cleanup failed")
+		}
 		s, err := Start(t.Context(), "", opts)
 		require.NoError(t, err)
 		status, err := s.Status(t.Context(), netip.Addr{})
@@ -64,7 +72,10 @@ func TestNativeVPNPolicy(t *testing.T) {
 		require.Contains(t, ip("route", "get", "198.51.100.1"), "dev waysplice0")
 		require.Contains(t, ip("-6", "route", "get", "2001:db8::1"), "dev waysplice0")
 		require.Contains(t, ip("route", "get", "198.51.100.1", "mark", "0x5753"), "dev uplink")
-		require.NoError(t, s.Close())
+		require.ErrorIs(t, s.Close(), cleanupErr)
+		if cleanupErr != nil {
+			require.ErrorIs(t, s.Wait(), ErrDeviceCleanup)
+		}
 		require.EqualValues(t, i+2, cleanup.Load())
 		require.NotContains(t, ip("rule"), "31842")
 		require.NotContains(t, ip("-6", "rule"), "31842")

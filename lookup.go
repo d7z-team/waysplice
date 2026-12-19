@@ -286,16 +286,16 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []lookupAnswer {
 		return answers
 	case peers != nil:
 		for id := range peers {
-			if intro, ok := n.discovered[id]; ok {
+			if intro, ok := n.introductions.byPeer[id]; ok {
 				add(id, intro, nil)
 			}
 		}
 	case primary:
-		if owner, ok := n.discoveredOwners[q.IP]; ok {
-			add(owner, n.discovered[owner], nil)
+		if owner, ok := n.introductions.byAddress[q.IP]; ok {
+			add(owner, n.introductions.byPeer[owner], nil)
 		}
 	default:
-		for id, intro := range n.discovered {
+		for id, intro := range n.introductions.byPeer {
 			add(id, intro, nil)
 		}
 	}
@@ -431,7 +431,7 @@ func (n *Node) forwardLookup(ctx context.Context, q query, firstHop signedIntrod
 			continue
 		}
 		n.mu.Lock()
-		i := n.discovered[id]
+		i := n.introductions.byPeer[id]
 		n.mu.Unlock()
 		if prefix := i.match(q, id, reserved); prefix.IsValid() && time.Now().Before(i.authorizedUntil) {
 			reply.record = i.record

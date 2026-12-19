@@ -104,15 +104,30 @@ func TestPathPolicyReload(t *testing.T) {
 		return view.Destination.PathPolicy
 	}
 	require.Equal(t, &localapi.PathPolicy{Configured: "relay-only"}, pathPolicy())
-	write(first + "    fd13:0::2: auto\n")
+	for i, invalid := range []string{
+		"{peers: [fd13::2]}",
+		"null",
+		"{default: null}",
+		"{default: ''}",
+		"{peers: null}",
+		"{peers: {'fd13::2': auto, 'fd13:0::2': direct-only}}",
+		"{unknown: auto}",
+	} {
+		write("path_policy: " + invalid + "\nfirewall: {}\n")
+		report, err := svc.Reload(t.Context())
+		require.NoError(t, err)
+		if i == 0 {
+			require.Contains(t, report.Applied, "firewall")
+		}
+		require.Len(t, report.Failed, 1, invalid)
+		require.Contains(t, report.Failed[0], "path_policy:", invalid)
+		require.Equal(t, &localapi.PathPolicy{Configured: "relay-only"}, pathPolicy())
+	}
+	write("path_policy:\n  default: direct-only\nfirewall: {inbound: [{proto: any, peer: any, groups: null}]}\n")
 	report, err := svc.Reload(t.Context())
 	require.NoError(t, err)
-	require.Contains(t, strings.Join(report.Failed, " "), "path_policy: peers: duplicate address fd13::2")
-	require.Equal(t, &localapi.PathPolicy{Configured: "relay-only"}, pathPolicy())
-	write("path_policy:\n  default: direct-only\n")
-	report, err = svc.Reload(t.Context())
-	require.NoError(t, err)
-	require.Empty(t, report.Failed)
+	require.Len(t, report.Failed, 1)
+	require.Contains(t, report.Failed[0], "firewall")
 	require.Contains(t, report.Applied, "path_policy")
 	require.Equal(t, &localapi.PathPolicy{Configured: "direct-only"}, pathPolicy())
 
