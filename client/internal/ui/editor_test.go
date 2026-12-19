@@ -16,6 +16,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 )
@@ -46,19 +47,61 @@ func TestDNSBatchAndInvalidModeSwitch(t *testing.T) {
 	inputs := controls[*formEntry](e.content)
 	inputs[0].SetText("10.13.0.8，fd13:0::5 10.13.0.8\n192.0.2.1")
 	inputs[0].OnSubmitted(inputs[0].Text)
-	inputs = controls[*formEntry](e.content)
-	require.Equal(t, "fd13::5", inputs[1].Text)
-	require.Equal(t, "192.0.2.1", inputs[2].Text)
+	require.Contains(t, labelText(e.content), "fd13::5")
 	mode := controls[*widget.RadioGroup](e.content)[0]
 	mode.SetSelected(c.T("network.forward"))
 	test.Tap(e.submit)
 	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.cancel")))
 	mode.SetSelected("VPN")
-	inputs = controls[*formEntry](e.content)
-	require.Equal(t, "192.0.2.1", inputs[2].Text)
+	test.Tap(e.submit)
+	require.Contains(t, e.message.Text, "192.0.2.1")
 	require.Empty(t, c.records[0].DNS.Servers)
 	test.Tap(button(t, e.content, c.T("dns.system")))
 	require.False(t, e.dirty())
+}
+
+func TestDNSOrderAndPendingInput(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.DNS = profile.DNS{
+		Servers: []string{"10.13.0.3", "fd13::4", "10.13.0.5"},
+		Search:  []string{"one.example", "two.example"},
+	}
+	draft := rec
+	body, validate := c.dnsFields(&draft, func() []netip.Prefix { return rec.Info.Routes }, func() {})
+	c.edit("DNS", body)
+	tap := func(icon fyne.Resource, index int) {
+		t.Helper()
+		for _, b := range controls[*widget.Button](body) {
+			if b.Icon != nil && b.Icon.Name() == icon.Name() {
+				if index == 0 {
+					test.Tap(b)
+					return
+				}
+				index--
+			}
+		}
+		t.Fatalf("missing action %s", icon.Name())
+	}
+	tap(theme.MoveDownIcon(), 0)
+	require.Equal(t, []string{"fd13::4", "10.13.0.3", "10.13.0.5"}, draft.DNS.Servers)
+	require.Equal(t, profile.Reconnect, rec.ChangeTo(draft))
+	tap(theme.MoveUpIcon(), 0)
+	require.False(t, rec.Edited(draft))
+	tap(theme.MoveDownIcon(), 2)
+	require.Equal(t, []string{"two.example", "one.example"}, draft.DNS.Search)
+	require.Equal(t, profile.Reconnect, rec.ChangeTo(draft))
+
+	input := controls[*formEntry](body)[0]
+	input.SetText("10.13.0.6，fd13:0::4")
+	tap(theme.MoveUpIcon(), 1)
+	tap(theme.DeleteIcon(), 0)
+	require.Equal(t, "10.13.0.6，fd13:0::4", input.Text)
+	tap(theme.ContentAddIcon(), 0)
+	require.NoError(t, validate())
+	require.Equal(t, []string{"10.13.0.5", "fd13::4", "10.13.0.6"}, draft.DNS.Servers)
+	require.Equal(t, []string{"10.13.0.3", "fd13::4", "10.13.0.5"}, rec.DNS.Servers)
+	require.Equal(t, []string{"one.example", "two.example"}, rec.DNS.Search)
 }
 
 func TestRuleConditionsAndEmptyDirection(t *testing.T) {

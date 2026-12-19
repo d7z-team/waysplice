@@ -333,9 +333,10 @@ func (c *client) recordSaved(rec profile.Record) {
 				e.onSaved(rec)
 			}
 		}
+		started := time.Now()
 		c.nav.updateCurrent(rec)
-		c.nav.scheduleExpiry(time.Now())
 		c.setBusy(false)
+		c.nav.scheduleExpiry(started)
 	} else {
 		c.sortRecords()
 		c.popPages(nil)

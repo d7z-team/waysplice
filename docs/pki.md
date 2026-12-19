@@ -34,7 +34,7 @@ zip signed.waysplice node.yml pki/root.pem pki/node.pem pki/grant.pem
 waysplice pki inspect --in pki/root.pem --fingerprint certificate
 ```
 
-将 `signed.waysplice` 交还申请人，通过独立渠道发送最后一条命令输出的根证书指纹。由原设备在对应申请中导入，配对本机私钥。需要交给 CLI 运行时，从该设备[导出完整部署](client.md#导出配置)。
+将 `signed.waysplice` 交还申请人，通过独立渠道发送根证书指纹。申请人在原设备的对应申请中导入，配对本机私钥。需要交给 CLI 运行时，从该设备[导出完整部署](client.md#导出配置)。
 
 同钥换证时复用原 CSR 和地址，另建只含 `pki/node.pem` 和 `pki/grant.pem` 的归档。
 
@@ -51,9 +51,9 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## 证书分组
 
-签发者在集群授权中指定成员分组，例如 `issue grant --groups Ops,Web`。组名由 1 至 32 个 ASCII 字母或数字组成，区分大小写，最多 16 组。用半角逗号分隔，禁止空格、空项和重复。无组时省略参数。分组会随授权链和签名介绍提供给对端，适合用作[防火墙条件](serve-config.md#防火墙)。
+签发者在[集群授权](cli.md#角色参数组合)中指定成员分组。组名由 1 至 32 个 ASCII 字母或数字组成，区分大小写，最多 16 组。用半角逗号分隔，禁止空格、空项和重复。无组时省略参数。分组会随授权链和签名介绍提供给对端，适合用作[防火墙条件](serve-config.md#防火墙)。
 
-集群 CA 可以签发任意合法分组。站点 CA 用 `issue ca --permit-groups Ops,Web` 指定可委派的集合，下级 CA 和成员都只能取得其子集。未列出分组或没有 mesh 扩展的站点 CA 只能签发无组授权。普通根、身份链和集群 CA 证书不填分组。[Go 签发示例](../examples/pki/main.go)
+集群 CA 可以签发任意合法分组。站点 CA 的委派范围由签发者指定，下级 CA 和成员只能取得其子集。未列出分组或没有 mesh 扩展的站点 CA 只能签发无组授权。普通根、身份链和集群 CA 证书不填分组。[Go 签发示例](../examples/pki/main.go)
 
 ## 信任与授权
 
@@ -80,6 +80,8 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 | 站点 CA | 仅 `codeSigning` | 从上级委派双栈范围。`cluster` 为假。 |
 | 集群授权叶 | 包含 `codeSigning` | X.509 v3，与身份叶同钥。若指定密钥用途，须包含 `digitalSignature`。 |
 
+身份叶允许的扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识、CRL 分发点、AIA 和 `noRevAvail`。[身份验证](../pki/pki.go)
+
 授权叶必须含 IPv4 和原生 IPv6 两个主地址，网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。对接外部签发系统时核对[扩展编码与校验规则](develop/mesh.md#证书扩展编码)。
 
 ## 签名对象 API
@@ -90,7 +92,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## 吊销检查
 
-为每张非根证书独立指定其直属签发者的地址。`--crl-url` 写入 CRL Distribution Points，`--ocsp-url` 写入 AIA 的 OCSP 访问方法。地址可重复指定，均由宿主网络访问。HTTPS 使用系统信任根。签发和离线预检只处理本地材料。
+[签发时](cli.md#pki-issue)可为每张非根证书指定直属签发者的 CRL 分发点和 OCSP 地址。节点通过宿主网络访问这些地址。HTTPS 使用系统信任根。签发和离线预检只处理本地材料。
 
 | 证书声明 | 节点准入 |
 | --- | --- |
@@ -101,7 +103,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 身份链和授权链逐级检查至普通根之前，包含中间 CA。已确认吊销始终拒绝。声明了地址却没有可用证据时，依赖这条路径的准入失败。信任根由部署方直接更换。
 
 - [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280) 定义 CRL 验证，[RFC 10007](https://www.rfc-editor.org/rfc/rfc10007) 明确了 `cRLSign` 的要求。节点接收直属 CA 签发的完整 DER 名单，最大 16 MiB，检查签名、用途、时间和编号。
-- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
+- [RFC 6960](https://www.rfc-editor.org/rfc/rfc6960) 定义 OCSP，[RFC 9919](https://www.rfc-editor.org/rfc/rfc9919) 给出轻量配置。请求使用 SHA-256 CertID，完整 URL 不超过 255 字节时用 GET，超过时用 POST。响应须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者宜使用短期证书。如果其证书另含吊销地址，须有 `id-pkix-ocsp-nocheck` 扩展，否则节点继续尝试其他来源。
 - [RFC 9608](https://www.rfc-editor.org/rfc/rfc9608) 的 `noRevAvail` 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
 
 [本地换证](serve.md#在线重载) · [本地拒绝名单](serve-config.md#吊销)

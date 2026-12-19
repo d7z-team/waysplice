@@ -8,7 +8,7 @@
 
 ## 通过 service 运行节点
 
-`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 按 [`waysplice run` 的文件类型规则](cli.md#run)加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[临时节点示例](../examples/service/main.go)
+`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 按 [`waysplice run` 的文件类型规则](cli.md#run)加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[完整示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -20,10 +20,7 @@ status, err := svc.Status(ctx, netip.Addr{})
 if err != nil {
     return err
 }
-log.Print(status.Node.Peer)
-for _, f := range status.Forwards {
-    log.Printf("%s %s %s -> %s", f.Direction, f.Protocol, f.Listen, f.Target)
-}
+log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
@@ -39,17 +36,11 @@ return svc.Wait()
 
 [`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。可传入部分归档，独立 YAML 只设置 `Config`，并补上模式和监听默认值。超过输入或解压大小限制时返回 `service.ErrProfileTooLarge`。
 
-运行下例前，用 `profile.MissingFile()` 检查缺件。宿主负责补齐 [`*service.Profile`](../service/profile.go) 的 `Config`（YAML）及 `Root`、`Node`、`Grant`、`Key`（PEM）。`InspectProfile` 返回离线校验后的成员、指纹、路由和入口，实际准入以 `Status` 的 `Node.Ready` 为准。
+用 `profile.MissingFile()` 检查缺件，补齐 [`*service.Profile`](../service/profile.go) 的 YAML 和四份 PEM 后，调用 `info, err := service.InspectProfile(ctx, profile)` 离线校验。
 
 ```go
-info, err := service.InspectProfile(ctx, profile)
-if err != nil {
-    return err
-}
-log.Printf("mode=%s network=%s mtu=%d", info.Mode, info.Member.Network, info.MTU)
-svc, err := service.Start(ctx, "", service.Options{
-    Profile: func() *service.Profile { return profile },
-})
+opts := service.Options{Profile: func() *service.Profile { return profile }}
+svc, err := service.Start(ctx, "", opts)
 if err != nil {
     return err
 }
@@ -57,7 +48,7 @@ defer svc.Close()
 return svc.Wait()
 ```
 
-`Options.Profile` 覆盖文件路径。启动和每次重载各调用一次，宿主负责同步发布不可变快照。解析失败时保留当前部署，解析成功后[逐项应用变更](serve-config.md#配置生效范围)。
+`Options.Profile` 覆盖文件路径，启动和每次重载各调用一次。需要重载时，由宿主同步发布新的不可变快照。解析失败时保留当前部署，解析成功后[逐项应用变更](serve-config.md#配置生效范围)。
 
 | 宿主操作 | API 语义 |
 | --- | --- |
@@ -82,7 +73,7 @@ return svc.Wait()
 
 `Options.Auth` 指定普通根、固定集群 CA、节点证书和同钥授权链。`Options.Topology` 指定本机及获准成员，`Network` 默认取集群 CA 中的网络名。显式填写时两者须一致。[加载证书](#热加载与宿主授权) · [创建节点](../examples/demo/nodes.go)
 
-在仓库根目录执行 `go run ./examples/quickstart`。Bob 通过回环 QUIC 预连接 Alice，发送 IPv6 包并核对收包结果。加 `-hybrid` 可要求双方使用 `X25519MLKEM768`。[双节点示例](../examples/quickstart/main.go)
+运行[双节点示例](../README.md#quick-start)时可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
 
 ### 节点生命周期
 
@@ -149,7 +140,7 @@ opts.Firewall = &firewall.Config{
 
 ### 只通告指定物理端点
 
-例如网关绑定了管理网监听器，同时为其他成员提供固定的公网入口。将入口加入 `AdvertiseEndpoints`，只授权显式通告来源即可。
+若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
 ```go
 opts.Transport.AdvertiseEndpoints = []waysplice.Endpoint{publicEndpoint}
@@ -215,16 +206,6 @@ if err := node.Revalidate(ctx); err != nil {
 
 `LookupPeer(primary)` 只查询本机主地址归属。查找未知成员或网关时使用下列接口。[发现示例](../examples/discovery/main.go)
 
-```go
-matches, err := node.ResolveIP(ctx, netip.MustParseAddr("172.30.0.42"))
-if err != nil {
-    return err
-}
-for _, m := range matches {
-    log.Printf("gateway %v serves %v, valid until %v", m.Peer, m.Prefix, m.ValidUntil)
-}
-```
-
 | 查询目的 | API | 返回哪些成员 |
 | --- | --- | --- |
 | 查找主地址所有者、自动模式的 VIP 实例或已知网关 | `ResolveIP(ctx, dst)` | 命中本机有效的签名介绍时直接返回，否则查询邻居。主地址精确匹配。下游地址返回每个网关最具体的匹配前缀。 |
@@ -281,7 +262,7 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 | 参数 | 默认值 | 作用范围 |
 | --- | --- | --- |
-| `MaxSessions` | 2048 | 已注册路径总数。为常驻邻居、电路和按需直连预留容量。[回收条件](develop/mesh.md#发现选路与中继) |
+| `MaxSessions` | 2048 | 已注册路径总数。达到上限后尝试回收空闲至少一分钟的普通直连。无法腾出名额时返回 `ErrQueueFull`。[回收条件](../paths.go) |
 | `MaxInboundHandshakes` | 256 | 所有地址族共用的入站直连建链上限。[共享端口容量](portshare.md#部署边界) |
 | `MaxCircuits` | 512 | 本机发起、终止和转发的电路合计占用，含正在建立的电路。用 `ControlStatus().Circuits` 读取当前占用。 |
 | `MaintenanceInterval` | 2 秒 | 重试拓扑中的离线邻居，清理过期路径和发现记录。 |
@@ -304,7 +285,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务默认取总量的一半并向上取整。[配置参考](serve-config.md#连接与带宽上限)
 
-`BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
+`BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
 
 维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。[中继示例](../examples/relay/main.go)
 
@@ -321,7 +302,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 需要确认的结果 | 查看位置 | 能确认的事实 |
 | --- | --- | --- |
 | 本机是否接纳写入 | `WriteIP` 的返回值 | 单播成功表示已复制入队。组投递可能只有部分接收者入队，合法空组也可返回 nil。本机收包上限同样约束写入大小。 |
-| 包在发送队列中发生了什么 | `Stats()`、`ClearPending(peerID)` | `Queued` 只计等待包。清空操作返回移除的等待包数，并尝试取消在途包。等待期间因撤权或拥塞的丢弃可查拒绝计数。 |
+| 包在发送队列中发生了什么 | `Stats()`、`ClearPending(peerID)` | `Queued` 只计等待包。清空操作返回移除的等待包数，并尝试取消在途包。队列满时写入返回 `ErrQueueFull`。 |
 | 已出队的这次提交是否成功 | `ObserveTransmit(result)` | 拨号失败或等待带宽时被取消，`Transport` 可以为空。包超过所选路径的对端收包上限时，结果带有所选传输和 `ErrPacketTooLarge`。回调可能并发，应及时返回。 |
 | 本机防火墙是否丢包 | `ObserveTransmit` 和 `port.Stats()` | 出站拒绝报告 `waysplice.ErrFirewallDenied`。`FirewallInbound` 和 `FirewallOutbound` 分别计入对应的拒绝总数。 |
 | 远端业务是否处理了请求 | 对端应用回执 | 用请求 ID 和预期成员关联回执。传输接受一个包后，远端仍可能丢弃它。 |
@@ -342,18 +323,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 `Options.MaxIPSize` 默认为 65535，范围 1280 至 65535 字节。用 `node.LinkMTU(0)` 取得默认接口 MTU，用 `RecommendedMTU` 估算指定路径的 MTU。静态网关表由 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建。
 
-将 `Network.DialContext` 交给标准库的 HTTP 客户端时使用具体 IP 和端口。拨号 context 只约束建连，另设请求超时。
-
-```go
-transport := &http.Transport{DialContext: network.DialContext}
-defer transport.CloseIdleConnections()
-client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
-resp, err := client.Get("http://[fd13::2]:8080/health")
-if err != nil {
-    return err
-}
-defer resp.Body.Close()
-```
+将 `Network.DialContext` 赋给 `http.Transport.DialContext` 时，使用具体 IP 和端口。拨号 context 只约束建连，另设 `http.Client.Timeout` 限制整个请求。
 
 ## 运行状态
 

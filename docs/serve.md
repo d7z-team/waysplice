@@ -72,7 +72,7 @@ waysplice status --ip fd13::2 --json
 
 ### 读取状态
 
-使用 [`status --ip`](cli.md#status) 查看某个地址的归属和已有路径。以下字段名对应 `--json` 输出，大小写有区别。
+下表字段对应 `status --json` 输出，区分大小写。加 [`--ip`](cli.md#status) 时才会返回 `destination`。
 
 | 要确认的事情 | 字段与含义 |
 | --- | --- |
@@ -179,7 +179,7 @@ dig @127.0.0.1 -p 1053 example.org
 dig +tcp @127.0.0.1 -p 1053 example.org
 ```
 
-客户端只需可达的入网入口，`anycast_ips` 和 `routes.accept` 均可留空。节点按已发现的有效通告为流选择实例。DNS 进程的健康需要用实际查询检查。实例离线后，应用需重新建立 TCP 连接才能使用其他实例。
+客户端的 `anycast_ips` 和 `routes.accept` 均可留空。节点按[有效通告](addressing.md#任播服务)选择实例。用实际查询确认 DNS 服务可用，实例离线后需重新建立 TCP 连接。
 
 ## Linux 主机与站点网关
 
@@ -267,7 +267,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包读取或解析失败时，服务保留当前部署。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.cluster_ca` 表示集群 CA 变化。 |
 
-也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。日志末尾的 `ready` 表示复核后的本机资格。
+也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志，`ready` 表示此时的本机资格。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
 
 ```text
 reload applied=["credentials"] failed=[] restart=[] ready=true
@@ -292,6 +292,6 @@ trust:
 
 独立 YAML 和配置包都可按公钥拒绝成员。若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect --fingerprint spki --in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝使用该公钥的所有证书。
 
-保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。配置包读取失败时本次复核会跳过，修正后重新加载。本机被吊销时日志显示 `ready=false`。
+保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。配置包读取失败会跳过本次复核，修正后重新加载。
 
 节点会定期复核，并在证据到期时重新检查。证据不足时相关路径停止使用，本机凭据因吊销源不可用而失去准入时会自动重试。[检查规则](pki.md#吊销检查) · [缓存](serve-config.md#吊销)

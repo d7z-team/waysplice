@@ -164,10 +164,10 @@ func TestLocalNetworkSettings(t *testing.T) {
 	require.Len(t, rec.Profile.Forwards, 1)
 	rec.Profile.Forwards[0].Listen = "127.0.0.1:9000"
 	rec.Profile.Mode = service.ModeVPN
-	rec.DNS = DNS{Servers: []string{"10.13.0.200", "fd13:0::3", "fd13::3"}, Search: []string{"Corp.Example.", "corp.example"}}
+	rec.DNS = DNS{Servers: []string{"fd13:0::3", "10.13.0.200", "fd13::3"}, Search: []string{"Corp.Example.", "apps.example", "corp.example"}}
 	require.NoError(t, rec.Inspect(t.Context()))
-	require.Equal(t, []string{"10.13.0.200", "fd13::3"}, rec.DNS.Servers)
-	require.Equal(t, []string{"corp.example"}, rec.DNS.Search)
+	require.Equal(t, []string{"fd13::3", "10.13.0.200"}, rec.DNS.Servers)
+	require.Equal(t, []string{"corp.example", "apps.example"}, rec.DNS.Search)
 	require.Empty(t, rec.Deployment().Forwards)
 	require.Equal(t, files["node.yml"], rec.Profile.Config)
 	store := Store{Dir: t.TempDir()}

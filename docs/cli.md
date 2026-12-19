@@ -92,7 +92,7 @@ Linux 软件包自动安装 Bash、Fish 和 Zsh 补全，并提供 `man waysplic
 | `--password-file FILE` | 读取文件，去掉末尾 CR/LF 后须非空。 |
 | `--password-stdin` | 终端隐藏输入。`keygen` 输入两次确认，解锁输入一次。管道或重定向读取至 EOF，去掉末尾 CR/LF 后须非空，无提示和确认。 |
 
-未指定口令来源时，`keygen` 输出未加密 PKCS#8。使用加密密钥的命令须显式选择一个来源。终端提示写到标准错误，取消或出错后恢复终端。`issue --password-stdin` 必须用 `--in FILE` 单独提供 CSR。
+未指定口令来源时，`keygen` 输出未加密 PKCS#8。使用加密密钥的命令须显式选择一个来源。终端提示写到标准错误。`issue --password-stdin` 必须用 `--in FILE` 单独提供 CSR。
 
 ```sh
 waysplice pki keygen --password-stdin --out root.key
@@ -144,7 +144,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
   --approved-key "$approved_key" --out node.pem
 ```
 
-`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI` 和 `--ocsp-url URI`，支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。
+`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI`（CRL 分发点）和 `--ocsp-url URI`（AIA 的 OCSP 地址），支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。
 
 ### 角色参数组合
 

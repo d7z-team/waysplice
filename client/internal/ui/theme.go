@@ -329,7 +329,6 @@ func (c *client) brand(size float32) fyne.CanvasObject {
 	return container.NewCenter(image)
 }
 
-// themedCard renders a rounded surface whose color updates automatically on theme changes.
 type themedCard struct {
 	widget.BaseWidget
 	bg     fyne.ThemeColorName

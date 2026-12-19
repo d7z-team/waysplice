@@ -98,7 +98,7 @@ func SamePaths(a, b waysplice.PathPolicy) bool {
 	return a.Default == b.Default && maps.Equal(a.Peers, b.Peers)
 }
 
-// ChangeTo compares effective settings, including the source selected in a draft.
+// ChangeTo reports how a running network must apply the draft's effective settings.
 func (r Record) ChangeTo(next Record) Change {
 	if len(r.Info.StartupChanges(next.Info)) != 0 {
 		return Reconnect

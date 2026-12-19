@@ -18,20 +18,22 @@ func (c *client) dnsFields(next *profile.Record, routes func() []netip.Prefix, c
 	servers := &valueList{Container: container.NewVBox(), c: c, ordered: true, placeholder: c.T("dns.add"), normalize: func(s string) (string, error) {
 		return profile.DNSServer(s, routes())
 	}}
-	search := &valueList{Container: container.NewVBox(), c: c, placeholder: c.T("dns.optional"), normalize: profile.SearchDomain}
-	sync := func() {
+	search := &valueList{Container: container.NewVBox(), c: c, ordered: true, placeholder: c.T("dns.optional"), normalize: profile.SearchDomain}
+	updateDNS := func() {
 		next.DNS = profile.DNS{Servers: servers.values(), Search: search.values()}
 		changed()
 	}
-	servers.changed, search.changed = sync, sync
+	servers.changed, search.changed = updateDNS, updateDNS
 	servers.reset(next.DNS.Servers)
 	search.reset(next.DNS.Search)
-	reset := action(c.T("dns.system"), theme.HistoryIcon(), func() { servers.reset(nil); search.reset(nil); sync() })
+	reset := action(c.T("dns.system"), theme.HistoryIcon(), func() {
+		servers.reset(nil)
+		search.reset(nil)
+		updateDNS()
+	})
 	body := container.NewVBox(widget.NewLabel(c.T("dns.servers")), servers.Container, widget.NewLabel(c.T("dns.search")), search.Container, reset)
 	return body, func() error {
-		sync()
-		servers.reset(next.DNS.Servers)
-		search.reset(next.DNS.Search)
+		updateDNS()
 		_, err := next.DNS.Validate(routes())
 		return err
 	}

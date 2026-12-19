@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/mobile"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -39,7 +40,8 @@ func (e *formEntry) TypedKey(key *fyne.KeyEvent) {
 
 type valueList struct {
 	*fyne.Container
-	entries     []*formEntry
+	items       []string
+	pending     *formEntry
 	placeholder string
 	ordered     bool
 	changed     func()
@@ -50,8 +52,8 @@ type valueList struct {
 func (l *valueList) values() []string {
 	var values []string
 	seen := map[string]bool{}
-	for _, e := range l.entries {
-		fields := strings.FieldsFunc(e.Text, func(r rune) bool { return r == ',' || r == '，' || unicode.IsSpace(r) })
+	for _, text := range slices.Concat(l.items, []string{l.pending.Text}) {
+		fields := strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '，' || unicode.IsSpace(r) })
 		for _, s := range fields {
 			if v, err := l.normalize(s); err == nil {
 				s = v
@@ -66,58 +68,73 @@ func (l *valueList) values() []string {
 }
 
 func (l *valueList) reset(values []string) {
-	l.RemoveAll()
-	l.entries = nil
-	for i := range len(values) + 1 {
-		var s string
-		if i < len(values) {
-			s = values[i]
-		}
-		field := newFormEntry()
-		field.SetPlaceHolder(l.placeholder)
-		field.SetText(s)
-		var warning *widget.Label
-		field.OnChanged = func(string) {
-			if warning != nil {
-				warning.Hide()
-			}
+	l.items = slices.Clone(values)
+	l.pending = newFormEntry()
+	l.pending.SetPlaceHolder(l.placeholder)
+	l.pending.OnChanged = func(string) { l.changed() }
+	l.renderRows()
+}
+
+func (l *valueList) renderRows() {
+	rows := make([]fyne.CanvasObject, 0, len(l.items)+1)
+	move := func(i, j int) {
+		l.items[i], l.items[j] = l.items[j], l.items[i]
+		l.renderRows()
+		l.changed()
+	}
+	for i, value := range l.items {
+		remove := action("", theme.DeleteIcon(), func() {
+			l.items = slices.Delete(l.items, i, i+1)
+			l.renderRows()
 			l.changed()
-		}
-		buttons := container.NewHBox()
-		if i == len(values) {
-			add := func() {
-				l.reset(l.values())
-				l.changed()
-				l.c.window.Canvas().Focus(l.entries[len(l.entries)-1])
+		})
+		var buttons fyne.CanvasObject = remove
+		var content fyne.CanvasObject
+		var warning *widget.Label
+		if l.ordered {
+			label := widget.NewLabel(value)
+			label.Wrapping = fyne.TextWrapBreak
+			label.Selectable = true
+			content = centerY(label)
+			if len(l.items) > 1 {
+				up, down := layout.NewSpacer(), layout.NewSpacer()
+				if i > 0 {
+					up = action("", theme.MoveUpIcon(), func() { move(i, i-1) })
+				}
+				if i+1 < len(l.items) {
+					down = action("", theme.MoveDownIcon(), func() { move(i, i+1) })
+				}
+				buttons = container.NewGridWithColumns(3, up, down, remove)
 			}
-			field.OnSubmitted = func(string) { add() }
-			buttons.Add(action("", theme.ContentAddIcon(), add))
 		} else {
-			if l.ordered && i > 0 {
-				buttons.Add(action("", theme.MoveUpIcon(), func() {
-					a, b := l.entries[i-1], l.entries[i]
-					prev := a.Text
-					a.SetText(b.Text)
-					b.SetText(prev)
-				}))
-			}
-			buttons.Add(action("", theme.DeleteIcon(), func() {
-				l.entries = slices.Delete(l.entries, i, i+1)
-				l.reset(l.values())
+			field := newFormEntry()
+			field.SetPlaceHolder(l.placeholder)
+			field.SetText(value)
+			field.OnChanged = func(text string) {
+				l.items[i] = text
+				if warning != nil {
+					warning.Hide()
+				}
 				l.changed()
-			}))
-		}
-		l.entries = append(l.entries, field)
-		row := container.NewBorder(nil, nil, nil, buttons, field)
-		l.Add(row)
-		if s != "" {
-			if _, err := l.normalize(s); err != nil {
-				warning = bodyText(l.c.Explain(err))
-				warning.Importance = widget.DangerImportance
-				l.Add(warning)
 			}
+			content = field
+		}
+		rows = append(rows, container.NewBorder(nil, nil, nil, centerY(buttons), content))
+		if _, err := l.normalize(value); err != nil {
+			warning = bodyText(l.c.Explain(err))
+			warning.Importance = widget.DangerImportance
+			rows = append(rows, warning)
 		}
 	}
+	add := func() {
+		l.reset(l.values())
+		l.changed()
+		l.c.window.Canvas().Focus(l.pending)
+	}
+	l.pending.OnSubmitted = func(string) { add() }
+	rows = append(rows, container.NewBorder(nil, nil, nil, action("", theme.ContentAddIcon(), add), l.pending))
+	l.Objects = rows
+	l.Refresh()
 }
 
 type addressInput struct {
