@@ -503,6 +503,7 @@ func TestChaosHiddenTransit(t *testing.T) {
 		require.Positive(t, dropped.Load())
 		l.net.disturb(nil)
 		waitPath(t, h, right, "udp")
+		require.Equal(t, mapped, waitPath(t, right, h, "udp").Endpoint)
 		require.Equal(t, circuit, l.connect(a, b, "relay").Circuit)
 		receipt(t, c, d, 1)
 	}

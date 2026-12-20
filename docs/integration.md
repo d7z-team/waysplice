@@ -26,7 +26,7 @@ return svc.Wait()
 `status.Node.Ready` 表示本机具备数据面资格。即使凭据过期或仍在等待吊销证据，宿主仍可调用管理方法。用 `Paths` 确认与其他成员的连接。
 
 - `Close` 主动停止服务，`Wait` 等待退出。两者都在清理完成后返回相同结果。在 `select` 中可监听 `svc.Done()`，通道关闭后调用 `svc.Wait()` 取结果。
-- 主动关闭成功返回 `nil`。取消原因或运行故障可与清理错误同时返回。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败，再决定是否重试。仅遇到 `service.ErrInterfaceUnavailable` 时，待同名网卡恢复后重新调用 `service.Start`。
+- 主动关闭成功返回 `nil`。取消原因或运行故障可与清理错误同时返回。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败，再决定是否重试。若只遇到 `service.ErrInterfaceUnavailable`，待物理网络可用后重新调用 `service.Start`，获取当前网卡和路由。
 - `Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
 Linux 上可通过 [localapi.Client](../service/localapi) 调用独立进程的[管理接口](serve.md#unix-http-api)。零值使用 `localapi.DefaultSocket()`，需要时设置 `SocketPath` 指向[实际套接字](serve.md#查询正在运行的节点)。
@@ -35,7 +35,7 @@ Linux 上可通过 [localapi.Client](../service/localapi) 调用独立进程的[
 
 [`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。独立 YAML 只设置 `Config`，并补上模式和监听默认值。部分归档用 `profile.MissingFile()` 检查缺件，启动前补齐 YAML 和四份 PEM。
 
-设置 `Options.Profile` 后，服务忽略路径，预检、启动和重载各读取一次不可变快照。加载加密私钥时，每次都调用宿主提供的 `readPassword() (string, error)`。
+设置 `Options.Profile` 后，服务忽略路径。预检、启动和重载各读取一次不可变快照。使用加密私钥时，由宿主提供 `readPassword() (string, error)`。
 
 ```go
 opts := service.Options{
@@ -123,9 +123,12 @@ opts.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool
 
 ## 热加载与宿主授权
 
-1. 将[身份链](pki.md#签发证书)和私钥放入 `LocalCertificates.Node`。明文私钥可用 `tls.LoadX509KeyPair`。加密 PKCS#8 用 `pki.ParseKeyPEM` 解锁，将返回的签名器赋给 `Node.PrivateKey`，按顺序将身份链 DER 填入 `Node.Certificate`。
-2. 用 `pki.ParseCertificatesPEM` 读取授权链，按授权叶、可选站点 CA、集群 CA 的顺序把各证书的 `Raw` 放入 `LocalCertificates.Grant`。
-3. 换证时调用 `node.ReloadCertificates(ctx, set)` 提交整组材料，验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对双方的身份与授权序列号。
+按[部署链顺序](pki.md#签发证书)填写 `LocalCertificates`。
+
+- `Node` 用 `tls.LoadX509KeyPair` 加载。加密 PKCS#8 用 `pki.ParseKeyPEM` 解锁，将签名器赋给 `Node.PrivateKey`，身份链 DER 填入 `Node.Certificate`。
+- `Grant` 填入 `pki.ParseCertificatesPEM` 读出的授权链各证书的 `Raw`，包含末尾的固定集群 CA。
+
+换证时用 `node.ReloadCertificates(ctx, set)` 提交整组材料。验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对双方的身份与授权序列号。
 
 `New` 离线校验证书，`Start` 后按两条链的声明取得[吊销证据](pki.md#吊销检查)。`Auth.RevocationCacheDir` 留空使用内存，指定私有目录可跨重启复用。自定义 `Transport.DialTCP` 应支持域名和 IP，并让 DNS 走同一物理路径。
 
@@ -167,20 +170,19 @@ if err := node.Revalidate(ctx); err != nil {
 
 只有 `ConnectEndpoint` 可用 `Auth.TrustedEndpoints` 单独批准物理入口。其他直拨须通过 `Auth.TrustedEntrypoints`、拓扑成员或有效签名介绍批准身份。入口通过 TLS 身份和集群标记核对后才能接收本机授权，完成双方授权后才登记会话。
 
-拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。并发拨号可共享尝试，各调用方独立取消等待。连接成功表示本机已完成登记。对端尚未登记时，经该邻居查询可能返回 `ErrPeerUnavailable`，可在期限内重试。
+拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。并发拨号可共享尝试，各调用方独立取消等待。连接成功表示本机已有获准路径。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
 
-用 `PreferredPath` 检查当前传输，向主地址发包也会触发建链。物理入口用首次连接返回的 ID 和 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 `static_peers` 自动重拨。
+向成员主地址发包也会触发建链。物理入口用首次连接返回的 ID 和 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
 ### 按地址发现成员和下游网关
 
-`LookupPeer(primary)` 只查询本机主地址归属。查找未知成员或网关时使用下列接口。[发现示例](../examples/discovery/main.go)
+| 目的 | 接口与结果 |
+| --- | --- |
+| 查本机已知的主地址归属 | `LookupPeer(primary)` 返回成员 ID。 |
+| 查主地址、自动模式的 VIP 或下游网关 | `ResolveIP(ctx, dst)` 命中有效签名介绍即返回，否则查询已有邻居。即使只命中默认路由，也会直接返回。 |
+| 寻找新网关或 VIP 实例 | `RefreshIP(ctx, dst)` 主动查询下游地址或自动模式的 VIP。返回本机匹配的通告和本轮有效应答，邻居也可用缓存应答。 |
 
-| 查询目的 | API | 返回哪些成员 |
-| --- | --- | --- |
-| 查找主地址所有者、自动模式的 VIP 实例或已知网关 | `ResolveIP(ctx, dst)` | 命中本机有效的签名介绍时直接返回，否则查询邻居。主地址精确匹配。下游地址返回每个网关最具体的匹配前缀。 |
-| 已有默认出口，寻找新加入的站点网关 | `RefreshIP(ctx, dst)` | 对下游单播地址或自动模式的服务 VIP 发起或加入一轮查询。结果包含本节点自身匹配的通告，以及本轮收到的有效应答。邻居也可用缓存的签名介绍应答。 |
-
-结果先按前缀长度降序，再按成员身份排序。本轮未应答的网关仍可能有有效缓存。显式拓扑下根据 `IPMatch.Addresses` 核准网关，再用 `ApplyTopology` 安装权限。自动拓扑可只提供本机成员，用 `Topology.AcceptRoutes` 导入前缀。[自动选路](addressing.md#自动选路)
+网络查询结果可能不全，按匹配前缀长度降序、成员 ID 排序。未应答的网关仍可能有有效缓存。显式拓扑下根据 `IPMatch.Addresses` 核准网关，再用 `ApplyTopology` 安装权限。自动拓扑按 [`Topology.AcceptRoutes`](addressing.md#自动选路) 导入前缀。
 
 ## 排查重复地址与实例
 
@@ -189,9 +191,9 @@ if err := node.Revalidate(ctx); err != nil {
 | 来源 | 含义 |
 | --- | --- |
 | `topology` | 本机批准的主地址、任播实例或下游网关。 |
-| `introduction` | 签名成员披露的端点和下游前缀。`discovered` 表示已缓存。相同签名记录的重放保留原接收时间。 |
+| `introduction` | `discovered` 表示已缓存签名介绍。`Advertised` 列出候选端点，`LastSeen` 是接收时间，不能据此判断在线状态。 |
 | `session` | 已接纳的路径、冲突时的原路径或被拒的竞争实例。 |
-| `conflict` | 原实例经探活确认后，列出保留、隔离或已选定的实例。 |
+| `conflict` | 探活确认冲突后，列出保留、隔离或已选定的实例。 |
 
 `InstanceConflicts()` 包含已失去路径的冲突。`EvidenceTruncated` 表示证据超出容量，需人工复核。处置仅在当前节点内存中生效。
 
@@ -200,9 +202,9 @@ if err := node.Revalidate(ctx); err != nil {
 
 ## 选择直连或中继
 
-`Options.PathPolicy` 在启动前配置默认连接方式和集群主地址例外。`ApplyPathPolicy` 支持运行中替换整组规则。任一主地址的规则适用于已验证的整个双栈成员。两条地址规则并存时取允许方式的交集。
+用 `Options.PathPolicy` 配置默认连接方式和主地址例外，用 `ApplyPathPolicy` 在线替换整组规则。[双栈地址规则](serve-config.md#路径策略)作用于整个成员。
 
-`SetPeerPathPolicy(peerID, mode)` 以公钥身份附加限制，也可在发现前预设。`Auto` 清除附加限制，`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 同时阻止建链和接收该成员的签名介绍。用 `PeerPathPolicy` 或 `PeerPathPolicyByIP` 查询配置和叠加拓扑后的生效模式。
+`SetPeerPathPolicy(peerID, mode)` 按公钥附加限制，可在发现前预设。`Auto` 清除附加限制，`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 阻止建链和接收该成员的签名介绍。用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。按地址调用 `PeerPathPolicyByIP` 时，若返回零 ID，只能确定配置策略。
 
 ```go
 if err := node.ApplyPathPolicy(waysplice.PathPolicy{
@@ -223,11 +225,13 @@ if path, ok := node.PreferredPath(peerID); ok {
 }
 ```
 
-直连时 `Endpoint` 是远端物理地址。中继时 `Circuit` 从本机到对端逐跳列出成员。自动拓扑可先用 `DownstreamGateway(dst)` 查导入规则和候选网关，再检查到网关的路径。具体发包结果见 `ObserveTransmit`。
+用 `PreferredPath` 核对实际路径。直连时 `Endpoint` 是远端物理地址。中继时 `Circuit` 从本机到对端逐跳列出成员。发往下游地址时先用 `DownstreamGateway(dst)` 查看候选网关，单包结果见 `ObserveTransmit`。
+
+UDP 邻居可能在会话登记后才报告 NAT 映射。拨号期间新通告的端点可用于后续 UDP 候选的打洞。若映射到达时已开始尝试最后一个候选，后续拨号或路径恢复时才能利用它。[排查 NAT 直连](serve.md#排查-nat-直连)
 
 ### 拨号、探活与容量参数
 
-[`Options`](../options.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。用 `ControlStatus().Circuits` 查看占用。[共享端口容量](portshare.md#部署边界)
+[`Options`](../options.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。建链返回 `ErrQueueFull` 时，用 `Paths()` 核对会话占用。达到上限后，只有符合[闲置回收条件](serve-config.md#连接与带宽上限)的直连可以腾出名额。[共享端口容量](portshare.md#部署边界)
 
 `DialTimeout` 影响建链和控制交换，中继按剩余跳数分配预算。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
 
@@ -242,7 +246,7 @@ opts.InboundCircuitLimits = waysplice.InboundCircuitLimits{
 opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 ```
 
-入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务另有[每邻居上限](serve-config.md#连接与带宽上限)。
+用 `ControlStatus().Circuits` 查看总占用。入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务另有[每邻居上限](serve-config.md#连接与带宽上限)。
 
 `BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
 
@@ -254,17 +258,17 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 ## IP 收发与网关
 
-每个节点可挂接一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和经过认证的端到端发送方 ID 交给 `receive(from, packet)`。回调可并发，在回调外关闭节点。
+每个节点可挂接一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将完整 IP 包和认证发送方 ID 交给 `receive(from, packet)`。回调可并发，在回调外关闭节点。
 
-`WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员 ID、配置 `IPPortOptions.ResolveNextHop` 回调或使用自动发现。[下一跳与回程](addressing.md#下一跳与回程)
+`WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员、配置 `IPPortOptions.ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。
 
-| 需要确认的结果 | 查看位置 | 能确认的事实 |
-| --- | --- | --- |
-| 本机是否接纳写入 | `WriteIP` 的返回值 | 单播成功表示已复制入队。组投递可能只有部分接收者入队，合法空组也可返回 nil。本机收包上限同样约束写入大小。 |
-| 包在发送队列中发生了什么 | `Stats()`、`ClearPending(peerID)` | `Queued` 只计等待包。清空操作返回移除的等待包数，并尝试取消在途包。队列满时写入返回 `ErrQueueFull`。 |
-| 已出队的这次提交是否成功 | `ObserveTransmit(result)` | 拨号失败或等待带宽时被取消，`Transport` 可以为空。包超过所选路径的对端收包上限时，结果带有所选传输和 `ErrPacketTooLarge`。回调可能并发，应及时返回。 |
-| 本机防火墙是否丢包 | `ObserveTransmit` 和 `port.Stats()` | 出站拒绝报告 `waysplice.ErrFirewallDenied`。`FirewallInbound` 和 `FirewallOutbound` 分别计入对应的拒绝总数。 |
-| 远端业务是否处理了请求 | 对端应用回执 | 用请求 ID 和预期成员关联回执。传输接受一个包后，远端仍可能丢弃它。 |
+| 阶段 | 如何确认 |
+| --- | --- |
+| 入队 | 单播 `WriteIP` 成功表示已复制入队。超过本机收包上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
+| 排队 | `Stats().Queued` 只计等待包。`ClearPending(peerID)` 返回移除的等待包数，并尝试取消在途包。 |
+| 提交 | `ObserveTransmit` 可并发调用，应及时返回。拨号失败时 `Transport` 可以为空。超过对端收包上限时返回所选传输和 `ErrPacketTooLarge`。 |
+| 过滤 | 出站拒绝由 `ObserveTransmit` 报告 `ErrFirewallDenied`。`port.Stats()` 的 `FirewallInbound`、`FirewallOutbound` 统计双向拒绝数。 |
+| 交付 | 用请求 ID 和预期成员核对远端业务回执。 |
 
 原生 TUN 和 `service` 的 `external` 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
 

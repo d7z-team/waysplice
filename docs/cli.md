@@ -61,11 +61,11 @@ waysplice run -c node.yml
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
 | `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由独立 YAML 的 `management` 决定，配置包默认关闭。 |
 
-Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。Linux 绑定的[物理网卡失效](serve.md#linux-物理网卡绑定)时，`run` 会在清理成功后按名称重试。
+Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。物理网络变化时的恢复条件见 [Linux 物理网卡绑定](serve.md#linux-物理网卡绑定)和 [Windows 原生 TUN](serve.md#windows-原生-tun)。
 
 ## status
 
-在 Linux 上以服务用户查询已启用[管理套接字](serve.md#查询正在运行的节点)的节点。
+在 Linux 上以服务用户查询[运行中的节点](serve.md#查询正在运行的节点)。
 
 ```sh
 waysplice status --ip fd13::2 --json
@@ -74,7 +74,7 @@ waysplice status --ip fd13::2 --json
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--socket PATH` | 当前构建的默认套接字 | 须与运行节点的[管理套接字路径](serve.md#查询正在运行的节点)一致。 |
-| `--ip IP` | 空 | 从本机快照查询集群地址、VIP 或下游地址的归属和已有路径，不发起探测。 |
+| `--ip IP` | 空 | 从本机快照查询主地址的成员与路径、VIP 的实例声明或下游地址的网关。[排查 NAT 直连](serve.md#排查-nat-直连) |
 | `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
 
 [状态解读与 JSON 字段](serve.md#查询正在运行的节点) · [本机 HTTP 接口](serve.md#unix-http-api)

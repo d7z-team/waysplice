@@ -348,7 +348,7 @@ func (n *Node) probeAlternatePaths(s *session, failures int) {
 // Prefer a newly learned NAT mapping. The failed endpoint may also work once
 // both peers have opened their UDP filters.
 func (n *Node) retryUDPAfterRendezvous(peer PeerID, failed Endpoint, previous []Endpoint) {
-	if !n.rendezvous(n.ctx, peer) {
+	if !n.rendezvous(n.ctx, peer).answered {
 		return
 	}
 	n.mu.Lock()

@@ -88,7 +88,7 @@ func TestRelaySearchSkipsUnreachableTargets(t *testing.T) {
 }
 
 func TestRelaySearchContinuesAcrossDials(t *testing.T) {
-	f := newFixture(t, slices.Repeat([]string{"tcp"}, 12)...)
+	f := newFixture(t, slices.Repeat([]string{"tcp"}, maxCircuitAttempts+4)...)
 	last := len(f.opts) - 1
 	f.link(0, 1)
 	for i := 2; i < last; i++ {
@@ -101,7 +101,7 @@ func TestRelaySearchContinuesAcrossDials(t *testing.T) {
 		f.cfg.Members[i].Transit = i > 0 && i < last
 	}
 	f.start()
-	a, r, b := f.nodes[0], f.nodes[1], f.nodes[last]
+	a, r, via, b := f.nodes[0], f.nodes[1], f.nodes[last-1], f.nodes[last]
 	configured, effective := a.PeerPathPolicy(b.id)
 	require.Equal(t, Auto, configured)
 	require.Equal(t, RelayOnly, effective)
@@ -110,9 +110,17 @@ func TestRelaySearchContinuesAcrossDials(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// The only usable circuit must be ready but just beyond the first search budget.
+	for _, leg := range [][2]*Node{{a, r}, {r, via}, {via, b}} {
+		from, to := leg[0], leg[1]
+		require.NoError(t, from.ConnectPeerID(ctx, to.id))
+		require.Eventually(t, func() bool {
+			return from.preferredSession(to.id, true) != nil && to.preferredSession(from.id, true) != nil
+		}, time.Second, time.Millisecond)
+	}
 	require.ErrorIs(t, a.ConnectPeer(ctx, b.Addresses().IPv4), ErrPeerUnavailable)
 	require.NoError(t, a.ConnectPeer(ctx, b.Addresses().IPv4))
-	want := []PeerID{a.id, r.id, f.nodes[last-1].id, b.id}
+	want := []PeerID{a.id, r.id, via.id, b.id}
 	require.True(t, slices.ContainsFunc(a.Paths(), func(s PathStatus) bool { return s.Peer == b.id && slices.Equal(s.Circuit, want) }))
 }
 
@@ -162,7 +170,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		require.NoError(t, hub.ConnectPeer(t.Context(), n.Addresses().IPv4))
 	}
 	for _, peer := range f.nodes[1:] {
-		require.True(t, hub.rendezvous(t.Context(), peer.id))
+		require.True(t, hub.rendezvous(t.Context(), peer.id).answered)
 		hub.mu.Lock()
 		learned := hub.introductions.byPeer[peer.id]
 		hub.mu.Unlock()
@@ -646,6 +654,8 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 	}
 	require.NoError(t, connect(1))
 	require.NoError(t, connect(2))
+	// Sending before the peer registers this session can start a reverse dial.
+	require.Eventually(t, func() bool { return peer.preferredSession(n.id, true) != nil }, time.Second, time.Millisecond)
 	r := n.preferredSession(relay.ID(), true)
 	s := n.preferredSession(peer.ID(), true)
 	require.NotNil(t, r)

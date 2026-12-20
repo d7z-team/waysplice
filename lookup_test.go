@@ -62,7 +62,8 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	require.NoError(t, forwarder.ConnectPeerID(t.Context(), owner.ID()))
 	s := forwarder.preferredSession(requester, false)
 	require.NotNil(t, s)
-	q, err := x.newQuery(netip.Addr{}, &owner.id, false)
+	intro := x.localIntroduction(x.policy.Load())
+	q, err := x.newQuery(&intro, netip.Addr{}, &owner.id, false)
 	require.NoError(t, err)
 	q.Budget = forwarder.o.DialTimeout
 	q.Origin = q.local.direct
@@ -110,7 +111,7 @@ func TestConnectEndpointAndIPDiscovery(t *testing.T) {
 				require.Zero(t, f.sockets[0].count(f.cfg.Members[3].Endpoints[0].Address))
 				require.Zero(t, f.sockets[3].count(f.cfg.Members[0].Endpoints[0].Address))
 				// Live rendezvous must still reach the target despite cached answers.
-				require.True(t, a.rendezvous(t.Context(), gateway))
+				require.True(t, a.rendezvous(t.Context(), gateway).answered)
 				require.Positive(t, f.sockets[0].count(f.cfg.Members[3].Endpoints[0].Address))
 				require.Positive(t, f.sockets[3].count(f.cfg.Members[0].Endpoints[0].Address))
 			}
@@ -130,6 +131,23 @@ func TestConnectEndpointAndIPDiscovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRendezvousWithUnresponsiveNeighbor(t *testing.T) {
+	f := newFixture(t, "udp", "udp", "udp")
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+	}
+	f.opts[0].DialTimeout = 5 * time.Second
+	f.start()
+	a, target, slow := f.nodes[0], f.nodes[1], f.nodes[2]
+	for _, peer := range []*Node{target, slow} {
+		require.NoError(t, a.ConnectPeerID(t.Context(), peer.id))
+	}
+	f.sockets[2].drop.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	require.Contains(t, a.rendezvous(ctx, target.id).advertised, f.cfg.Members[0].Endpoints[0])
 }
 
 func TestRendezvousEndpointOrder(t *testing.T) {
@@ -220,7 +238,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, intro.Endpoints)
 	require.Equal(t, []netip.Prefix{prefix}, intro.RoutedPrefixes)
-	require.True(t, h.rendezvous(t.Context(), relay.id))
+	require.True(t, h.rendezvous(t.Context(), relay.id).answered)
 	relay.mu.Lock()
 	origin := relay.introductions.byPeer[target].record
 	relay.mu.Unlock()
@@ -229,7 +247,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	require.NoError(t, err)
 	// The live query reaches H via the relay. Its signed reply must not be
 	// accompanied by a packet that reveals H's source address to the visitor.
-	require.True(t, visitor.rendezvous(t.Context(), target))
+	require.True(t, visitor.rendezvous(t.Context(), target).answered)
 	require.Zero(t, f.sockets[0].count(f.cfg.Members[2].Endpoints[0].Address))
 	visitor.mu.Lock()
 	answer := visitor.introductions.byPeer[target].record
@@ -641,11 +659,12 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	require.NoError(t, owner.ConnectPeerID(t.Context(), hop.ID()))
 	leg := owner.preferredSession(hop.ID(), true)
 	require.NotNil(t, leg)
-	q, err := origin.newQuery(owner.Addresses().IPv4, nil, false)
+	intro := origin.localIntroduction(origin.policy.Load())
+	q, err := origin.newQuery(&intro, owner.Addresses().IPv4, nil, false)
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
 	q.Budget = time.Second
-	record := origin.localIntroduction(origin.policy.Load()).record
+	record := intro.record
 	digest := q.digest(origin.clusterFingerprint, record)
 	message := append([]byte("waysplice-mesh/1 lookup\x00"), digest[:]...)
 	require.NoError(t, origin.cred.Load().cmsSigner.Leaf.CheckSignature(x509.PureEd25519, message, q.Signature))

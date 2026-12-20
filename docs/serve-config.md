@@ -26,8 +26,8 @@
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
-| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式地址去重后最多 16 项，超出时配置无效。监听地址和 NAT 观测按剩余容量补充。 |
-| `transport.hide_endpoints` | `false` | 隐藏签名介绍中的所有物理端点，包括 `advertise`。直连邻居仍能看到套接字地址。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式通告去重后最多 16 项。具体监听地址和 NAT 观测按剩余容量补充。 |
+| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，包括显式通告。收到会合请求时也不主动打洞。直连邻居仍可看到套接字地址。[排查 NAT 直连](serve.md#排查-nat-直连) |
 | `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[网卡失效与恢复](serve.md#linux-物理网卡绑定) |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
@@ -55,16 +55,16 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `max_sessions` | `2048` | 直连和中继会话总上限，零使用默认值。达到上限后可回收闲置至少一分钟的普通直连。 |
+| `max_sessions` | `2048` | 直连和中继会话总上限，零使用默认值。达到上限后可回收超过一分钟没有 IP 业务的普通直连。探活和邻居通告不计入业务。 |
 | `max_circuits` | `512` | 本机始发、终止和中继的在建与已建电路总数，零使用默认值。 |
 | `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
 | `bytes_per_second` | `0` | 本机发送和中继的合计字节速率，零表示不限速。 |
 
 ## 客户端配置包
 
-完整配置包是扩展名为 `.waysplice` 或 `.zip` 的 ZIP，可用 [CLI](cli.md#run)、[网络客户端](client.md#导入与换证)或 [Go 服务](integration.md#内存部署)加载。归档根目录包含 `node.yml` 和[默认路径](#凭据与服务)下的 `pki/root.pem`、`pki/node.pem`、`pki/grant.pem`、`pki/node.key`。空配置写作 `{}`。
+完整配置包是扩展名为 `.waysplice` 或 `.zip` 的 ZIP，可用 [CLI](cli.md#run)、[网络客户端](client.md#导入与换证)或 [Go 服务](integration.md#内存部署)加载。归档根目录包含 `node.yml` 和 [`pki/` 下的四份凭据](pki.md#签发证书)。空配置写作 `{}`。
 
-归档和解压文件总量各限 2 MiB，补齐本机密钥、根证书或配置后仍须满足限制。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时去掉外层文件夹和其他附件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
+归档和解压文件总量各限 2 MiB，补齐本机密钥、根证书或配置后仍须满足限制。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时只放入上述文件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
 
 | 设置 | 独立 YAML | 包内 `node.yml` |
 | --- | --- | --- |
@@ -76,7 +76,7 @@
 
 包内凭据路径固定，可配置 [`trust.deny_peers`](#吊销)。以下设置由宿主管理，包内应省略 `trust.deny_certificates`、`management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。Linux CLI 可用 [`--socket`](cli.md#run) 开启本机管理接口。[VPN DNS](client.md#vpn-dns) 由客户端在本机设置。
 
-用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时会把省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 会明确写入模式，将自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
+用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时将省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 时明确写入模式，自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
 
 ## 客户端本机设置
 

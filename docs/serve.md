@@ -52,11 +52,11 @@ sudo waysplice status
 .\waysplice.exe run -c node.yml
 ```
 
-服务按地址族选择物理默认接口，将外层流量绑定到该接口。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，服务会报告路由冲突。调整物理接口或路由后重新启动。需要按网络设置 DNS 时使用[网络客户端](client.md#vpn-dns)。
+服务按地址族选择物理默认接口。运行中所选接口或总跃点数变化时，`run` 在清理成功后自动重新选取接口并启动节点。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，需先解决路由冲突再启动。按网络设置 DNS 请用[网络客户端](client.md#vpn-dns)。
 
 ## 查询正在运行的节点
 
-在 Linux 上用 [`run --socket`](cli.md#run) 开启本机管理接口。独立 YAML 也可设置 `management: true`。以服务用户运行以下命令。查询读取本机快照，不会主动拨号或发出探测。
+在 Linux 上[启用管理接口](cli.md#run)后，以服务用户运行以下命令。查询只读取本机快照。
 
 ```sh
 waysplice status
@@ -84,7 +84,7 @@ waysplice status --ip fd13::2 --json
 | 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
 | 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
-| 地址归属 | `destination.owner` 是主地址的已知成员。`destination.observations` 列出本机已知声明。下游地址另看 `destination.route` 和 `destination.gateway`。自动选路时不同流可能选中不同的成员。 |
+| 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和 `gateway`。自动选路时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 是该成员的已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
 
@@ -134,11 +134,20 @@ static_peers:
 
 入口在 TLS 身份认证与集群标记核对后即可接收本机授权，完成双方授权校验后才成为邻居。只填写可信的物理端点，尤其要核对 TCP 透传隧道的实际出口。[双节点示例](quickstart.md)
 
-A 和 B 可以各自只连接 H。访问一个未知的成员主地址会触发有界的邻居查询，节点验证签名介绍并尝试建链。若 A、B 无法直连，在 H 的配置中设置 `relay: true`。需要更多跃点时，每个中间节点都需允许中继并拥有实际的认证邻接。隐藏端点的成员也可通过这种方式接收连接或提供中继。
+A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H 发现 B，再尝试直连。两端经 UDP 连接 H 时，H 可分别报告它看到的源地址和端口，供双方通过签名介绍交换并打洞。
+
+若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。要允许回退，在 H 上设置 `relay: true`。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
 
 如果 A 和 B 之间应当始终经中继，在两端的 `path_policy.peers` 里对彼此设为 `relay-only`，并保留各自到 H 的直连。同一个成员如果还是本机的静态入口，禁止直连也会切断经该邻居访问其他成员的路径。[路径策略配置](serve-config.md#路径策略)
 
-广播和组播需在各节点启用，覆盖范围受本机发现视图和订阅限制。[广播与组播](addressing.md#广播与组播)
+### 排查 NAT 直连
+
+在 H 上用 [`status --ip 成员主地址 --json`](#查询正在运行的节点) 分别检查 A 和 B。对照 `destination.observations` 中同一 `Peer`、同一 `Instance` 的两类记录。
+
+- 在 `Source=session`、`Decision=accepted`、`Transport=udp` 的记录中，`Endpoint` 是 H 看到的 UDP 源地址和端口。
+- `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员签名通告的候选。新建连接时通告可能稍晚到达。持续缺少公网映射时，检查 UDP 监听和[端点通告设置](serve-config.md#外层传输与探活)。
+
+在 A 上向 B 发起业务请求，再查 B 的 `destination.preferred_path`。`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
 
 ## 用户态端口映射
 
@@ -279,7 +288,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 
 ## 证书吊销
 
-独立 YAML 可用 `trust.deny_certificates` 隔离一张已签发的节点证书或集群授权。名单中的每个文件只放一张 PEM 证书。以下命令在验证节点的配置目录中执行，从 Alice 的授权链提取第一张证书。
+要在[本地拒绝名单](serve-config.md#吊销)中隔离 Alice 的授权，在验证节点的配置目录中提取授权链的第一张证书。
 
 ```sh
 mkdir -p incidents
@@ -292,7 +301,7 @@ trust:
     - incidents/alice-grant.pem
 ```
 
-独立 YAML 和配置包都可按公钥拒绝成员。若 Alice 的节点私钥泄漏，在她的节点证书上运行 `waysplice pki inspect --fingerprint spki --in /path/to/alice/pki/node.pem`，将所得公钥指纹加入 `trust.deny_peers`，即可一并拒绝使用该公钥的所有证书。
+若 Alice 的节点私钥泄漏，将她的[公钥指纹](cli.md#两类指纹)加入 `trust.deny_peers`，一并拒绝使用该公钥的所有证书。
 
 保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。配置包读取失败会跳过本次复核，修正后重新加载。
 

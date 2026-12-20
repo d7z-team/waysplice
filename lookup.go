@@ -171,7 +171,7 @@ func (n *Node) awaitResolution(ctx context.Context, ip netip.Addr, until time.Ti
 		call = &ipResolution{done: make(chan struct{}), cancel: cancel, deadline: until}
 		n.resolutions[ip] = call
 		n.wg.Go(func() {
-			call.answered = n.runLookup(search, ip, nil, nil)
+			call.answered, _ = n.runLookup(search, ip, nil, nil)
 			n.mu.Lock()
 			call.err = search.Err()
 			// Socket deadlines can wake the last branch before the context timer runs.
@@ -304,8 +304,7 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []lookupAnswer {
 
 const lookupLifetime = 30 * time.Second
 
-func (n *Node) newQuery(ip netip.Addr, target *PeerID, route bool) (query, error) {
-	intro := n.localIntroduction(n.policy.Load())
+func (n *Node) newQuery(intro *cachedIntroduction, ip netip.Addr, target *PeerID, route bool) (query, error) {
 	cred := n.cred.Load()
 	if !intro.signedBy(cred) {
 		return query{}, ErrPathPolicy
@@ -322,17 +321,18 @@ func (n *Node) newQuery(ip netip.Addr, target *PeerID, route bool) (query, error
 	return q, err
 }
 
-func (n *Node) runLookup(ctx context.Context, ip netip.Addr, target *PeerID, route func(lookupReply) bool) map[PeerID]bool {
+func (n *Node) runLookup(ctx context.Context, ip netip.Addr, target *PeerID, route func(lookupReply) bool) (map[PeerID]bool, []Endpoint) {
 	if ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
-	q, err := n.newQuery(ip, target, route != nil)
+	intro := n.localIntroduction(n.policy.Load())
+	q, err := n.newQuery(&intro, ip, target, route != nil)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(0, q.Expires))
 	defer cancel()
-	return n.forwardLookup(ctx, q, nil, route)
+	return n.forwardLookup(ctx, q, nil, route), intro.Endpoints
 }
 
 type lookupReply struct {
@@ -345,7 +345,7 @@ type lookupReply struct {
 // cannot crowd other gateways out of the same control frame.
 func (n *Node) forwardLookup(ctx context.Context, q query, firstHop signedIntroduction, yield func(lookupReply) bool) map[PeerID]bool {
 	cluster := n.Cluster()
-	primary := cluster.ValidPrimary(q.IP)
+	singleAnswer := q.Target != nil || cluster.ValidPrimary(q.IP)
 	reserved := cluster.Contains(q.IP)
 	seen := make(map[PeerID]bool)
 	send := func(id PeerID, reply lookupReply) bool {
@@ -353,7 +353,7 @@ func (n *Node) forwardLookup(ctx context.Context, q query, firstHop signedIntrod
 			return true
 		}
 		seen[id] = true
-		return (yield == nil || yield(reply)) && !primary && !q.Route && len(seen) < maxLookupAnswers
+		return (yield == nil || yield(reply)) && !singleAnswer && len(seen) < maxLookupAnswers
 	}
 	// At the origin a fresh lookup must reach a neighbor, even when the
 	// configured gateway has a cached introduction without its new route.

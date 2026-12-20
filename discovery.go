@@ -103,12 +103,33 @@ func (n *Node) receiveAdvert(s *session, a advert) {
 	}
 }
 
-func (n *Node) rendezvous(ctx context.Context, target PeerID) bool {
-	ctx, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
+type rendezvousResult struct {
+	answered   bool
+	advertised []Endpoint
+}
+
+func (n *Node) rendezvous(ctx context.Context, target PeerID) rendezvousResult {
+	if _, mode := n.PeerPathPolicy(target); !mode.allowsDirect() {
+		return rendezvousResult{}
+	}
+	search, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
 	defer cancel()
-	if len(n.runLookup(ctx, netip.Addr{}, &target, nil)) > 0 {
-		n.punch(target)
-		return true
+	answers, advertised := n.runLookup(search, netip.Addr{}, &target, nil)
+	if !answers[target] || ctx.Err() != nil {
+		return rendezvousResult{}
+	}
+	n.punch(target)
+	return rendezvousResult{answered: true, advertised: advertised}
+}
+
+func (n *Node) needsRendezvousRefresh(peer PeerID, candidate Endpoint, advertised []Endpoint) bool {
+	if candidate.Network != "udp" || n.o.Transport.HideEndpoints {
+		return false
+	}
+	for _, ep := range n.localIntroduction(n.policy.Load()).Endpoints {
+		if ep.Network == "udp" && !slices.Contains(advertised, ep) {
+			return n.outboundUDP(candidate) != nil && n.preferredSession(peer, true) == nil
+		}
 	}
 	return false
 }

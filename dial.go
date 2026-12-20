@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -32,8 +31,9 @@ type endpointDialKey struct {
 // Canaries can skip this candidate without spending their network attempt.
 var errOutboundEndpointDenied = fmt.Errorf("%w: outbound endpoint denied", ErrPathPolicy)
 
-// ConnectPeer waits for an authenticated path in either direction to the member
-// owning either overlay address, discovering an unknown primary through existing neighbors.
+// ConnectPeer waits for a local authenticated path in either direction to the
+// owner of a primary address. It discovers unknown owners through existing neighbors.
+// A path can be usable before the peer advertises its observed NAT mapping.
 // A canceled context cannot start a new dial. Once started, a dial belongs
 // to the node. Canceling ctx ends only this caller's wait.
 func (n *Node) ConnectPeer(ctx context.Context, address netip.Addr) error {
@@ -207,19 +207,25 @@ func (n *Node) establishPath(peer PeerID) error {
 }
 
 func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
-	n.mu.Lock()
-	eps := n.endpointsLocked(peer)
-	mode := n.peerPathModeLocked(peer)
-	n.mu.Unlock()
-	if !mode.allowsDirect() {
-		return nil, ErrPathPolicy
-	}
 	var last error
+	var round rendezvousResult
 	tried := make(map[Endpoint]bool)
 	for pass := range 2 {
+		if pass == 1 {
+			round = n.rendezvous(ctx, peer)
+		}
+		n.mu.Lock()
+		mode := n.peerPathModeLocked(peer)
+		eps := n.endpointsLocked(peer)
+		n.mu.Unlock()
+		if !mode.allowsDirect() {
+			return nil, ErrPathPolicy
+		}
+
 		var udp, tcp []Endpoint
 		for _, e := range eps {
-			if tried[e] {
+			// A live rendezvous can open the UDP filters for an earlier candidate.
+			if tried[e] && (e.Network != "udp" || !round.answered) {
 				continue
 			}
 			tried[e] = true
@@ -231,7 +237,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		}
 		if len(udp)+len(tcp) > 0 {
 			var s *session
-			s, last = n.dialCandidates(ctx, peer, udp, tcp)
+			s, last = n.dialCandidates(ctx, peer, udp, tcp, round)
 			if s != nil {
 				return s, nil
 			}
@@ -242,29 +248,29 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		if s := n.preferredSession(peer, true); s != nil {
 			return s, nil
 		}
-		if pass == 0 {
-			if n.rendezvous(ctx, peer) {
-				// Both peers have had a chance to open their UDP filters.
-				maps.DeleteFunc(tried, func(e Endpoint, _ bool) bool { return e.Network == "udp" })
-			}
-			n.mu.Lock()
-			eps = n.endpointsLocked(peer)
-			n.mu.Unlock()
-		}
 	}
 	return nil, errors.Join(ErrPeerUnavailable, last)
 }
 
 // Each transport tries its endpoints in order. Start TCP when UDP exhausts its
 // list or when the first UDP handshake is still pending after a short delay.
-func (n *Node) dialCandidates(ctx context.Context, peer PeerID, udp, tcp []Endpoint) (*session, error) {
+func (n *Node) dialCandidates(ctx context.Context, peer PeerID, udp, tcp []Endpoint, round rendezvousResult) (*session, error) {
+	var refresh sync.WaitGroup
+	defer refresh.Wait()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	dial := func(endpoints []Endpoint) (*session, error) {
+		canRefresh := round.answered
 		var last error
 		for _, ep := range endpoints {
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			// A Hello can reveal our mapping while the first query or a LAN
+			// dial is in flight. Give the peer one more chance to punch it.
+			if canRefresh && n.needsRendezvousRefresh(peer, ep, round.advertised) {
+				canRefresh = false
+				refresh.Go(func() { n.rendezvous(ctx, peer) })
 			}
 			s, err := n.dialEndpoint(ctx, peer, ep, false)
 			if err != nil {
