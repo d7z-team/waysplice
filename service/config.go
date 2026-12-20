@@ -180,7 +180,12 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	if err != nil {
 		return nil, profile, err
 	}
-	if c.portable && c.Interface.Mode == "tun" {
+	if profile == nil {
+		c.PKI.RootCA = c.resolve(c.PKI.RootCA)
+		c.PKI.Cert = c.resolve(c.PKI.Cert)
+		c.PKI.Key = c.resolve(c.PKI.Key)
+		c.PKI.Grant = c.resolve(c.PKI.Grant)
+	} else if c.Interface.Mode == "tun" {
 		switch {
 		case opts.OpenInterface != nil || runtime.GOOS != "linux" && runtime.GOOS != "windows":
 			c.Interface.Mode = "external"
@@ -218,9 +223,7 @@ func decodeSettings(path string, file io.Reader, profile *Profile) (*settings, e
 		{&c.PKI.Grant, profileGrant, "grant"},
 	} {
 		*credential.path = cmp.Or(*credential.path, credential.name)
-		if profile == nil {
-			*credential.path = c.resolve(*credential.path)
-		} else if *credential.path != credential.name {
+		if profile != nil && *credential.path != credential.name {
 			return nil, fmt.Errorf("pki.%s: expected %s in profile", credential.field, credential.name)
 		}
 	}
