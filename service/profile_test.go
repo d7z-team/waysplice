@@ -2,7 +2,6 @@ package service
 
 import (
 	"bytes"
-	"crypto/rand"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"github.com/stretchr/testify/require"
 )
@@ -24,7 +24,12 @@ func testProfile(t *testing.T, config string) *Profile {
 	self.Groups = []string{"Ops"}
 	options, err := demo.NodeOptions(self)
 	require.NoError(t, err)
-	files, err := demo.CredentialFiles(options[0].Auth)
+	return profileWithCredentials(t, options[0].Auth, config)
+}
+
+func profileWithCredentials(t *testing.T, auth waysplice.AuthOptions, config string) *Profile {
+	t.Helper()
+	files, err := demo.CredentialFiles(auth)
 	require.NoError(t, err)
 	return &Profile{Config: []byte(config), Root: files["pki/root.pem"], Node: files["pki/node.pem"], Key: files["pki/node.key"], Grant: files["pki/grant.pem"]}
 }
@@ -42,7 +47,8 @@ func TestProfileDeployment(t *testing.T) {
 	require.NotEmpty(t, info.MTU)
 	for _, bad := range []string{
 		"pki: {key: /etc/secret}",
-		"transport: {listen: {udp: ['0.0.0.0:53']}}",
+		"interface: {mode: vpn}\ntransport: {listen: {udp: ['0.0.0.0:53']}}",
+		"transport: {listen: {automatic: true, udp: ['0.0.0.0:0']}}",
 		"interface: {route_table: 254}",
 		"management: true",
 		"trust: {deny_certificates: [file.pem]}",
@@ -54,29 +60,11 @@ func TestProfileDeployment(t *testing.T) {
 	}
 }
 
-func TestArchivePreflight(t *testing.T) {
-	p := &Profile{Config: []byte("{}"), Root: []byte("root"), Node: []byte("node"), Grant: []byte("grant")}
-	require.ErrorContains(t, p.CheckArchiveSize(), profileKey)
-	config, err := p.ExportTemplate(nil)
-	require.NoError(t, err)
-	p.Config = config
-	p.Key = make([]byte, limits.Profile.Max-p.size())
-	require.NoError(t, p.CheckArchiveSize())
-	data, err := p.ExportArchive()
-	require.NoError(t, err)
-	restored, err := ReadProfile(bytes.NewReader(data))
-	require.NoError(t, err)
-	require.Equal(t, p.Key, restored.Key)
-	rand.Read(p.Key)
-	require.ErrorIs(t, p.CheckArchiveSize(), ErrProfileTooLarge)
-	_, err = p.ExportArchive()
-	require.ErrorIs(t, err, ErrProfileTooLarge)
-}
-
 func TestProfileInterfaceSelection(t *testing.T) {
 	p := testProfile(t, "{}")
 	for _, tt := range []struct{ config, mode string }{
-		{"{}", ModeVPN},
+		{"{}", ModeForward},
+		{"interface: {mode: vpn}", ModeVPN},
 		{"interface: {mode: tun}", ModeVPN},
 		{"interface: {mode: external}", ModeVPN},
 		{"interface: {mode: netstack}", ModeForward},
@@ -93,6 +81,8 @@ func TestProfileInterfaceSelection(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ModeForward, info.Mode)
 	require.Equal(t, p.Forwards, info.Forwards)
+	require.Len(t, info.Listen, 2)
+	require.Equal(t, uint16(4242), info.Listen[0].Address.Port())
 	p.Mode, p.Forwards = ModeVPN, nil
 	vpn, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
@@ -128,12 +118,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 		member.Groups = []string{group}
 		opts, err := demo.NodeOptionsWithIssuers(root, issuer, member)
 		require.NoError(t, err)
-		files, err := demo.CredentialFiles(opts[0].Auth)
-		require.NoError(t, err)
-		return &Profile{
-			Mode: ModeForward, Config: []byte("transport: {listen: {}}"),
-			Root: files["pki/root.pem"], Node: files["pki/node.pem"], Grant: files["pki/grant.pem"], Key: files["pki/node.key"],
-		}
+		return profileWithCredentials(t, opts[0].Auth, "transport: {listen: {}}")
 	}
 	current := issue("Dev")
 	password := "wrong"
@@ -226,12 +211,12 @@ func TestProfileOverrides(t *testing.T) {
 	require.ErrorContains(t, err, "default")
 }
 
-func TestArchiveReloadAndFileDefaults(t *testing.T) {
+func TestInlineReload(t *testing.T) {
 	ctx := t.Context()
 	p := testProfile(t, "interface: {mode: netstack}\ntransport: {listen: {}}")
-	path := filepath.Join(t.TempDir(), "office.waysplice")
+	path := filepath.Join(t.TempDir(), "office.yml")
 	write := func() {
-		data, err := p.ExportArchive()
+		data, err := p.ExportYAML()
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(path, data, 0o600))
 	}
@@ -241,28 +226,29 @@ func TestArchiveReloadAndFileDefaults(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, svc.Close()) }()
 	require.NotNil(t, svc.config.Transport.Listen)
-	require.Empty(t, svc.config.Transport.Listen.list())
-	p.Firewall = &firewall.Config{}
+	require.Empty(t, svc.config.Transport.Listen.List())
+	originalRoot := p.Root
+	p.Root = testProfile(t, "{}").Root
 	write()
 	report, err := svc.Reload(ctx)
 	require.NoError(t, err)
+	require.Equal(t, []string{"pki.root_ca"}, report.Restart)
+	require.Error(t, Check(ctx, path, Options{}))
+	p.Root = originalRoot
+	p.Firewall = &firewall.Config{}
+	write()
+	report, err = svc.Reload(ctx)
+	require.NoError(t, err)
+	require.Empty(t, report.Restart)
+	require.Contains(t, report.Unchanged, "credentials")
 	require.Contains(t, report.Applied, "firewall")
-	require.NoError(t, os.WriteFile(path, []byte("PK\x03\x04"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte("pki: {"), 0o600))
 	report, err = svc.Reload(ctx)
 	require.NoError(t, err)
 	require.NotEmpty(t, report.Failed)
 	status, err := svc.Status(ctx, netip.Addr{})
 	require.NoError(t, err)
 	require.NotNil(t, status.Node.Firewall)
-	standalone, err := ReadProfile(strings.NewReader("{}"))
-	require.NoError(t, err)
-	p.Config = standalone.Config
-	p.Firewall = nil
-	info, err := InspectProfile(ctx, p)
-	require.NoError(t, err)
-	require.Equal(t, ModeForward, info.Mode)
-	require.Len(t, info.Listen, 2)
-	require.Equal(t, uint16(4242), info.Listen[0].Address.Port())
 }
 
 func TestProfileDenyPeersOrder(t *testing.T) {
@@ -280,4 +266,239 @@ func TestProfileDenyPeersOrder(t *testing.T) {
 	base := read(first, second)
 	require.Empty(t, base.StartupChanges(read(second, first, second)))
 	require.Equal(t, []string{"trust.deny_peers"}, base.StartupChanges(read(second)))
+}
+
+func TestPhysicalListenerModes(t *testing.T) {
+	p := testProfile(t, "transport: {listen: {}}")
+	p.Mode = ModeForward
+	loopback := netip.MustParseAddrPort("127.0.0.1:0")
+	for _, test := range []struct {
+		name   string
+		listen ListenerConfig
+	}{
+		{"automatic", ListenerConfig{Automatic: true}},
+		{"dial only", ListenerConfig{}},
+		{"bound", ListenerConfig{Endpoints: Endpoints{TCP: []netip.AddrPort{loopback}, UDP: []netip.AddrPort{loopback}}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p.Overrides.Listen = &test.listen
+			service, err := Start(t.Context(), "", Options{Profile: func() *Profile { return p }})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, service.Close()) }()
+			snapshot, err := service.Status(t.Context(), netip.Addr{})
+			require.NoError(t, err)
+			if test.listen.Automatic {
+				require.NotEmpty(t, snapshot.Listeners)
+			} else {
+				require.Len(t, snapshot.Listeners, len(test.listen.List()))
+			}
+			for _, ep := range snapshot.Listeners {
+				require.NotZero(t, ep.Address.Port())
+				if test.listen.Automatic {
+					require.Equal(t, "udp", ep.Network)
+				} else {
+					require.Equal(t, loopback.Addr(), ep.Address.Addr())
+				}
+			}
+			data, err := p.ExportTemplate(nil)
+			require.NoError(t, err)
+			exported := *p
+			exported.Config, exported.Overrides = data, NodeOverrides{}
+			info, err := InspectProfile(t.Context(), &exported)
+			require.NoError(t, err)
+			require.Equal(t, test.listen, info.Settings(NodeOverrides{}).Listen)
+		})
+	}
+	p.Entrypoints = &[]string{"udp://[2001:db8::1]:4242"}
+	p.Overrides.Listen = &ListenerConfig{Endpoints: Endpoints{UDP: []netip.AddrPort{loopback}}}
+	_, err := InspectProfile(t.Context(), p)
+	require.ErrorContains(t, err, "missing UDP listener")
+	p.Overrides.Listen = &ListenerConfig{Endpoints: Endpoints{UDP: []netip.AddrPort{loopback, loopback}}}
+	_, err = InspectProfile(t.Context(), p)
+	require.ErrorContains(t, err, "duplicate udp4")
+}
+
+func TestRestrictMemberTemplate(t *testing.T) {
+	data := []byte(`transport: {listen: {tcp: ["127.0.0.1:0"]}}
+routes: {advertise: [192.0.2.0/25, 192.0.2.128/25]}
+anycast_ips: [10.13.0.200, 10.13.0.201]
+forwards:
+  - {direction: in, protocol: tcp, listen: "10.13.0.200:80", target: "127.0.0.1:8080"}
+  - {direction: in, protocol: udp, listen: "10.13.0.201:53", target: "127.0.0.1:5353"}
+`)
+	_, ca, err := demo.NewIssuers()
+	require.NoError(t, err)
+	cluster, err := pki.ReadClusterCA(ca.Chain[0])
+	require.NoError(t, err)
+	member := pki.Identity{
+		ID: waysplice.PeerID{1}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.2"), IPv6: netip.MustParseAddr("fd13::2")},
+		Scope: pki.Scope{Network: cluster.Network(), RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, AnycastIPs: []netip.Addr{netip.MustParseAddr("10.13.0.200")}},
+	}
+	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
+	require.ErrorContains(t, err, "outside local grant")
+	next, removed, err := RestrictTemplate(data, member)
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.128/25", "10.13.0.201", "udp://10.13.0.201:53 → 127.0.0.1:5353"}, removed)
+	info, err := InspectTemplate(&Profile{Config: next}, cluster, member)
+	require.NoError(t, err)
+	require.Equal(t, member.RoutedPrefixes, info.Advertise)
+	require.Equal(t, member.AnycastIPs, info.AnycastIPs)
+	require.Len(t, info.Forwards, 1)
+	require.Equal(t, "10.13.0.200:80", info.Forwards[0].Listen)
+	require.Len(t, info.Listen, 1)
+}
+
+func TestYAMLDelivery(t *testing.T) {
+	p := testProfile(t, "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}")
+	full, err := p.ExportYAML()
+	require.NoError(t, err)
+	require.Contains(t, string(full), "key: |\n")
+	for _, data := range [][]byte{full, bytes.ReplaceAll(full, []byte("\n"), []byte("\r\n")), bytes.ReplaceAll(full, []byte(": |\n"), []byte(": |-\n"))} {
+		got, err := ReadProfile(bytes.NewReader(data))
+		require.NoError(t, err)
+		require.Equal(t, p.Key, got.Key)
+		require.NotContains(t, string(got.Config), "BEGIN")
+		info, err := InspectProfile(t.Context(), got)
+		require.NoError(t, err)
+		require.Equal(t, ModeVPN, info.Mode)
+		require.True(t, info.Settings(NodeOverrides{}).Listen.Automatic)
+	}
+	signed, err := p.ExportSigned()
+	require.NoError(t, err)
+	received, err := ReadProfile(bytes.NewReader(signed))
+	require.NoError(t, err)
+	require.Nil(t, received.Key)
+	require.Equal(t, p.Root, received.Root)
+	require.NotEmpty(t, received.Config)
+	p.Root, p.Config = nil, nil
+	replacement, err := p.ExportSigned()
+	require.NoError(t, err)
+	got, err := ReadProfile(bytes.NewReader(replacement))
+	require.NoError(t, err)
+	require.Equal(t, &Profile{Node: p.Node, Grant: p.Grant}, got)
+	for _, setting := range []string{"relay: false", "firewall: {}", "transport: {listen: {}}"} {
+		got, err = ReadProfile(bytes.NewReader(append(replacement, setting...)))
+		require.NoError(t, err)
+		require.NotEmpty(t, got.Config, setting)
+	}
+	_, err = ReadProfile(strings.NewReader("pki: {key: pki/node.key}"))
+	require.ErrorContains(t, err, "inline PEM")
+	_, err = ReadProfile(strings.NewReader("pki:\n  key: |\n    invalid\n"))
+	require.ErrorContains(t, err, "expected PEM block")
+}
+
+func TestYAMLSizeIncludesFormatting(t *testing.T) {
+	p := testProfile(t, "")
+	const peer = "'udp://[2001:0db8:0000:0000:0000:0000:0000:0001]:4242',"
+	n := (limits.Profile.Max - p.size() - 32) / len(peer)
+	p.Config = []byte("static_peers: [" + strings.Repeat(peer, n) + "]")
+	require.Less(t, p.size(), limits.Profile.Max)
+	_, err := p.ExportYAML()
+	require.ErrorIs(t, err, ErrProfileTooLarge)
+	_, err = ReadProfile(strings.NewReader(strings.Repeat(" ", limits.Profile.Max+1)))
+	require.ErrorIs(t, err, ErrProfileTooLarge)
+}
+
+func TestPrivateKeyCannotBeSharedWithPublicSettings(t *testing.T) {
+	p := testProfile(t, "{}")
+	data, err := p.ExportYAML()
+	require.NoError(t, err)
+	data = bytes.Replace(data, []byte("key: |"), []byte("key: &secret |"), 1)
+	data = append(data, "transport: {alpn: *secret}\n"...)
+	path := filepath.Join(t.TempDir(), "node.yml")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	_, err = ReadProfile(bytes.NewReader(data))
+	require.ErrorContains(t, err, "pki.key")
+	public, err := ExportConfig(path, false)
+	require.ErrorContains(t, err, "pki.key")
+	require.Empty(t, public)
+	require.ErrorContains(t, Check(t.Context(), path, Options{}), "pki.key")
+
+	p.Node = p.Key
+	public, err = p.ExportSigned()
+	require.ErrorContains(t, err, "pki.cert")
+	require.Empty(t, public)
+}
+
+func TestChaosInlineCredentialReload(t *testing.T) {
+	ctx := t.Context()
+	root, issuer, err := demo.NewIssuers()
+	require.NoError(t, err)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "node.yml")
+	self := demo.NewHost(1)
+	issue := func(group string) waysplice.AuthOptions {
+		t.Helper()
+		self.Groups = []string{group}
+		opts, err := demo.NodeOptionsWithIssuers(root, issuer, self)
+		require.NoError(t, err)
+		return opts[0].Auth
+	}
+	const config = "transport: {listen: {}}\n"
+	require.NoError(t, demo.WriteCredentials(dir, issue("Dev")))
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+	original, err := ExportConfig(path, true)
+	require.NoError(t, err)
+	next, err := profileWithCredentials(t, issue("Ops"), config).ExportYAML()
+	require.NoError(t, err)
+	svc, err := Start(ctx, path, Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, svc.Close()) }()
+	reload := func(data []byte, want string) localapi.Report {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		report, err := svc.Reload(ctx)
+		require.NoError(t, err)
+		require.Empty(t, report.Restart)
+		status, err := svc.Status(ctx, netip.Addr{})
+		require.NoError(t, err)
+		require.Equal(t, []string{want}, status.Node.Groups)
+		return report
+	}
+	require.Contains(t, reload(original, "Dev").Unchanged, "credentials")
+	for _, data := range [][]byte{
+		[]byte("pki: {"),
+		bytes.Replace(next, []byte("-----BEGIN PRIVATE KEY-----"), []byte("-----BEGIN PRIVATE KEY-----\n        secret-must-stay-private"), 1),
+		bytes.Replace(next, []byte("-----END CERTIFICATE-----"), []byte("broken"), 1),
+	} {
+		r := reload(data, "Dev")
+		require.NotEmpty(t, r.Failed)
+		require.NotContains(t, strings.Join(r.Failed, " "), "secret-must-stay-private")
+	}
+	require.Contains(t, reload(next, "Ops").Applied, "credentials")
+	require.Contains(t, reload(bytes.ReplaceAll(next, []byte("\n"), []byte("\r\n")), "Ops").Unchanged, "credentials")
+	require.Contains(t, reload(original, "Dev").Applied, "credentials")
+}
+
+func TestExportInlineDenyList(t *testing.T) {
+	ctx := t.Context()
+	opts, err := demo.NodeOptions(demo.NewHost(2))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+	path := filepath.Join(dir, "node.yml")
+	require.NoError(t, os.WriteFile(path, []byte("transport: {listen: {}}\ntrust: {deny_certificates: [pki/node.pem]}"), 0o600))
+	data, err := ExportConfig(path, true)
+	require.NoError(t, err)
+	other := filepath.Join(t.TempDir(), "other.yml")
+	require.NoError(t, os.WriteFile(other, data, 0o600))
+	require.NoError(t, Check(ctx, other, Options{}))
+	svc, err := Start(ctx, other, Options{})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, svc.Close()) }()
+	before, err := svc.Status(ctx, netip.Addr{})
+	require.NoError(t, err)
+	require.False(t, before.Node.Ready)
+	require.NoError(t, os.WriteFile(path, []byte("transport: {listen: {}}"), 0o600))
+	allowed, err := ExportConfig(path, true)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(other, allowed, 0o600))
+	report, err := svc.Reload(ctx)
+	require.NoError(t, err)
+	require.Contains(t, report.Applied, "trust")
+	after, err := svc.Status(ctx, netip.Addr{})
+	require.NoError(t, err)
+	require.True(t, after.Node.Ready)
+	_, err = ReadProfile(bytes.NewReader(data))
+	require.ErrorContains(t, err, "trust.deny_certificates")
 }

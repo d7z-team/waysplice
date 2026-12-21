@@ -35,9 +35,10 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 	}
 	if len(rec.CSR) == 0 {
 		items = append(items,
-			fyne.NewMenuItemWithIcon(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importFile(&rec, true) }),
-			fyne.NewMenuItemWithIcon(c.T("export.title"), theme.DocumentSaveIcon(), func() { c.exportProfile(rec) }),
-			fyne.NewMenuItemWithIcon(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importFile(&rec, false) }),
+			fyne.NewMenuItemWithIcon(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, true) }),
+			fyne.NewMenuItemWithIcon(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, false) }),
+			fyne.NewMenuItemWithIcon(c.T("export.copy"), theme.ContentCopyIcon(), func() { c.exportProfile(rec, true) }),
+			fyne.NewMenuItemWithIcon(c.T("export.title"), theme.DocumentSaveIcon(), func() { c.exportProfile(rec, false) }),
 		)
 	}
 	del := fyne.NewMenuItemWithIcon(delLabel, theme.DeleteIcon(), func() { c.deleteNetwork(rec) })
@@ -271,15 +272,38 @@ func (c *client) recordSaved(rec profile.Record) {
 	c.showFeedback("action.saved")
 }
 
+func newFeedback() (*widget.Label, func(string)) {
+	label := widget.NewLabel("")
+	label.Importance = widget.SuccessImportance
+	label.Hide()
+	const duration = 1500 * time.Millisecond
+	var timer *time.Timer
+	var expires time.Time
+	return label, func(text string) {
+		label.SetText(text)
+		label.Show()
+		expires = time.Now().Add(duration)
+		if timer != nil {
+			timer.Reset(duration)
+			return
+		}
+		timer = time.AfterFunc(duration, func() {
+			fyne.Do(func() {
+				// A previous timeout may already be queued on the UI thread.
+				if !time.Now().Before(expires) {
+					label.Hide()
+				}
+			})
+		})
+	}
+}
+
 func (c *client) showFeedback(key string) {
-	label := c.feedback
+	notify := c.feedback
 	if c.page != nil {
-		label = c.page.feedback
+		notify = c.page.feedback
 	}
-	if label == nil {
-		return
+	if notify != nil {
+		notify(c.T(key))
 	}
-	label.SetText(c.T(key))
-	label.Show()
-	time.AfterFunc(1500*time.Millisecond, func() { fyne.Do(label.Hide) })
 }

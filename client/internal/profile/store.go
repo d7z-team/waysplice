@@ -29,24 +29,26 @@ type settings[Paths, Filter any] struct {
 	Name      string
 	DNS       DNS `yaml:",omitempty"`
 	Overrides struct {
-		Mode            string                    `yaml:",omitempty"`
-		Forwards        *[]service.ForwardRule    `yaml:",omitempty"`
-		Entrypoints     *[]string                 `yaml:",omitempty"`
-		Imports         *waysplice.ImportedRoutes `yaml:",omitempty"`
-		PathPolicy      Paths                     `yaml:"path_policy,omitempty"`
-		Firewall        Filter                    `yaml:",omitempty"`
-		DisableFirewall bool                      `yaml:"disable_firewall,omitempty"`
+		service.NodeOverrides `yaml:",inline"`
+		Mode                  string                    `yaml:",omitempty"`
+		Forwards              *[]service.ForwardRule    `yaml:",omitempty"`
+		Entrypoints           *[]string                 `yaml:",omitempty"`
+		Imports               *waysplice.ImportedRoutes `yaml:",omitempty"`
+		PathPolicy            Paths                     `yaml:"path_policy,omitempty"`
+		Firewall              Filter                    `yaml:",omitempty"`
+		DisableFirewall       bool                      `yaml:"disable_firewall,omitempty"`
 	} `yaml:",omitempty"`
 }
 
-func (s Store) Save(r *Record) error {
-	name := strings.TrimSpace(r.Name)
-	if !workspace.ValidDisplayName(name) {
+func (s Store) Save(record *Record) error {
+	r := *record
+	r.Name = strings.TrimSpace(r.Name)
+	if !workspace.ValidDisplayName(r.Name) {
 		return i18n.Problem{Code: "error.name"}
 	}
-	p := r.Profile
+	p := &r.Profile
 	files := workspace.Files{"pki/node.key": p.Key}
-	cfg := settings[*policyyaml.PathPolicy, *firewall.Config]{Name: name}
+	cfg := settings[*policyyaml.PathPolicy, *firewall.Config]{Name: r.Name}
 	if len(r.CSR) > 0 {
 		files["pki/node.csr"] = r.CSR
 	} else {
@@ -59,6 +61,7 @@ func (s Store) Save(r *Record) error {
 		files["pki/grant.pem"] = p.Grant
 		cfg.DNS = r.DNS
 		o := &cfg.Overrides
+		o.NodeOverrides = p.Overrides
 		if p.Mode != r.Base.Mode {
 			o.Mode = p.Mode
 		}
@@ -84,10 +87,10 @@ func (s Store) Save(r *Record) error {
 		return err
 	}
 	files["client.yml"] = data
-	if err := s.write(r, files); err != nil {
+	if err := s.write(&r, files); err != nil {
 		return err
 	}
-	r.Name = name
+	*record = r
 	return nil
 }
 
@@ -138,7 +141,7 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 	r.Profile = service.Profile{
 		Config: files["node.yml"], Key: key, Root: files["pki/root.pem"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
-		Mode: o.Mode, Entrypoints: o.Entrypoints, Imports: o.Imports,
+		Overrides: o.NodeOverrides, Mode: o.Mode, Entrypoints: o.Entrypoints, Imports: o.Imports,
 		DisableFirewall: o.DisableFirewall,
 	}
 	if name := r.Profile.MissingFile(); name != "" {

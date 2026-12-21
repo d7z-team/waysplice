@@ -38,7 +38,7 @@ func newInspectCommand() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return writeOutput(dst, data, cmd.OutOrStdout())
+		return command.WriteOutput(dst, data, cmd.OutOrStdout())
 	}
 	return cmd
 }
@@ -122,7 +122,7 @@ func newVerifyCommand() *cobra.Command {
 			}
 		}
 		data := fmt.Appendf(nil, "%s peer=%s role=%s\n", chain[0].Subject, peer, role)
-		return writeOutput(dst, data, cmd.OutOrStdout())
+		return command.WriteOutput(dst, data, cmd.OutOrStdout())
 	}
 	return cmd
 }

@@ -28,7 +28,7 @@ type page struct {
 	onSaved              func(profile.Record)
 	saveTemplate         func(profile.Record) error
 	refreshPreferences   func()
-	feedback             *widget.Label
+	feedback             func(string)
 }
 
 func (c *client) edit(title string, body fyne.CanvasObject) *page {
@@ -38,10 +38,10 @@ func (c *client) edit(title string, body fyne.CanvasObject) *page {
 func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, actions ...fyne.CanvasObject) *page {
 	e := &page{
 		c: c, parent: c.page, firstSubscriber: len(c.subscribers),
-		scroll: container.NewVScroll(body), feedback: widget.NewLabel(""),
+		scroll: container.NewVScroll(body),
 	}
-	e.feedback.Importance = widget.SuccessImportance
-	e.feedback.Hide()
+	label, notify := newFeedback()
+	e.feedback = notify
 	back := func() { c.leave(e.parent, func() {}) }
 	var footer fyne.CanvasObject
 	if editable {
@@ -57,7 +57,7 @@ func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, a
 	}
 	headingLabel := heading(title)
 	headingLabel.Wrapping = fyne.TextWrapWord
-	trailing := container.NewHBox(centerY(e.feedback))
+	trailing := container.NewHBox(centerY(label))
 	for _, item := range actions {
 		trailing.Add(item)
 	}
@@ -253,13 +253,17 @@ func replaceItem[T any](items []T, index int, item T) []T {
 }
 
 func (e *page) restoreButton(draft *profile.Record, category profile.Category, refresh func()) *widget.Button {
-	return action(e.c.T("action.restore", e.c.T(string(category))), theme.HistoryIcon(), func() {
+	button := action(e.c.T("action.restore", e.c.T(string(category))), theme.HistoryIcon(), func() {
 		if category != profile.Mode {
 			e.undo.Hide()
 		}
 		draft.Restore(category)
 		refresh()
 	})
+	if e.parent != nil && e.parent.saveTemplate != nil || button.MinSize().Width > e.c.window.Canvas().Size().Width-dp(48) {
+		button.SetText(e.c.T("action.reset"))
+	}
+	return button
 }
 
 func (e *page) checkWarnings(warnings []string, next func()) {

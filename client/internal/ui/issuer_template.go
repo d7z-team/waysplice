@@ -2,9 +2,9 @@ package ui
 
 import (
 	"bytes"
-	"net/netip"
 	"strings"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/internal/limits"
@@ -13,7 +13,6 @@ import (
 
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 )
 
 func (s *signing) template(a issuer.Authority, member pki.Identity, config []byte, apply func([]byte)) {
@@ -43,7 +42,12 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 		return nil
 	}
 	e.saveTemplate = func(next profile.Record) error {
-		data, err := next.Deployment().ExportTemplate(nil)
+		var options *service.TemplateOptions
+		if ids := next.Profile.Overrides.DenyPeers; ids != nil {
+			a := next.Settings().Announcements
+			options = &service.TemplateOptions{Advertise: a.Prefixes, AnycastIPs: a.AnycastIPs, DenyPeers: &ids}
+		}
+		data, err := next.Deployment().ExportTemplate(options)
 		if err != nil {
 			return err
 		}
@@ -59,9 +63,9 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 				mode = s.T("network.forward")
 			}
 			body.Add(newRowButton(s.T("settings.title"), theme.SettingsIcon(), func() { s.connectionSettings(draft) }).withLabel(bodyText(mode)))
-			body.Add(newRowButton(s.T("identity.peers"), theme.LoginIcon(), func() { s.editEntrypoints(draft) }).withLabel(bodyText(s.entryHint(draft))))
-			body.Add(newRowButton(s.T("paths.listen"), theme.StorageIcon(), func() { s.templateHost(draft, load) }).withLabel(bodyText(s.listenerText(draft.Info))))
-			body.Add(action(s.T("network.paths"), theme.GridIcon(), func() { s.pathPolicy(draft) }))
+			body.Add(s.pathActions(draft))
+			body.Add(action(s.T("deny.title"), theme.AccountIcon(), func() { s.denyPeers(draft, waysplice.PeerID{}) }))
+			body.Add(action(s.T("advanced.title"), theme.SettingsIcon(), func() { s.advanced(draft) }))
 			body.Add(action(s.T("network.routes"), theme.ListIcon(), func() { s.routes(draft, s.T("network.routes")) }))
 			body.Add(action(s.T("network.firewall"), theme.SettingsIcon(), func() { s.firewall(draft) }))
 		}
@@ -81,12 +85,22 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 			}
 		}))
 		body.Add(action(s.T("ca.importYAML"), theme.FolderOpenIcon(), func() { s.readFile(limits.Profile, load) }))
-		body.Add(action(s.T("export.yaml"), theme.DocumentSaveIcon(), func() { s.saveFile("node.yml", bytes.Clone(draft.Profile.Config), false) }))
+		body.Add(s.copyAndExport(s.T("export.copy"), s.T("export.title"), "node.yml", func() string { return string(draft.Profile.Config) }))
 	}
 	if err := load(config); err != nil {
 		refresh()
 		e.fail(s.Explain(err))
 		e.submit.Disable()
+		if data, removed, err := service.RestrictTemplate(config, member); err == nil && len(removed) > 0 {
+			fix := action(s.T("ca.adjust"), theme.DocumentCreateIcon(), func() {
+				s.confirm(s.T("ca.withdraw")+"\n"+strings.Join(removed, "\n"), s.T("ca.adjust"), func() {
+					if err := load(data); err != nil {
+						e.fail(s.Explain(err))
+					}
+				})
+			})
+			body.Add(fix)
+		}
 	}
 	e.submit.SetText(s.T("action.save"))
 	e.submit.OnTapped = func() {
@@ -97,71 +111,5 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 			return
 		}
 		s.commit(func(v *issuer.Vault) error { return v.SetTemplate(a.ID(), data) }, func() { s.authority(s.CAs[a.ID()]) })
-	}
-}
-
-func (s *signing) templateHost(draft profile.Record, load func([]byte) error) {
-	info := draft.Info
-	mode := widget.NewRadioGroup([]string{s.T("ca.keep"), s.T("paths.automatic"), s.T("ca.udp")}, nil)
-	mode.Required = true
-	mode.SetSelected(mode.Options[0])
-	port := newFormEntry()
-	port.SetPlaceHolder("4242")
-	port.Hide()
-	mode.OnChanged = func(label string) {
-		if label == mode.Options[2] {
-			port.Show()
-		} else {
-			port.Hide()
-		}
-	}
-	body := container.NewVBox(bodyText(s.listenerText(info)), mode, port)
-	routes := s.valueField("CIDR", strings.Fields(addressLines(info.Advertise)), normalizePrefix)
-	ips := s.valueField("IPv4 / IPv6", strings.Fields(addressLines(info.AnycastIPs)), normalizeIP)
-	if len(info.Member.RoutedPrefixes) > 0 {
-		body.Add(bodyText("routes.advertise"))
-		body.Add(monoText(addressLines(info.Member.RoutedPrefixes)))
-		body.Add(routes.Container)
-	}
-	if len(info.Member.AnycastIPs) > 0 {
-		body.Add(bodyText("anycast_ips"))
-		body.Add(monoText(addressLines(info.Member.AnycastIPs)))
-		body.Add(ips.Container)
-	}
-	e := s.edit(s.T("paths.listen"), body)
-	e.watch(mode, port, routes, ips)
-	e.submit.OnTapped = func() {
-		var opts service.TemplateOptions
-		switch mode.Selected {
-		case mode.Options[1]:
-			opts.UDPPort = new(uint16)
-		case mode.Options[2]:
-			n, ok := portNumber(port.Text)
-			if !ok || n == 0 {
-				e.fail(s.T("error.port"))
-				return
-			}
-			opts.UDPPort = &n
-		}
-		var err error
-		opts.Advertise, err = parseValues(routes, netip.ParsePrefix)
-		if err != nil {
-			e.fail(s.Explain(err))
-			return
-		}
-		opts.AnycastIPs, err = parseValues(ips, netip.ParseAddr)
-		if err != nil {
-			e.fail(s.Explain(err))
-			return
-		}
-		data, err := draft.Deployment().ExportTemplate(&opts)
-		if err == nil {
-			err = load(data)
-		}
-		if err != nil {
-			e.fail(s.Explain(err))
-			return
-		}
-		s.popPages(e.parent)
 	}
 }

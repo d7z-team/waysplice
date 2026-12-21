@@ -13,7 +13,7 @@ body:
     id: reproducer
     attributes:
       label: 复现方法
-      description: 请给出操作步骤、命令、配置片段或最小 Go 示例。贴出前隐去私钥和口令。完整配置包可能含私钥。
+      description: 请给出操作步骤、命令、配置片段或最小 Go 示例。贴出前请隐去口令和 YAML 中的私钥。
     validations:
       required: true
   - type: textarea

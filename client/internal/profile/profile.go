@@ -2,7 +2,6 @@
 package profile
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
+	"slices"
 	"strings"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
@@ -65,25 +64,22 @@ func (r Record) RequestFingerprint() string {
 	return fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))
 }
 
-func readProfile(in io.Reader) (*service.Profile, error) {
-	p, err := service.ReadProfile(in)
-	switch {
-	case errors.Is(err, zip.ErrFormat), errors.Is(err, zip.ErrChecksum):
-		if file, ok := errors.AsType[*fs.PathError](err); ok {
-			return nil, i18n.Problem{Code: "error.archiveFile", Value: file.Path}
-		}
-		return nil, i18n.Problem{Code: "error.archive"}
-	default:
-		return p, err
+func samePEM(a, b []byte) bool {
+	if bytes.Equal(a, b) {
+		return true
 	}
+	normalize := func(data []byte) []byte {
+		return bytes.ReplaceAll(bytes.TrimSpace(data), []byte("\r\n"), []byte("\n"))
+	}
+	return bytes.Equal(normalize(a), normalize(b))
 }
 
-func (r Record) complete(p *service.Profile) error {
+func (r Record) useLocalCredentials(p *service.Profile) error {
 	if p.Key != nil {
 		if name := p.MissingFile(); name != "" {
 			return i18n.Problem{Code: "error.missing", Value: name}
 		}
-		if !bytes.Equal(p.Key, r.Profile.Key) {
+		if !samePEM(p.Key, r.Profile.Key) {
 			return i18n.Problem{Code: "error.keyChanged"}
 		}
 	}
@@ -96,7 +92,7 @@ func (r Record) complete(p *service.Profile) error {
 
 // Import validates a new network, a signed request or a replacement for a known member.
 func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error) {
-	p, err := readProfile(in)
+	p, err := service.ReadProfile(in)
 	if err != nil {
 		return Record{}, err
 	}
@@ -107,7 +103,7 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Record, error) {
 	var rec Record
 	if previous != nil {
-		if err := previous.complete(&p); err != nil {
+		if err := previous.useLocalCredentials(&p); err != nil {
 			return Record{}, err
 		}
 		rec.ID, rec.Name, rec.revision = previous.ID, previous.Name, previous.revision
@@ -116,7 +112,17 @@ func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Re
 	replacing := previous != nil && len(previous.CSR) == 0
 	if replacing {
 		if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
-			return Record{}, i18n.Problem{Code: "error.configChanged"}
+			baseline, err := (service.Profile{Config: previous.Profile.Config}).ExportTemplate(nil)
+			if err != nil {
+				return Record{}, err
+			}
+			incoming, err := p.ExportTemplate(nil)
+			if err != nil {
+				return Record{}, err
+			}
+			if !bytes.Equal(incoming, baseline) {
+				return Record{}, i18n.Problem{Code: "error.configChanged"}
+			}
 		}
 		rec.DNS, rec.Profile = previous.DNS, previous.Profile
 		rec.Profile.Node, rec.Profile.Grant, rec.Profile.Root = p.Node, p.Grant, p.Root
@@ -145,11 +151,16 @@ func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Re
 // Update reads a replacement deployment before the user resolves local conflicts.
 // The imported baseline is verified independently of any local overrides.
 func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
-	p, err := readProfile(in)
+	p, err := service.ReadProfile(in)
 	if err != nil {
 		return Record{}, err
 	}
-	if err := r.complete(p); err != nil {
+	return r.UpdateProfile(ctx, *p)
+}
+
+// UpdateProfile merges an independently verified deployment with local choices.
+func (r Record) UpdateProfile(ctx context.Context, p service.Profile) (Record, error) {
+	if err := r.useLocalCredentials(&p); err != nil {
 		return Record{}, err
 	}
 	if len(p.Config) == 0 {
@@ -160,7 +171,7 @@ func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
 	} else if p.Node == nil || p.Grant == nil {
 		return Record{}, i18n.Problem{Code: "error.pair"}
 	}
-	base, err := inspectProfile(ctx, p)
+	base, err := inspectProfile(ctx, &p)
 	if err != nil {
 		return Record{}, err
 	}
@@ -171,12 +182,12 @@ func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
 	next.Base, next.Info = base, base
 	next.Profile.Config, next.Profile.Node, next.Profile.Grant = p.Config, p.Node, p.Grant
 	// Keep overrides only while they differ from both deployment baselines.
-	previous, incoming := r.Imported(), next.Imported()
+	previous, incoming := r.Differences(r.Imported()), next.Differences(next.Imported())
 	for _, category := range categories {
 		if category == Firewall && r.Profile.DisableFirewall && r.Profile.Firewall != nil {
 			continue // Keep dormant rules available for re-enabling.
 		}
-		if !r.differs(category, &previous) || !next.differs(category, &incoming) {
+		if !slices.Contains(previous, category) || !slices.Contains(incoming, category) {
 			next.Restore(category)
 		}
 	}

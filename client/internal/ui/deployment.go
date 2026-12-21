@@ -1,0 +1,193 @@
+package ui
+
+import (
+	"cmp"
+	"maps"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/sets"
+	"gopkg.d7z.net/waysplice/service"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
+)
+
+func (c *client) deploymentChanges(old, next profile.Record, warnings []string) *fyne.Container {
+	box := container.NewVBox()
+	var fields []string
+	for _, category := range old.Differences(next) {
+		fields = append(fields, c.T(string(category)))
+	}
+	before, after := old.Settings(), next.Settings()
+	if !sets.Equal(before.DenyPeers, after.DenyPeers) {
+		fields = append(fields, c.T("deny.title"))
+	} else {
+		after.DenyPeers = before.DenyPeers
+	}
+	if len(fields) > 0 {
+		box.Add(bodyText(c.T("import.changed", strings.Join(fields, " · "))))
+	}
+	a, b := old.Info, next.Info
+	diff := func(key, before, after string) {
+		if before != after {
+			box.Add(kvRow(c.T(key), bodyText(cmp.Or(before, c.T("label.none"))+" → "+cmp.Or(after, c.T("label.none")))))
+		}
+	}
+	diff("identity.nodeExpiry", a.NodeExpires.Local().Format(time.DateTime), b.NodeExpires.Local().Format(time.DateTime))
+	diff("identity.grantExpiry", a.GrantExpires.Local().Format(time.DateTime), b.GrantExpires.Local().Format(time.DateTime))
+	diff("identity.groups", strings.Join(a.Member.Groups, " · "), strings.Join(b.Member.Groups, " · "))
+	if slices.ContainsFunc(b.Member.Groups, func(group string) bool { return !slices.Contains(a.Member.Groups, group) }) {
+		box.Add(bodyText(c.T("import.groups")))
+	}
+	diff("identity.allowedVIP", addressLines(a.Member.AnycastIPs), addressLines(b.Member.AnycastIPs))
+	diff("identity.prefixes", addressLines(a.Member.RoutedPrefixes), addressLines(b.Member.RoutedPrefixes))
+	for _, warning := range warnings {
+		box.Add(bodyText(warning))
+	}
+	if next.Profile.Mode == service.ModeForward {
+		for _, rule := range next.Profile.Forwards {
+			if old.Profile.Mode != service.ModeForward || !slices.Contains(old.Profile.Forwards, rule) {
+				box.Add(c.forwardLabel(rule))
+			}
+		}
+	}
+	diff("identity.peers", strings.Join(old.Entrypoints(), "\n"), strings.Join(next.Entrypoints(), "\n"))
+	current := c.nodeDetails(before)
+	for i, detail := range c.nodeDetails(after) {
+		original := current[i].text
+		if original != detail.text {
+			fallback := c.T(detail.fallback)
+			diff(detail.key, cmp.Or(original, fallback), cmp.Or(detail.text, fallback))
+		}
+	}
+	return box
+}
+
+func (c *client) deploymentSummary(rec profile.Record) *fyne.Container {
+	box := container.NewVBox(bodyText(c.routeScope(rec)), c.identityFields(rec))
+	box.Add(kvRow(c.T("identity.peers"), bodyText(c.entryHint(rec))))
+	box.Add(c.nodeSummary(rec.Settings()))
+	if rec.Profile.Mode == service.ModeForward {
+		for _, rule := range rec.Profile.Forwards {
+			box.Add(c.forwardLabel(rule))
+		}
+		box.Add(widget.NewLabel(c.T("network.subnets")))
+	} else {
+		box.Add(widget.NewLabel(c.T("network.routes")))
+	}
+	routes := c.fixedRouteRows(rec)
+	for _, route := range rec.Imports() {
+		routes.Add(c.routeRow(route))
+	}
+	if len(routes.Objects) == 0 {
+		routes.Add(bodyText(c.T("route.empty")))
+	}
+	box.Add(routes)
+	policy := rec.Paths()
+	box.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(c.translateLabel(policy.Default.String()))))
+	for _, ip := range slices.SortedFunc(maps.Keys(policy.Peers), netip.Addr.Compare) {
+		box.Add(kvRow(c.translateLabel(policy.Peers[ip].String()), monoText(ip.String())))
+	}
+	if f := rec.Filter(); f != nil {
+		rules := container.NewVBox()
+		for i, dir := range [][]firewall.Rule{f.Inbound, f.Outbound} {
+			key := "firewall.inbound"
+			if i == 1 {
+				key = "firewall.outbound"
+			}
+			rules.Add(heading(c.T(key)))
+			if len(dir) == 0 {
+				rules.Add(bodyText(c.T("firewall.empty")))
+			}
+			for _, r := range dir {
+				rules.Add(c.ruleSummary(r))
+			}
+		}
+		box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("network.firewall")+" · "+c.T("firewall.summary", len(f.Inbound), len(f.Outbound)), rules)))
+		for _, warning := range c.filterWarnings(nil, f) {
+			box.Add(bodyText(warning))
+		}
+	} else {
+		box.Add(bodyText(c.T("firewall.off")))
+	}
+	return box
+}
+
+type settingDetail struct{ key, text, fallback string }
+
+func (c *client) deliveryText(d service.GroupDelivery) string {
+	var lines []string
+	if d.Broadcast {
+		lines = append(lines, c.T("delivery.broadcast"))
+	}
+	if d.Multicast {
+		lines = append(lines, c.T("delivery.multicast"))
+		if len(d.Groups) > 0 {
+			lines = append(lines, addressLines(d.Groups))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
+	publication := endpointLines(s.Publication.List())
+	if s.Publication.Hide {
+		publication = strings.TrimSpace(c.T("publish.hide") + "\n" + publication)
+	}
+	relay := ""
+	if s.Relay {
+		relay = c.T("identity.relayAllowed")
+	}
+	duration := func(d time.Duration) string {
+		if d == 0 {
+			return ""
+		}
+		return d.String()
+	}
+	number := func(n int) string {
+		if n == 0 {
+			return ""
+		}
+		return strconv.Itoa(n)
+	}
+	rate := number(s.Limits.BytesPerSecond)
+	if rate != "" {
+		rate += " B/s"
+	}
+	return []settingDetail{
+		{"paths.listen", c.listenerText(s.Listen), "label.auto"},
+		{"publish.title", publication, "label.auto"},
+		{"relay.title", relay, "label.off"},
+		{"route.advertised", addressLines(s.Announcements.Prefixes), "label.none"},
+		{"identity.anycast", addressLines(s.Announcements.AnycastIPs), "label.none"},
+		{"delivery.title", c.deliveryText(s.Delivery), "label.off"},
+		{"deny.title", addressLines(s.DenyPeers), "label.none"},
+		{"advanced.mtu", number(int(s.MTU)), "label.auto"},
+		{"advanced.timeout", duration(s.Timing.DialTimeout), "label.auto"},
+		{"advanced.interval", duration(s.Timing.Interval), "label.auto"},
+		{"advanced.threshold", number(s.Timing.FailureThreshold), "label.auto"},
+		{"advanced.sessions", number(s.Limits.MaxSessions), "label.auto"},
+		{"advanced.circuits", number(s.Limits.MaxCircuits), "label.auto"},
+		{"advanced.neighbor", number(s.Limits.CircuitsPerNeighbor), "label.auto"},
+		{"advanced.rate", rate, "advanced.unlimited"},
+		{"ALPN", s.TLS.ALPN, "label.auto"},
+		{"advanced.groups", strings.Join(s.TLS.CurvePreferences, " · "), "label.auto"},
+	}
+}
+
+func (c *client) nodeSummary(s service.NodeSettings) *fyne.Container {
+	box := container.NewVBox()
+	for _, detail := range c.nodeDetails(s) {
+		if detail.text != "" {
+			box.Add(kvRow(c.T(detail.key), bodyText(detail.text)))
+		}
+	}
+	return box
+}

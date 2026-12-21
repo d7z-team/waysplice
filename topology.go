@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	ippacket "gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -107,17 +108,6 @@ var (
 	allNodes         = netip.MustParseAddr("ff02::1")
 )
 
-func validGroup(a netip.Addr) bool {
-	if !a.IsMulticast() || a.Zone() != "" {
-		return false
-	}
-	if a.Is6() {
-		scope := a.As16()[1] & 15
-		return scope != 0 && scope != 15
-	}
-	return true
-}
-
 // groupRecipients classifies group addresses even when distribution is disabled.
 func (s *topologyView) groupRecipients(dst netip.Addr) ([]PeerID, bool, error) {
 	switch {
@@ -127,7 +117,7 @@ func (s *topologyView) groupRecipients(dst netip.Addr) ([]PeerID, bool, error) {
 		}
 		return s.allMembers, true, nil
 	case dst.IsMulticast():
-		if !s.multicast || !validGroup(dst) {
+		if !s.multicast || !ippacket.ValidMulticastGroup(dst) {
 			return nil, true, ErrPathPolicy
 		}
 		if dst.Is6() && dst.As16()[1]&15 == 1 {
@@ -278,7 +268,7 @@ func (s *topologyView) indexMember(m Member) error {
 	slices.SortFunc(m.MulticastGroups, netip.Addr.Compare)
 	m.MulticastGroups = slices.Compact(m.MulticastGroups)
 	for _, group := range m.MulticastGroups {
-		if !validGroup(group) {
+		if !ippacket.ValidMulticastGroup(group) {
 			return fmt.Errorf("invalid multicast group %s", group)
 		}
 		s.groups[group] = append(s.groups[group], id)

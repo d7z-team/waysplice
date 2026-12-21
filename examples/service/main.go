@@ -65,6 +65,9 @@ forwards:
 		return err
 	}
 	fmt.Printf("peer=%s ipv4=%s ipv6=%s ready=%t\n", status.Node.Peer, status.Addresses.IPv4, status.Addresses.IPv6, status.Node.Ready)
+	for _, ep := range status.Listeners {
+		fmt.Printf("physical listener %s://%s\n", ep.Network, ep.Address)
+	}
 	for _, f := range status.Forwards {
 		fmt.Printf("%s %s %s -> %s\n", f.Direction, f.Protocol, f.Listen, f.Target)
 	}

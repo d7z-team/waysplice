@@ -23,7 +23,8 @@ const (
 	ModeForward = "forward"
 )
 
-// Profile contains node.yml and the four PEM files of a portable deployment.
+// Profile holds node YAML in Config and separate PEM credentials in Root,
+// Node, Grant and Key. Config must omit pki and host-managed settings.
 type Profile struct {
 	Config, Root, Node, Grant, Key []byte
 	// With no Mode, nonempty Forwards replace the YAML rules before mode selection.
@@ -37,6 +38,7 @@ type Profile struct {
 	Firewall    *firewall.Config
 	// DisableFirewall takes precedence over saved rules.
 	DisableFirewall bool
+	Overrides       NodeOverrides
 }
 
 // ProfileInfo describes the validated deployment without the private key.
@@ -76,6 +78,13 @@ func (c *settings) configureProfile(p *Profile) error {
 			return fmt.Errorf("%s is managed by the host and cannot be set in a profile", field.name)
 		}
 	}
+	if err := p.Overrides.Listen.validate(); err != nil {
+		return err
+	}
+	c.applyOverrides(p.Overrides)
+	if p.Overrides.Delivery != nil && !c.Multicast.Enabled {
+		c.Multicast.Groups = nil
+	}
 	if p.Entrypoints != nil {
 		c.StaticPeers = *p.Entrypoints
 	}
@@ -87,13 +96,9 @@ func (c *settings) configureProfile(p *Profile) error {
 	}
 	mode := ModeVPN
 	switch c.Interface.Mode {
-	case "":
-		if len(c.Forwards) > 0 {
-			mode = ModeForward
-		}
 	case "netstack":
 		mode = ModeForward
-	case "tun", "external":
+	case ModeVPN, "tun", "external":
 		if len(c.Forwards) > 0 {
 			return errors.New("forwards require netstack")
 		}
@@ -114,7 +119,7 @@ func (c *settings) configureProfile(p *Profile) error {
 	default:
 		return fmt.Errorf("invalid profile mode %q", mode)
 	}
-	c.Interface.Mode = "tun"
+	c.Interface.Mode = ModeVPN
 	return nil
 }
 
@@ -165,16 +170,14 @@ func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (Prof
 	}
 	var set deploymentCredentials
 	if len(p.Node)+len(p.Grant) > 0 {
-		if err := set.readChains(settings.PKI, p); err != nil {
+		if err := set.readChains(p); err != nil {
 			return info, err
 		}
-		if len(p.Root) > 0 {
-			set.root, err = parseCertificate(settings.PKI.RootCA, p.Root)
-			if err != nil {
-				return info, err
-			}
+		if set.root != nil {
 			c.opts.Auth.RootCA = set.root
-			if err := p.checkZIPSize(); err != nil {
+			public := *p
+			public.Key = nil
+			if _, err := public.marshalDeployment(); err != nil {
 				return info, err
 			}
 		}
@@ -191,9 +194,6 @@ func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (Prof
 		info.NodeExpires, info.GrantExpires = set.Node.Leaf.NotAfter, set.grant.NotAfter
 	}
 	info.MTU = cmp.Or(c.Interface.MTU, waysplice.DefaultMTU)
-	if info.MTU < waysplice.MinMTU || info.MTU > waysplice.MaxIPPacketSize {
-		return ProfileInfo{}, fmt.Errorf("MTU must be between %d and %d", waysplice.MinMTU, waysplice.MaxIPPacketSize)
-	}
 	info.Routes = routes
 	return info, nil
 }
@@ -211,22 +211,24 @@ func (c *config) profileInfo() ProfileInfo {
 	for _, ep := range c.opts.Auth.TrustedEndpoints {
 		info.Entrypoints = append(info.Entrypoints, ep.Network+"://"+ep.Address.String())
 	}
-	if c.Transport.Listen != nil {
-		info.Listen = append([]waysplice.Endpoint{}, c.Transport.Listen.list()...)
+	if c.Transport.Listen == nil {
+		info.Listen = udpListeners(defaultUDPPort).List()
+	} else if !c.Transport.Listen.Automatic {
+		info.Listen = c.Transport.Listen.List()
 	}
 	info.startup = c.settings
 	return info
 }
 
-// StartupChanges reports deployment changes outside the client's editable
-// settings. The caller compares effective mode, forwards, entrypoints, routes and policies.
+// StartupChanges reports changed node settings and trust policy, excluding mode,
+// forwards, entrypoints, accepted routes, path policy and firewall.
 func (info ProfileInfo) StartupChanges(next ProfileInfo) []string {
 	if info.startup == next.startup || info.startup == nil || next.startup == nil {
 		return nil
 	}
 	a, b := *info.startup, *next.startup
 	// On Linux the VPN mode also sets the host-managed route table and socket mark.
-	a.Interface.Mode = b.Interface.Mode
+	a.Interface.Mode, a.vpn = b.Interface.Mode, b.vpn
 	a.Interface.RouteTable = b.Interface.RouteTable
 	a.Transport.SocketMark = b.Transport.SocketMark
 	a.Forwards = b.Forwards

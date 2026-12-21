@@ -9,7 +9,6 @@
 *.jks
 *.keystore
 *.p12
-*.waysplice
 *.vpn
 
 /.waysplice/

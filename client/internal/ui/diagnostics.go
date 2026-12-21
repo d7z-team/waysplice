@@ -96,8 +96,14 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 		view.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(mode)))
 	}
 	if d.Path != nil {
-		_, relays := c.relayLabels(d.Path.Circuit, nil)
-		ids = append(ids, relays...)
+		if d.Path.Endpoint.IsValid() {
+			view.Add(bodyText(c.T("paths.endpoint", d.Path.Endpoint.String())))
+		}
+		if len(d.Path.Circuit) > 2 {
+			hops, relays := c.relayLabels(d.Path.Circuit, pathAddresses(c.update.Result.Paths))
+			view.Add(bodyText(c.T("route.via", strings.Join(hops, " → "))))
+			ids = append(ids, relays...)
+		}
 	}
 	if len(d.Observations) > 0 {
 		observations := container.NewVBox()
@@ -105,6 +111,12 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 			line := fmt.Sprintf("%s  ·  %s  ·  %s", o.Addresses.IPv4, c.translateLabel(o.Source), c.translateLabel(o.Decision))
 			if !o.LastSeen.IsZero() {
 				line += "\n" + o.LastSeen.Local().Format(time.DateTime)
+			}
+			if o.Endpoint.IsValid() {
+				line += "\n" + strings.ToUpper(o.Transport) + "  " + o.Endpoint.String()
+			}
+			if len(o.Advertised) > 0 {
+				line += "\n" + c.T("publish.title") + "\n" + endpointLines(o.Advertised)
 			}
 			observations.Add(bodyText(line))
 		}

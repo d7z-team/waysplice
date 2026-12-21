@@ -23,7 +23,7 @@ func New(version string) *cobra.Command {
 		_, err := fmt.Fprintf(cmd.OutOrStdout(), "waysplice %s\n", version)
 		return err
 	}
-	root.AddCommand(run.NewCommand(), status.NewCommand(), pki.NewCommand(), versionCmd)
+	root.AddCommand(run.NewCommand(), run.NewConfigCommand(), status.NewCommand(), pki.NewCommand(), versionCmd)
 	root.InitDefaultHelpCmd()
 	root.InitDefaultVersionFlag()
 	return root

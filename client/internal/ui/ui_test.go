@@ -228,7 +228,7 @@ func TestConnectionCardActivation(t *testing.T) {
 func TestConnectionGuidance(t *testing.T) {
 	c := editingClient(t)
 	rec := &c.records[0]
-	rec.Info.Listen = []waysplice.Endpoint{}
+	rec.Profile.Overrides.Listen = &service.ListenerConfig{}
 	c.activeID, c.history.networkID, c.cancel = rec.ID, rec.ID, func() {}
 	c.showHome()
 	u := platform.Update{State: platform.Waiting}
@@ -488,10 +488,6 @@ func TestNetworkMenuActions(t *testing.T) {
 	c.activeID, c.cancel = rec.ID, func() { t.Fatal("export cancelled the active session") }
 	tapMenuItem(t, open(), c.T("export.title"))
 	export := cv.Overlays().Top().(*modal)
-	choices := controls[*widget.RadioGroup](export)[0]
-	require.Equal(t, c.T("export.yaml"), choices.Selected)
-	choices.SetSelected(c.T("export.archive"))
-	require.Equal(t, c.T("export.withKey"), export.submit.Text)
 	test.Tap(export.cancel)
 	require.Equal(t, rec, c.records[0])
 	menu := open()
@@ -710,7 +706,7 @@ func TestExportWrite(t *testing.T) {
 	require.ErrorIs(t, writeExport(out, partial, false), io.ErrShortWrite)
 	require.Equal(t, make([]byte, len(partial)), partial)
 	require.True(t, out.closed)
-	path := filepath.Join(t.TempDir(), "office.waysplice")
+	path := filepath.Join(t.TempDir(), "office.yml")
 	writer, err := storage.Writer(storage.NewFileURI(path))
 	require.NoError(t, err)
 	secret := []byte("deployment")

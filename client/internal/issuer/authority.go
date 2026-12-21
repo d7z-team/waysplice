@@ -237,7 +237,7 @@ func (v *Vault) Import(a Authority) error {
 			}
 		}
 		if parent.Role == Cluster && len(parent.Config) == 0 {
-			parent.Config = []byte("{}")
+			parent.Config = []byte("interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n")
 		}
 		if err := parent.checkMetadata(); err != nil {
 			return err

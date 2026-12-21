@@ -1,30 +1,46 @@
 package ui
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"io"
-	"maps"
-	"net/netip"
 	"slices"
 	"strings"
-	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/firewall"
-	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/storage"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
-// Read and validate off the UI thread. Only the page that opened the picker
-// may consume its result.
+func chooseInput[T any](c *client, title string, ext []string, read func(io.Reader) (T, error), use func(T) error) {
+	if c.busy || c.update.State == platform.Stopping {
+		return
+	}
+	body := container.NewVBox()
+	d := c.newDialog(title, "", body)
+	d.cancel.SetText(c.T("action.cancel"))
+	body.Add(action(c.T("import.file"), theme.FolderOpenIcon(), func() {
+		d.close()
+		openFile(c, title, ext, read, use)
+	}))
+	body.Add(action(c.T("import.paste"), theme.ContentPasteIcon(), func() {
+		d.close()
+		text := c.app.Clipboard().Content()
+		if strings.TrimSpace(text) == "" {
+			c.details(c.T("import.failed"), bodyText(c.T("import.empty")))
+			return
+		}
+		readInput(c, io.NopCloser(strings.NewReader(text)), read, use)
+	}))
+	d.show()
+}
+
 func openFile[T any](c *client, title string, ext []string, read func(io.Reader) (T, error), use func(T) error) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
@@ -38,25 +54,12 @@ func openFile[T any](c *client, title string, ext []string, read func(io.Reader)
 		if reader == nil {
 			return
 		}
-		c.setBusy(true)
-		go func() {
-			value, err := read(reader)
-			err = errors.Join(err, reader.Close())
-			fyne.Do(func() {
-				c.setBusy(false)
-				if c.page != page {
-					return
-				}
-				if err == nil {
-					err = use(value)
-				}
-				if err != nil {
-					c.details(c.T("import.failed"), bodyText(c.Explain(err)))
-				}
-			})
-		}()
+		if c.page != page {
+			_ = reader.Close()
+			return
+		}
+		readInput(c, reader, read, use)
 	}, c.window)
-	// Android document providers may not assign a MIME type to .waysplice files.
 	if !c.mobile && len(ext) > 0 {
 		picker.SetFilter(storage.NewExtensionFileFilter(ext))
 	}
@@ -66,12 +69,39 @@ func openFile[T any](c *client, title string, ext []string, read func(io.Reader)
 	c.showFileDialog(picker)
 }
 
-func (c *client) importFile(previous *profile.Record, update bool) {
-	ext := []string{".waysplice", ".zip"}
-	if update {
-		ext = append(ext, ".yml", ".yaml")
+// Only the page that initiated the operation may consume its result.
+func readInput[T any](c *client, reader io.ReadCloser, read func(io.Reader) (T, error), use func(T) error) {
+	page := c.page
+	c.setBusy(true)
+	go func() {
+		value, err := read(reader)
+		err = errors.Join(err, reader.Close())
+		fyne.Do(func() {
+			c.setBusy(false)
+			if c.page != page {
+				return
+			}
+			if err == nil {
+				err = use(value)
+			}
+			if err != nil {
+				c.details(c.T("import.failed"), bodyText(c.Explain(err)))
+			}
+		})
+	}()
+}
+
+func (c *client) importConfig(previous *profile.Record, update bool) {
+	title := "network.import"
+	switch {
+	case update:
+		title = "action.update"
+	case previous != nil && len(previous.CSR) > 0:
+		title = "request.import"
+	case previous != nil:
+		title = "action.replace"
 	}
-	openFile(c, c.T("network.import"), ext, func(reader io.Reader) (profile.Record, error) {
+	chooseInput(c, c.T(title), []string{".yml", ".yaml"}, func(reader io.Reader) (profile.Record, error) {
 		if update {
 			return previous.Update(context.Background(), reader)
 		}
@@ -128,8 +158,9 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 		widget.NewAccordionItem(c.T("import.effective"), summary),
 		widget.NewAccordionItem(c.T("import.current"), c.deploymentSummary(previous)),
 	)
-	keys := previous.Info.StartupChanges(rec.Info)
+
 	var warnings []string
+	var conflict error
 	refresh := func() {
 		draft.Profile = rec.Profile
 		for category, choice := range choices {
@@ -138,11 +169,12 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 			}
 		}
 		warnings = append(c.filterWarnings(previous.Filter(), draft.Filter()), c.defaultWarnings(previous, draft)...)
-		preview.Objects = c.deploymentChanges(previous, draft, keys, warnings).Objects
+		preview.Objects = c.deploymentChanges(previous, draft, warnings).Objects
 		preview.Refresh()
 		summary.Objects = c.deploymentSummary(draft).Objects
-		if len(keys) > 0 {
-			summary.Objects = append(summary.Objects, monoText(strings.Join(keys, " · ")))
+		conflict = errors.Join(draft.ValidateListeners(), draft.ValidateAnnouncements())
+		if conflict != nil {
+			preview.Add(bodyText(c.Explain(conflict)))
 		}
 		summary.Refresh()
 		changed()
@@ -151,6 +183,12 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 		imported := rec.Imported()
 		overrides := rec.Differences(imported)
 		incoming := previous.Imported().Differences(imported)
+		if rec.ValidateAnnouncements() != nil {
+			incoming = append(incoming, profile.Announcements, profile.Forwards)
+		}
+		if rec.ValidateListeners() != nil {
+			incoming = append(incoming, profile.Mode, profile.Listen, profile.Entrypoints)
+		}
 		optional, conflicts := container.NewVBox(), container.NewVBox()
 		for _, category := range overrides {
 			choice := widget.NewSelect([]string{c.T("settings.local"), c.T("settings.inherited")}, nil)
@@ -195,6 +233,10 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 				return
 			}
 		}
+		if conflict != nil {
+			e.fail(c.Explain(conflict))
+			return
+		}
 		if validateDNS != nil {
 			if err := validateDNS(); err != nil {
 				dnsOptions.Open(0)
@@ -213,115 +255,4 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 			}
 		})
 	}
-}
-
-func (c *client) deploymentChanges(old, next profile.Record, startup, warnings []string) *fyne.Container {
-	box := container.NewVBox()
-	var fields []string
-	for _, category := range old.Differences(next) {
-		fields = append(fields, c.T(string(category)))
-	}
-	if len(startup) > 0 {
-		fields = append(fields, c.T("import.startup"))
-	}
-	if len(fields) > 0 {
-		box.Add(bodyText(c.T("import.changed", strings.Join(fields, " · "))))
-	}
-	a, b := old.Info, next.Info
-	diff := func(key, before, after string) {
-		if before != after {
-			box.Add(kvRow(c.T(key), bodyText(cmp.Or(before, c.T("label.none"))+" → "+cmp.Or(after, c.T("label.none")))))
-		}
-	}
-	diff("identity.nodeExpiry", a.NodeExpires.Local().Format(time.DateTime), b.NodeExpires.Local().Format(time.DateTime))
-	diff("identity.grantExpiry", a.GrantExpires.Local().Format(time.DateTime), b.GrantExpires.Local().Format(time.DateTime))
-	diff("identity.groups", strings.Join(a.Member.Groups, " · "), strings.Join(b.Member.Groups, " · "))
-	if slices.ContainsFunc(b.Member.Groups, func(group string) bool { return !slices.Contains(a.Member.Groups, group) }) {
-		box.Add(bodyText(c.T("import.groups")))
-	}
-	diff("identity.allowedVIP", addressLines(a.Member.AnycastIPs), addressLines(b.Member.AnycastIPs))
-	diff("identity.prefixes", addressLines(a.Member.RoutedPrefixes), addressLines(b.Member.RoutedPrefixes))
-	for _, warning := range warnings {
-		box.Add(bodyText(warning))
-	}
-	if next.Profile.Mode == service.ModeForward {
-		for _, rule := range next.Profile.Forwards {
-			if old.Profile.Mode != service.ModeForward || !slices.Contains(old.Profile.Forwards, rule) {
-				box.Add(c.forwardLabel(rule))
-			}
-		}
-	}
-	if !slices.Equal(old.Entrypoints(), next.Entrypoints()) && len(next.Entrypoints()) > 0 {
-		box.Add(kvRow(c.T("identity.peers"), monoText(strings.Join(next.Entrypoints(), "\n"))))
-	}
-	if !slices.Equal(old.Info.Listen, next.Info.Listen) || (old.Info.Listen == nil) != (next.Info.Listen == nil) {
-		box.Add(kvRow(c.T("paths.listen"), bodyText(c.listenerText(next.Info))))
-	}
-	if old.Info.Relay != next.Info.Relay && next.Info.Relay {
-		box.Add(bodyText(c.T("identity.relayAllowed")))
-	}
-
-	return box
-}
-
-func (c *client) deploymentSummary(rec profile.Record) *fyne.Container {
-	box := container.NewVBox(bodyText(c.routeScope(rec)), c.identityFields(rec))
-	listen := c.listenerText(rec.Info)
-	box.Add(kvRow(c.T("paths.listen"), bodyText(listen)))
-	if rec.Profile.Mode == service.ModeForward {
-		for _, rule := range rec.Profile.Forwards {
-			box.Add(c.forwardLabel(rule))
-		}
-		box.Add(widget.NewLabel(c.T("network.subnets")))
-	} else {
-		box.Add(widget.NewLabel(c.T("network.routes")))
-	}
-	routes := c.fixedRouteRows(rec)
-	for _, route := range rec.Imports() {
-		routes.Add(c.routeRow(route))
-	}
-	if len(routes.Objects) == 0 {
-		routes.Add(bodyText(c.T("route.empty")))
-	}
-	box.Add(routes)
-	policy := rec.Paths()
-	box.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(c.translateLabel(policy.Default.String()))))
-	for _, ip := range slices.SortedFunc(maps.Keys(policy.Peers), netip.Addr.Compare) {
-		box.Add(kvRow(c.translateLabel(policy.Peers[ip].String()), monoText(ip.String())))
-	}
-	if f := rec.Filter(); f != nil {
-		rules := container.NewVBox()
-		for i, dir := range [][]firewall.Rule{f.Inbound, f.Outbound} {
-			key := "firewall.inbound"
-			if i == 1 {
-				key = "firewall.outbound"
-			}
-			rules.Add(heading(c.T(key)))
-			if len(dir) == 0 {
-				rules.Add(bodyText(c.T("firewall.empty")))
-			}
-			for _, r := range dir {
-				rules.Add(c.ruleSummary(r))
-			}
-		}
-		box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("network.firewall")+" · "+c.T("firewall.summary", len(f.Inbound), len(f.Outbound)), rules)))
-		for _, warning := range c.filterWarnings(nil, f) {
-			box.Add(bodyText(warning))
-		}
-	} else {
-		box.Add(bodyText(c.T("firewall.off")))
-	}
-	return box
-}
-
-func (c *client) listenerText(info service.ProfileInfo) string {
-	listen := c.T("paths.automatic")
-	if info.Listen != nil {
-		var listed []string
-		for _, ep := range info.Listen {
-			listed = append(listed, ep.Network+"://"+ep.Address.String())
-		}
-		listen = cmp.Or(strings.Join(listed, "\n"), c.T("label.none"))
-	}
-	return listen
 }

@@ -11,6 +11,8 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
+	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -18,12 +20,16 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func addressLines[T fmt.Stringer](values []T) string {
+func addressStrings[T fmt.Stringer](values []T) []string {
 	parts := make([]string, len(values))
 	for i, v := range values {
 		parts[i] = v.String()
 	}
-	return strings.Join(parts, "\n")
+	return parts
+}
+
+func addressLines[T fmt.Stringer](values []T) string {
+	return strings.Join(addressStrings(values), "\n")
 }
 
 func (c *client) identityFields(rec profile.Record) *fyne.Container {
@@ -40,16 +46,9 @@ func (c *client) identityFields(rec profile.Record) *fyne.Container {
 		kvRow(c.T("identity.groups"), bodyText(cmp.Or(strings.Join(info.Member.Groups, " · "), c.T("label.none")))),
 		kvRow(c.T("identity.nodeExpiry"), expiry(info.NodeExpires)),
 		kvRow(c.T("identity.grantExpiry"), expiry(info.GrantExpires)),
-		kvRow(c.T("identity.peers"), bodyText(c.entryHint(rec))),
 	)
-	if info.Relay {
-		view.Add(kvRow(c.T("identity.relay"), bodyText(c.T("identity.relayAllowed"))))
-	}
 	if len(info.Member.AnycastIPs) > 0 {
 		view.Add(kvRow(c.T("identity.allowedVIP"), monoText(addressLines(info.Member.AnycastIPs))))
-	}
-	if len(info.AnycastIPs) > 0 {
-		view.Add(kvRow(c.T("identity.anycast"), monoText(addressLines(info.AnycastIPs))))
 	}
 	if len(info.Member.RoutedPrefixes) > 0 {
 		view.Add(kvRow(c.T("identity.prefixes"), monoText(addressLines(info.Member.RoutedPrefixes))))
@@ -76,9 +75,13 @@ func (c *client) identityDetails(rec profile.Record) {
 		widget.NewLabel(c.T("identity.node")), monoText(info.Member.ID.String()),
 	)
 	view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("identity.fingerprints"), ids)))
-	view.Add(action(c.T("identity.peers"), theme.DocumentCreateIcon(), func() { c.editEntrypoints(rec) }))
-	view.Add(action(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importFile(&rec, true) }))
-	view.Add(action(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importFile(&rec, false) }))
+	view.Add(action(c.T("deny.title"), theme.AccountIcon(), func() { c.denyPeers(rec, waysplice.PeerID{}) }))
+	view.Add(action(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, true) }))
+	view.Add(action(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, false) }))
+	view.Add(c.publicYAML(c.T("identity.certificates"), workspace.PortableName(rec.Name)+"-certs", func() ([]byte, error) {
+		p := service.Profile{Root: rec.Profile.Root, Node: rec.Profile.Node, Grant: rec.Profile.Grant}
+		return p.ExportSigned()
+	}))
 	e := c.openPage(c.T("network.identity"), container.NewVBox(card(panel, view)), false)
 	e.onSaved = func(next profile.Record) {
 		rec = next
@@ -121,10 +124,22 @@ func (c *client) newPathRow(id string) *pathRow {
 	)
 	more := widget.NewAccordion(
 		widget.NewAccordionItem(c.T("action.details"), r.details),
-		widget.NewAccordionItem(c.T("paths.ids"), r.ids),
+		widget.NewAccordionItem(c.T("paths.ids"), container.NewVBox(r.ids, action(c.T("deny.add"), theme.CancelIcon(), func() {
+			if rec, _, ok := c.recordByID(id); ok {
+				c.denyPeers(rec, r.path.Peer)
+			}
+		}))),
 	)
 	r.card = card(panel, container.NewVBox(r.title, queries, more))
 	return r
+}
+
+func pathAddresses(paths []waysplice.PathStatus) map[waysplice.PeerID]netip.Addr {
+	addresses := make(map[waysplice.PeerID]netip.Addr, len(paths))
+	for _, p := range paths {
+		addresses[p.Peer] = p.Addresses.IPv4
+	}
+	return addresses
 }
 
 func (c *client) relayLabels(circuit []waysplice.PeerID, addresses map[waysplice.PeerID]netip.Addr) (hops, ids []string) {
@@ -147,10 +162,7 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 		peer := row.path.Peer
 		byPeer[peer] = append(byPeer[peer], row)
 	}
-	addresses := make(map[waysplice.PeerID]netip.Addr, len(paths))
-	for _, p := range paths {
-		addresses[p.Peer] = p.Addresses.IPv4
-	}
+	addresses := pathAddresses(paths)
 	rows := make([]*pathRow, len(paths))
 	for i, p := range paths {
 		candidates := byPeer[p.Peer]
@@ -177,17 +189,48 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 
 func (c *client) paths(id string) {
 	rec, _, _ := c.recordByID(id)
-	actions := container.NewVBox(
-		action(c.T("identity.peers"), theme.DocumentCreateIcon(), func() { c.editEntrypoints(rec) }),
-		action(c.T("lookup.pathPolicy"), theme.DocumentCreateIcon(), func() { c.pathPolicy(rec) }),
-	)
+	actions := c.pathActions(rec)
+	status := bodyText("")
+	status.Hide()
 	guidance := bodyText("")
 	view := container.NewVBox()
-	e := c.openPage(c.T("network.paths"), container.NewVBox(card(panel, actions), guidance, view), false)
-	e.onSaved = func(next profile.Record) { rec = next }
+	e := c.openPage(c.T("network.paths"), container.NewVBox(card(panel, actions), status, guidance, view), false)
+	e.onSaved = func(next profile.Record) {
+		rec = next
+		actions.Objects = c.pathActions(rec).Objects
+		actions.Refresh()
+		e.scroll.Refresh()
+	}
 	var rows []*pathRow
 	c.subscribe(func() {
 		paths := c.update.Result.Paths
+		snapshot := c.update.Result.Snapshot
+		var state string
+		if id == c.activeID && snapshot.Node.Started {
+			listeners := endpointLines(snapshot.Listeners)
+			if listeners == "" {
+				listeners = c.T("listen.outbound")
+			}
+			state = c.T("listen.bound") + "\n" + listeners
+			if len(snapshot.Node.ListenerErrors) > 0 {
+				_, issues := c.diagnosticIssues(&sessionHistory{snapshot: snapshot})
+				state += "\n" + issues
+			}
+			if snapshot.Relay.Enabled {
+				state += "\n" + c.T("relay.circuits", snapshot.Relay.TransitCircuits)
+			}
+		} else if c.history.networkID == id && c.history.failure != nil {
+			state = c.Explain(c.history.failure)
+		}
+		if status.Text != state {
+			status.SetText(state)
+			if state == "" {
+				status.Hide()
+			} else {
+				status.Show()
+			}
+			e.scroll.Refresh()
+		}
 		if c.activeID != id {
 			paths = nil
 		}

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"maps"
@@ -51,15 +52,10 @@ func (r *trustPolicy) load(c *settings) (bool, error) {
 		return false, err
 	}
 	list := denyList{peers: peers, certificates: make(map[string]bool)}
-	for _, name := range c.Trust.DenyCertificates {
-		path := c.resolve(name)
-		data, err := limits.CertificateFile.ReadFile(path)
+	for i, value := range c.Trust.DenyCertificates {
+		cert, err := c.deniedCertificate(i, value)
 		if err != nil {
-			return false, fmt.Errorf("trust.deny_certificates: %w", err)
-		}
-		cert, err := parseCertificate(path, data)
-		if err != nil {
-			return false, fmt.Errorf("trust.deny_certificates: %w", err)
+			return false, err
 		}
 		list.certificates[string(cert.Raw)] = true
 	}
@@ -69,4 +65,13 @@ func (r *trustPolicy) load(c *settings) (bool, error) {
 	}
 	r.active.Store(&list)
 	return true, nil
+}
+
+func (c *settings) deniedCertificate(i int, value string) (*x509.Certificate, error) {
+	name := fmt.Sprintf("trust.deny_certificates[%d]", i)
+	data, err := c.readPEM(value, limits.CertificateFile)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	return parseCertificate(name, data)
 }

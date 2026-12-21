@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -12,98 +13,14 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
-
-func (c *client) entryHint(rec profile.Record) string {
-	if entries := rec.Entrypoints(); len(entries) != 0 {
-		return strings.Join(entries, "\n")
-	}
-	if rec.Info.Listen != nil && len(rec.Info.Listen) == 0 {
-		return c.T("paths.noEntry")
-	}
-	return c.T("identity.passive")
-}
-
-func (c *client) editEntrypoints(rec profile.Record) {
-	draft := rec
-	body := container.NewVBox()
-	e := c.edit(c.T("identity.peers"), body)
-	changed := e.bindDraft(rec, &draft)
-	var render func()
-	render = func() {
-		body.RemoveAll()
-
-		body.Add(kvRow(c.T("paths.listen"), bodyText(c.listenerText(rec.Info))))
-		if len(draft.Entrypoints()) == 0 {
-			body.Add(bodyText(c.entryHint(draft)))
-		}
-		edit := func(value string, apply func(string)) { c.editEntry(draft, value, apply) }
-		body.Add(editList(e, "action.add", draft.Entrypoints(), func(value string) fyne.CanvasObject { return monoText(value) }, edit, func(values []string) {
-			draft.Profile.Entrypoints = &values
-			if slices.Equal(values, draft.Base.Entrypoints) {
-				draft.Restore(profile.Entrypoints)
-			}
-			render()
-		}))
-		if draft.Profile.Entrypoints != nil {
-			body.Add(e.restoreButton(&draft, profile.Entrypoints, render))
-		}
-		changed()
-	}
-	render()
-}
-
-func (c *client) editEntry(rec profile.Record, value string, apply func(string)) {
-	protocol := widget.NewRadioGroup([]string{"TCP", "UDP"}, nil)
-	protocol.Required, protocol.Horizontal = true, true
-	protocol.SetSelected("TCP")
-	endpoint := newAddressInput()
-	endpoint.ip.OnChanged = func(s string) {
-		address := strings.TrimSpace(s)
-		if scheme, host, found := strings.Cut(address, "://"); found {
-			scheme = strings.ToUpper(scheme)
-			if scheme != "TCP" && scheme != "UDP" {
-				return
-			}
-			protocol.SetSelected(scheme)
-			address = host
-		}
-		endpoint.splitAddress(address)
-	}
-	endpoint.ip.SetText(value)
-	e := c.edit(c.T("identity.peers"), container.NewVBox(protocol, endpoint.ip, endpoint.port, bodyText(c.T("paths.trusted"))))
-	e.watch(protocol, endpoint.ip, endpoint.port)
-	e.submit.OnTapped = func() {
-		ap, ok := endpoint.address()
-		ep := waysplice.Endpoint{Network: strings.ToLower(protocol.Selected), Address: ap}
-		if !ok || !ep.Valid() {
-			e.fail(c.T("error.endpoint"))
-			return
-		}
-		entry := ep.Network + "://" + ep.Address.String()
-		if value != entry && slices.Contains(rec.Entrypoints(), entry) {
-			e.fail(c.T("error.duplicate"))
-			return
-		}
-		if ep.Network == "udp" && rec.Info.Listen != nil && !slices.ContainsFunc(rec.Info.Listen, func(l waysplice.Endpoint) bool {
-			return l.Network == "udp" && l.Address.Addr().Is4() == ap.Addr().Is4()
-		}) {
-			e.fail(c.T("paths.udp"))
-			return
-		}
-		c.popPages(e.parent)
-		apply(entry)
-	}
-}
 
 func (c *client) fixedRouteRows(rec profile.Record) *fyne.Container {
 	body := container.NewVBox()
 	for _, p := range rec.FixedRoutes() {
 		body.Add(kvRow(c.T("network.title"), monoText(p.String())))
-	}
-	for _, p := range rec.Info.Advertise {
-		body.Add(kvRow(c.T("route.advertised"), monoText(p.String())))
 	}
 	return body
 }
@@ -170,6 +87,23 @@ func (c *client) routes(rec profile.Record, title string) {
 		if draft.Profile.Imports != nil {
 			list.Add(e.restoreButton(&draft, profile.Routes, render))
 		}
+		member := rec.Info.Member
+		settings := draft.Settings()
+		outgoing := container.NewVBox()
+		if len(member.RoutedPrefixes)+len(member.AnycastIPs) > 0 {
+			a := settings.Announcements
+			value := strings.TrimSpace(addressLines(a.Prefixes) + "\n" + addressLines(a.AnycastIPs))
+			newRowButton(c.T("announce.title"), theme.UploadIcon(), func() { c.announcements(&draft, render) }).addSummaryTo(outgoing, cmp.Or(value, c.T("label.none")))
+			if draft.Profile.Overrides.Announcements != nil {
+				outgoing.Add(e.restoreButton(&draft, profile.Announcements, render))
+			}
+		}
+		newRowButton(c.T("delivery.title"), theme.GridIcon(), func() { c.delivery(&draft, render) }).addSummaryTo(outgoing, cmp.Or(c.deliveryText(settings.Delivery), c.T("label.off")))
+		if draft.Profile.Overrides.Delivery != nil {
+			outgoing.Add(e.restoreButton(&draft, profile.Delivery, render))
+		}
+		list.Add(card(panel, outgoing))
+		body.Refresh()
 		changed()
 		if _, err := draft.DNS.Validate(draft.InterfaceRoutes()); err != nil {
 			dns.Show()
@@ -180,6 +114,10 @@ func (c *client) routes(rec profile.Record, title string) {
 	e.submit.OnTapped = func() {
 		if err := validate(); err != nil {
 			dns.Show()
+			e.fail(c.Explain(err))
+			return
+		}
+		if err := draft.ValidateAnnouncements(); err != nil {
 			e.fail(c.Explain(err))
 			return
 		}
@@ -332,5 +270,94 @@ func (c *client) pathPolicy(rec profile.Record) {
 			}
 		}
 		e.checkWarnings(warnings, func() { e.saveDraft(draft) })
+	}
+}
+
+func (c *client) announcements(draft *profile.Record, changed func()) {
+	member := draft.Info.Member
+	a := draft.Settings().Announcements
+	body := container.NewVBox()
+	prefixes := c.valueField("CIDR", addressStrings(a.Prefixes), normalizePrefix)
+	if len(member.RoutedPrefixes) > 0 {
+		pick := widget.NewSelect(addressStrings(member.RoutedPrefixes), nil)
+		pick.PlaceHolder = c.T("identity.prefixes")
+		pick.OnChanged = func(s string) {
+			if s == "" {
+				return
+			}
+			values := prefixes.values()
+			if !slices.Contains(values, s) {
+				prefixes.reset(append(values, s))
+			}
+			pick.ClearSelected()
+		}
+		body.Add(bodyText(c.T("announce.subnet")))
+		body.Add(pick)
+		body.Add(prefixes.Container)
+	}
+	vips := widget.NewCheckGroup(addressStrings(member.AnycastIPs), nil)
+	if len(member.AnycastIPs) > 0 {
+		vips.SetSelected(addressStrings(a.AnycastIPs))
+		body.Add(heading(c.T("identity.anycast")))
+		body.Add(vips)
+	}
+	e := c.edit(c.T("announce.title"), body)
+	e.watch(prefixes, vips)
+	e.submit.OnTapped = func() {
+		routes, err := parseValues(prefixes, netip.ParsePrefix)
+		if err != nil {
+			e.fail(c.T("error.prefix"))
+			return
+		}
+		next := *draft
+		ann := &service.RouteAnnouncements{Prefixes: routes}
+		for _, value := range vips.Selected {
+			ann.AnycastIPs = append(ann.AnycastIPs, netip.MustParseAddr(value))
+		}
+		next.Profile.Overrides.Announcements = ann
+		if err := next.ValidateAnnouncements(); err != nil {
+			e.fail(c.Explain(err))
+			return
+		}
+		*draft = next
+		c.popPages(e.parent)
+		changed()
+	}
+}
+
+func (c *client) delivery(draft *profile.Record, changed func()) {
+	d := draft.Settings().Delivery
+	broadcast := widget.NewCheck(c.T("delivery.broadcast"), nil)
+	broadcast.SetChecked(d.Broadcast)
+	groups := c.valueField("239.1.2.3 / ff05::1", addressStrings(d.Groups), normalizeIP)
+	section := container.NewVBox(heading(c.T("delivery.groups")), groups.Container)
+	section.Hide()
+	multi := widget.NewCheck(c.T("delivery.multicast"), func(on bool) {
+		if on {
+			section.Show()
+		} else {
+			section.Hide()
+		}
+	})
+	multi.SetChecked(d.Multicast)
+	e := c.edit(c.T("delivery.title"), container.NewVBox(broadcast, multi, section))
+	e.watch(broadcast, multi, groups)
+	e.submit.OnTapped = func() {
+		addresses, err := parseValues(groups, netip.ParseAddr)
+		if err != nil || profile.ValidateSubscriptions(addresses) != nil {
+			section.Show()
+			e.fail(c.T("delivery.invalid"))
+			return
+		}
+		save := func() {
+			draft.Profile.Overrides.Delivery = &service.GroupDelivery{Broadcast: broadcast.Checked, Multicast: multi.Checked, Groups: addresses}
+			c.popPages(e.parent)
+			changed()
+		}
+		if draft.ID == "" && !multi.Checked && len(addresses) > 0 {
+			c.confirm(c.T("delivery.clear"), e.submit.Text, func() { addresses = nil; save() })
+			return
+		}
+		save()
 	}
 }

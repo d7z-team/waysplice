@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 
@@ -123,5 +124,51 @@ func TestDeleteNetworkUpdatesSelectionAfterCommit(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []profile.Record{second}, records)
 		require.Equal(t, records, c.records)
+	})
+}
+
+func TestCopyAndPasteConfiguration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		opts, err := demo.NodeOptions(demo.NewHost(2))
+		require.NoError(t, err)
+		deployment := editorDeployment(t, opts[0].Auth, "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}")
+		rec, err := profile.ImportProfile(t.Context(), deployment, nil)
+		require.NoError(t, err)
+		rec.Profile.Overrides.Relay = new(true)
+		c.records = nil
+		c.showHome()
+		cv := c.window.Canvas()
+		c.app.Clipboard().SetContent("old")
+		c.exportProfile(rec, true)
+		test.Tap(button(t, cv.Overlays().Top(), c.T("action.cancel")))
+		require.Equal(t, "old", c.app.Clipboard().Content())
+		c.exportProfile(rec, true)
+		test.Tap(button(t, cv.Overlays().Top(), c.T("export.copy")))
+		synctest.Wait()
+		data, err := rec.Deployment().ExportYAML()
+		require.NoError(t, err)
+		require.Equal(t, string(data), c.app.Clipboard().Content())
+		c.importConfig(nil, false)
+		test.Tap(button(t, cv.Overlays().Top(), c.T("import.paste")))
+		synctest.Wait()
+		require.Empty(t, c.records)
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, rec.Profile.Key, saved[0].Profile.Key)
+		require.True(t, saved[0].Info.Relay)
+		c.identityDetails(saved[0])
+		test.Tap(button(t, c.page.content, c.T("action.copy")))
+		synctest.Wait()
+		public, err := service.ReadProfile(strings.NewReader(c.app.Clipboard().Content()))
+		require.NoError(t, err)
+		require.Empty(t, public.Config)
+		require.Empty(t, public.Key)
+		require.Equal(t, rec.Profile.Grant, public.Grant)
+		require.Equal(t, rec.Profile.Node, public.Node)
+		require.Equal(t, rec.Profile.Root, public.Root)
 	})
 }

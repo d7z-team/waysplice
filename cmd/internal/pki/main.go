@@ -7,11 +7,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
-	"gopkg.d7z.net/waysplice/internal/atomicfile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -82,7 +79,7 @@ func newKeyCommand(kind, short string) *cobra.Command {
 			}
 			data = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr.Raw})
 		}
-		return writeOutput(dst, data, cmd.OutOrStdout())
+		return command.WriteOutput(dst, data, cmd.OutOrStdout())
 	}
 	return cmd
 }
@@ -92,23 +89,6 @@ func readInput(path string, in io.Reader) ([]byte, error) {
 		return limits.CertificateFile.ReadFile(path)
 	}
 	return limits.CertificateFile.Read(in)
-}
-
-func writeOutput(path string, b []byte, out io.Writer) error {
-	if path == "-" {
-		_, err := out.Write(b)
-		return err
-	}
-	tmp, err := atomicfile.Stage(path, b)
-	if err != nil {
-		return err
-	}
-	err = os.Link(tmp, path)
-	cleanup := os.Remove(tmp)
-	if err != nil {
-		return errors.Join(err, cleanup)
-	}
-	return errors.Join(cleanup, atomicfile.SyncDir(filepath.Dir(path)))
 }
 
 func readChain(path string) ([]*x509.Certificate, error) {

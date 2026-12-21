@@ -346,9 +346,15 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	grant, err := v.Issue(req, "", "rotated")
 	require.NoError(t, err)
 	delivery := service.Profile{Node: pki.EncodeCertificatesPEM(identity.Inspection(v).Node), Grant: pki.EncodeCertificatesPEM(grant.Inspection(v).Grant), Root: pki.EncodeCertificatesPEM(root.Chain), Config: cluster.Config, Key: local.Profile.Key}
-	archive, err := delivery.ExportSigned()
+	signed, err := delivery.ExportSigned()
 	require.NoError(t, err)
-	inspected, err := Inspect(archive)
+	require.NotContains(t, string(signed), "PRIVATE KEY")
+	full, err := delivery.ExportYAML()
+	require.NoError(t, err)
+	inspected, err := Inspect(full)
+	require.NoError(t, err)
+	require.NotContains(t, string(inspected.Config), "PRIVATE KEY")
+	inspected, err = Inspect(signed)
 	require.NoError(t, err)
 	require.NoError(t, inspected.Verify(cluster, time.Now()))
 	require.Error(t, inspected.Verify(root, time.Now()))
@@ -362,7 +368,7 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 		}
 		require.NoError(t, item.Verify(anchor, time.Now()))
 	}
-	received, err := profile.Import(t.Context(), bytes.NewReader(archive), &local)
+	received, err := profile.Import(t.Context(), bytes.NewReader(signed), &local)
 	require.NoError(t, err)
 	require.Equal(t, req.Approved, received.Info.Member.ID)
 	renew := Request{Record: identity, Approved: req.Approved}

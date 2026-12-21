@@ -23,7 +23,7 @@ func parseInnerPacket(b []byte) (innerPacket, error) {
 		return innerPacket{}, ErrInvalidPacketAddress
 	}
 	ip := innerPacket{source: src, destination: dst}
-	if !isTunnelUnicast(ip.source) || (!isTunnelUnicast(ip.destination) && !validGroup(ip.destination) && ip.destination != limitedBroadcast) {
+	if !isTunnelUnicast(ip.source) || (!isTunnelUnicast(ip.destination) && !ippacket.ValidMulticastGroup(ip.destination) && ip.destination != limitedBroadcast) {
 		return ip, ErrInvalidPacketAddress
 	}
 	return ip, nil

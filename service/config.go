@@ -1,9 +1,7 @@
 package service
 
 import (
-	"bytes"
 	"cmp"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -11,10 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -30,118 +26,15 @@ type config struct {
 	identity    pki.Identity
 	opts        waysplice.Options
 	bindings    []forwardBinding
-}
-
-func parseChain(name string, data []byte) ([]*x509.Certificate, error) {
-	certs, err := pki.ParseCertificatesPEM(data)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", name, err)
-	}
-	return certs, nil
-}
-
-func parseCertificate(name string, data []byte) (*x509.Certificate, error) {
-	certs, err := parseChain(name, data)
-	if err != nil {
-		return nil, err
-	}
-	if len(certs) != 1 {
-		return nil, fmt.Errorf("%s: expected one certificate", name)
-	}
-	return certs[0], nil
-}
-
-type deploymentCredentials struct {
-	waysplice.LocalCertificates
-	root, cluster, grant *x509.Certificate
-	identity             pki.Identity
-}
-
-func (c credentialFiles) load(profile *Profile, password func() (string, error)) (deploymentCredentials, error) {
-	var set deploymentCredentials
-	var err error
-	if profile == nil {
-		profile = &Profile{}
-		if profile.Root, err = limits.CertificateFile.ReadFile(c.RootCA); err != nil {
-			return set, err
-		}
-		if profile.Key, err = limits.KeyFile.ReadFile(c.Key); err != nil {
-			return set, err
-		}
-		defer clear(profile.Key)
-		if profile.Node, err = limits.CertificateFile.ReadFile(c.Cert); err != nil {
-			return set, err
-		}
-		if profile.Grant, err = limits.CertificateFile.ReadFile(c.Grant); err != nil {
-			return set, err
-		}
-	}
-	set.root, err = parseCertificate(c.RootCA, profile.Root)
-	if err != nil {
-		return set, err
-	}
-	var pass string
-	if keyfile.Encrypted(profile.Key) && password != nil {
-		if pass, err = password(); err != nil {
-			return set, err
-		}
-	}
-	key, err := pki.ParseKeyPEM(profile.Key, pass)
-	if err != nil {
-		return set, fmt.Errorf("%s: %w", c.Key, err)
-	}
-	if err := set.readChains(c, profile); err != nil {
-		return set, err
-	}
-	if !pki.MatchesKey(key, set.Node.Leaf) {
-		return set, errors.New("node key does not match certificate")
-	}
-	if !pki.MatchesKey(key, set.grant) {
-		return set, errors.New("node key does not match grant")
-	}
-	set.identity, err = pki.ReadIdentity(set.grant)
-	if err != nil {
-		return set, fmt.Errorf("%s: %w", c.Grant, err)
-	}
-	set.Node.PrivateKey = key
-	return set, nil
-}
-
-func (set *deploymentCredentials) readChains(c credentialFiles, profile *Profile) error {
-	certs, err := parseChain(c.Cert, profile.Node)
-	if err != nil {
-		return err
-	}
-	set.Node.Leaf = certs[0]
-	for _, cert := range certs {
-		set.Node.Certificate = append(set.Node.Certificate, cert.Raw)
-	}
-	chain, err := parseChain(c.Grant, profile.Grant)
-	if err != nil {
-		return err
-	}
-	if len(chain) < 2 {
-		return errors.New("grant requires a leaf and its cluster CA")
-	}
-	for _, cert := range chain {
-		set.Grant = append(set.Grant, cert.Raw)
-	}
-	set.cluster, set.grant = chain[len(chain)-1], chain[0]
-	return nil
-}
-
-func (c *settings) resolve(path string) string {
-	if filepath.IsAbs(path) {
-		return filepath.Clean(path)
-	}
-	return filepath.Join(filepath.Dir(c.path), path)
+	listeners   []waysplice.Endpoint
 }
 
 // Read the profile once so settings and credentials always come from the same
 // snapshot. Standalone YAML can reload separate credentials even if parsing fails.
 func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	var profile *Profile
-	var file io.Reader
+	var c *settings
+	var err error
 	if opts.Profile != nil {
 		profile = opts.Profile()
 		if profile == nil {
@@ -150,42 +43,19 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 		if err := limits.Profile.Check(profile.size()); err != nil {
 			return nil, nil, err
 		}
-		path = profileConfig
-		file = bytes.NewReader(profile.Config)
+		c, err = profile.effectiveSettings()
 	} else {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		path = abs
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer f.Close() //nolint:errcheck // Input only.
-		file = f
-		switch strings.ToLower(filepath.Ext(path)) {
-		case ".waysplice", ".zip":
-			profile, err = ReadProfile(f)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", path, err)
-			}
-			if name := profile.MissingFile(); name != "" {
-				return nil, nil, fmt.Errorf("%s: missing %s", path, name)
-			}
-			file = bytes.NewReader(profile.Config)
-		}
+		c, err = readSettingsFile(path)
 	}
-	c, err := decodeSettings(path, file, profile)
 	if err != nil {
 		return nil, profile, err
 	}
-	if profile == nil {
-		c.PKI.RootCA = c.resolve(c.PKI.RootCA)
-		c.PKI.Cert = c.resolve(c.PKI.Cert)
-		c.PKI.Key = c.resolve(c.PKI.Key)
-		c.PKI.Grant = c.resolve(c.PKI.Grant)
-	} else if c.Interface.Mode == "tun" {
+	if c.Interface.Mode == ModeVPN {
+		if c.Interface.Name != "" || c.Interface.RouteTable != 0 || c.Transport.SocketMark != 0 || c.Transport.Interface != "" {
+			return nil, profile, errors.New("vpn manages the interface, route table and socket policy")
+		}
+		c.vpn = true
+		c.Interface.Mode = "tun"
 		switch {
 		case opts.OpenInterface != nil || runtime.GOOS != "linux" && runtime.GOOS != "windows":
 			c.Interface.Mode = "external"
@@ -198,36 +68,17 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	return c, profile, nil
 }
 
-func decodeSettings(path string, file io.Reader, profile *Profile) (*settings, error) {
-	c := settings{path: path, portable: profile != nil}
-	decoder := yaml.NewDecoder(file)
-	decoder.KnownFields(true)
-	if err := decoder.Decode(&c); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, fmt.Errorf("%s: expected a single YAML document", path)
-	}
-	if profile == nil {
-		c.Interface.Mode = cmp.Or(c.Interface.Mode, "netstack")
-	} else if err := c.configureProfile(profile); err != nil {
+func readSettingsFile(path string) (*settings, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
 		return nil, err
 	}
-	for _, credential := range []struct {
-		path        *string
-		name, field string
-	}{
-		{&c.PKI.RootCA, profileRoot, "root_ca"},
-		{&c.PKI.Cert, profileNode, "cert"},
-		{&c.PKI.Key, profileKey, "key"},
-		{&c.PKI.Grant, profileGrant, "grant"},
-	} {
-		*credential.path = cmp.Or(*credential.path, credential.name)
-		if profile != nil && *credential.path != credential.name {
-			return nil, fmt.Errorf("pki.%s: expected %s in profile", credential.field, credential.name)
-		}
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, err
 	}
-	return &c, nil
+	defer f.Close() //nolint:errcheck // Input only.
+	return decodeSettings(abs, f)
 }
 
 func loadConfig(path string, opts Options) (*config, error) {
@@ -236,16 +87,16 @@ func loadConfig(path string, opts Options) (*config, error) {
 		return nil, err
 	}
 	c := &config{settings: file, host: opts, logger: log.New(cmp.Or(opts.Diagnostics, io.Discard), "", 0)}
-	set, err := c.PKI.load(profile, opts.KeyPassword)
+	set, err := c.loadCredentials(profile, opts.KeyPassword)
 	if err != nil {
+		return nil, err
+	}
+	if err := set.checkClusterCA(); err != nil {
 		return nil, err
 	}
 	auth := &c.opts.Auth
 	auth.RootCA, auth.ClusterCA = set.root, set.cluster
 	c.identity = set.identity
-	if err := auth.ClusterCA.CheckSignatureFrom(auth.RootCA); err != nil {
-		return nil, fmt.Errorf("cluster CA signature: %w", err)
-	}
 	auth.Certificates = set.LocalCertificates
 	c.cluster, err = pki.ReadClusterCA(auth.ClusterCA)
 	if err != nil {

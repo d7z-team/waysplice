@@ -19,6 +19,7 @@ type Snapshot struct {
 	DirectNeighbors int                     `json:"direct_neighbors"`
 	RelayPaths      int                     `json:"relay_paths"`
 	Relay           waysplice.RelayStatus   `json:"relay"`
+	Listeners       []waysplice.Endpoint    `json:"listeners,omitempty"`
 	Forwards        []ForwardStatus         `json:"forwards,omitempty"`
 	Destination     *Destination            `json:"destination,omitempty"`
 }

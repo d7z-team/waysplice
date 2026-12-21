@@ -318,11 +318,11 @@ func TestRunEncryptedKey(t *testing.T) {
 		Config: []byte("interface: {mode: netstack}"), Root: files["pki/root.pem"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"], Key: encrypted,
 	}
-	data, err := p.ExportArchive()
+	data, err := p.ExportYAML()
 	require.NoError(t, err)
 	secret := filepath.Join(dir, "pass")
 	require.NoError(t, os.WriteFile(secret, []byte("node secret\n"), 0o600))
-	for name, content := range map[string][]byte{"node.yml": p.Config, "node.waysplice": data} {
+	for name, content := range map[string][]byte{"node.yml": p.Config, "portable.yml": data} {
 		file := filepath.Join(dir, name)
 		require.NoError(t, os.WriteFile(file, content, 0o600))
 		run := func(stdin string, flags ...string) error {
@@ -338,4 +338,52 @@ func TestRunEncryptedKey(t *testing.T) {
 		require.NoError(t, run("node secret\n", "--password-stdin"))
 		require.NoError(t, run("", "--password-file", secret))
 	}
+}
+
+func TestExportConfig(t *testing.T) {
+	ctx := t.Context()
+	opts, err := demo.NodeOptions(demo.NewHost(2))
+	require.NoError(t, err)
+	dir := t.TempDir()
+	require.NoError(t, demo.WriteCredentials(dir, opts[0].Auth))
+	files, err := demo.CredentialFiles(opts[0].Auth)
+	require.NoError(t, err)
+	config := filepath.Join(dir, "mixed.yml")
+	key := filepath.Join(dir, "pki", "node.key")
+	require.NoError(t, os.Remove(key))
+	root := strings.ReplaceAll(strings.TrimSpace(string(files["pki/root.pem"])), "\n", "\n    ")
+	source := "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\npki:\n  root_ca: |-\n    " + root + "\n  cert: pki/node.pem\n"
+	require.NoError(t, os.WriteFile(config, []byte(source), 0o600))
+	write := func(name string, flags ...string) []byte {
+		t.Helper()
+		dst := filepath.Join(t.TempDir(), name)
+		args := append([]string{"config", "export", "-c", config, "--out", dst}, flags...)
+		require.NoError(t, executeCLI(ctx, args, io.Discard))
+		require.ErrorIs(t, executeCLI(ctx, args, io.Discard), os.ErrExist)
+		data, err := os.ReadFile(dst)
+		require.NoError(t, err)
+		if len(flags) > 0 {
+			require.NoError(t, executeCLI(ctx, []string{"run", "--check", "-c", dst, "--password", "test"}, io.Discard))
+		}
+		return data
+	}
+	signed := write("signed.yml")
+	public, err := service.ReadProfile(bytes.NewReader(signed))
+	require.NoError(t, err)
+	require.Empty(t, public.Key)
+	require.Equal(t, files["pki/root.pem"], public.Root)
+	require.Equal(t, files["pki/node.pem"], public.Node)
+	require.Equal(t, files["pki/grant.pem"], public.Grant)
+	private, err := pki.ParseKeyPEM(files["pki/node.key"], "")
+	require.NoError(t, err)
+	encrypted, err := pki.EncodeKeyPEM(private, "test")
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(key, encrypted, 0o600))
+	full := write("portable.yaml", "--include-key")
+	portable, err := service.ReadProfile(bytes.NewReader(full))
+	require.NoError(t, err)
+	require.Equal(t, encrypted, portable.Key)
+	require.Equal(t, public.Config, portable.Config)
+	require.NoError(t, os.WriteFile(config, full, 0o600))
+	require.Equal(t, signed, write("public.yml"))
 }

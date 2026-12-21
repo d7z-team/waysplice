@@ -4,16 +4,16 @@
 
 ## 节点配置
 
-下表以 `waysplice run` 读取独立 YAML 为准。[客户端配置包](#客户端配置包)另有默认值和限制。字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
+字段使用点号表示嵌套层级。`transport.interface` 选择外层物理网卡，`interface` 配置内层 IP 接口。
 
 ### 凭据与服务
 
-`pki` 指定本机凭据路径。[证书链顺序](pki.md#签发证书) · [密钥和大小限制](pki.md#部署检查)
+`pki` 每项均可填文件路径或用 `|` 写入多行 PEM，两种方式可混用。多张证书在同一个文本块内按[证书链顺序](pki.md#签发证书)排列。[单文件配置](#单文件配置) · [密钥和大小限制](pki.md#部署检查)
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
-| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥。加密密钥的[口令由启动方提供](cli.md#run)。 |
+| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#run)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。格式为 `udp://IP:端口` 或 `tcp://[IPv6]:端口`，端口非零。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
@@ -25,6 +25,7 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
+| `transport.listen.automatic` | `false` | `true` 时在可用地址族的通配地址自动分配 UDP 端口，与指定的 UDP、TCP 地址互斥。 |
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式通告去重后最多 16 项。具体监听地址和 NAT 观测按剩余容量补充。 |
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，包括显式通告。收到会合请求时也不主动打洞。直连邻居仍可看到套接字地址。[排查 NAT 直连](serve.md#排查-nat-直连) |
@@ -39,17 +40,19 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `interface.mode` | `netstack` | 用户态栈 `netstack`、Linux 或 Windows 主机 `tun`、[宿主 VPN](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
+| `interface.mode` | `netstack` | 用户态栈 `netstack`、自动管理的 `vpn`、Linux 或 Windows 原生 `tun`、[宿主接口](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
 | `interface.name` | `waysplice0` | 仅用于 `tun`。Linux 接口名最多 15 字节。[Windows 适配器名](serve.md#windows-原生-tun)最多 128 个 UTF-16 代码单元。 |
 | `interface.route_table` | `0`（主表） | 仅用于 Linux TUN。253、255 保留，254 为主表。导入默认路由须使用独立表并设置[策略规则](serve.md#配置默认路由)。 |
-| `interface.mtu` | `1300` | `tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
+| `interface.mtu` | `1300` | `vpn`、`tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
 | `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
 | `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址。external 模式交给宿主安装。 |
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
-| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 填写订阅地址须先启用组播。[组播投递范围](addressing.md#广播与组播) |
+| `multicast.enabled`、`multicast.groups` | `false`、空列表 | 启用组播后可订阅组播地址。IPv6 地址省略接口标识，作用域 0 和 15 保留。[组播投递范围](addressing.md#广播与组播) |
 
-独立 YAML 中的 `external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
+`vpn` 由平台管理接口、路由表和外层套接字策略，物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。手动管理策略路由时用 [`tun`](serve.md#配置默认路由)。
+
+`external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 
 ### 连接与带宽上限
 
@@ -60,27 +63,41 @@
 | `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
 | `bytes_per_second` | `0` | 本机发送和中继的合计字节速率，零表示不限速。 |
 
-## 客户端配置包
+## 单文件配置
 
-完整配置包是扩展名为 `.waysplice` 或 `.zip` 的 ZIP，可用 [CLI](cli.md#run)、[网络客户端](client.md#导入与换证)或 [Go 服务](integration.md#内存部署)加载。归档根目录包含 `node.yml` 和 [`pki/` 下的四份凭据](pki.md#签发证书)。空配置写作 `{}`。
+[CLI 导出](cli.md#config-export)会把文件引用展开为内联 PEM。手写时每项使用 YAML 字面量块，证书链按[叶证书在前](pki.md#签发证书)的顺序连续写入。下例为同钥换证，省略号代表证书正文。
 
-归档和解压文件总量各限 2 MiB，补齐本机密钥、根证书或配置后仍须满足限制。每个文件必须是非空普通文件且只出现一次，另可有一项 `pki/` 目录。打包时只放入上述文件。[签发结果](pki.md#为客户端打包)和更新包可由客户端补齐，`waysplice run` 需要完整包。
+```yaml
+pki:
+  cert: |
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+  grant: |
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+```
 
-| 设置 | 独立 YAML | 包内 `node.yml` |
+[客户端导入](client.md#导入与换证)和 [Go 的 `service.ReadProfile`](integration.md#内存部署) 只接受内联凭据。输入和导出的 YAML 各限 2 MiB。
+
+| 用途 | 网络设置 | `pki` 内容 |
 | --- | --- | --- |
-| 省略 `interface.mode` | `netstack` | 有转发规则时选端口转发，否则选 VPN |
-| 指定模式 | 按[接口类型](#ip-接口与路由)启动 | `netstack` 为端口转发，`tun` 和 `external` 均选择 VPN，设备由宿主决定。`forwards` 仅适用于端口转发 |
-| 省略 `transport.listen` | 可用地址族的 UDP 4242 | 可用地址族的随机 UDP 端口 |
-| 显式监听 | 仅监听列出的地址，`listen: {}` 仅向外拨 TCP | 同左。VPN 的物理监听端口须为 0 或至少 1024 |
-| Linux 原生 TUN | 导入默认路由需[配置路由表与策略规则](serve.md#配置默认路由) | 自动设置双栈策略路由，使用表 31842、优先级 11000 和外层 mark `0x5753`。冲突时启动失败，退出时清理 |
+| 迁移节点 | 提供 | `root_ca`、`cert`、`grant`、`key`。保留私钥原有的加密状态，口令另行传递。 |
+| 交付签发结果 | 提供 | `root_ca`、`cert`、`grant`。申请设备补齐私钥。 |
+| 同钥换证 | 省略，沿用原设置 | `cert`、`grant`，可附带原 `root_ca`。 |
+| 更新部署 | 提供 | 沿用凭据时省略 `pki`，也可同时更新两条链。 |
 
-包内凭据路径固定，可配置 [`trust.deny_peers`](#吊销)。以下设置由宿主管理，包内应省略 `trust.deny_certificates`、`management`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。Linux CLI 可用 [`--socket`](cli.md#run) 开启本机管理接口。[VPN DNS](client.md#vpn-dns) 由客户端在本机设置。
+网络设置按完整部署读取。`{}` 使用默认设置，`relay: false` 也会让其他省略的字段取默认值。生成签发配置时建议明确写入 `interface.mode`。
 
-用独立 YAML 更新客户端也须遵守包内的凭据和宿主限制。导入时将省略的模式和监听写成 `netstack` 和双栈 UDP 4242。[导出独立 YAML](client.md#导出配置) 时明确写入模式，自动监听写为双栈 UDP 端口 0。单栈主机需按可用地址族调整显式监听。
+客户端使用 `vpn` 或 `netstack`，导入 `tun`、`external` 时由平台接管 VPN 接口。宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface`、`transport.socket_mark` 应省略。[VPN DNS](client.md#vpn-dns) 留在本机。
 
 ## 客户端本机设置
 
-[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发时只允许 `name`。签发后可设置 DNS 和部署覆盖项，省略的覆盖项沿用 `node.yml`。
+[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发时只允许 `name`。签发后可设置 DNS 和部署覆盖项，省略的覆盖项沿用 `node.yml`。除拒绝名单外，各组整体替换，组内省略的字段取默认值。
 
 | 字段 | 含义 |
 | --- | --- |
@@ -90,6 +107,14 @@
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
 | `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
 | `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。此处 `groups` 用非空列表，如 `[Ops, Web]`。设 `disable_firewall: true` 停用过滤并保留规则。 |
+| `overrides.listen` | 用 `{automatic: true}` 自动分配 UDP 端口、`{}` 仅主动连接 TCP，或用 `udp`、`tcp` 列表显式绑定。三种写法互斥。 |
+| `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
+| `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
+| `overrides.delivery` | `broadcast`、`multicast` 为开关。`groups` 保存[组播订阅](#ip-接口与路由)，关闭组播时仍校验地址。 |
+| `overrides.mtu`、`overrides.timing` | 接口 MTU。计时设置包含 `dial_timeout`、`interval`、`failure_threshold`。 |
+| `overrides.limits` | `max_sessions`、`max_circuits`、`circuits_per_neighbor` 和 `bytes_per_second`。 |
+| `overrides.tls` | `alpn` 和 `curve_preferences`。 |
+| `overrides.deny_peers` | 本机额外拒绝的 PeerID 列表，与部署名单取并集。 |
 
 ## 配置生效范围
 
@@ -97,10 +122,10 @@
 
 | 操作 | 生效方式 |
 | --- | --- |
-| 替换身份链和授权链 | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
+| 替换身份链和授权链、更改凭据路径或切换为内联 PEM | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
 | 更新 `trust`、`path_policy`、新增或替换 `firewall` | 各项独立重载。防火墙两方向作为一个整体校验。 |
 | 关闭已启用的防火墙 | 省略整个 `firewall` 并重启。`firewall: {}` 表示双向拒绝，可立即重载。 |
-| 更换身份、信任锚、凭据文件路径或修改其他启动设置 | 重启。仅调整 `static_peers` 或 `routes.accept` 的顺序不影响运行。 |
+| 更换身份、信任锚或修改其他启动设置 | 重启。仅调整 `static_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
@@ -187,8 +212,8 @@ path_policy:
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
 | `trust.deny_peers` | 空列表 | 按 [PeerID](pki.md#身份标识) 拒绝使用该公钥的所有证书。 |
-| `trust.deny_certificates` | 空列表 | 仅独立 YAML 可用。每项为单张 PEM 文件的路径，按 DER 匹配身份链或授权链上的证书。 |
+| `trust.deny_certificates` | 空列表 | 每项为单张证书的路径或多行 PEM，按 DER 匹配身份链或授权链上的证书。仅限宿主本地配置。 |
 
 证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。每轮策略复核共用 15 秒的网络查询时限。
 
-独立 YAML 部署在配置目录下按需创建 `.waysplice/revocation`，保留签名证据、版本和已知吊销。凭据目录只需可读。重启后可复用仍在签名有效期内的缓存。配置包和内存部署只在本次运行中缓存证据。[触发复核](serve.md#在线重载) · [检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)
+从文件启动时在配置目录下按需创建 `.waysplice/revocation`，保留签名证据、版本和已知吊销。凭据目录只需可读。重启后可复用仍在签名有效期内的缓存。内存部署只在本次运行中缓存证据。[触发复核](serve.md#在线重载) · [检查规则](pki.md#吊销检查) · [本地隔离](serve.md#证书吊销)

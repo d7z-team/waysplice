@@ -8,7 +8,7 @@
 
 1. 在节点上生成私钥和 CSR，私钥留在节点。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
 2. 签发者维护地址占用、签发与吊销台账。使用外部 OCSP 时将签发序列号登记给响应者。集群 CA 由根直接签发，站点 CA 必须显式获得上级允许的 IPv4 和 IPv6 范围。路由、分组和服务地址按级委派。[角色参数](cli.md#角色参数组合) · [地址分配](addressing.md#签发和分配)
-3. 在节点部署下列文件。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
+3. 按下表准备凭据，可使用文件或[内联 PEM](serve-config.md#单文件配置)。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
 
 | 默认文件 | 内容与顺序 |
 | --- | --- |
@@ -19,15 +19,23 @@
 
 ### 部署检查
 
-- 单独读取的证书链或 CSR 文件最多 4 MiB，PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。打包时还须满足[整包大小限制](serve-config.md#客户端配置包)。[CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
+- 单独读取的证书链或 CSR 文件最多 4 MiB，PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。客户端交换时还须满足[单文件限制](serve-config.md#单文件配置)。[CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
 - 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
 - 完整的签名介绍还须为转发路径和查询签名留出空间。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
 
-### 为客户端打包
+### 交付客户端配置
 
 [客户端创建申请](client.md#导入与换证)时，私钥留在申请设备。将收到的 CSR 保存为 `client.csr`，用 `waysplice pki inspect --in client.csr --fingerprint spki` 读取公钥指纹。通过独立渠道向申请人核对后，把确认的值赋给 `peer`。
 
-下面沿用[实验签发者](quickstart.md#2-创建签发者)。在签发目录准备[客户端适用的 node.yml](serve-config.md#客户端配置包)，将示例地址换成分配给该成员的空闲主地址。使用新的 `pki/` 目录和归档文件名，避免混入其他成员的材料。
+下面沿用[实验签发者](quickstart.md#2-创建签发者)。在签发目录保存以下内容为 [`node.yml`](serve-config.md#单文件配置)，将入口换为可信节点的实际地址。
+
+```yaml
+interface: {mode: vpn}
+transport: {listen: {automatic: true}}
+static_peers: [udp://192.0.2.1:4242]
+```
+
+使用新的 `pki/` 目录和输出文件名，将示例中的双栈主地址换成分配给该成员的空闲地址。
 
 ```sh
 mkdir pki
@@ -36,13 +44,13 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in client.csr \
   --approved-key "$peer" --out pki/node.pem
 waysplice pki issue grant --ca cluster.pem --ca-key cluster.key --in client.csr \
   --approved-key "$peer" --ipv4 10.13.0.3 --ipv6 fd13::3 --out pki/grant.pem
-zip signed.waysplice node.yml pki/root.pem pki/node.pem pki/grant.pem
+waysplice config export -c node.yml --out signed.yml
 waysplice pki inspect --in pki/root.pem --fingerprint certificate
 ```
 
-将 `signed.waysplice` 交还申请人，通过独立渠道发送根证书指纹。申请人在原设备的对应申请中导入，配对本机私钥。需要交给 CLI 运行时，从该设备[导出完整部署](client.md#导出配置)。
+将 `signed.yml` 交还申请人，通过独立渠道发送根证书指纹。申请人在原设备的对应申请中导入，配对本机私钥。需要迁移到 CLI 时，从该设备[导出配置](client.md#导出配置)。
 
-同钥换证时复用原 CSR 和地址，另建只含 `pki/node.pem` 和 `pki/grant.pem` 的归档。
+同钥换证可复用原 CSR 和地址。只更换证书时交付[换证 YAML](serve-config.md#单文件配置)，同时更改部署时交付签发配置。
 
 ## 身份标识
 
@@ -76,11 +84,11 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ### 签发端预检与交付
 
-`waysplice.CheckCredentialSize` 分别检查[两条链的容量](#部署检查)。成员部署用 `service.InspectTemplate` 预检，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后还会核对固定集群 CA、成员公钥、授权范围和控制帧容量。再提供普通根时会检查两条链到根的签名和用途。调用者须独立确认根的可信性，运行时另行检查当前准入资格。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
+用 `service.InspectTemplate` 预检成员部署，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后会核对固定集群 CA、成员公钥、授权范围和控制帧容量。另提供普通根时，验证两条链到根的签名和用途。调用者须独立确认根的可信性。
 
-`profile.ExportTemplate(nil)` 合并部署配置。传入 `service.TemplateOptions` 时，`Advertise` 和 `AnycastIPs` 替换原列表，留空会清空通告。`UDPPort` 留空保留原监听，指定端口则改用 UDP 监听，0 恢复自动监听。
-
-首次交付时设置 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`，换证时只设置 `Node` 和 `Grant`。`profile.ExportSigned()` 生成的归档不含私钥。[申请端导入](client.md#导入与换证)
+- 仅检查[双链容量](#部署检查)用 `waysplice.CheckCredentialSize`。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
+- 授权收窄时，`service.RestrictTemplate` 返回调整后的 YAML 和待撤回的通告、关联转发。确认后用 `InspectTemplate` 校验。
+- 首次交付时填写 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`。仅换证时填写 `Node` 和 `Grant`。用 `profile.ExportSigned()` 生成[申请端可导入的配置](client.md#导入与换证)。[模板与其他导出方式](integration.md#预览和导出部署)
 
 ## 证书规范
 

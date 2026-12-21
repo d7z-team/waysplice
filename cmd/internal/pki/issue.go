@@ -141,7 +141,7 @@ func (o *issueOptions) run(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	return writeOutput(o.dst, pki.EncodeCertificatesPEM(chain), cmd.OutOrStdout())
+	return command.WriteOutput(o.dst, pki.EncodeCertificatesPEM(chain), cmd.OutOrStdout())
 }
 
 func (o *issueOptions) issue(cmd *cobra.Command, profile pki.CAProfile, scope pki.Scope) ([]*x509.Certificate, error) {

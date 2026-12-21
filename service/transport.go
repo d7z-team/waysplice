@@ -10,6 +10,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -23,27 +24,30 @@ import (
 // missing or replaced. Start a new service to acquire its current index.
 var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
 
-type endpoints struct {
+// Endpoints groups physical addresses by transport protocol.
+type Endpoints struct {
 	UDP, TCP []netip.AddrPort `yaml:",omitempty"`
 }
 
 const defaultUDPPort = 4242
 
-func udpListeners(port uint16) *endpoints {
-	return &endpoints{UDP: []netip.AddrPort{netip.AddrPortFrom(netip.IPv4Unspecified(), port), netip.AddrPortFrom(netip.IPv6Unspecified(), port)}}
+func udpListeners(port uint16) *ListenerConfig {
+	return &ListenerConfig{Endpoints: Endpoints{UDP: []netip.AddrPort{
+		netip.AddrPortFrom(netip.IPv4Unspecified(), port),
+		netip.AddrPortFrom(netip.IPv6Unspecified(), port),
+	}}}
 }
 
-func (e *endpoints) equal(other *endpoints) bool {
+// SameAddresses compares bindings in protocol order.
+func (e *Endpoints) SameAddresses(other *Endpoints) bool {
 	if e == nil || other == nil {
 		return e == other
 	}
 	return slices.Equal(e.UDP, other.UDP) && slices.Equal(e.TCP, other.TCP)
 }
 
-func (e endpoints) list() []waysplice.Endpoint {
-	if len(e.UDP)+len(e.TCP) == 0 {
-		return nil
-	}
+// List returns UDP addresses followed by TCP addresses.
+func (e Endpoints) List() []waysplice.Endpoint {
 	all := make([]waysplice.Endpoint, 0, len(e.UDP)+len(e.TCP))
 	for _, ap := range e.UDP {
 		all = append(all, waysplice.Endpoint{Network: "udp", Address: ap})
@@ -54,21 +58,40 @@ func (e endpoints) list() []waysplice.Endpoint {
 	return all
 }
 
+var tlsGroups = []tls.CurveID{
+	tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519,
+	tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024,
+}
+
+// TLSGroups lists the key exchange groups accepted by transport.curve_preferences.
+func TLSGroups() []string {
+	names := make([]string, len(tlsGroups))
+	for i, group := range tlsGroups {
+		names[i] = group.String()
+	}
+	return names
+}
+
+// SupportsUDP reports whether an entrypoint has a matching listener family.
+func (e Endpoints) SupportsUDP(ip netip.Addr) bool {
+	return slices.ContainsFunc(e.UDP, func(ap netip.AddrPort) bool { return ap.Addr().Is4() == ip.Is4() })
+}
+
 func (c *config) prepareTransport() error {
 	t := &c.opts.Transport
-	t.AdvertiseEndpoints = c.Transport.Advertise.list()
+	t.AdvertiseEndpoints = c.Transport.Advertise.List()
 	t.HideEndpoints = c.Transport.HideEndpoints
 	t.ALPN = c.Transport.ALPN
 	c.opts.DialTimeout = c.DialTimeout
 	c.opts.Probe.Interval = c.Probe.Interval
 	c.opts.Probe.FailureThreshold = c.Probe.FailureThreshold
-	groups := []tls.CurveID{tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519, tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024}
+
 	for _, name := range c.Transport.CurvePreferences {
-		i := slices.IndexFunc(groups, func(g tls.CurveID) bool { return g.String() == name })
+		i := slices.IndexFunc(tlsGroups, func(g tls.CurveID) bool { return g.String() == name })
 		if i < 0 {
 			return fmt.Errorf("transport.curve_preferences: unknown TLS group %q", name)
 		}
-		t.CurvePreferences = append(t.CurvePreferences, groups[i])
+		t.CurvePreferences = append(t.CurvePreferences, tlsGroups[i])
 	}
 	name := c.Transport.Interface
 	if name != "" || c.Transport.SocketMark != 0 {
@@ -84,12 +107,12 @@ func (c *config) prepareTransport() error {
 	}
 	if c.Transport.Listen != nil {
 		seen := map[string]bool{}
-		for _, ep := range c.Transport.Listen.list() {
+		for _, ep := range c.Transport.Listen.List() {
 			family := socketNetwork(ep.Network, ep.Address.Addr())
 			if !ep.Address.IsValid() || ep.Address.Addr().Is4In6() || ep.Address.Addr().IsMulticast() || seen[family] {
 				return fmt.Errorf("transport.listen: invalid or duplicate %s listener", family)
 			}
-			if c.portable && c.Interface.Mode != "netstack" && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
+			if c.vpn && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
 				return errors.New("VPN listener port must be zero or at least 1024")
 			}
 			seen[family] = true
@@ -100,7 +123,7 @@ func (c *config) prepareTransport() error {
 		return err
 	}
 	for _, ep := range peers {
-		if ep.Network == "udp" && c.Transport.Listen != nil && !slices.ContainsFunc(c.Transport.Listen.UDP, func(a netip.AddrPort) bool { return a.Addr().Is4() == ep.Address.Addr().Is4() }) {
+		if ep.Network == "udp" && c.Transport.Listen != nil && !c.Transport.Listen.Automatic && !c.Transport.Listen.SupportsUDP(ep.Address.Addr()) {
 			return fmt.Errorf("static_peers: missing UDP listener for udp://%s", ep.Address)
 		}
 	}
@@ -135,8 +158,8 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 			resource.Close()
 		}
 	}()
-	if !c.portable {
-		opts.Auth.RevocationCacheDir = c.resolve(".waysplice/revocation")
+	if c.host.Profile == nil {
+		opts.Auth.RevocationCacheDir = filepath.Join(filepath.Dir(c.path), ".waysplice", "revocation")
 	}
 	dialer := c.hostDialer()
 	lc := net.ListenConfig{Control: dialer.Control}
@@ -148,25 +171,24 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 		opts.Transport.DialTCP = dialer.DialContext
 	}
 	listen := c.Transport.Listen
+	implicit := listen == nil || listen.Automatic
 	if listen == nil {
-		port := uint16(defaultUDPPort)
-		if c.portable {
-			port = 0
-		}
-		listen = udpListeners(port)
+		listen = udpListeners(defaultUDPPort)
+	} else if listen.Automatic {
+		listen = udpListeners(0)
 	}
-	for _, ep := range listen.list() {
+	for _, ep := range listen.List() {
 		family := socketNetwork(ep.Network, ep.Address.Addr())
 		if ep.Network == "udp" {
 			pc, err := lc.ListenPacket(ctx, family, ep.Address.String())
 			if err != nil {
-				if c.Transport.Listen == nil && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+				if implicit && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
 					continue
 				}
 				return nil, err
 			}
 			owned = append(owned, pc)
-			c.logger.Printf("transport udp %s", pc.LocalAddr())
+			ep.Address = pc.LocalAddr().(*net.UDPAddr).AddrPort()
 			if ep.Address.Addr().Is4() {
 				opts.Transport.UDP4 = pc
 			} else {
@@ -178,15 +200,17 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 				return nil, err
 			}
 			owned = append(owned, l)
-			c.logger.Printf("transport tcp %s", l.Addr())
+			ep.Address = l.Addr().(*net.TCPAddr).AddrPort()
 			if ep.Address.Addr().Is4() {
 				opts.Transport.TCP4 = l
 			} else {
 				opts.Transport.TCP6 = l
 			}
 		}
+		c.logger.Printf("transport %s %s", ep.Network, ep.Address)
+		c.listeners = append(c.listeners, ep)
 	}
-	if c.Transport.Listen == nil && len(owned) == 0 {
+	if implicit && len(owned) == 0 {
 		return nil, errors.New("no supported UDP address family")
 	}
 	node, err := waysplice.New(ctx, opts)

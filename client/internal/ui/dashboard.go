@@ -67,6 +67,7 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	add(routeName, c.T("count.subnets", len(r.Info.Routes)), theme.StorageIcon(), func() { c.routes(r, routeName) })
 	validity := add(c.T("network.identity"), "", theme.AccountIcon(), func() { c.identityDetails(r) })
 	add(c.T("network.firewall"), firewall, theme.ConfirmIcon(), func() { c.firewall(r) })
+	add(c.T("advanced.title"), fmt.Sprintf("MTU %d", cmp.Or(r.Info.MTU, waysplice.DefaultMTU)), theme.GridIcon(), func() { c.advanced(r) })
 	content.Add(card(panel, list))
 
 	lookup := widget.NewButtonWithIcon(c.T("network.lookup"), theme.SearchIcon(), func() { c.lookup(r.ID, netip.Addr{}) })
@@ -141,7 +142,7 @@ func (c *client) statusCard(r profile.Record) *connectionCard {
 		case c.cancel != nil && c.activeID == r.ID:
 			c.stop(nil)
 		case !time.Now().Before(expiry):
-			c.importFile(&r, false)
+			c.importConfig(&r, false)
 		default:
 			c.connectRecord(r)
 		}
@@ -244,7 +245,7 @@ func (c *client) statusHint(r profile.Record, state platform.State, expired bool
 		case state == platform.Recovering:
 			return c.T("hint.recovering")
 		case len(r.Info.Entrypoints) == 0:
-			if r.Info.Listen != nil && len(r.Info.Listen) == 0 {
+			if r.Settings().Listen.DialOnly() {
 				return c.T("hint.addEntry")
 			}
 			return c.T("identity.passive")

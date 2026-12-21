@@ -1,4 +1,4 @@
-// Command vpn creates a short-lived client package and prints its root fingerprint.
+// Command vpn creates a short-lived client configuration and prints its root fingerprint.
 package main
 
 import (
@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/pki"
@@ -34,9 +35,10 @@ func run() (result error) {
 	if err != nil {
 		return err
 	}
-	config := []byte("interface: {mode: tun}\n")
+	config := []byte("interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n")
 	if *forward {
 		config = []byte(`interface: {mode: netstack}
+transport: {listen: {automatic: true}}
 forwards:
   - direction: host_to_mesh
     protocol: tcp
@@ -45,7 +47,8 @@ forwards:
 `)
 	}
 	p := service.Profile{
-		Config: config, Root: files["pki/root.pem"], Key: files["pki/node.key"],
+		Overrides: service.NodeOverrides{Timing: &service.Timing{DialTimeout: 5 * time.Second}},
+		Config:    config, Root: files["pki/root.pem"], Key: files["pki/node.key"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 	}
 	info, err := service.InspectProfile(context.Background(), &p)
@@ -77,12 +80,12 @@ forwards:
 			return err
 		}
 	}
-	data, err := p.ExportArchive()
+	data, err := p.ExportYAML()
 	if err != nil {
 		return err
 	}
 	defer clear(data)
-	f, err := os.CreateTemp("", "demo-*.waysplice")
+	f, err := os.CreateTemp("", "demo-*.yml")
 	if err != nil {
 		return err
 	}

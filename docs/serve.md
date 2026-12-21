@@ -2,12 +2,7 @@
 
 本页适用于 `waysplice run`。图形界面见[网络客户端](client.md)，在 Go 程序内运行见[接入指南](integration.md)。
 
-| 部署方式 | 启动前检查 |
-| --- | --- |
-| 独立 YAML | 按[最小配置](../examples/config/minimal.yml)准备 `node.yml` 和[节点凭据](pki.md#签发证书)，默认从配置所在目录的 `pki/` 读取凭据。 |
-| 完整配置包 | [从客户端导出](client.md#导出配置)后可直接运行。包内含节点私钥，迁移时先停用原实例。 |
-
-两种输入的[默认模式、监听端口和 Linux 策略路由](serve-config.md#客户端配置包)不同。确认接口权限和路由后，用同一文件[离线校验并启动](cli.md#run)。
+按[最小配置](../examples/config/minimal.yml)准备 `node.yml` 和[节点凭据](pki.md#签发证书)，或直接使用[客户端导出的完整 YAML](client.md#导出配置)。限制私钥和完整配置的读取权限，迁移时先停用原实例。确认接口和路由后[校验并启动](cli.md#run)。
 
 启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机通过授权检查。实际连通性还取决于邻居路径和防火墙。若凭据过期或仍在等待吊销证据，可通过[本机管理接口](#查询正在运行的节点)排查。
 
@@ -17,7 +12,7 @@
 
 按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。[从源码打包](develop/testing.md#cli-构建与打包)
 
-软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和 `pki/` 目录交付到 `/etc/waysplice/`，保留相对路径，节点私钥设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
+软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和引用的文件交付到 `/etc/waysplice/`，保留相对路径，含私钥的文件设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
 
 ```sh
 sudo waysplice run --check -c /etc/waysplice/node.yml
@@ -45,7 +40,7 @@ sudo waysplice status
 
 ## Windows 原生 TUN
 
-按[构建说明](develop/testing.md#网络客户端)生成对应架构的 `windows-amd64.zip` 或 `windows-arm64.zip`，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
+解压[对应架构的 Windows 客户端包](develop/testing.md#网络客户端)，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
 
 ```powershell
 .\waysplice.exe run --check -c node.yml
@@ -78,6 +73,7 @@ waysplice status --ip fd13::2 --json
 
 | 要确认的事情 | 字段与含义 |
 | --- | --- |
+| 物理监听 | `listeners` 列出已绑定的 `network` 和 `address`，含系统分配的端口。仅主动连接时省略。 |
 | 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
 | 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。 |
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
@@ -120,7 +116,7 @@ sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
 
 ## Linux 物理网卡绑定
 
-独立 YAML 可用 [`transport.interface`](serve-config.md#外层传输与探活) 指定外层网卡。网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。若设备清理失败，进程会报错退出，需检查残留路由和策略规则。
+手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 指定外层网卡。网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。若设备清理失败，进程会报错退出，需检查残留路由和策略规则。
 
 ## 自动发现与中继
 
@@ -237,7 +233,7 @@ IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 �
 
 在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
 
-Linux 上，图形客户端和 CLI 运行 VPN 配置包时会自动设置[策略路由](serve-config.md#客户端配置包)。以下步骤适用于**独立 YAML**。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
+Linux 的 `vpn` 模式自动设置[策略路由](serve-config.md#ip-接口与路由)。以下步骤适用于手动管理的 `tun` 模式。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
 
 ```yaml
 interface:
@@ -268,7 +264,7 @@ ip -6 route get 2001:db8:99::2
 
 ## 在线重载
 
-修改独立 YAML、替换原路径的凭据，或在原路径替换整个[配置包](serve-config.md#客户端配置包)。若同时更换私钥口令，先核对[口令来源与重启要求](cli.md#密钥口令)。所有文件就位后再重载。
+修改 YAML 中的内联 PEM、凭据路径或相应文件。若同时更换私钥口令，先核对[口令来源与重启要求](cli.md#密钥口令)。所有文件就位后再重载。
 
 凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。某项失败时，其他已应用的更改仍然有效。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
 
@@ -279,7 +275,7 @@ sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/r
 | 响应字段 | 处理方式 |
 | --- | --- |
 | `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
-| `failed` | 按错误修正后再次重载。独立 YAML 解析失败时，服务仍从原路径读取凭据并按现行名单复核。配置包无法读取或 YAML 无法解码时，服务保留当前部署。 |
+| `failed` | 按错误修正后再次重载。YAML 解析失败时，服务仍按上次有效配置读取凭据并按现行名单复核。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.root_ca` 和 `pki.cluster_ca` 分别对应普通根和集群 CA。 |
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志中的 `failed`、`restart` 和 `ready`。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
@@ -303,6 +299,6 @@ trust:
 
 若 Alice 的节点私钥泄漏，将她的[公钥指纹](cli.md#两类指纹)加入 `trust.deny_peers`，一并拒绝使用该公钥的所有证书。
 
-保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。配置包读取失败会跳过本次复核，修正后重新加载。
+保存名单后触发[在线重载](#在线重载)，确认 `trust`（名单加载）和 `trust.policy`（本机与在用会话复核）的结果。
 
 节点会定期复核，并在证据到期时重新检查。证据不足时相关路径停止使用，本机凭据因吊销源不可用而失去准入时会自动重试。[检查规则](pki.md#吊销检查) · [缓存](serve-config.md#吊销)

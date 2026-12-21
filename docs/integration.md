@@ -2,13 +2,13 @@
 
 | 宿主已有的输入 | 接入方式 |
 | --- | --- |
-| 独立 `node.yml` 或完整配置包 | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
-| 内存中的 YAML 和 PEM | 用 `service.Options.Profile` 提供[部署快照](#内存部署)，由 `service.Check` 或 `service.Start` 加载。 |
+| 节点 YAML 文件 | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
+| 单文件 YAML 或分开的设置与 PEM | 通过 `service.Options.Profile` 提供[内存快照](#内存部署)。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
 
 ## 通过 service 运行节点
 
-`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 按 [`waysplice run` 的文件类型规则](cli.md#run)加载并监听，静态入口在后台连接。取消父 context 即可停止服务。[完整示例](../examples/service/main.go)
+`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 加载[节点 YAML](serve-config.md#节点配置)，绑定监听后在后台连接静态入口。取消父 context 可停止服务。[完整示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -23,7 +23,7 @@ log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
-`status.Node.Ready` 表示本机具备数据面资格。即使凭据过期或仍在等待吊销证据，宿主仍可调用管理方法。用 `Paths` 确认与其他成员的连接。
+`status.Node.Ready` 表示本机具备数据面资格。即使凭据过期或仍在等待吊销证据，宿主仍可调用管理方法。用 `status.Listeners` 和 `status.Forwards` 查看实际监听和转发端口，用 `svc.Paths(ctx)` 查询已建路径。
 
 - `Close` 主动停止服务，`Wait` 等待退出。两者都在清理完成后返回相同结果。在 `select` 中可监听 `svc.Done()`，通道关闭后调用 `svc.Wait()` 取结果。
 - 主动关闭成功返回 `nil`。取消原因或运行故障可与清理错误同时返回。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败，再决定是否重试。若只遇到 `service.ErrInterfaceUnavailable`，待物理网络可用后重新调用 `service.Start`，获取当前网卡和路由。
@@ -33,11 +33,13 @@ Linux 上可通过 [localapi.Client](../service/localapi) 调用独立进程的[
 
 ### 内存部署
 
-[`service.ReadProfile`](../service/archive.go) 从 `io.Reader` 读取[配置包](serve-config.md#客户端配置包)或独立 YAML。独立 YAML 只设置 `Config`，并补上模式和监听默认值。部分归档用 `profile.MissingFile()` 检查缺件，启动前补齐 YAML 和四份 PEM。
-
-设置 `Options.Profile` 后，服务忽略路径。预检、启动和重载各读取一次不可变快照。使用加密私钥时，由宿主提供 `readPassword() (string, error)`。
+用 `service.ReadProfile` 读取[单文件 YAML](serve-config.md#单文件配置)。它将网络设置与内联 PEM 分开，凭据和授权由 `Check` 或 `Start` 验证。下面的 `in` 是完整配置的 `io.Reader`，`readPassword` 由宿主提供，明文私钥可省略该回调。
 
 ```go
+profile, err := service.ReadProfile(in)
+if err != nil {
+    return err
+}
 opts := service.Options{
     Profile:     func() *service.Profile { return profile },
     KeyPassword: readPassword,
@@ -45,22 +47,29 @@ opts := service.Options{
 return service.Check(ctx, "", opts)
 ```
 
-启动时将同一组选项传给 `service.Start(ctx, "", opts)`。明文私钥可省略 `KeyPassword`，并用 `service.InspectProfile(ctx, profile)` 读取部署详情。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[加密配置包示例](../examples/vpn/main.go)
+用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后，路径参数被忽略。预检、启动和重载各读取一次快照。更新时由回调返回新的不可变快照。
 
-| 宿主操作 | API 语义 |
+同钥换证时，若只传入证书，`ReadProfile` 返回的 `Config` 为空。宿主须补齐原设置、私钥和缺省的根证书，再用 `profile.MissingFile()` 检查缺项。
+
+### 预览和导出部署
+
+明文私钥可用 `service.InspectProfile(ctx, profile)` 读取部署详情。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
+
+| 需求 | 做法 |
 | --- | --- |
-| 选择模式 | `Mode` 留空时，非空 `Forwards` 先覆盖 YAML 规则，再按包内配置选择模式。`service.ModeForward` 只使用 `Profile.Forwards`，包括空列表。`service.ModeVPN` 要求该列表为空。 |
-| 覆盖部署 | `Entrypoints`、`Imports`、`PathPolicy` 和 `Firewall` 按类别整体替换。`nil` 表示继承，指向空列表表示清空。`&firewall.Config{}` 拒绝双向业务流量，`DisableFirewall` 优先关闭过滤。 |
-| 预检变更 | `info.Listen` 为 `nil` 时自动监听 UDP，显式空列表仅向外拨 TCP。用 `info.ValidateForwards(rules)` 校验转发，方向使用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[YAML 写法](serve-config.md#端口转发) |
-| 判断是否重启 | `info.StartupChanges(next)` 比较客户端可编辑项之外的启动配置，模式、转发、入口、接收路由和策略按生效值另行比较。 |
+| 覆盖设置 | [`Profile.Overrides`](../service/profile.go) 按[设置组](serve-config.md#客户端本机设置)替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。 |
+| 切换模式 | 显式指定 `Profile.Mode` 时，`Profile.Forwards` 替换 YAML 转发规则。`ModeVPN` 要求转发列表为空。 |
+| 预览编辑 | `info.Settings(overrides)` 返回合并值。`info.Listen` 为 `nil` 时自动监听 UDP，非 `nil` 的空切片表示仅向外拨 TCP。 |
+| 预检变更 | `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较启动设置和拒绝名单，模式、转发、入口、接收路由和策略需另行比较。 |
+| 导出 YAML | `profile.ExportYAML()` 含原始私钥，`profile.ExportSigned()` 仅交付公开凭据和可选设置，`profile.ExportTemplate(nil)` 仅导出设置。 |
 
-保存前用 `profile.CheckArchiveSize()` 检查导出大小。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断归档是否超限。`profile.ExportYAML()` 输出合并本机设置的独立配置，`profile.ExportArchive()` 原样保留节点私钥及其加密状态。由宿主保护文件并管理 DNS。
+受信任的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断交换文件是否超限。
 
 ### 接入宿主 VPN 接口
 
 | `service.Options` 回调 | 宿主职责 |
 | --- | --- |
-| `OpenInterface` | 独立 YAML 的 `external` 模式必须提供此回调。配置包或内存部署选择 VPN 时可用它替代原生 TUN。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
+| `OpenInterface` | `external` 模式必须提供此回调。`vpn` 模式可用它替代原生 TUN。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
 | `ConfigureLink` | Linux 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
 | `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 `transport.interface` 和 `transport.socket_mark` 互斥，包括 Linux 原生 VPN 自动设置的 mark。 |
 | `DialTCP` | 覆盖外层 TCP 拨号。使用传入的拨号器保留套接字策略，域名解析也应走物理网络。 |
@@ -227,7 +236,7 @@ if path, ok := node.PreferredPath(peerID); ok {
 
 用 `PreferredPath` 核对实际路径。直连时 `Endpoint` 是远端物理地址。中继时 `Circuit` 从本机到对端逐跳列出成员。发往下游地址时先用 `DownstreamGateway(dst)` 查看候选网关，单包结果见 `ObserveTransmit`。
 
-UDP 邻居可能在会话登记后才报告 NAT 映射。拨号期间新通告的端点可用于后续 UDP 候选的打洞。若映射到达时已开始尝试最后一个候选，后续拨号或路径恢复时才能利用它。[排查 NAT 直连](serve.md#排查-nat-直连)
+UDP 映射可能晚于会话建立才到达。已通过中继连接时，后续拨号或路径恢复仍可利用新端点尝试直连。[排查 NAT 直连](serve.md#排查-nat-直连)
 
 ### 拨号、探活与容量参数
 

@@ -54,7 +54,7 @@ type client struct {
 	tickerStop      context.CancelFunc
 	closeDialogOpen bool
 	nav             *navigation
-	feedback        *widget.Label
+	feedback        func(string)
 	main            *fyne.Container
 	page            *page
 }
@@ -293,7 +293,7 @@ func (c *client) showHome() {
 	busy := widget.NewActivity()
 	r, ok := c.viewedRecord()
 	if !ok {
-		add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { c.importFile(nil, false) })
+		add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { c.importConfig(nil, false) })
 		request := action(c.T("request.new"), theme.DocumentCreateIcon(), c.newRequest)
 		sign := action(c.T("ca.title"), theme.DocumentCreateIcon(), c.openSigning)
 		var language *widget.Button
@@ -319,12 +319,11 @@ func (c *client) showHome() {
 	var more *rowButton
 	more = newRowButton(c.T("network.manage"), theme.MoreVerticalIcon(), func() { c.manageNetwork(more) })
 	title := heading(r.Name)
-	c.feedback = widget.NewLabel("")
-	c.feedback.Importance = widget.SuccessImportance
-	c.feedback.Hide()
+	label, notify := newFeedback()
+	c.feedback = notify
 	title.Truncation = fyne.TextTruncateEllipsis
 
-	header := container.NewBorder(nil, nil, c.nav.menu, container.NewHBox(centerY(c.feedback), busy, more), centerY(title))
+	header := container.NewBorder(nil, nil, c.nav.menu, container.NewHBox(centerY(label), busy, more), centerY(title))
 	content := container.New(layout.NewCustomPaddedVBoxLayout(dp(12)))
 
 	active := widget.NewLabel("")
@@ -347,7 +346,7 @@ func (c *client) showHome() {
 	})
 	content.Add(banner)
 	if len(r.CSR) > 0 {
-		activate := widget.NewButtonWithIcon(c.T("request.import"), theme.FolderOpenIcon(), func() { c.importFile(&r, false) })
+		activate := widget.NewButtonWithIcon(c.T("request.import"), theme.FolderOpenIcon(), func() { c.importConfig(&r, false) })
 		activate.Importance = widget.HighImportance
 		content.Add(card(panel, container.NewVBox(
 			heading(c.T("request.waiting")),

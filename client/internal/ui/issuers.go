@@ -138,13 +138,13 @@ func (s *signing) home() {
 		body.Add(bodyText(s.T("ca.empty")))
 	}
 	body.Add(action(s.T("ca.inspect"), theme.SearchIcon(), func() {
-		s.readFile(limits.CertificateFile, func(data []byte) error {
-			item, err := issuer.Inspect(data)
-			if err == nil {
-				s.inspect(item)
+		chooseInput(s.client, s.T("ca.inspect"), nil, func(r io.Reader) (issuer.Inspection, error) {
+			data, err := limits.CertificateFile.Read(r)
+			if err != nil {
+				return issuer.Inspection{}, err
 			}
-			return err
-		})
+			return issuer.Inspect(data)
+		}, func(item issuer.Inspection) error { s.inspect(item); return nil })
 	}))
 	if len(s.CAs) > 0 {
 		body.Add(action(s.T("ca.backup"), theme.DocumentSaveIcon(), func() {

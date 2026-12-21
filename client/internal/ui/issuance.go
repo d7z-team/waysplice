@@ -172,8 +172,8 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 		body.Add(v6)
 		control, values := s.grantGroups(body, a, req.Member.Groups)
 		groups = values
-		routes = s.valueField("CIDR", strings.Fields(addressLines(req.Member.RoutedPrefixes)), normalizePrefix)
-		vips = s.valueField("IPv4 / IPv6", strings.Fields(addressLines(req.Member.AnycastIPs)), normalizeIP)
+		routes = s.valueField("CIDR", addressStrings(req.Member.RoutedPrefixes), normalizePrefix)
+		vips = s.valueField("IPv4 / IPv6", addressStrings(req.Member.AnycastIPs), normalizeIP)
 		permissions := container.NewVBox(bodyText(s.T("identity.prefixes")), routes.Container,
 			bodyText(s.T("identity.allowedVIP")), vips.Container, bodyText(s.T("ca.permissionHint")))
 		body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.permissions"), permissions)))
@@ -215,7 +215,7 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 		}
 		return true
 	}
-	if both && req.Previous == "" {
+	if both {
 		body.Add(action(s.T("ca.override"), theme.SettingsIcon(), func() {
 			if read() {
 				s.template(cluster, req.Member, req.Config, func(data []byte) { req.Config = data })
@@ -264,7 +264,7 @@ func (s *signing) memberSummary(r issuer.Record) *fyne.Container {
 		info, err := service.InspectTemplate(&service.Profile{Config: r.Config}, s.CAs[r.ClusterID].Plan(), r.Member)
 		if err == nil {
 			body.Add(kvRow(s.T("identity.peers"), bodyText(s.entryHint(profile.Record{Base: info, Info: info}))))
-			body.Add(kvRow(s.T("paths.listen"), bodyText(s.listenerText(info))))
+			body.Add(s.nodeSummary(info.Settings(service.NodeOverrides{})))
 		}
 		body.Add(widget.NewAccordion(widget.NewAccordionItem("node.yml", monoText(string(r.Config)))))
 	}
@@ -310,8 +310,8 @@ func (s *signing) review(req issuer.Request, local bool) {
 		}, func() {
 			s.authority(s.CAs[cmp.Or(result.GrantID, result.IdentityID)])
 			s.record(result)
-			if local && result.IdentityID != "" && result.GrantID != "" {
-				s.offerImport(result)
+			if local && result.Previous == "" && result.IdentityID != "" && result.GrantID != "" {
+				s.offerImport(result, false)
 			}
 		})
 	}
@@ -333,23 +333,23 @@ func (s *signing) record(r issuer.Record) {
 	item := r.Inspection(s.Vault)
 	body.Add(action(s.T("action.details"), theme.InfoIcon(), func() { s.inspect(item) }))
 	if r.Grant != nil && r.Node != nil {
-		replacement := r.Previous != ""
-		label := s.T("ca.package")
-		if replacement {
-			label = s.T("ca.replacement")
+		name := workspace.PortableName(r.Name)
+		if r.Previous != "" {
+			body.Add(s.publicYAML(s.T("ca.replacement"), name+"-certs", item.Profile(true).ExportSigned))
 		}
-		export := action(label, theme.DocumentSaveIcon(), func() {
-			s.prepareExport(workspace.PortableName(r.Name)+".waysplice", false, item.Profile(replacement).ExportSigned)
-		})
-		export.Importance = widget.HighImportance
-		body.Add(export)
-		if s.localRecord(r) != nil {
-			body.Add(action(s.T("request.import"), theme.LoginIcon(), func() { s.offerImport(r) }))
+		body.Add(s.publicYAML(s.T("ca.signed"), name, item.Profile(false).ExportSigned))
+		if local := s.localRecord(r); local != nil {
+			if len(local.CSR) == 0 {
+				body.Add(action(s.T("action.replace"), theme.LoginIcon(), func() { s.offerImport(r, false) }))
+				body.Add(action(s.T("action.update"), theme.LoginIcon(), func() { s.offerImport(r, true) }))
+			} else {
+				body.Add(action(s.T("request.import"), theme.LoginIcon(), func() { s.offerImport(r, false) }))
+			}
 		}
 	} else if r.Node != nil {
-		body.Add(action(s.T("ca.chain"), theme.DocumentSaveIcon(), func() { s.saveFile("node.pem", pki.EncodeCertificatesPEM(item.Node), false) }))
+		body.Add(s.copyAndExport(s.T("action.copy"), s.T("ca.chain"), "node.pem", func() string { return string(pki.EncodeCertificatesPEM(item.Node)) }))
 	} else {
-		body.Add(action(s.T("ca.chain"), theme.DocumentSaveIcon(), func() { s.saveFile("grant.pem", pki.EncodeCertificatesPEM(item.Grant), false) }))
+		body.Add(s.copyAndExport(s.T("action.copy"), s.T("ca.chain"), "grant.pem", func() string { return string(pki.EncodeCertificatesPEM(item.Grant)) }))
 	}
 	canReissue := s.CAs[cmp.Or(r.GrantID, r.IdentityID)].CanSign(time.Now())
 	if r.IdentityID != "" && r.GrantID != "" {
@@ -387,22 +387,28 @@ func (s *signing) localRecord(r issuer.Record) *profile.Record {
 	return nil
 }
 
-func (s *signing) offerImport(r issuer.Record) {
+func (s *signing) offerImport(r issuer.Record, update bool) {
 	local := s.localRecord(r)
 	if local == nil || s.busy {
 		return
 	}
 	s.setBusy(true)
 	go func() {
-		signed := r.Inspection(s.Vault).Profile(len(local.CSR) == 0)
-		next, err := profile.ImportProfile(context.Background(), signed, local)
+		signed := r.Inspection(s.Vault).Profile(len(local.CSR) == 0 && !update)
+		var next profile.Record
+		var err error
+		if update {
+			next, err = local.UpdateProfile(context.Background(), signed)
+		} else {
+			next, err = profile.ImportProfile(context.Background(), signed, local)
+		}
 		fyne.Do(func() {
 			s.setBusy(false)
 			if err != nil {
 				s.details(s.T("import.failed"), bodyText(s.Explain(err)))
 				return
 			}
-			s.confirmImport(next, local, false)
+			s.confirmImport(next, local, update)
 		})
 	}()
 }

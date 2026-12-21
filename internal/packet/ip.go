@@ -6,6 +6,18 @@ import (
 	"net/netip"
 )
 
+// ValidMulticastGroup excludes interface zones and reserved IPv6 multicast scopes.
+func ValidMulticastGroup(a netip.Addr) bool {
+	if !a.IsMulticast() || a.Zone() != "" {
+		return false
+	}
+	if a.Is6() {
+		scope := a.As16()[1] & 15
+		return scope != 0 && scope != 15
+	}
+	return true
+}
+
 // Addresses validates the IP envelope. ICMP quotations may end before the declared length.
 func Addresses(b []byte, quoted bool) (src, dst netip.Addr, ok bool) {
 	if len(b) == 0 {

@@ -17,6 +17,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/internal/limits"
+	ippacket "gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -308,7 +309,7 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record s
 		}
 	}
 	for _, group := range intro.MulticastGroups {
-		if !validGroup(group) {
+		if !ippacket.ValidMulticastGroup(group) {
 			return identity, learnedIntroduction{}, ErrPathPolicy
 		}
 	}

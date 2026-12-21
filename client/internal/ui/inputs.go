@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -261,4 +262,35 @@ func (c *client) peerChoices(id string, target *formEntry, byKey bool) *widget.S
 		pick.Hide()
 	}
 	return pick
+}
+
+func (c *client) valueField(hint string, initial []string, normalize func(string) (string, error)) *valueList {
+	l := &valueList{Container: container.NewVBox(), c: c, placeholder: hint, normalize: normalize, changed: func() {}}
+	l.reset(initial)
+	return l
+}
+
+func normalizeIP(raw string) (string, error) {
+	ip, err := netip.ParseAddr(raw)
+	return ip.String(), err
+}
+
+func normalizePrefix(raw string) (string, error) {
+	p, err := netip.ParsePrefix(raw)
+	if err == nil && p != p.Masked() {
+		return "", fmt.Errorf("expected %s", p.Masked())
+	}
+	return p.String(), err
+}
+
+func parseValues[T any](list *valueList, parse func(string) (T, error)) ([]T, error) {
+	var result []T
+	for _, text := range list.values() {
+		value, err := parse(text)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, value)
+	}
+	return result, nil
 }

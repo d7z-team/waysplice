@@ -120,9 +120,13 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	}
 	host.CertificateRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	original := issue("Dev")
+	original.Overrides = service.NodeOverrides{Relay: new(true), Listen: &service.ListenerConfig{Endpoints: service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("127.0.0.1:0")}}}}
 	status := exchange(Request{Profile: original})
 	require.Empty(t, status.Error)
 	require.Equal(t, []string{"Dev"}, status.Snapshot.Node.Groups)
+	require.True(t, status.Snapshot.Relay.Enabled)
+	require.Len(t, status.Snapshot.Listeners, 1)
+	require.NotZero(t, status.Snapshot.Listeners[0].Address.Port())
 	require.NotEmpty(t, exchange(Request{Node: original.Node, Grant: []byte("incomplete")}).Error)
 	require.Equal(t, []string{"Dev"}, exchange(Request{}).Snapshot.Node.Groups)
 	ops := issue("Ops")
@@ -158,6 +162,8 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.Eventually(t, func() bool { return exchange(Request{}).Snapshot.Node.Ready }, 6*time.Second, 30*time.Millisecond)
 	status = exchange(Request{IP: netip.MustParseAddr("10.13.0.3")})
 	require.Equal(t, "primary", status.Snapshot.Destination.Kind)
+	require.True(t, status.Snapshot.Relay.Enabled)
+	require.Len(t, status.Snapshot.Listeners, 1)
 	require.Equal(t, "direct-only", status.Snapshot.Destination.PathPolicy.Configured)
 	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
 	status = exchange(Request{Firewall: &firewall.Config{}})

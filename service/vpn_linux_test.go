@@ -29,7 +29,7 @@ func TestNativeVPNPolicy(t *testing.T) {
 	ip("link", "set", "uplink", "up")
 	ip("addr", "add", "192.0.2.2/24", "dev", "uplink")
 	ip("route", "add", "default", "via", "192.0.2.1")
-	p := testProfile(t, "routes: {accept: [{prefix: 0.0.0.0/0}, {prefix: '::/0'}]}\n")
+	p := testProfile(t, "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\nroutes: {accept: [{prefix: 0.0.0.0/0}, {prefix: '::/0'}]}\n")
 	opts := Options{Profile: func() *Profile { return p }}
 	ip("rule", "add", "priority", "11000", "lookup", "123")
 	_, err := Start(t.Context(), "", opts)

@@ -67,7 +67,7 @@ func (c *client) newNavigation(busy *widget.Activity) *navigation {
 		c.showMenu(n.add, []*fyne.MenuItem{
 			fyne.NewMenuItemWithIcon(c.T("network.import"), theme.FolderOpenIcon(), func() {
 				n.dismiss()
-				c.leave(nil, func() { c.importFile(nil, false) })
+				c.leave(nil, func() { c.importConfig(nil, false) })
 			}),
 			fyne.NewMenuItemWithIcon(c.T("request.new"), theme.DocumentCreateIcon(), func() {
 				n.dismiss()

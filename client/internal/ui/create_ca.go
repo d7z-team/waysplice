@@ -22,12 +22,6 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func (s *signing) valueField(hint string, initial []string, normalize func(string) (string, error)) *valueList {
-	l := &valueList{Container: container.NewVBox(), c: s.client, placeholder: hint, normalize: normalize, changed: func() {}}
-	l.reset(initial)
-	return l
-}
-
 func (s *signing) revocationFields(body *fyne.Container, a issuer.Authority) (*valueList, *valueList) {
 	normalize := func(raw string) (string, error) {
 		if !pki.ValidRevocationURL(raw) {
@@ -40,31 +34,6 @@ func (s *signing) revocationFields(body *fyne.Container, a issuer.Authority) (*v
 	crl.keepCommas, ocsp.keepCommas = true, true
 	body.Add(widget.NewAccordion(widget.NewAccordionItem("CRL / OCSP", container.NewVBox(bodyText(s.T("ca.endpoints")), widget.NewLabel("CRL"), crl.Container, widget.NewLabel("OCSP"), ocsp.Container))))
 	return crl, ocsp
-}
-
-func normalizeIP(raw string) (string, error) {
-	ip, err := netip.ParseAddr(raw)
-	return ip.String(), err
-}
-
-func normalizePrefix(raw string) (string, error) {
-	p, err := netip.ParsePrefix(raw)
-	if err == nil && p != p.Masked() {
-		return "", fmt.Errorf("expected %s", p.Masked())
-	}
-	return p.String(), err
-}
-
-func parseValues[T any](list *valueList, parse func(string) (T, error)) ([]T, error) {
-	var result []T
-	for _, text := range list.values() {
-		value, err := parse(text)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, value)
-	}
-	return result, nil
 }
 
 func entryWithText(text string) *formEntry {
@@ -136,7 +105,11 @@ func (s *signing) delegationFields(parent issuer.Authority, name *formEntry, fie
 	fields.Add(v6)
 	routes := s.valueField("CIDR", nil, normalizePrefix)
 	pools := s.valueField("CIDR", nil, normalizePrefix)
-	options.Add(bodyText(s.T("identity.prefixes")))
+	routeLabel := "ca.routeScope"
+	if parent.ClusterID != "" {
+		routeLabel = "ca.delegation"
+	}
+	options.Add(bodyText(s.T(routeLabel)))
 	options.Add(routes.Container)
 	options.Add(bodyText(s.T("ca.pools")))
 	options.Add(pools.Container)

@@ -87,6 +87,5 @@ func TestLocalizedMessages(t *testing.T) {
 	require.Equal(t, "office: VPN 路由未涵蓋 DNS 伺服器 10.1.0.2\npermission denied", Language("zh-Hant").Explain(err))
 	pair := fmt.Errorf("VPN: %w / %w", Problem{Code: "error.ended"}, errors.New("offline"))
 	require.Equal(t, "VPN: "+Language("ja").T("error.ended")+" / offline", Language("ja").Explain(pair))
-	require.Equal(t, "Invalid or duplicate file \"\"", Problem{Code: "error.archiveFile"}.Error())
 	require.Equal(t, "socket closed", Language("ja").Explain(&Problem{Value: "socket closed"}))
 }

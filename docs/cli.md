@@ -4,6 +4,7 @@
 
 ```text
 waysplice run [flags]
+waysplice config export [flags]
 waysplice status [flags]
 waysplice version
 waysplice completion <shell>
@@ -11,13 +12,13 @@ waysplice pki <command> [flags]
 waysplice-client [--data-dir DIR]
 ```
 
-`waysplice --help` 列出命令，`waysplice pki --help` 列出证书命令，每个子命令支持 `--help`。`--help` 可简写为 `-h`。带值的长参数支持 `--name value` 和 `--name=value`。
+`waysplice --help` 列出命令，`waysplice pki --help` 列出证书命令，各子命令支持 `--help` 或 `-h`。
 
 ## 输入、输出与路径
 
 - CLI 路径相对当前工作目录，节点配置中的路径相对 YAML 所在目录。
 - 支持 `--in` 的命令默认从标准输入读取（`--in -`）。`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。[文件与证书链大小限制](pki.md#部署检查)
-- 支持 `--out` 的命令默认输出到标准输出（`--out -`）。`keygen` 必须指定文件。命令创建的新文件权限为 0600，文件须尚不存在。shell 的 `>` 重定向遵循 shell 自己的权限和覆盖规则。
+- `pki keygen` 和 `config export` 的 `--out` 必须指定新文件。其余带 `--out` 的命令默认写入标准输出（`-`）。在 Unix 上，命令创建的文件权限为 0600。用 `>` 重定向时，权限和覆盖行为由 Shell 决定。
 - 命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
 
@@ -53,15 +54,26 @@ waysplice run --check -c node.yml
 waysplice run -c node.yml
 ```
 
-使用完整配置包时，两条命令都改用 `-c office.waysplice`。加密节点私钥的离线检查和启动使用同一组[口令参数](#密钥口令)。
+加密节点私钥的离线检查和启动使用同一组[口令参数](#密钥口令)。
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
-| `--config FILE`、`-c FILE` | `node.yml` | 扩展名为 `.waysplice` 或 `.zip`（忽略大小写）时读取[完整配置包](serve-config.md#客户端配置包)，其余按独立 YAML 读取。 |
+| `--config FILE`、`-c FILE` | `node.yml` | [节点 YAML](serve-config.md#节点配置)，支持凭据路径与内联 PEM。 |
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
-| `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由独立 YAML 的 `management` 决定，配置包默认关闭。 |
+| `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
 
 Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。物理网络变化时的恢复条件见 [Linux 物理网卡绑定](serve.md#linux-物理网卡绑定)和 [Windows 原生 TUN](serve.md#windows-原生-tun)。
+
+## config export
+
+读取 `--config`（`-c`，默认 `node.yml`），将凭据和证书拒绝名单中的文件引用展开为 PEM，写入 `--out` 指定的新文件。默认只交付配置、根 CA 和两条证书链，[签发者](pki.md#交付客户端配置)无需取得节点私钥。
+
+```sh
+waysplice config export -c node.yml --out signed.yml
+waysplice config export -c node.yml --include-key --out portable.yml
+```
+
+`--include-key` 保留私钥原有的加密状态。导出加密私钥时只检查密钥格式，迁移后用 `waysplice run --check -c portable.yml` 解锁并核对密钥与证书。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
 
 ## status
 

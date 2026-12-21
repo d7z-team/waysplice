@@ -32,7 +32,8 @@ func Inspect(data []byte) (Inspection, error) {
 		return Inspection{}, err
 	}
 	var item Inspection
-	if bytes.HasPrefix(data, []byte("PK\x03\x04")) {
+	trimmed := bytes.TrimSpace(data)
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) && (len(data) == 0 || data[0] != 0x30) {
 		deployment, err := service.ReadProfile(bytes.NewReader(data))
 		if err != nil {
 			return item, err
@@ -64,7 +65,7 @@ func Inspect(data []byte) (Inspection, error) {
 	}
 	var chain []*x509.Certificate
 	var err error
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN")) {
+	if bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
 		chain, err = pki.ParseCertificatesPEM(data)
 	} else {
 		chain, err = x509.ParseCertificates(data)

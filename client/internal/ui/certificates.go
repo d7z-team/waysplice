@@ -98,9 +98,15 @@ func (s *signing) inspect(item issuer.Inspection) {
 				lines.Add(bodyText(s.Explain(err)))
 			} else if scoped {
 				lines.Add(kvRow(s.T("network.title"), bodyText(scope.Network)))
+				routeLabel := "identity.prefixes"
+				if scope.Cluster {
+					routeLabel = "ca.routeScope"
+				} else if cert.IsCA {
+					routeLabel = "ca.delegation"
+				}
 				for _, pair := range [][2]string{
 					{s.T("identity.groups"), strings.Join(scope.Groups, ", ")},
-					{s.T("identity.prefixes"), addressLines(scope.RoutedPrefixes)},
+					{s.T(routeLabel), addressLines(scope.RoutedPrefixes)},
 					{s.T("identity.allowedVIP"), addressLines(scope.AnycastIPs)},
 					{s.T("ca.pools"), addressLines(scope.AnycastPools)},
 				} {

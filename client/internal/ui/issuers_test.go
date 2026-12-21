@@ -53,8 +53,6 @@ func TestRSARequest(t *testing.T) {
 		key, ok := csr.PublicKey.(*rsa.PublicKey)
 		require.True(t, ok)
 		require.Equal(t, 3072, key.N.BitLen())
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
 	})
 }
 
@@ -110,6 +108,12 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		}
 		submitPage(t, c)
 		tap("ca.template")
+		tapRow(t, c.page.content, c.T("paths.listen"))
+		controls[*widget.RadioGroup](c.page.content)[0].SetSelected(c.T("listen.explicit"))
+		tap("action.add")
+		controls[*formEntry](c.page.content)[0].SetText("udp://0.0.0.0:4242")
+		submitPage(t, c)
+		submitPage(t, c)
 		tapRow(t, c.page.content, c.T("settings.title"))
 		modes := controls[*widget.RadioGroup](c.page.content)
 		modes[0].SetSelected(c.T("network.forward"))
@@ -146,6 +150,8 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		require.Len(t, saved, 1)
 		require.Equal(t, pending.Profile.Key, saved[0].Profile.Key)
 		require.Equal(t, service.ModeForward, saved[0].Profile.Mode)
+		require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:4242")}, saved[0].Settings().Listen.UDP)
+		require.Nil(t, saved[0].Profile.Overrides.Listen)
 		require.Equal(t, []string{"Ops", "QA"}, saved[0].Info.Member.Groups)
 		vault, err := (issuer.Store{Dir: c.store.Dir}).Load()
 		require.NoError(t, err)
@@ -195,8 +201,6 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		require.Len(t, clone.History, 2)
 		require.Equal(t, vault.CAs[vault.History[0].IdentityID].Key, clone.CAs[vault.History[0].IdentityID].Key)
 		require.Len(t, c.records, 1)
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
 	})
 }
 
@@ -283,6 +287,11 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		require.True(t, netip.MustParsePrefix("10.13.0.0/26").Contains(record.Member.IPv4))
 		require.Equal(t, []string{"Ops"}, record.Member.Groups)
 		test.Tap(button(t, c.page.content, c.T("ca.reissue")))
+		test.Tap(button(t, c.page.content, c.T("ca.override")))
+		tapRow(t, c.page.content, c.T("relay.title"))
+		controls[*widget.Check](c.page.content)[0].SetChecked(true)
+		submitPage(t, c)
+		submitPage(t, c)
 		groups = controls[*widget.CheckGroup](c.page.content)[0]
 		test.Tap(controls[*widget.Check](groups)[0])
 		submitPage(t, c)
@@ -298,13 +307,22 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		session := signing{client: c, Vault: v}
 		c.records = []profile.Record{req}
 		require.NotNil(t, session.localRecord(v.History[1]))
-		local, err := profile.ImportProfile(t.Context(), v.History[1].Inspection(v).Profile(false), &req)
+		reissued := v.History[1].Inspection(v)
+		local, err := profile.ImportProfile(t.Context(), reissued.Profile(false), &req)
 		require.NoError(t, err)
+		require.True(t, local.Settings().Relay)
+		original, err := profile.ImportProfile(t.Context(), record.Inspection(v).Profile(false), &req)
+		require.NoError(t, err)
+		replacement, err := profile.ImportProfile(t.Context(), reissued.Profile(true), &original)
+		require.NoError(t, err)
+		require.False(t, replacement.Settings().Relay)
+		next, err := original.UpdateProfile(t.Context(), reissued.Profile(false))
+		require.NoError(t, err)
+		require.Equal(t, profile.Reconnect, original.ChangeTo(next))
+		require.True(t, next.Settings().Relay)
 		local.Profile.Grant = bytes.ReplaceAll(local.Profile.Grant, []byte("\n"), []byte("\r\n"))
 		c.records = []profile.Record{local}
 		require.Nil(t, session.localRecord(v.History[1]))
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
 	})
 }
 

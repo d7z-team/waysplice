@@ -242,15 +242,24 @@ func TestDefaultRouteStatusWhileEditing(t *testing.T) {
 	require.Len(t, c.subscribers, n)
 }
 
+func editorDeployment(t *testing.T, auth waysplice.AuthOptions, config string) service.Profile {
+	t.Helper()
+	files, err := demo.CredentialFiles(auth)
+	require.NoError(t, err)
+	return service.Profile{
+		Config: []byte(config), Root: files["pki/root.pem"], Key: files["pki/node.key"],
+		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
+	}
+}
+
 func TestPolicyWriteFailure(t *testing.T) {
 	for _, category := range []profile.Category{profile.Firewall, profile.Paths} {
 		t.Run(string(category), func(t *testing.T) {
 			c := editingClient(t)
 			opts, err := demo.NodeOptions(demo.NewHost(2))
 			require.NoError(t, err)
-			files, err := demo.CredentialFiles(opts[0].Auth)
-			require.NoError(t, err)
-			c.records[0].Profile = service.Profile{Mode: service.ModeVPN, Config: []byte("{}"), Root: files["pki/root.pem"], Key: files["pki/node.key"], Node: files["pki/node.pem"], Grant: files["pki/grant.pem"]}
+			c.records[0].Profile = editorDeployment(t, opts[0].Auth, "{}")
+			c.records[0].Profile.Mode = service.ModeVPN
 			c.records[0].Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
 			old := c.records[0]
 			c.commands = make(chan platform.Command, 1)
@@ -374,6 +383,25 @@ func TestDeploymentConflictKeepsBothSourcesUntilConfirmed(t *testing.T) {
 	require.Equal(t, rec, c.records[0])
 }
 
+func TestConsecutiveSaveFeedback(t *testing.T) {
+	for _, tt := range []struct {
+		elapsed time.Duration
+		visible bool
+	}{{time.Second, true}, {2 * time.Second, false}} {
+		synctest.Test(t, func(t *testing.T) {
+			testApp(t)
+			label, notify := newFeedback()
+			notify("first")
+			time.Sleep(time.Second)
+			notify("second")
+			time.Sleep(tt.elapsed)
+			synctest.Wait()
+			require.Equal(t, "second", label.Text)
+			require.Equal(t, tt.visible, label.Visible())
+		})
+	}
+}
+
 func TestDetailsRefreshAfterNestedSave(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := editingClient(t)
@@ -388,19 +416,15 @@ func TestDetailsRefreshAfterNestedSave(t *testing.T) {
 		saved := original
 		saved.Info.GrantExpires = saved.Info.NodeExpires
 		saved.Profile.Mode, saved.Info.Mode = service.ModeForward, service.ModeForward
-		saved.Info.Entrypoints = []string{"tcp://192.0.2.1:8080"}
-		saved.Profile.Entrypoints = &saved.Info.Entrypoints
+		saved.Profile.Overrides.DenyPeers = []waysplice.PeerID{{1}}
 		c.confirmImport(saved, &original, true)
 		require.True(t, c.page.beginSave())
 		c.recordSaved(saved)
-		time.Sleep(2 * time.Second)
-		synctest.Wait()
 		require.Same(t, page, c.page)
 		require.Contains(t, labelText(c.nav.sidebar), c.T("network.forward"))
 		require.NotContains(t, labelText(c.nav.sidebar), c.T("label.expired"))
-		require.Contains(t, labelText(page.content), saved.Info.Entrypoints[0])
-		test.Tap(button(t, page.content, c.T("identity.peers")))
-		require.Contains(t, labelText(c.page.content), saved.Info.Entrypoints[0])
+		test.Tap(button(t, page.content, c.T("deny.title")))
+		require.Contains(t, labelText(c.page.content), saved.Profile.Overrides.DenyPeers[0].String())
 		c.popPages(page.parent)
 		c.history.failure = errors.New("uplink unavailable")
 		c.notify()
@@ -430,4 +454,150 @@ func TestReimportRestoresLocalChanges(t *testing.T) {
 	require.False(t, e.submit.Disabled())
 	choices[0].SetSelected(c.T("settings.local"))
 	require.False(t, e.dirty())
+}
+
+func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		host := demo.NewHost(2)
+		host.CertificateRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
+		options, err := demo.NodeOptions(host)
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "transport: {listen: {automatic: true}}\nstatic_peers: ['udp://192.0.2.5:4242']"), nil)
+		require.NoError(t, err)
+		require.NoError(t, c.store.Save(&rec))
+		c.records = []profile.Record{rec}
+		c.selectNetwork(rec.ID)
+		tap := func(key string) { test.Tap(button(t, c.page.content, c.T(key))) }
+		c.paths(rec.ID)
+		tapRow(t, c.page.content, c.T("paths.listen"))
+		mode := controls[*widget.RadioGroup](c.page.content)[0]
+		mode.SetSelected(c.T("listen.outbound"))
+		test.Tap(c.page.submit)
+		require.Equal(t, c.T("paths.udp"), c.page.message.Text)
+		mode.SetSelected(c.T("listen.explicit"))
+		for _, text := range []string{"udp://0.0.0.0:0", "tcp://[2001:db8::1]:4242"} {
+			tap("action.add")
+			controls[*formEntry](c.page.content)[0].SetText(text)
+			submitPage(t, c)
+		}
+		submitPage(t, c)
+		tapRow(t, c.page.content, c.T("publish.title"))
+		tap("action.add")
+		controls[*formEntry](c.page.content)[0].SetText("udp://192.0.2.9:4242")
+		submitPage(t, c)
+		controls[*widget.Check](c.page.content)[0].SetChecked(true)
+		submitPage(t, c)
+		tapRow(t, c.page.content, c.T("relay.title"))
+		controls[*widget.Check](c.page.content)[0].SetChecked(true)
+		submitPage(t, c)
+		c.popPages(nil)
+		c.routes(c.records[0], "Routes")
+		tapRow(t, c.page.content, c.T("announce.title"))
+		controls[*formEntry](c.page.content)[0].SetText("192.0.3.0/25")
+		test.Tap(c.page.submit)
+		require.Contains(t, c.page.message.Text, "192.0.3.0/25")
+		controls[*formEntry](c.page.content)[0].SetText("192.0.2.0/25")
+		controls[*widget.CheckGroup](c.page.content)[0].SetSelected([]string{"10.13.0.200"})
+		submitPage(t, c)
+		tapRow(t, c.page.content, c.T("delivery.title"))
+		controls[*widget.Check](c.page.content)[1].SetChecked(true)
+		subscriptions := controls[*formEntry](c.page.content)[0]
+		subscriptions.SetText("ff00::1")
+		test.Tap(c.page.submit)
+		require.Equal(t, c.T("delivery.invalid"), c.page.message.Text)
+		subscriptions.SetText("239.1.1.1, ff05::1 239.1.1.1")
+		submitPage(t, c)
+		submitPage(t, c)
+		c.denyPeers(c.records[0], waysplice.PeerID{4})
+		submitPage(t, c)
+		c.advanced(c.records[0])
+		controls[*formEntry](c.page.content)[0].SetText("1200")
+		test.Tap(c.page.submit)
+		require.Equal(t, c.T("advanced.mtuRange"), c.page.message.Text)
+		controls[*formEntry](c.page.content)[0].SetText("1400")
+		accordion := controls[*widget.Accordion](c.page.content)[0]
+		accordion.Open(0)
+		controls[*formEntry](accordion.Items[0].Detail)[0].SetText("1500")
+		controls[*widget.Select](accordion.Items[0].Detail)[0].SetSelected("ms")
+		accordion.Open(1)
+		controls[*formEntry](accordion.Items[1].Detail)[3].SetText("3")
+		controls[*widget.Select](accordion.Items[1].Detail)[0].SetSelected("KiB/s")
+		accordion.Open(2)
+		controls[*widget.CheckGroup](accordion.Items[2].Detail)[0].SetSelected([]string{"X25519"})
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		s := saved[0].Settings()
+		require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, s.Listen.UDP)
+		require.Equal(t, []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:4242")}, s.Listen.TCP)
+		require.True(t, s.Publication.Hide)
+		require.Len(t, s.Publication.UDP, 1)
+		require.True(t, s.Relay)
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, s.Announcements.Prefixes)
+		require.Equal(t, host.AnycastIPs, s.Announcements.AnycastIPs)
+		require.Len(t, s.Delivery.Groups, 2)
+		require.Equal(t, []waysplice.PeerID{{4}}, s.DenyPeers)
+		require.Equal(t, uint32(1400), s.MTU)
+		require.Equal(t, 1500*time.Millisecond, s.Timing.DialTimeout)
+		require.Equal(t, 3072, s.Limits.BytesPerSecond)
+		require.Equal(t, []string{"X25519"}, s.TLS.CurvePreferences)
+	})
+}
+
+func TestUpdateResolvesListenerAndGrantConflicts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		root, ca, err := demo.NewIssuers()
+		require.NoError(t, err)
+		host := demo.NewHost(2)
+		issue := func(config string) service.Profile {
+			t.Helper()
+			nodes, err := demo.NodeOptionsWithIssuers(root, ca, host)
+			require.NoError(t, err)
+			return editorDeployment(t, nodes[0].Auth, config)
+		}
+		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
+		previous, err := profile.ImportProfile(t.Context(), issue("{}"), nil)
+		require.NoError(t, err)
+		previous.Profile.Overrides.Listen = &service.ListenerConfig{}
+		previous.Profile.Overrides.Announcements = &service.RouteAnnouncements{AnycastIPs: host.AnycastIPs}
+		previous.Profile.Forwards = []service.ForwardRule{{Direction: service.ForwardMeshToHost, Protocol: "tcp", Listen: "10.13.0.200:80", Target: "127.0.0.1:8080"}}
+		require.NoError(t, previous.Inspect(t.Context()))
+		require.NoError(t, c.store.Save(&previous))
+		c.records = []profile.Record{previous}
+		c.selectNetwork(previous.ID)
+		host.AnycastIPs = nil
+		deployment := issue("transport: {listen: {automatic: true}}\nstatic_peers: ['udp://192.0.2.3:4242']")
+		deployment.Key = nil
+		next, err := previous.UpdateProfile(t.Context(), deployment)
+		require.NoError(t, err)
+		c.confirmImport(next, &previous, true)
+		choices := controls[*widget.Select](c.page.content)
+		require.Len(t, choices, 3)
+		for _, choice := range choices {
+			require.Equal(t, -1, choice.SelectedIndex())
+			choice.SetSelectedIndex(0)
+		}
+		test.Tap(c.page.submit)
+		require.Contains(t, c.page.message.Text, c.T("paths.udp"))
+		require.Contains(t, c.page.message.Text, "10.13.0.200")
+		for _, choice := range choices {
+			choice.SetSelectedIndex(1)
+		}
+		require.Contains(t, labelText(c.page.content), c.T("paths.automatic"))
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, previous.Profile.Key, saved[0].Profile.Key)
+		require.Equal(t, deployment.Grant, saved[0].Profile.Grant)
+		require.True(t, saved[0].Settings().Listen.Automatic)
+		require.Empty(t, saved[0].Profile.Forwards)
+		require.Empty(t, saved[0].Info.AnycastIPs)
+	})
 }

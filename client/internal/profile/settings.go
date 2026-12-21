@@ -4,84 +4,16 @@ import (
 	"bytes"
 	"context"
 	"net/netip"
-	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/service"
 )
-
-// DNS is a client override and is excluded from single-node deployments.
-type DNS struct {
-	Servers []string
-	Search  []string `yaml:",omitempty"`
-}
-
-var domainLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
-
-func SearchDomain(raw string) (string, error) {
-	name := strings.ToLower(strings.TrimSuffix(raw, "."))
-	if len(name) > 253 || strings.Trim(name, "0123456789.") == "" {
-		return "", i18n.Problem{Code: "error.domain", Value: raw}
-	}
-	for label := range strings.SplitSeq(name, ".") {
-		if !domainLabel.MatchString(label) {
-			return "", i18n.Problem{Code: "error.domain", Value: raw}
-		}
-	}
-
-	return name, nil
-}
-
-func DNSServer(raw string, routes []netip.Prefix) (string, error) {
-	ip, err := netip.ParseAddr(raw)
-	if err != nil || !ip.IsGlobalUnicast() || ip.Is4In6() || ip.Zone() != "" {
-		return "", i18n.Problem{Code: "error.dnsAddress", Value: raw}
-	}
-	if !slices.ContainsFunc(routes, func(p netip.Prefix) bool { return p.Contains(ip) }) {
-		return "", i18n.Problem{Code: "error.dnsRoute", Value: ip.String()}
-	}
-	return ip.String(), nil
-}
-
-// Validate also runs in the privileged host against the actual interface routes.
-func (d DNS) Validate(routes []netip.Prefix) (DNS, error) {
-	if len(d.Search) > 0 && len(d.Servers) == 0 {
-		return DNS{}, i18n.Problem{Code: "error.dnsRequired"}
-	}
-	normalize := func(values []string, parse func(string) (string, error)) ([]string, error) {
-		var out []string
-		seen := make(map[string]bool, len(values))
-		for _, raw := range values {
-			v, err := parse(raw)
-			if err != nil {
-				return nil, err
-			}
-			if !seen[v] {
-				seen[v] = true
-				out = append(out, v)
-			}
-		}
-		return out, nil
-	}
-	servers, err := normalize(d.Servers, func(raw string) (string, error) { return DNSServer(raw, routes) })
-	if err != nil {
-		return DNS{}, err
-	}
-	search, err := normalize(d.Search, SearchDomain)
-	if err != nil {
-		return DNS{}, err
-	}
-	return DNS{Servers: servers, Search: search}, nil
-}
-
-func (d DNS) equal(other DNS) bool {
-	return slices.Equal(d.Servers, other.Servers) && slices.Equal(d.Search, other.Search)
-}
 
 type Change uint8
 
@@ -95,7 +27,7 @@ const (
 
 // ChangeTo reports how a running network must apply the draft's effective settings.
 func (r Record) ChangeTo(next Record) Change {
-	if len(r.Info.StartupChanges(next.Info)) != 0 || r.Profile.Mode != next.Profile.Mode ||
+	if r.Profile.Mode != next.Profile.Mode ||
 		!sets.Equal(r.Entrypoints(), next.Entrypoints()) || !sets.Equal(r.Imports(), next.Imports()) {
 		return Reconnect
 	}
@@ -104,9 +36,25 @@ func (r Record) ChangeTo(next Record) Change {
 		return Reconnect
 	}
 
+	a, b := r.Settings(), next.Settings()
+	if !a.Delivery.Multicast && !b.Delivery.Multicast {
+		a.Delivery.Groups, b.Delivery.Groups = nil, nil
+	}
+	if a.Publication.Hide && b.Publication.Hide {
+		a.Publication.Endpoints, b.Publication.Endpoints = service.Endpoints{}, service.Endpoints{}
+	}
+	if !sets.Equal(a.DenyPeers, b.DenyPeers) {
+		return Reconnect
+	}
+	for _, category := range nodeCategories {
+		if nodeDiffers(category, &a, &b) {
+			return Reconnect
+		}
+	}
+
 	// The host can apply one live change at a time.
 	change := SaveOnly
-	if !bytes.Equal(r.Profile.Node, next.Profile.Node) || !bytes.Equal(r.Profile.Grant, next.Profile.Grant) {
+	if !samePEM(r.Profile.Node, next.Profile.Node) || !samePEM(r.Profile.Grant, next.Profile.Grant) {
 		change = ReplaceCertificates
 	}
 	if !r.Paths().Equal(next.Paths()) {
@@ -167,6 +115,15 @@ func (r Record) Filter() *firewall.Config {
 // Edited compares persisted choices, including overrides that are currently inactive.
 func (r Record) Edited(next Record) bool {
 	a, b := r.Profile, next.Profile
+	if !sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) {
+		return true
+	}
+	before, after := r.categorySettings(), next.categorySettings()
+	for _, category := range nodeCategories {
+		if nodeDiffers(category, &before, &after) {
+			return true
+		}
+	}
 	return r.Name != next.Name || a.Mode != b.Mode || !r.DNS.equal(next.DNS) ||
 		!bytes.Equal(a.Config, b.Config) || !bytes.Equal(a.Node, b.Node) || !bytes.Equal(a.Grant, b.Grant) ||
 		!slices.Equal(a.Forwards, b.Forwards) || !a.Firewall.Equal(b.Firewall) || a.DisableFirewall != b.DisableFirewall ||
@@ -178,41 +135,80 @@ func (r Record) Edited(next Record) bool {
 type Category string
 
 const (
-	Mode        Category = "settings.mode"
-	Forwards    Category = "network.forward"
-	Entrypoints Category = "identity.peers"
-	Routes      Category = "network.routes"
-	Paths       Category = "lookup.pathPolicy"
-	Firewall    Category = "network.firewall"
+	Mode          Category = "settings.mode"
+	Forwards      Category = "network.forward"
+	Entrypoints   Category = "identity.peers"
+	Routes        Category = "network.routes"
+	Paths         Category = "lookup.pathPolicy"
+	Firewall      Category = "network.firewall"
+	Listen        Category = "paths.listen"
+	Publication   Category = "publish.title"
+	Relay         Category = "relay.title"
+	Announcements Category = "announce.title"
+	Delivery      Category = "delivery.title"
+	MTU           Category = "advanced.mtu"
+	Timing        Category = "advanced.timing"
+	Limits        Category = "advanced.limits"
+	TLS           Category = "advanced.tls"
 )
 
-var categories = [...]Category{Mode, Forwards, Entrypoints, Routes, Paths, Firewall}
+var (
+	nodeCategories = []Category{Listen, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS}
+	categories     = slices.Concat([]Category{Mode, Forwards, Entrypoints, Routes, Paths, Firewall}, nodeCategories)
+)
 
-func (r *Record) differs(category Category, next *Record) bool {
+func (r Record) Settings() service.NodeSettings {
+	return r.Base.Settings(r.Profile.Overrides)
+}
+
+// The local deny list is independent of the inherited list and has no restore category.
+func (r Record) categorySettings() service.NodeSettings {
+	o := r.Profile.Overrides
+	o.DenyPeers = nil
+	return r.Base.Settings(o)
+}
+
+func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 	switch category {
-	case Mode:
-		return r.Profile.Mode != next.Profile.Mode
-	case Forwards:
-		return !slices.Equal(r.Profile.Forwards, next.Profile.Forwards)
-	case Entrypoints:
-		return !slices.Equal(r.Entrypoints(), next.Entrypoints())
-	case Routes:
-		return !slices.Equal(r.Imports(), next.Imports())
-	case Paths:
-		return !r.Paths().Equal(next.Paths())
-	case Firewall:
-		return !r.Filter().Equal(next.Filter())
+	case Listen:
+		return !a.Listen.Equal(&b.Listen)
+	case Publication:
+		return a.Publication.Hide != b.Publication.Hide || !a.Publication.SameAddresses(&b.Publication.Endpoints)
+	case Relay:
+		return a.Relay != b.Relay
+	case Announcements:
+		return !slices.Equal(a.Announcements.Prefixes, b.Announcements.Prefixes) || !slices.Equal(a.Announcements.AnycastIPs, b.Announcements.AnycastIPs)
+	case Delivery:
+		return a.Delivery.Broadcast != b.Delivery.Broadcast || a.Delivery.Multicast != b.Delivery.Multicast || !slices.Equal(a.Delivery.Groups, b.Delivery.Groups)
+	case MTU:
+		return a.MTU != b.MTU
+	case Timing:
+		return a.Timing != b.Timing
+	case Limits:
+		return a.Limits != b.Limits
+	case TLS:
+		return a.TLS.ALPN != b.TLS.ALPN || !slices.Equal(a.TLS.CurvePreferences, b.TLS.CurvePreferences)
 	}
 	return false
 }
 
-// Differences compares effective deployment settings, including inactive forwards.
+// Differences compares deployment choices, including inactive settings.
 func (r Record) Differences(next Record) []Category {
 	var out []Category
-	for _, category := range categories {
-		if r.differs(category, &next) {
-			out = append(out, category)
+	add := func(key Category, changed bool) {
+		if changed {
+			out = append(out, key)
 		}
+	}
+	add(Mode, r.Profile.Mode != next.Profile.Mode)
+	add(Forwards, !slices.Equal(r.Profile.Forwards, next.Profile.Forwards))
+	add(Entrypoints, !slices.Equal(r.Entrypoints(), next.Entrypoints()))
+	add(Routes, !slices.Equal(r.Imports(), next.Imports()))
+	add(Paths, !r.Paths().Equal(next.Paths()))
+	add(Firewall, !r.Filter().Equal(next.Filter()))
+	before, after := r.categorySettings(), next.categorySettings()
+	for _, category := range nodeCategories {
+		add(category, nodeDiffers(category, &before, &after))
 	}
 	return out
 }
@@ -221,6 +217,7 @@ func (r Record) Imported() Record {
 	for _, k := range categories {
 		r.Restore(k)
 	}
+	r.Profile.Overrides.DenyPeers = nil
 	r.Info = r.Base
 	return r
 }
@@ -240,6 +237,24 @@ func (r *Record) Restore(category Category) {
 	case Firewall:
 		r.Profile.Firewall = nil
 		r.Profile.DisableFirewall = false
+	case Listen:
+		r.Profile.Overrides.Listen = nil
+	case Publication:
+		r.Profile.Overrides.Publication = nil
+	case Relay:
+		r.Profile.Overrides.Relay = nil
+	case Announcements:
+		r.Profile.Overrides.Announcements = nil
+	case Delivery:
+		r.Profile.Overrides.Delivery = nil
+	case MTU:
+		r.Profile.Overrides.MTU = nil
+	case Timing:
+		r.Profile.Overrides.Timing = nil
+	case Limits:
+		r.Profile.Overrides.Limits = nil
+	case TLS:
+		r.Profile.Overrides.TLS = nil
 	}
 }
 
@@ -259,18 +274,46 @@ func (r Record) Deployment() *service.Profile {
 	if p.DisableFirewall {
 		p.Firewall = nil
 	}
+	if d := p.Overrides.Delivery; d != nil && !d.Multicast && len(d.Groups) > 0 {
+		active := *d
+		active.Groups = nil
+		p.Overrides.Delivery = &active
+	}
 	return &p
 }
 
-// Inactive firewall rules are stored locally but omitted from the deployment.
-func (r Record) checkedDeployment() (*service.Profile, error) {
+func ValidateSubscriptions(groups []netip.Addr) error {
+	for _, group := range groups {
+		if !packet.ValidMulticastGroup(group) {
+			return i18n.Problem{Code: "delivery.invalid"}
+		}
+	}
+	return nil
+}
+
+func (r *Record) checkedDeployment() (*service.Profile, error) {
+	if r.Profile.Overrides.Active() {
+		base, edited := r.Base.Settings(service.NodeOverrides{}), r.categorySettings()
+		for _, category := range nodeCategories {
+			if !nodeDiffers(category, &base, &edited) {
+				r.Restore(category)
+			}
+		}
+	}
+	if d := r.Profile.Overrides.Delivery; d != nil && !d.Multicast {
+		if err := ValidateSubscriptions(d.Groups); err != nil {
+			return nil, err
+		}
+	}
 	if r.Profile.DisableFirewall && r.Profile.Firewall != nil {
 		if _, err := firewall.Compile(r.Profile.Firewall); err != nil {
 			return nil, err
 		}
 	}
 	p := r.Deployment()
-	if err := p.CheckArchiveSize(); err != nil {
+	data, err := p.ExportYAML()
+	clear(data)
+	if err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -294,14 +337,13 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 			r.Restore(Forwards)
 		}
 	}
-	// Resolve the mode before excluding dormant forwarding rules from the archive.
 	deployment, err := r.checkedDeployment()
 	if err != nil {
 		return err
 	}
 	p, info := r.Profile, r.Base
 	if !fresh || p.Mode != info.Mode || !slices.Equal(p.Forwards, info.Forwards) || p.Entrypoints != nil || p.Imports != nil ||
-		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall {
+		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall || p.Overrides.Active() {
 		info, err = inspectProfile(ctx, deployment)
 		if err != nil {
 			return err
@@ -324,5 +366,49 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 		}
 	}
 	r.Info, r.DNS = info, dns
+	return nil
+}
+
+// ValidateAnnouncements also checks saved forwarding rules while VPN mode is active.
+func (r Record) ValidateAnnouncements() error {
+	info := r.Info
+	a := r.Settings().Announcements
+	for _, p := range a.Prefixes {
+		if !info.Member.AllowsRoute(p) {
+			return i18n.Problem{Code: "announce.denied", Value: p.String()}
+		}
+	}
+	for _, ip := range a.AnycastIPs {
+		if !slices.Contains(info.Member.AnycastIPs, ip) {
+			return i18n.Problem{Code: "announce.denied", Value: ip.String()}
+		}
+	}
+	info.AnycastIPs = a.AnycastIPs
+	if err := info.ValidateForwards(r.Profile.Forwards); err != nil {
+		return i18n.Problem{Code: "announce.forward", Value: err.Error()}
+	}
+	return nil
+}
+
+func (r Record) ValidateListeners() error {
+	l := r.Settings().Listen
+	if l.Automatic {
+		return nil
+	}
+	if r.Profile.Mode == service.ModeVPN {
+		for _, ep := range l.List() {
+			if p := ep.Address.Port(); p > 0 && p < 1024 {
+				return i18n.Problem{Code: "listen.port"}
+			}
+		}
+	}
+	for _, entry := range r.Entrypoints() {
+		if raw, udp := strings.CutPrefix(entry, "udp://"); udp {
+			ap, err := netip.ParseAddrPort(raw)
+			if err != nil || !l.SupportsUDP(ap.Addr()) {
+				return i18n.Problem{Code: "paths.udp"}
+			}
+		}
+	}
 	return nil
 }

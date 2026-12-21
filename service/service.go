@@ -1,7 +1,8 @@
-// Package service runs a mesh node from standalone YAML, a deployment archive or an in-memory profile.
+// Package service runs a mesh node from YAML or an in-memory profile.
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -24,7 +25,7 @@ import (
 
 // Options connects a deployment to its host. The zero value uses the system network.
 type Options struct {
-	// Profile supplies an immutable, self-contained deployment at start and reload.
+	// Profile supplies one immutable deployment snapshot per Check, Start or Reload.
 	// In this mode path is unused and no paths from the deployment are opened.
 	Profile func() *Profile
 	// KeyPassword is called when Check, Start or Reload loads an encrypted node key.
@@ -37,7 +38,7 @@ type Options struct {
 	SocketPath    string
 	Diagnostics   io.Writer
 	// OpenInterface is required for external mode in standalone YAML.
-	// For an archived or in-memory VPN profile it replaces the native TUN device.
+	// In vpn mode it replaces the native TUN device.
 	// Each Read or Write transfers one IP datagram without a link header. Close
 	// must unblock concurrent I/O. The service owns the device on success.
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
@@ -84,7 +85,7 @@ func Check(ctx context.Context, path string, opts Options) error {
 	}
 	node, _, err := c.prepare(ctx, true)
 	if err != nil {
-		return fmt.Errorf("%s: %w", c.path, err)
+		return fmt.Errorf("%s: %w", cmp.Or(c.path, profileConfig), err)
 	}
 	defer node.Close()
 	if c.Interface.Mode == "tun" {
@@ -93,14 +94,13 @@ func Check(ctx context.Context, path string, opts Options) error {
 		_, err = node.LinkMTU(c.Interface.MTU)
 	}
 	if err != nil {
-		return fmt.Errorf("%s: %w", c.path, err)
+		return fmt.Errorf("%s: %w", cmp.Or(c.path, profileConfig), err)
 	}
 	c.logger.Printf("configuration valid for %s", node.ID())
 	return context.Cause(ctx)
 }
 
 // Start returns once the service is running. Canceling ctx stops it.
-// It reads a complete archive for .waysplice and .zip paths and YAML otherwise.
 // Options.Profile overrides path. Check Status for the node's current authorization.
 func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	c, err := loadConfig(path, opts)
@@ -113,7 +113,7 @@ func Start(ctx context.Context, path string, opts Options) (*Service, error) {
 	go func() {
 		s.err = s.run(ready)
 		if s.err != nil {
-			s.err = fmt.Errorf("%s: %w", c.path, s.err)
+			s.err = fmt.Errorf("%s: %w", cmp.Or(c.path, profileConfig), s.err)
 		}
 		cancel(s.err)
 		close(s.done)

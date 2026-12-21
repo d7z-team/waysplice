@@ -72,24 +72,3 @@ func Required(cmd *cobra.Command, names ...string) {
 		}
 	}
 }
-
-func Output(cmd *cobra.Command, value *string, stdout bool) {
-	fallback := ""
-	usage := "new output file"
-	if stdout {
-		fallback = "-"
-		usage += " or - for stdout"
-	}
-	cmd.Flags().StringVar(value, "out", fallback, usage)
-	if err := cmd.RegisterFlagCompletionFunc("out", func(_ *cobra.Command, _ []string, prefix string) ([]string, cobra.ShellCompDirective) {
-		if stdout && prefix == "-" {
-			return []string{"-"}, cobra.ShellCompDirectiveNoFileComp
-		}
-		return nil, cobra.ShellCompDirectiveFilterDirs
-	}); err != nil {
-		panic(err)
-	}
-	if !stdout {
-		Required(cmd, "out")
-	}
-}

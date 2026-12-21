@@ -15,41 +15,32 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type credentialFiles struct {
-	RootCA string `yaml:"root_ca,omitempty"`
-	Cert   string `yaml:",omitempty"`
-	Key    string `yaml:",omitempty"`
-	Grant  string `yaml:",omitempty"`
-}
-
 type trustSettings struct {
 	DenyPeers        []waysplice.PeerID `yaml:"deny_peers,omitempty"`
 	DenyCertificates []string           `yaml:"deny_certificates,omitempty"`
 }
 
 type settings struct {
-	nodeFields `yaml:",inline"`
-	PathPolicy yaml.Node `yaml:"path_policy"`
-	Firewall   yaml.Node
-	path       string
-	portable   bool
-	policyMark uint32
+	pki             credentialSources
+	credentialsOnly bool
+	nodeFields      `yaml:",inline"`
+	PathPolicy      yaml.Node `yaml:"path_policy"`
+	Firewall        yaml.Node
+	path            string
+	vpn             bool
+	policyMark      uint32
 }
 
 // Raw policy fields stay separate so reload can validate each one independently.
 type nodeFields struct {
-	PKI                 credentialFiles `yaml:",omitempty"`
-	Trust               trustSettings   `yaml:",omitempty"`
-	MaxSessions         int             `yaml:"max_sessions,omitempty"`
-	MaxCircuits         int             `yaml:"max_circuits,omitempty"`
-	CircuitsPerNeighbor int             `yaml:"circuits_per_neighbor,omitempty"`
-	BytesPerSecond      int             `yaml:"bytes_per_second,omitempty"`
-	Management          bool            `yaml:"management,omitempty"`
-	StaticPeers         []string        `yaml:"static_peers,omitempty"`
-	Relay               bool            `yaml:"relay,omitempty"`
-	AnycastIPs          []netip.Addr    `yaml:"anycast_ips,omitempty"`
-	Broadcast           bool            `yaml:"broadcast,omitempty"`
-	Multicast           struct {
+	Trust       trustSettings `yaml:",omitempty"`
+	Capacity    `yaml:",inline"`
+	Management  bool         `yaml:"management,omitempty"`
+	StaticPeers []string     `yaml:"static_peers,omitempty"`
+	Relay       bool         `yaml:"relay,omitempty"`
+	AnycastIPs  []netip.Addr `yaml:"anycast_ips,omitempty"`
+	Broadcast   bool         `yaml:"broadcast,omitempty"`
+	Multicast   struct {
 		Enabled bool         `yaml:",omitempty"`
 		Groups  []netip.Addr `yaml:",omitempty"`
 	} `yaml:",omitempty"`
@@ -65,13 +56,12 @@ type nodeFields struct {
 		Accept    waysplice.ImportedRoutes `yaml:",omitempty"`
 	} `yaml:"routes,omitempty"`
 	Transport struct {
-		Listen           *endpoints `yaml:",omitempty"`
-		Advertise        endpoints  `yaml:",omitempty"`
-		HideEndpoints    bool       `yaml:"hide_endpoints,omitempty"`
-		Interface        string     `yaml:",omitempty"`
-		SocketMark       uint32     `yaml:"socket_mark,omitempty"`
-		ALPN             string     `yaml:",omitempty"`
-		CurvePreferences []string   `yaml:"curve_preferences,omitempty"`
+		Listen        *ListenerConfig `yaml:",omitempty"`
+		Advertise     Endpoints       `yaml:",omitempty"`
+		HideEndpoints bool            `yaml:"hide_endpoints,omitempty"`
+		Interface     string          `yaml:",omitempty"`
+		SocketMark    uint32          `yaml:"socket_mark,omitempty"`
+		TLSOptions    `yaml:",inline"`
 	} `yaml:",omitempty"`
 	Probe struct {
 		Interval         time.Duration `yaml:",omitempty"`

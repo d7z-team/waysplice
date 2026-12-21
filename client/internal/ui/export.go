@@ -56,39 +56,27 @@ func (c *client) copyAndExport(copyLabel, exportLabel, filename string, value fu
 	return container.New(&actionLayout{equal: true}, copyButton, export)
 }
 
-func (c *client) exportProfile(rec profile.Record) {
-	options := widget.NewRadioGroup([]string{c.T("export.yaml"), c.T("export.archive")}, nil)
-	options.Required = true
-	options.SetSelected(options.Options[0])
-	warning := bodyText(c.T("export.secret"))
+func (c *client) exportProfile(rec profile.Record, clipboard bool) {
+	warning := c.T("export.secret")
 	if rec.Locked() {
-		warning.SetText(c.T("export.encrypted"))
+		warning = c.T("export.encrypted")
 	}
-	warning.Importance = widget.WarningImportance
-	warning.Hide()
-	d := c.newDialog(c.T("export.title"), c.T("action.save"), container.NewVBox(options, warning))
-	options.OnChanged = func(string) {
-		if options.Selected == options.Options[1] {
-			warning.Show()
-			d.submit.SetText(c.T("export.withKey"))
-		} else {
-			warning.Hide()
-			d.submit.SetText(c.T("action.save"))
-		}
-		d.reflow()
+	name, caption := workspace.PortableName(rec.Name)+".yml", c.T("export.title")
+	if clipboard {
+		name, caption = "", c.T("export.copy")
+		warning += "\n" + c.T("export.clipboard")
 	}
-	d.submit.OnTapped = func() {
-		d.close()
-		p := rec.Deployment()
-		if options.Selected == options.Options[1] {
-			c.prepareExport(workspace.PortableName(rec.Name)+".waysplice", true, p.ExportArchive)
-		} else {
-			c.prepareExport("node.yml", false, p.ExportYAML)
-		}
-	}
-	d.show()
+	c.confirm(warning, caption, func() { c.prepareExport(name, true, rec.Deployment().ExportYAML) })
 }
 
+func (c *client) publicYAML(title, name string, build func() ([]byte, error)) fyne.CanvasObject {
+	return container.NewVBox(heading(title), container.New(&actionLayout{equal: true},
+		action(c.T("action.copy"), theme.ContentCopyIcon(), func() { c.prepareExport("", false, build) }),
+		action(c.T("action.save"), theme.DocumentSaveIcon(), func() { c.prepareExport(name+".yml", false, build) }),
+	))
+}
+
+// An empty name sends the same generated document to the clipboard.
 func (c *client) prepareExport(name string, private bool, build func() ([]byte, error)) {
 	if c.busy {
 		return
@@ -100,6 +88,12 @@ func (c *client) prepareExport(name string, private bool, build func() ([]byte, 
 		fyne.Do(func() {
 			c.setBusy(false)
 			if c.page == page && err == nil {
+				if name == "" {
+					c.app.Clipboard().SetContent(string(data))
+					clear(data)
+					c.showFeedback("action.copied")
+					return
+				}
 				c.saveFile(name, data, private)
 				return
 			}

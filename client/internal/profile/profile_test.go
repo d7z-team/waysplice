@@ -1,7 +1,6 @@
 package profile
 
 import (
-	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"crypto/x509"
@@ -12,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
@@ -22,6 +22,7 @@ import (
 	"gopkg.d7z.net/waysplice/service"
 
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v3"
 )
 
 func deploymentFiles(t *testing.T) map[string][]byte {
@@ -33,18 +34,18 @@ func deploymentFiles(t *testing.T) map[string][]byte {
 	return files
 }
 
-func archive(t *testing.T, files map[string][]byte) *bytes.Buffer {
+func deploymentYAML(t *testing.T, files map[string][]byte) *bytes.Reader {
 	t.Helper()
-	var buf bytes.Buffer
-	writer := zip.NewWriter(&buf)
-	for name, data := range files {
-		w, err := writer.Create(name)
-		require.NoError(t, err)
-		_, err = w.Write(data)
-		require.NoError(t, err)
+	settings := files["node.yml"]
+	fields := make(map[string]string)
+	for name, key := range map[string]string{"pki/root.pem": "root_ca", "pki/node.pem": "cert", "pki/grant.pem": "grant", "pki/node.key": "key"} {
+		if data := files[name]; len(data) > 0 {
+			fields[key] = string(data)
+		}
 	}
-	require.NoError(t, writer.Close())
-	return &buf
+	header, err := yaml.Marshal(map[string]any{"pki": fields})
+	require.NoError(t, err)
+	return bytes.NewReader(append(header, settings...))
 }
 
 func TestEnrollmentAndReplacement(t *testing.T) {
@@ -78,17 +79,8 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	}
 	files := sign("Dev")
 	files["pki/root.pem"] = encode(root.Chain[0])
-	files["node.yml"] = []byte("{}")
-	// A signed package that fits exactly must leave room for the local key.
-	total := 0
-	for _, part := range files {
-		total += len(part)
-	}
-	files["node.yml"] = append(files["node.yml"], bytes.Repeat([]byte(" "), (2<<20)-total)...)
-	_, err = Import(t.Context(), archive(t, files), &entries[0])
-	require.ErrorIs(t, err, service.ErrProfileTooLarge)
-	files["node.yml"] = []byte("{}")
-	rec, err := Import(t.Context(), archive(t, files), &entries[0])
+	files["node.yml"] = []byte("interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n")
+	rec, err := Import(t.Context(), deploymentYAML(t, files), &entries[0])
 	require.NoError(t, err)
 	require.Empty(t, rec.CSR)
 	require.Equal(t, pending.ID, rec.ID)
@@ -99,7 +91,7 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	rec.Profile.Forwards = []service.ForwardRule{{Direction: "mesh_to_host", Protocol: "udp", Listen: ":53", Target: "127.0.0.1:5353"}}
 	replacement := sign("Ops")
 	replacement["pki/root.pem"] = bytes.ReplaceAll(rec.Profile.Root, []byte("\n"), []byte("\r\n"))
-	next, err := Import(t.Context(), archive(t, replacement), &rec)
+	next, err := Import(t.Context(), deploymentYAML(t, replacement), &rec)
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, next.Info.Member.Groups)
 	require.Equal(t, rec.DNS, next.DNS)
@@ -111,7 +103,7 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, loaded[0].Info.Member.Groups)
 	files["node.yml"] = []byte("relay: true")
-	_, err = Import(t.Context(), archive(t, files), &next)
+	_, err = Import(t.Context(), deploymentYAML(t, files), &next)
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.configChanged"})
 	require.NoError(t, store.Delete(next))
 	loaded, err = store.Load(t.Context())
@@ -119,13 +111,12 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	require.Empty(t, loaded)
 }
 
-func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
+func TestImportBoundariesAndStoreRecovery(t *testing.T) {
 	opts, err := demo.NodeOptions(demo.NewHost(1))
 	require.NoError(t, err)
 	files, err := demo.CredentialFiles(opts[0].Auth)
 	require.NoError(t, err)
-	files["node.yml"] = []byte("{}")
-	rec, err := Import(t.Context(), archive(t, files), nil)
+	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	require.Equal(t, "demo", rec.Name)
 	store := Store{Dir: t.TempDir()}
@@ -141,21 +132,15 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	require.Len(t, records, 1)
 	require.Equal(t, rec.ID, records[0].ID)
 	require.Equal(t, rec.Name, records[0].Name)
-	_, err = rec.Update(t.Context(), archive(t, map[string][]byte{"node.yml": rec.Profile.Config, "pki/node.key": rec.Profile.Key}))
+	for _, input := range []string{"pki: {}", "pki: {key: ''}", "pki: null", "null"} {
+		_, err = rec.Update(t.Context(), strings.NewReader(input))
+		require.Error(t, err, input)
+	}
+	_, err = rec.Update(t.Context(), deploymentYAML(t, map[string][]byte{"node.yml": rec.Profile.Config, "pki/node.key": rec.Profile.Key}))
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.missing", Value: "pki/root.pem"})
 	files["pki/node.key"] = broken.Profile.Key
-	_, err = rec.Update(t.Context(), archive(t, files))
+	_, err = rec.Update(t.Context(), deploymentYAML(t, files))
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.keyChanged"})
-	files["pki/node.key"] = rec.Profile.Key
-	files["../node.key"] = []byte("unexpected")
-	_, err = Import(t.Context(), archive(t, files), nil)
-	require.ErrorContains(t, err, "../node.key")
-	delete(files, "../node.key")
-	files["node.yml"] = make([]byte, (2<<20)+1)
-	_, err = Import(t.Context(), archive(t, files), nil)
-	require.ErrorIs(t, err, service.ErrProfileTooLarge)
-	_, err = Import(t.Context(), bytes.NewReader(files["node.yml"]), nil)
-	require.ErrorIs(t, err, service.ErrProfileTooLarge)
 	wrong := rec
 	wrong.Profile.Key = broken.Profile.Key
 	require.NoError(t, os.WriteFile(keyFile, rec.Profile.Key, 0o600))
@@ -163,14 +148,14 @@ func TestArchiveBoundariesAndStoreRecovery(t *testing.T) {
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.keyMismatch"})
 	require.Len(t, records, 1)
 	require.Equal(t, rec.ID, records[0].ID)
-	_, err = Import(t.Context(), archive(t, map[string][]byte{"pki/node.pem": rec.Profile.Node, "pki/grant.pem": rec.Profile.Grant}), &wrong)
+	_, err = Import(t.Context(), deploymentYAML(t, map[string][]byte{"pki/node.pem": rec.Profile.Node, "pki/grant.pem": rec.Profile.Grant}), &wrong)
 	require.ErrorContains(t, err, "match")
 }
 
 func TestLocalNetworkSettings(t *testing.T) {
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("forwards: [{direction: out, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::3]:80'}]")
-	rec, err := Import(t.Context(), archive(t, files), nil)
+	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	require.Equal(t, service.ModeForward, rec.Profile.Mode)
 	require.Len(t, rec.Profile.Forwards, 1)
@@ -182,7 +167,7 @@ func TestLocalNetworkSettings(t *testing.T) {
 	require.Equal(t, []string{"fd13::3", "10.13.0.200"}, rec.DNS.Servers)
 	require.Equal(t, []string{"corp.example", "apps.example"}, rec.DNS.Search)
 	require.Empty(t, rec.Deployment().Forwards)
-	require.Equal(t, files["node.yml"], rec.Profile.Config)
+	require.NotContains(t, string(rec.Profile.Config), "PRIVATE KEY")
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&rec))
 	loaded, err := store.Load(t.Context())
@@ -211,7 +196,7 @@ func TestLocalNetworkSettings(t *testing.T) {
 func TestVPNRetainsForwardRules(t *testing.T) {
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("interface: {mode: tun}")
-	r, err := Import(t.Context(), archive(t, files), nil)
+	r, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	r.Profile.Forwards = []service.ForwardRule{{
 		Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:9000", Target: "[fd13::3]:80",
@@ -233,7 +218,7 @@ func TestVPNRetainsForwardRules(t *testing.T) {
 func TestLocalOverrideOrder(t *testing.T) {
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443, 'tcp://[2001:db8::1]:443']")
-	r, err := Import(t.Context(), archive(t, files), nil)
+	r, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	edit := r
 	alias := "tcp://[2001:db8:0::1]:443"
@@ -288,7 +273,7 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	ctx := t.Context()
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nfirewall: {inbound: [{proto: tcp, port: 443, groups: Ops}]}\n")
-	original, err := Import(ctx, archive(t, files), nil)
+	original, err := Import(ctx, deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	local := original
 	local.Profile.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Groups: []string{"Ops", "007"}}}}
@@ -301,10 +286,10 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	require.Equal(t, []string{"10.13.0.9", "fd13::2"}, local.DNS.Servers)
 	require.Equal(t, []string{"dev.example"}, local.DNS.Search)
 	cfg := []byte("static_peers: [tcp://192.0.2.2:443]\nfirewall: {}\npaths: {}")
-	_, err = local.Update(ctx, archive(t, map[string][]byte{"node.yml": cfg}))
+	_, err = local.Update(ctx, bytes.NewReader(cfg))
 	require.Error(t, err)
 	cfg = []byte("static_peers: [tcp://192.0.2.2:443]\nfirewall: {}\ninterface: {mode: netstack}\n")
-	next, err := local.Update(ctx, archive(t, map[string][]byte{"node.yml": cfg}))
+	next, err := local.Update(ctx, bytes.NewReader(cfg))
 	require.NoError(t, err)
 	require.ElementsMatch(t, []Category{Entrypoints, Firewall, Paths}, next.Differences(next.Imported()))
 	next.Restore(Entrypoints)
@@ -331,14 +316,14 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	require.Empty(t, stored.Filter().Inbound)
 	stored.Restore(Paths)
 	require.Equal(t, waysplice.Auto, stored.Paths().Default)
-	_, err = local.Update(ctx, archive(t, map[string][]byte{"node.yml": cfg, "pki/node.pem": files["pki/node.pem"]}))
+	_, err = local.Update(ctx, deploymentYAML(t, map[string][]byte{"node.yml": cfg, "pki/node.pem": files["pki/node.pem"]}))
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.pair"})
 }
 
 func TestClearedOverridesSurviveReopen(t *testing.T) {
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}")
-	rec, err := Import(t.Context(), archive(t, files), nil)
+	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	rec.Profile.Entrypoints = new([]string)
 	rec.Profile.Imports = new(waysplice.ImportedRoutes)
@@ -354,10 +339,10 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	require.Empty(t, got.Info.Imports)
 	require.Nil(t, got.Info.Firewall)
 	require.Equal(t, []Category{Entrypoints, Routes, Firewall}, got.Differences(got.Imported()))
-	disabled, err := got.Update(t.Context(), archive(t, map[string][]byte{"node.yml": []byte("{}")}))
+	disabled, err := got.Update(t.Context(), strings.NewReader("{}"))
 	require.NoError(t, err)
 	require.NoError(t, disabled.Inspect(t.Context()))
-	restored, err := disabled.Update(t.Context(), archive(t, files))
+	restored, err := disabled.Update(t.Context(), deploymentYAML(t, files))
 	require.NoError(t, err)
 	require.Nil(t, restored.Filter())
 	require.Equal(t, rec.Profile.Firewall, restored.Profile.Firewall)
@@ -383,6 +368,15 @@ func TestEffectiveChanges(t *testing.T) {
 	require.Equal(t, ApplyFirewall, r.ChangeTo(next))
 	next.Profile.Node = []byte("replacement")
 	require.Equal(t, Reconnect, r.ChangeTo(next))
+
+	r.Profile.Overrides.Publication = &service.EndpointPolicy{Hide: true}
+	next = r
+	ep := service.Endpoints{TCP: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}}
+	next.Profile.Overrides.Publication = &service.EndpointPolicy{Hide: true, Endpoints: ep}
+	require.True(t, r.Edited(next))
+	require.Equal(t, SaveOnly, r.ChangeTo(next))
+	next.Profile.Overrides.Publication.Hide = false
+	require.Equal(t, Reconnect, r.ChangeTo(next))
 }
 
 func TestExportSavedDeployment(t *testing.T) {
@@ -394,8 +388,9 @@ func TestExportSavedDeployment(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), data, 0o600))
 	}
 	files["node.yml"] = []byte(`relay: true
-interface: {mtu: 1360}
+interface: {mode: vpn, mtu: 1360}
 transport:
+  listen: {automatic: true}
   advertise: {udp: ['192.0.2.9:4242']}
   hide_endpoints: true
 static_peers: [tcp://192.0.2.2:443]
@@ -405,7 +400,7 @@ trust:
 firewall: {}
 routes: {accept: [{prefix: 192.0.2.0/24}]}
 `)
-	rec, err := Import(ctx, archive(t, files), nil)
+	rec, err := Import(ctx, deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	rec.DNS = DNS{Servers: []string{"10.13.0.9"}, Search: []string{"dev.example"}}
 	rec.Profile.Entrypoints = &[]string{}
@@ -417,9 +412,9 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		rec.Profile.Mode = mode
 		require.NoError(t, rec.Inspect(ctx))
 		p := rec.Deployment()
-		data, err := p.ExportArchive()
+		data, err := p.ExportYAML()
 		require.NoError(t, err)
-		full := filepath.Join(dir, "office.waysplice")
+		full := filepath.Join(dir, "office.yml")
 		require.NoError(t, os.WriteFile(full, data, 0o600))
 		require.NoError(t, service.Check(ctx, full, service.Options{}))
 		restored, err := Import(ctx, bytes.NewReader(data), nil)
@@ -440,7 +435,7 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		require.Empty(t, rec.Info.StartupChanges(restored.Info))
 		require.Empty(t, restored.Entrypoints())
 		require.Empty(t, restored.Imports())
-		config, err := p.ExportYAML()
+		config, err := p.ExportTemplate(nil)
 		require.NoError(t, err)
 		require.NotContains(t, string(config), "PRIVATE KEY")
 		yamlPath := filepath.Join(dir, "node.yml")
@@ -450,17 +445,16 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		require.NoError(t, err)
 		require.NoError(t, updated.Inspect(ctx))
 		require.Empty(t, restored.Differences(updated))
-		require.Len(t, updated.Info.Listen, 2)
-		require.Zero(t, updated.Info.Listen[0].Address.Port())
+		require.True(t, updated.Settings().Listen.Automatic)
 	}
 	rec.Profile.Mode = service.ModeVPN
 	rec.Profile.Imports = &waysplice.ImportedRoutes{{Prefix: netip.MustParsePrefix("0.0.0.0/0")}}
 	rec.Profile.Firewall = &firewall.Config{}
 	for _, disabled := range []bool{false, true} {
 		rec.Profile.DisableFirewall = disabled
-		data, err := rec.Deployment().ExportArchive()
+		data, err := rec.Deployment().ExportYAML()
 		require.NoError(t, err)
-		full := filepath.Join(dir, "default.zip")
+		full := filepath.Join(dir, "default.yml")
 		require.NoError(t, os.WriteFile(full, data, 0o600))
 		require.NoError(t, service.Check(ctx, full, service.Options{}))
 		restored, err := Import(ctx, bytes.NewReader(data), nil)
@@ -472,8 +466,7 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 
 func TestDeploymentFollowsConvergedOverrides(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("{}")
-	r, err := Import(t.Context(), archive(t, files), nil)
+	r, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	r.Profile.Entrypoints = &[]string{"tcp://192.0.2.1:443"}
 	r.Profile.Imports = &waysplice.ImportedRoutes{{Prefix: netip.MustParsePrefix("192.0.2.0/24")}}
@@ -484,11 +477,11 @@ func TestDeploymentFollowsConvergedOverrides(t *testing.T) {
 routes: {accept: [{prefix: 192.0.2.0/24}]}
 path_policy: {default: direct-only}
 firewall: {}`)
-	next, err := r.Update(t.Context(), archive(t, map[string][]byte{"node.yml": matching}))
+	next, err := r.Update(t.Context(), bytes.NewReader(matching))
 	require.NoError(t, err)
 	require.False(t, next.Edited(next.Imported()), "matching deployment values should follow the imported source")
 	require.NoError(t, next.Inspect(t.Context()))
-	last, err := next.Update(t.Context(), archive(t, files))
+	last, err := next.Update(t.Context(), deploymentYAML(t, files))
 	require.NoError(t, err)
 	require.Empty(t, last.Differences(last.Imported()))
 }
@@ -505,11 +498,11 @@ func TestEncryptedNetwork(t *testing.T) {
 	files["node.yml"] = []byte("trust: {deny_peers: ['" + strings.Repeat("0", 64) + "']}")
 	for _, keyPEM := range [][]byte{files["pki/node.key"], encrypted} {
 		files["pki/node.key"] = keyPEM
-		_, err = Import(ctx, archive(t, files), nil)
+		_, err = Import(ctx, deploymentYAML(t, files), nil)
 		require.ErrorContains(t, err, "trust.deny_peers")
 	}
 	files["node.yml"] = config
-	rec, err := Import(ctx, archive(t, files), nil)
+	rec, err := Import(ctx, deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	require.True(t, rec.Locked())
 	original := rec.Info
@@ -527,6 +520,7 @@ func TestEncryptedNetwork(t *testing.T) {
 	require.NoError(t, workspace.Decode(onDisk["client.yml"], &cfg))
 	require.Equal(t, rec.Name, cfg.Name)
 	require.Equal(t, encrypted, onDisk["pki/node.key"])
+	require.NotContains(t, string(onDisk["node.yml"]), "PRIVATE KEY")
 	keyPath := filepath.Join(dir, "pki", "node.key")
 	old, err := os.Stat(keyPath)
 	require.NoError(t, err)
@@ -562,7 +556,7 @@ func TestEncryptedNetwork(t *testing.T) {
 	require.Equal(t, stored.Info.Root, info.Root)
 	require.Equal(t, stored.Info.Member, info.Member)
 	clear(plain)
-	exported, err := stored.Deployment().ExportArchive()
+	exported, err := stored.Deployment().ExportYAML()
 	require.NoError(t, err)
 	p, err := service.ReadProfile(bytes.NewReader(exported))
 	require.NoError(t, err)
@@ -602,11 +596,13 @@ func TestDirectoryNamesAndExternalEdits(t *testing.T) {
 	require.Equal(t, "External", records[0].Name)
 }
 
-func TestLocalPolicyValidation(t *testing.T) {
+func TestLocalOverrideValidation(t *testing.T) {
 	ctx := t.Context()
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("{}")
-	for _, policy := range []string{
+	for _, override := range []string{
+		"listen: {automatic: true, udp: ['127.0.0.1:4242']}",
+		"delivery: {groups: ['ff0f::1']}",
 		"path_policy: null",
 		"path_policy: {default: null}",
 		"path_policy: {peers: {'fd13::3': direct-only, 'fd13:0::3': relay-only}}",
@@ -619,9 +615,9 @@ func TestLocalPolicyValidation(t *testing.T) {
 		"firewall: {inbound: [{proto: any, peer: any, group: Ops}]}",
 		"disable_firewall: true\n  firewall: {inbound: [{proto: any, groups: ['bad group']}]}",
 	} {
-		files["client.yml"] = []byte("name: Lab\noverrides:\n  " + policy + "\n")
+		files["client.yml"] = []byte("name: Lab\noverrides:\n  " + override + "\n")
 		_, err := ReadNetwork(ctx, "lab", files)
-		require.Error(t, err, policy)
+		require.Error(t, err, override)
 	}
 
 	files["client.yml"] = []byte("name: ' Lab '\noverrides:\n  firewall: {inbound: [{proto: tcp, port: 53, groups: [007, Ops]}]}")
@@ -629,7 +625,7 @@ func TestLocalPolicyValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Lab", r.Name)
 	require.Equal(t, []string{"007", "Ops"}, r.Info.Firewall.Inbound[0].Groups)
-	cfg, err := r.Deployment().ExportYAML()
+	cfg, err := r.Deployment().ExportTemplate(nil)
 	require.NoError(t, err)
 	files["node.yml"] = cfg
 	files["client.yml"] = []byte("name: Lab")
@@ -653,4 +649,95 @@ func TestLocalPolicyValidation(t *testing.T) {
 	files["client.yml"] = []byte("name: '  '")
 	_, err = ReadNetwork(ctx, "lab", files)
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.identity"})
+}
+
+func TestNodeOverridesRoundTrip(t *testing.T) {
+	ctx := t.Context()
+	host := demo.NewHost(2)
+	host.CertificateRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
+	opts, err := demo.NodeOptions(host)
+	require.NoError(t, err)
+	files, err := demo.CredentialFiles(opts[0].Auth)
+	require.NoError(t, err)
+	imported, local := waysplice.PeerID{1}, waysplice.PeerID{2}
+	files["node.yml"] = []byte("relay: true\ntrust: {deny_peers: ['" + imported.String() + "']}\n")
+	rec, err := Import(ctx, deploymentYAML(t, files), nil)
+	require.NoError(t, err)
+	listen := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[::]:4242")}}
+	published := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.5:4242")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443")}}
+	rec.Profile.Overrides = service.NodeOverrides{
+		Listen: &service.ListenerConfig{Endpoints: listen}, Publication: &service.EndpointPolicy{Hide: true, Endpoints: published},
+		Relay: new(false), MTU: new(uint32(1350)), DenyPeers: []waysplice.PeerID{local},
+		Announcements: &service.RouteAnnouncements{Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, AnycastIPs: host.AnycastIPs},
+		Delivery:      &service.GroupDelivery{Broadcast: true, Multicast: true, Groups: []netip.Addr{netip.MustParseAddr("239.1.1.1"), netip.MustParseAddr("ff05::1")}},
+		Timing:        &service.Timing{DialTimeout: time.Second * 5, Interval: 1500 * time.Millisecond, FailureThreshold: 5},
+		Limits:        &service.Capacity{MaxSessions: 128, MaxCircuits: 64, CircuitsPerNeighbor: 8, BytesPerSecond: 4 << 20},
+		TLS:           &service.TLSOptions{ALPN: "lab/1", CurvePreferences: []string{"X25519MLKEM768", "X25519"}},
+	}
+	require.NoError(t, rec.Inspect(ctx))
+	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
+	require.Equal(t, []waysplice.PeerID{imported, local}, rec.Settings().DenyPeers)
+	require.ElementsMatch(t, nodeCategories, rec.Differences(rec.Imported()))
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, store.Save(&rec))
+	records, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	stored := records[0]
+	require.Equal(t, rec.Profile.Overrides, stored.Profile.Overrides)
+	require.Equal(t, rec.Profile.Config, stored.Profile.Config)
+	data, err := stored.Deployment().ExportYAML()
+	require.NoError(t, err)
+	exported, err := Import(ctx, bytes.NewReader(data), nil)
+	require.NoError(t, err)
+	require.Equal(t, rec.Settings(), exported.Settings())
+	require.Equal(t, SaveOnly, rec.ChangeTo(exported))
+	require.False(t, exported.Profile.Overrides.Active())
+	// An incoming block must not erase a local block on the same key.
+	config := []byte("interface: {mtu: 1400}\ntrust: {deny_peers: ['" + local.String() + "']}\n")
+	updated, err := stored.UpdateProfile(ctx, service.Profile{Config: config})
+	require.NoError(t, err)
+	require.Equal(t, uint32(1350), updated.Settings().MTU)
+	require.Equal(t, []waysplice.PeerID{local}, updated.Settings().DenyPeers)
+	updated.Restore(MTU)
+	require.Equal(t, uint32(1400), updated.Settings().MTU)
+	updated, err = updated.UpdateProfile(ctx, service.Profile{Config: []byte("{}")})
+	require.NoError(t, err)
+	require.Equal(t, []waysplice.PeerID{local}, updated.Settings().DenyPeers)
+}
+
+func TestDormantSubscriptionsAndClearedSettings(t *testing.T) {
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("relay: true\ntransport: {listen: {udp: ['0.0.0.0:4242']}, alpn: 'test/1'}\ninterface: {mtu: 1400}\nprobe: {interval: 5s}")
+	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
+	require.NoError(t, err)
+	rec.Profile.Overrides = service.NodeOverrides{Listen: &service.ListenerConfig{}, Relay: new(false), MTU: new(uint32(0)), Timing: &service.Timing{}, TLS: &service.TLSOptions{}}
+	require.NoError(t, rec.Inspect(t.Context()))
+	next := rec
+	next.Profile.Overrides.Delivery = &service.GroupDelivery{Groups: []netip.Addr{netip.MustParseAddr("239.1.1.1")}}
+	require.NoError(t, next.Inspect(t.Context()))
+	require.True(t, rec.Edited(next))
+	require.Equal(t, SaveOnly, rec.ChangeTo(next))
+	require.Empty(t, next.Deployment().Overrides.Delivery.Groups)
+	store := Store{Dir: t.TempDir()}
+	next.Profile.Overrides.Limits = &service.Capacity{}
+	require.NoError(t, store.Save(&next))
+	config := []byte(string(files["node.yml"]) + "\nmax_sessions: 500\n")
+	require.NoError(t, os.WriteFile(filepath.Join(store.Dir, "networks", next.ID, "node.yml"), config, 0o600))
+	records, err := store.Load(t.Context())
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	restored := records[0]
+	require.Equal(t, 500, restored.Settings().Limits.MaxSessions, "unchanged limits follow the deployment")
+	require.Nil(t, next.Profile.Overrides.Limits)
+	require.Equal(t, next.Profile.Overrides, restored.Profile.Overrides)
+	active := restored
+	active.Profile.Overrides.Delivery = new(restored.Settings().Delivery)
+	active.Profile.Overrides.Delivery.Multicast = true
+	require.Equal(t, Reconnect, restored.ChangeTo(active))
+	require.NoError(t, active.Inspect(t.Context()))
+	require.Equal(t, restored.Settings().Delivery.Groups, active.Info.Settings(service.NodeOverrides{}).Delivery.Groups)
+	restored.Restore(Listen)
+	require.True(t, restored.Settings().Listen.UDP[0].Addr().IsUnspecified())
 }

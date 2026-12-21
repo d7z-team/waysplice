@@ -17,10 +17,10 @@ func NewCommand() *cobra.Command {
 	var path, socket string
 	var check bool
 	var password command.PasswordInput
-	cmd := command.New("run", "Run a mesh node from YAML or a complete deployment archive")
-	cmd.Long = "Load standalone YAML or a complete .waysplice or .zip archive and run until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
-	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml\n  waysplice run --config node.waysplice"
-	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "standalone YAML file or complete .waysplice or .zip archive")
+	cmd := command.New("run", "Run a mesh node from YAML")
+	cmd.Long = "Load YAML with inline PEM or local credential paths and run until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
+	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml"
+	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML file")
 	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path")
 	cmd.Flags().BoolVar(&check, "check", false, "validate credential structure and configuration offline")
 	command.Files(cmd, "config", "socket")
@@ -68,4 +68,30 @@ func NewCommand() *cobra.Command {
 		}
 	}
 	return cmd
+}
+
+func NewConfigCommand() *cobra.Command {
+	root := command.New("config", "Prepare node configurations")
+	root.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+	cmd := command.New("export", "Write a single YAML file with inline certificates")
+	var path, dst string
+	var includeKey bool
+	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML file")
+	cmd.Flags().BoolVar(&includeKey, "include-key", false, "include the original node private key")
+	command.Files(cmd, "config")
+	command.Output(cmd, &dst, false)
+	cmd.Example = "  waysplice config export --config node.yml --out signed.yml\n  waysplice config export --include-key --out portable.yml"
+	cmd.RunE = func(_ *cobra.Command, _ []string) error {
+		if dst == "-" {
+			return errors.New("--out must name a YAML file")
+		}
+		data, err := service.ExportConfig(path, includeKey)
+		if err != nil {
+			return err
+		}
+		defer clear(data)
+		return command.WriteOutput(dst, data, nil)
+	}
+	root.AddCommand(cmd)
+	return root
 }

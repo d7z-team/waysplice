@@ -31,11 +31,11 @@ The guides are in Chinese. Run `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 - [CLI](docs/cli.md) · [YAML configuration](docs/serve-config.md) · [Local HTTP API](docs/serve.md#unix-http-api)
 - [Addressing and routing](docs/addressing.md) · [Firewall](docs/serve-config.md#防火墙) · [Shared TCP and UDP listeners](docs/portshare.md)
-- [Single-node archives](docs/serve-config.md#客户端配置包) · [Workspace backups](docs/client.md#导出配置). Both can contain plaintext node keys. Transfer them securely.
+- [Single-file YAML](docs/serve-config.md#单文件配置) · [Workspace backups](docs/client.md#导出配置). Both can contain plaintext node keys. Transfer them securely.
 
 ## Examples
 
-Run `go run ./examples/<name>` from the repository root. The `tun` example requires [Linux TUN privileges](docs/serve.md#linux-主机与站点网关) or a [Windows administrator shell with Wintun](docs/serve.md#windows-原生-tun). The `vpn` example writes a profile containing a private key. See `go run ./examples/vpn -h` for options and delete the profile after use.
+Run `go run ./examples/<name>` from the repository root. The `tun` example requires [Linux TUN privileges](docs/serve.md#linux-主机与站点网关) or a [Windows administrator shell with Wintun](docs/serve.md#windows-原生-tun). The `vpn` example writes a YAML file containing a private key. See `go run ./examples/vpn -h` for options and delete the profile after use.
 
 | Scenario | Examples |
 | --- | --- |

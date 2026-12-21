@@ -16,7 +16,7 @@ const prefCloseAction = "close_action"
 func (c *client) registerShortcuts() {
 	cv := c.window.Canvas()
 	for key, fn := range map[fyne.KeyName]func(){
-		fyne.KeyI: func() { c.importFile(nil, false) },
+		fyne.KeyI: func() { c.importConfig(nil, false) },
 		fyne.KeyN: c.newRequest,
 	} {
 		cv.AddShortcut(&desktop.CustomShortcut{KeyName: key, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
