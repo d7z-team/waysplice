@@ -55,11 +55,6 @@ sudo waysplice status
 
 Linux 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
 
-```sh
-waysplice status
-waysplice status --ip fd13::2 --json
-```
-
 从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。只有同一有效 UID 的进程可访问。
 
 | 部署方式 | 默认套接字 |
@@ -82,7 +77,7 @@ waysplice status --ip fd13::2 --json
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
 | 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和 `gateway`。自动选路时不同流可能选中不同成员。 |
-| 成员或网关的路径 | `destination.preferred_path` 是该成员的已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
+| 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
 
 ### Unix HTTP API
@@ -144,7 +139,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 - 在 `Source=session`、`Decision=accepted`、`Transport=udp` 的记录中，`Endpoint` 是 H 看到的 UDP 源地址和端口。
 - `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员签名通告的候选。新建连接时通告可能稍晚到达。持续缺少公网映射时，检查 UDP 监听和[端点通告设置](serve-config.md#外层传输与探活)。
 
-在 A 上向 B 发起业务请求，再查 B 的 `destination.preferred_path`。`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
+在 A 上向 B 发起业务请求，再在 A 上查询 B 的主地址。查看 `destination.preferred_path`，`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
 
 ## 用户态端口映射
 
@@ -162,11 +157,11 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 anycast_ips:
   - 10.13.0.200
 forwards:
-  - direction: mesh_to_host
+  - direction: in
     protocol: udp
     listen: "10.13.0.200:53"
     target: "127.0.0.1:5353"
-  - direction: mesh_to_host
+  - direction: in
     protocol: tcp
     listen: "10.13.0.200:53"
     target: "127.0.0.1:5353"
@@ -176,11 +171,11 @@ forwards:
 
 ```yaml
 forwards:
-  - direction: host_to_mesh
+  - direction: out
     protocol: udp
     listen: "127.0.0.1:1053"
     target: "10.13.0.200:53"
-  - direction: host_to_mesh
+  - direction: out
     protocol: tcp
     listen: "127.0.0.1:1053"
     target: "10.13.0.200:53"

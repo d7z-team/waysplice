@@ -1,26 +1,25 @@
 # 构建、测试与故障重放
 
-从仓库根目录执行[常规验证](../../AGENTS.md#验证)。[Go 版本](../../go.mod) · [构建与测试命令](../../Makefile)
+从仓库根目录按[验证约定](../../AGENTS.md#验证)运行 [Makefile](../../Makefile) 中的目标。Go 版本见 [go.mod](../../go.mod)。
 
-用 `go test -list '^Test' ./e2e` 列出场景。单独验证 NAT 或重放故障种子时，加 `-portshare` 可覆盖共享端口。
+用 `go test -list '^Test' ./e2e` 列出场景。以下命令分别验证 NAT 和重放故障种子。测试共享端口时将 `-portshare` 加在 `-args` 后。
 
 ```sh
 go test -race -count=1 -run '^TestNAT' ./e2e
-go test -race -count=1 -run '^TestNAT' ./e2e -args -portshare
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 ```
 
-根模块压力测试在 `go test -count=1 . -args` 后加 `-full-relay-capacity` 验证电路容量，或加 `-relay-scale` 验证多节点转发。
+中继压力测试可用 `go test -count=1 -run '^TestRelay(Capacity|Scale)$' . -args -full-relay-capacity -relay-scale`。
 
 ## 联调与发布 yamux
 
-临时工作区让根模块使用本地 `yamux/`，不改动发布依赖。
+在临时工作区联调三个模块，根模块和客户端都会使用本地 `yamux/`。
 
 ```sh
 root=$PWD
 work=$(mktemp -d)
-(cd "$work" && go work init "$root" "$root/yamux")
-GOWORK="$work/go.work" go test -race ./...
+(cd "$work" && go work init "$root" "$root/client" "$root/yamux")
+GOWORK="$work/go.work" make race
 ```
 
 发布使用 `yamux/vX.Y.Z` 标签。版本可用后，在根目录执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，核对依赖差异并重跑验证。
@@ -39,9 +38,9 @@ GOWORK="$work/go.work" go test -race ./...
 | `make client-windows` | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`。[脚本](../../client/windows.sh)自动下载并校验 Wintun，可用 `CC_AMD64`、`CC_ARM64` 和 `WINTUN_ARCHIVE` 指定编译器和本地 ZIP。 |
 | `make client-android` | Linux x86_64，安装 [SDK 36](../../client/android/build.gradle.kts)。可用 JDK 21、Gradle 9.2.1 和 NDK 29。将 `gradle` 加入 PATH，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
 
-桌面包位于 `build/client/`。Android 两种架构的调试包位于 `client/android/build/outputs/apk/debug/`。可用 `bash client/android/build.sh lintDebug lintRelease` 同时检查 Lint。更新[图标](../../logos/waysplice.svg)后用 `make logos` 生成 PNG，需安装 `rsvg-convert`。
+桌面包位于 `build/client/`，Android 调试包位于 `client/android/build/outputs/apk/debug/`。用 `bash client/android/build.sh lintDebug lintRelease` 检查 Android Lint。更新[图标](../../logos/waysplice.svg)后用 `make logos` 生成 PNG，需安装 `rsvg-convert`。
 
-用 [VPN 示例](../../examples/vpn)生成导入样本，实机检查切网、休眠恢复和断开后的路由与 DNS。
+用 [VPN 示例](../../examples/vpn)生成导入样本，实机检查切网、休眠恢复和断开后的路由与 DNS。界面验收关注[成员页](../client.md#ca-与证书)宽窄屏切换、长地址换行和中日韩字形。
 
 ## Linux 原生 TUN
 

@@ -16,11 +16,10 @@ waysplice-client [--data-dir DIR]
 
 ## 输入、输出与路径
 
-- CLI 路径相对当前工作目录，节点配置中的路径相对 YAML 所在目录。
+- 命令行路径相对当前工作目录，配置内的路径相对 YAML 所在目录。`--socket` 要求绝对路径。
 - `--in` 默认从标准输入读取（`-`）。[文件与证书链大小限制](pki.md#部署检查)
 - `--out` 写文件时只创建新文件，Unix 权限为 0600。`pki keygen` 和 `config export` 必须指定文件，其余命令默认写入标准输出（`-`）。用 `>` 重定向时，权限和覆盖行为由 Shell 决定。
 - 命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
-- `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
 
 ## 密钥口令
 
@@ -116,7 +115,7 @@ Linux 软件包自动安装 Bash、Fish 和 Zsh 补全，并提供 `man waysplic
 
 ## pki 通用约定
 
-`--ca CHAIN` 使用直属签发者在前、普通根在后的完整链。签发者须独立核对申请方公钥指纹，在外部记录签发历史和地址分配。签发过程离线完成。
+签发过程离线完成。签发者须独立核对申请方公钥指纹，并自行记录签发历史和地址分配。
 
 ### 两类指纹
 
@@ -156,14 +155,16 @@ waysplice pki request --key node.key --out node.csr
 
 ## pki issue
 
-`--in` 接受 PEM 或 DER 格式的 CSR。`--ca`、`--ca-key` 和 `--approved-key` 必填。先将通过独立渠道确认的公钥指纹存入 `approved_key`。以下示例签发节点身份。
+`--in` 接受 PEM 或 DER 格式的 CSR。必填的 `--ca` 使用从直属签发者到普通根的完整 PEM 链，`--ca-key` 指定直属签发者的私钥，`--approved-key` 传入独立核对过的公钥指纹。将指纹存入 `approved_key` 后签发节点身份。
 
 ```sh
 waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
   --approved-key "$approved_key" --out node.pem
 ```
 
-`--days` 必须为正，默认 30，有效期截到签发链最早到期时间。各角色均可重复指定 `--crl-url URI`（CRL 分发点）和 `--ocsp-url URI`（AIA 的 OCSP 地址），支持 HTTP 或 HTTPS。指定前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。`issue ca` 输出完整签发链，`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)。签发和验证时按角色检查[单链容量](pki.md#部署检查)。
+- `--days` 必须为正，默认 30，有效期截到签发链最早到期时间。
+- `--crl-url` 和 `--ocsp-url` 可重复指定，每次传入一个 HTTP 或 HTTPS 地址。签发前确认节点可取得有效的[吊销证据](pki.md#吊销检查)。
+- `issue ca` 输出完整签发链。`issue node` 和 `issue grant` 输出不含普通根的[部署链](pki.md#签发证书)，分别检查[单链容量](pki.md#部署检查)。
 
 ### 角色参数组合
 
@@ -175,7 +176,9 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 | `issue ca` 集群 CA | 普通根 | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools` |
 | `issue ca` 站点 CA | 集群或站点 CA | `--name TEXT --permit-ips V4,V6` | `--permit-groups Ops,Web`、`--routes`、`--anycast-pools` |
 
-各类 `issue ca` 均支持 [`--signature-algorithm` 和 `--path-len`](#pki-root)。集群 CA 的默认深度为 1，其他下级 CA 为 0。分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。[地址分配](addressing.md#签发和分配)
+各类 `issue ca` 均支持 [`--signature-algorithm` 和 `--path-len`](#pki-root)。集群 CA 的默认深度为 1，其他下级 CA 为 0，还须符合上级的剩余深度。
+
+`--routes`、`--anycast-ips`、`--anycast-pools` 和 `--permit-ips` 可用逗号分隔或重复传入。站点 CA 每个地址族至少委派一个网段。[分组](pki.md#证书分组)用单个逗号列表传入。[地址分配](addressing.md#签发和分配)
 
 ## pki inspect
 
@@ -194,4 +197,4 @@ waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem \
 
 `--in` 接受 PEM 证书链，`--root` 必须提供一张普通根。默认 `--role node` 同时检查客户端和服务端用途。`--role grant` 取 `--cluster-ca` 文件中的首张证书作为固定集群 CA，授权链以该证书结尾且仅包含它一次。
 
-`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。
+`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。

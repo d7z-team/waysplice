@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/theme"
 	"github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/fontscan"
@@ -32,28 +33,60 @@ func TestFontCollectionSelection(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "system.ttc")
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 	for i, weight := range []font.Weight{font.WeightBold, font.WeightNormal} {
-		resource := loadFace(path, i, 'A')
+		resource := loadFontFace(path, i, 'A')
 		require.NotNil(t, resource)
 		face, err := font.ParseTTF(bytes.NewReader(resource.Content()))
 		require.NoError(t, err)
 		require.Equal(t, int(weight), int(face.Describe().Aspect.Weight))
 	}
-	require.Nil(t, loadFace(path, 2, 'A'))
+	require.Nil(t, loadFontFace(path, 1, '网'))
+	require.Nil(t, loadFontFace(path, 2, 'A'))
 	require.NoError(t, os.WriteFile(path, data[:36], 0o600))
-	require.Nil(t, loadFace(path, 0, 'A'))
-	require.Nil(t, loadFace(path, 1, 'A'))
+	require.Nil(t, loadFontFace(path, 0, 'A'))
+	require.Nil(t, loadFontFace(path, 1, 'A'))
 }
 
-func TestRegionalFontFallback(t *testing.T) {
+func TestChaosRegionalFontFallback(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "vendor.ttf")
-	require.NoError(t, os.WriteFile(path, theme.DefaultTextFont().Content(), 0o600))
-	installed := []fontscan.Footprint{
-		{Family: "notosanscjkjp", Location: font.FontID{File: path}, Aspect: font.Aspect{Weight: font.WeightNormal}},
-		{Family: "notosanscjksc", Location: font.FontID{File: filepath.Join(dir, "missing.ttf")}, Aspect: font.Aspect{Weight: font.WeightNormal}},
-		{Family: "notosanssc", Location: font.FontID{File: path}, Aspect: font.Aspect{Weight: font.WeightNormal}},
+	install := func(name string, resource fyne.Resource) fontscan.Footprint {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, resource.Content(), 0o600))
+		face, err := font.ParseTTF(bytes.NewReader(resource.Content()))
+		require.NoError(t, err)
+		desc := face.Describe()
+		return fontscan.Footprint{
+			Location: font.FontID{File: path},
+			Family:   font.NormalizeFamily(desc.Family),
+			Aspect:   desc.Aspect,
+		}
 	}
-	require.NotNil(t, regionalFace(installed, "SC", 'A', font.WeightNormal))
-	require.Nil(t, regionalFace(installed, "SC", '网', font.WeightNormal))
-	require.Nil(t, regionalFace(installed, "TC", 'A', font.WeightNormal))
+	primary := install("primary.ttf", theme.DefaultTextMonospaceFont())
+	regular := install("regular.ttf", theme.DefaultTextFont())
+	bold := install("bold.ttf", theme.DefaultTextBoldFont())
+	installed := []fontscan.Footprint{bold, regular, primary}
+	pref := fontPreference{sample: 'A', families: []string{primary.Family, regular.Family}}
+	p := palette{Theme: theme.DefaultTheme()}
+	p.regular, p.bold = pref.loadInstalled(installed)
+	require.NotNil(t, p.regular)
+	require.Same(t, p.regular, p.Font(fyne.TextStyle{Bold: true}))
+	for _, style := range []fyne.TextStyle{{Monospace: true}, {Symbol: true}} {
+		require.Same(t, p.Theme.Font(style), p.Font(style))
+	}
+
+	require.NoError(t, os.WriteFile(primary.Location.File, theme.DefaultTextFont().Content(), 0o600))
+	p.regular, p.bold = pref.loadInstalled(installed)
+	require.NotNil(t, p.regular)
+	require.NotNil(t, p.bold)
+	require.True(t, bytes.Equal(p.Font(fyne.TextStyle{Bold: true}).Content(), theme.DefaultTextBoldFont().Content()))
+
+	require.NoError(t, os.Remove(primary.Location.File))
+	require.NoError(t, os.WriteFile(regular.Location.File, []byte("damaged"), 0o600))
+	p.regular, p.bold = pref.loadInstalled(installed)
+	require.Same(t, p.Theme.Font(fyne.TextStyle{}), p.Font(fyne.TextStyle{}))
+
+	require.NoError(t, os.WriteFile(primary.Location.File, theme.DefaultTextMonospaceFont().Content(), 0o600))
+	p.regular, p.bold = pref.loadInstalled(installed)
+	require.NotNil(t, p.regular)
+	require.Equal(t, primary.Family, font.NormalizeFamily(p.regular.Name()))
 }

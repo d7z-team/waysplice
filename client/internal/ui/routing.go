@@ -181,6 +181,19 @@ type pathRule struct {
 	mode waysplice.PathMode
 }
 
+func sortedPathRules(policy waysplice.PathPolicy) []pathRule {
+	rules := make([]pathRule, 0, len(policy.Peers))
+	for ip, mode := range policy.Peers {
+		rules = append(rules, pathRule{ip, mode})
+	}
+	slices.SortFunc(rules, func(a, b pathRule) int { return a.ip.Compare(b.ip) })
+	return rules
+}
+
+func (c *client) pathRuleRow(rule pathRule) fyne.CanvasObject {
+	return kvRow(c.translateLabel(rule.mode.String()), monoText(rule.ip.String()))
+}
+
 func (c *client) pathPolicy(rec profile.Record) {
 	draft := rec
 	body := container.NewVBox()
@@ -232,15 +245,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 		}
 		body.Add(widget.NewLabel(c.T("paths.default")))
 		body.Add(defaults)
-		var rules []pathRule
-		for ip, mode := range policy.Peers {
-			rules = append(rules, pathRule{ip, mode})
-		}
-		slices.SortFunc(rules, func(a, b pathRule) int { return a.ip.Compare(b.ip) })
-		label := func(rule pathRule) fyne.CanvasObject {
-			return monoText(rule.ip.String() + "  ·  " + modes[rule.mode])
-		}
-		body.Add(editList(e, "action.add", rules, label, edit, func(items []pathRule) {
+		body.Add(editList(e, "action.add", sortedPathRules(policy), c.pathRuleRow, edit, func(items []pathRule) {
 			next := draft.Paths()
 			next.Peers = make(map[netip.Addr]waysplice.PathMode, len(items))
 			for _, rule := range items {

@@ -15,7 +15,7 @@
 | `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#run)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
-| `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。格式为 `udp://IP:端口` 或 `tcp://[IPv6]:端口`，端口非零。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
+| `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
 | `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
 | `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向业务流量。 |
@@ -28,7 +28,7 @@
 | `transport.listen.automatic` | `false` | `true` 时在可用地址族的通配地址自动分配 UDP 端口，与指定的 UDP、TCP 地址互斥。 |
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式通告去重后最多 16 项。具体监听地址和 NAT 观测按剩余容量补充。 |
-| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，包括显式通告。收到会合请求时也不主动打洞。直连邻居仍可看到套接字地址。[排查 NAT 直连](serve.md#排查-nat-直连) |
+| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[网卡失效与恢复](serve.md#linux-物理网卡绑定) |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
@@ -50,7 +50,7 @@
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
 | `multicast.enabled`、`multicast.groups` | `false`、空列表 | 启用组播后可订阅组播地址。IPv6 地址省略接口标识，作用域 0 和 15 保留。[组播投递范围](addressing.md#广播与组播) |
 
-`vpn` 由平台管理接口、路由表和外层套接字策略，物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。手动管理策略路由时用 [`tun`](serve.md#配置默认路由)。
+`vpn` 由平台管理接口、路由表和外层套接字策略，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。手动管理策略路由时用 [`tun`](serve.md#配置默认路由)。
 
 `external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 
@@ -91,11 +91,18 @@ pki:
 | 同钥换证 | 省略，沿用原设置 | `cert`、`grant`，可附带原 `root_ca`。 |
 | 更新部署 | 提供 | 省略 `pki` 沿用凭据，或同时提供 `cert` 和 `grant`。 |
 
-**仅含 `pki` 且不含私钥的 YAML 才沿用原网络设置。** 提供私钥或任一网络字段时按完整部署读取。例如只写 `relay: false`，其余网络字段均取默认值。首次交付签发结果时请明确写入 `interface.mode`。
+**仅含 `pki` 且不含私钥的 YAML 才沿用原网络设置。** 提供私钥或任一网络字段时按完整部署读取。例如只写 `relay: false`，其余网络字段均取默认值。
 
 通过 YAML 换证须同时提供两条链。只更换其中一条时，在客户端选择[分别导入证书](client.md#导入与换证)。
 
-客户端使用 `vpn` 或 `netstack`，导入 `tun`、`external` 时由平台接管 VPN 接口。宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface`、`transport.socket_mark` 应省略。[VPN DNS](client.md#vpn-dns) 留在本机。
+客户端和内存部署支持 `vpn` 和 `netstack`。导入 `tun`、`external` 时按 `vpn` 处理，`none` 仅用于独立节点配置。省略 `interface.mode` 默认为 `netstack`，省略 `transport.listen` 默认监听 UDP 4242。要沿用客户端新建集群的默认值，显式设置以下两项。
+
+```yaml
+interface: {mode: vpn}
+transport: {listen: {automatic: true}}
+```
+
+可移植配置应省略宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。[VPN DNS](client.md#vpn-dns) 留在本机。
 
 ## 客户端本机设置
 
@@ -103,7 +110,7 @@ pki:
 
 | 字段 | 含义 |
 | --- | --- |
-| `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符。 |
+| `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符且不含控制字符。 |
 | `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域列表。设置搜索域时至少需要一个服务器，服务器 IP 须由 VPN 路由覆盖。[VPN DNS](client.md#vpn-dns) |
 | `overrides.mode` | `vpn` 或 `forward`。切换模式时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |

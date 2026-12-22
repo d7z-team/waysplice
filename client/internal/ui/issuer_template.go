@@ -11,24 +11,23 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
 )
 
 func (s *signing) template(a issuer.Authority, member pki.Identity, config []byte, apply func([]byte)) {
 	cluster := a.Plan()
+	title := s.T("ca.override")
 	if apply == nil {
 		member = a.TemplateMember(cluster)
+		title = s.T("ca.template")
 	}
 	body := container.NewVBox()
-	title := s.T("ca.template")
-	if apply != nil {
-		title = s.T("ca.override")
-	}
 	e := s.edit(title, body)
-	var draft profile.Record
+	draft := profile.Record{Profile: service.Profile{Config: config}}
 	e.dirty = func() bool { return !bytes.Equal(config, draft.Profile.Config) }
-	draft.Profile.Config = config
 	var refresh func()
 	load := func(raw []byte) error {
 		p := service.Profile{Config: raw}
@@ -44,8 +43,8 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 	e.saveTemplate = func(next profile.Record) error {
 		var options *service.TemplateOptions
 		if ids := next.Profile.Overrides.DenyPeers; ids != nil {
-			a := next.Settings().Announcements
-			options = &service.TemplateOptions{Advertise: a.Prefixes, AnycastIPs: a.AnycastIPs, DenyPeers: &ids}
+			announced := next.Settings().Announcements
+			options = &service.TemplateOptions{Advertise: announced.Prefixes, AnycastIPs: announced.AnycastIPs, DenyPeers: &ids}
 		}
 		data, err := next.Deployment().ExportTemplate(options)
 		if err != nil {
@@ -110,6 +109,21 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 			s.popPages(e.parent)
 			return
 		}
-		s.commit(func(v *issuer.Vault) error { return v.SetTemplate(a.ID(), data) }, func() { s.authority(s.CAs[a.ID()]) })
+		s.editCA(a, e.parent, func(next *issuer.Authority) error { return next.SetTemplate(data) })
 	}
+}
+
+func (s *signing) deployment(r issuer.Record) *fyne.Container {
+	body := container.NewVBox()
+	info, err := service.InspectTemplate(&service.Profile{Config: r.Config}, s.CAs[r.ClusterID].Plan(), r.Member)
+	if err == nil {
+		rec := profile.Record{Base: info, Profile: service.Profile{Config: r.Config}}
+		rec = rec.Imported()
+		body.Add(bodyText(s.routeScope(rec)))
+		s.appendDeployment(body, rec)
+	} else {
+		body.Add(bodyText(s.Explain(err)))
+	}
+	body.Add(widget.NewAccordion(widget.NewAccordionItem("node.yml", monoText(string(r.Config)))))
+	return body
 }

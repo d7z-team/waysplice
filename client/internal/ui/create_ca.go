@@ -1,8 +1,8 @@
 package ui
 
 import (
-	"cmp"
 	"crypto/sha256"
+	"crypto/x509"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -13,7 +13,6 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"fyne.io/fyne/v2"
@@ -22,7 +21,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func (s *signing) revocationFields(body *fyne.Container, a issuer.Authority) (*valueList, *valueList) {
+func (s *signing) revocationFields(a issuer.Authority) (*valueList, *valueList, *fyne.Container) {
 	normalize := func(raw string) (string, error) {
 		if !pki.ValidRevocationURL(raw) {
 			return "", fmt.Errorf("invalid CRL/OCSP URL: %s", raw)
@@ -32,21 +31,14 @@ func (s *signing) revocationFields(body *fyne.Container, a issuer.Authority) (*v
 	crl := s.valueField("https://…", a.CRL, normalize)
 	ocsp := s.valueField("https://…", a.OCSP, normalize)
 	crl.keepCommas, ocsp.keepCommas = true, true
-	body.Add(widget.NewAccordion(widget.NewAccordionItem("CRL / OCSP", container.NewVBox(bodyText(s.T("ca.endpoints")), widget.NewLabel("CRL"), crl.Container, widget.NewLabel("OCSP"), ocsp.Container))))
-	return crl, ocsp
-}
-
-func entryWithText(text string) *formEntry {
-	e := newFormEntry()
-	e.SetText(text)
-	return e
+	return crl, ocsp, container.NewVBox(bodyText(s.T("ca.endpoints")), widget.NewLabel("CRL"), crl.Container, widget.NewLabel("OCSP"), ocsp.Container)
 }
 
 func (s *signing) grantGroups(body *fyne.Container, a issuer.Authority, initial []string) (fyne.CanvasObject, func() []string) {
 	if a.Role == issuer.Site {
 		allowed := a.Scope().Groups
 		choices := widget.NewCheckGroup(allowed, nil)
-		choices.SetSelected(slices.Clone(initial))
+		choices.SetSelected(slices.DeleteFunc(slices.Clone(initial), func(group string) bool { return !slices.Contains(allowed, group) }))
 		if len(allowed) > 0 {
 			body.Add(bodyText(s.T("identity.groups")))
 			body.Add(choices)
@@ -59,6 +51,7 @@ func (s *signing) grantGroups(body *fyne.Container, a issuer.Authority, initial 
 			known = append(known, old.Member.Groups...)
 		}
 	}
+	body.Add(bodyText(s.T("identity.groups")))
 	suggestions, list := s.ruleGroups(profile.Record{}, initial, known...)
 	body.Add(suggestions)
 	body.Add(list.Container)
@@ -71,7 +64,7 @@ type delegationFields struct {
 	groups          func() []string
 }
 
-func (s *signing) delegationFields(parent issuer.Authority, name *formEntry, fields, options *fyne.Container) (delegationFields, []fyne.CanvasObject) {
+func (s *signing) addDelegationFields(parent issuer.Authority, name *formEntry, fields, options *fyne.Container) (delegationFields, []fyne.CanvasObject) {
 	var delegation delegationFields
 	var watch []fyne.CanvasObject
 	mesh, v4, v6 := newFormEntry(), newFormEntry(), newFormEntry()
@@ -79,7 +72,7 @@ func (s *signing) delegationFields(parent issuer.Authority, name *formEntry, fie
 	v6.SetPlaceHolder("IPv6 / CIDR")
 	if parent.ClusterID != "" {
 		mesh.SetText(parent.Plan().Network())
-		fields.Add(monoText(addressLines(parent.Ranges())))
+		fields.Add(kvRow(s.T("ca.parent"), monoText(addressLines(parent.Ranges()))))
 		control, values := s.grantGroups(options, parent, nil)
 		delegation.groups = values
 		watch = append(watch, control)
@@ -89,20 +82,22 @@ func (s *signing) delegationFields(parent issuer.Authority, name *formEntry, fie
 		v6.SetText(b.String())
 		raw := b.Addr().As16()
 		fallback := fmt.Sprintf("mesh-%x", raw[1:6])
-		mesh.SetPlaceHolder(fallback)
+		suggestion := fallback
+		mesh.SetText(suggestion)
 		name.OnChanged = func(text string) {
 			id := strings.ToLower(strings.TrimSpace(text))
 			if !pki.ValidName(id) {
 				id = fallback
 			}
-			mesh.SetPlaceHolder(id)
+			if mesh.Text == suggestion || mesh.Text == "" {
+				mesh.SetText(id)
+			}
+			suggestion = id
 		}
-		options.Add(bodyText(s.T("ca.networkID")))
-		options.Add(mesh)
+		fields.Add(bodyText(s.T("ca.networkID")))
+		fields.Add(mesh)
 	}
-	fields.Add(bodyText(s.T("ca.prefixes")))
-	fields.Add(v4)
-	fields.Add(v6)
+	fields.Add(container.New(&actionLayout{equal: true}, container.NewVBox(bodyText(s.T("ca.prefixes")+" · IPv4"), v4), container.NewVBox(bodyText(s.T("ca.prefixes")+" · IPv6"), v6)))
 	routes := s.valueField("CIDR", nil, normalizePrefix)
 	pools := s.valueField("CIDR", nil, normalizePrefix)
 	routeLabel := "ca.routeScope"
@@ -119,7 +114,7 @@ func (s *signing) delegationFields(parent issuer.Authority, name *formEntry, fie
 }
 
 func (f delegationFields) apply(cfg *pki.CAProfile, cluster bool) error {
-	scope := &pki.Scope{Network: cmp.Or(strings.TrimSpace(f.network.Text), f.network.PlaceHolder), Cluster: cluster}
+	scope := &pki.Scope{Network: strings.TrimSpace(f.network.Text), Cluster: cluster}
 	if !pki.ValidName(scope.Network) {
 		return i18n.Problem{Code: "ca.networkID"}
 	}
@@ -152,174 +147,217 @@ func certificateExpiry(now time.Time, years *formEntry) (time.Time, bool) {
 	return now.AddDate(duration, 0, 0), true
 }
 
+type caFields struct {
+	name, pass, years, depth *formEntry
+	algorithm                *widget.Select
+	crl, ocsp                *valueList
+	csr                      *x509.CertificateRequest
+	checked                  *widget.Check
+	controls                 []fyne.CanvasObject
+}
+
+func (s *signing) addCAFields(body *fyne.Container, role issuer.Role, depth int, shared bool) *caFields {
+	label := s.T("ca." + string(role))
+	years := "5"
+	if role == issuer.Root {
+		years = "10"
+	}
+	f := &caFields{
+		name: newFormEntry(), pass: secretField(s.T("ca.newPass")),
+		years: entryWithText(years), depth: entryWithText(strconv.Itoa(depth)),
+		algorithm: s.algorithmField("ml-dsa-87"),
+	}
+	f.name.SetPlaceHolder(s.T("ca.name"))
+	if shared {
+		f.pass.SetPlaceHolder(s.T("ca.sharedPass"))
+	}
+	localKey := container.NewVBox(bodyText(label+" · "+s.T("ca.newPass")), f.pass)
+	body.Add(bodyText(label + " · " + s.T("ca.name")))
+	body.Add(f.name)
+	body.Add(localKey)
+	algorithm := container.NewVBox(bodyText(s.T("request.algorithm")), f.algorithm)
+	options := container.NewVBox()
+	body.Add(widget.NewAccordion(widget.NewAccordionItem(label+" · "+s.T("ca.advanced"), options)))
+	if role != issuer.Root {
+		request := container.NewVBox()
+		request.Hide()
+		body.Add(request)
+		f.checked = widget.NewCheck(s.T("ca.checked"), nil)
+		var choose *widget.Button
+		local := action(s.T("ca.local"), theme.AccountIcon(), func() {
+			f.csr = nil
+			request.Hide()
+			choose.Show()
+			localKey.Show()
+			algorithm.Show()
+		})
+		choose = action(s.T("ca.external"), theme.FolderOpenIcon(), func() {
+			s.chooseCSR("ca.external", func(csr *x509.CertificateRequest) {
+				f.csr = csr
+				f.checked.SetChecked(false)
+				f.pass.SetText("")
+				localKey.Hide()
+				algorithm.Hide()
+				choose.Hide()
+				request.Objects = []fyne.CanvasObject{
+					bodyText(s.T("ca.external")),
+					bodyText(certificateAlgorithms(csr.PublicKey, csr.PublicKeyAlgorithm, csr.SignatureAlgorithm)),
+					s.fingerprint("SPKI", fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))), f.checked, local,
+				}
+				request.Show()
+				request.Refresh()
+			})
+		})
+		options.Add(choose)
+	}
+	crl, ocsp, endpoints := s.revocationFields(issuer.Authority{})
+	f.crl, f.ocsp = crl, ocsp
+	options.Add(algorithm)
+	options.Add(bodyText(s.T("ca.years")))
+	options.Add(f.years)
+	options.Add(bodyText(s.T("ca.depth")))
+	options.Add(f.depth)
+	options.Add(widget.NewAccordion(widget.NewAccordionItem("CRL / OCSP", endpoints)))
+	f.controls = []fyne.CanvasObject{f.name, f.pass, f.years, f.depth, f.algorithm, crl, ocsp}
+	return f
+}
+
+func (f *caFields) request(now time.Time) (issuer.CARequest, error) {
+	if f.csr != nil && !f.checked.Checked {
+		return issuer.CARequest{}, i18n.Problem{Code: "ca.checked"}
+	}
+	expires, ok := certificateExpiry(now, f.years)
+	depth, err := strconv.Atoi(strings.TrimSpace(f.depth.Text))
+	if !ok || err != nil || depth < -1 || depth > 999 {
+		return issuer.CARequest{}, i18n.Problem{Code: "ca.invalidTerm"}
+	}
+	req := issuer.CARequest{
+		Name: strings.TrimSpace(f.name.Text), CRL: f.crl.values(), OCSP: f.ocsp.values(),
+		Profile: pki.CAProfile{NotBefore: now, NotAfter: expires, MaxPathLen: depth},
+	}
+	if f.csr != nil {
+		req.CSR = f.csr.Raw
+		req.Approved = sha256.Sum256(f.csr.RawSubjectPublicKeyInfo)
+	} else {
+		req.Algorithm, req.Password = algorithms[f.algorithm.SelectedIndex()].id, f.pass.Text
+	}
+	return req, nil
+}
+
+func (s *signing) newCluster() {
+	choices := container.NewVBox()
+	now := time.Now()
+	for _, id := range s.children[""] {
+		a := s.CAs[id]
+		if !a.CanSign(now) || a.RemainingDepth() == 0 {
+			continue
+		}
+		newRowButton(s.caLabel(a, false), theme.HomeIcon(), func() { s.createCA(a, issuer.Cluster) }).addSummaryTo(choices, s.caStatus(a))
+	}
+	if len(choices.Objects) == 0 {
+		s.createCA(issuer.Authority{}, issuer.Cluster)
+		return
+	}
+	choices.Add(action(s.T("ca.newRoot"), theme.ContentAddIcon(), func() { s.createCA(issuer.Authority{}, issuer.Cluster) }))
+	s.openPage(s.T("ca.parent"), choices, false)
+}
+
 func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
-	title := s.T("ca.child", s.caRole(role))
-	name := newFormEntry()
-	name.SetPlaceHolder(s.T("ca.name"))
-	algorithm := s.algorithmField("ml-dsa-87")
-	localAlgorithm := container.NewVBox(bodyText(s.T("request.algorithm")), algorithm)
-	pass := secretField(s.T("ca.newPass"))
-	unlock := secretField(s.T("ca.parentPass"))
 	body := container.NewVBox()
-	years, depth := entryWithText("5"), entryWithText("0")
+	title := s.T("ca.child", s.T("ca."+string(role)))
+	depth := 0
+	var unlock *formEntry
+	var root *caFields
+	var watch []fyne.CanvasObject
 	if role == issuer.Root {
 		title = s.T("ca.newRoot")
-		years.SetText("10")
-		depth.SetText("2")
-	} else {
-		body.Add(kvRow(s.T("ca.parent"), bodyText(s.caLabel(parent, true))))
-		if role == issuer.Cluster && parent.RemainingDepth() != 1 {
-			depth.SetText("1")
-		}
+		depth = 2
+	} else if role == issuer.Cluster && parent.RemainingDepth() != 1 {
+		depth = 1
 	}
-	body.Add(name)
-	var external issuer.CARequest
-	var approved *widget.Check
-	if role != issuer.Root {
-		approved = widget.NewCheck(s.T("ca.checked"), nil)
-		request := container.NewVBox()
-		useLocal := action(s.T("ca.local"), theme.AccountIcon(), func() {
-			external = issuer.CARequest{}
-			request.RemoveAll()
-			pass.Show()
-			localAlgorithm.Show()
-		})
-		loadCSR := func(data []byte) error {
-			csr, err := issuer.ParseCSR(data)
-			if err != nil {
-				return err
-			}
-			external.CSR = csr.Raw
-			external.Approved = sha256.Sum256(csr.RawSubjectPublicKeyInfo)
-			approved.SetChecked(false)
-			pass.Hide()
-			pass.SetText("")
-			localAlgorithm.Hide()
-			request.Objects = []fyne.CanvasObject{
-				bodyText(certificateAlgorithms(csr.PublicKey, csr.PublicKeyAlgorithm, csr.SignatureAlgorithm)),
-				s.fingerprint("SPKI", external.Approved.String()), approved, useLocal,
-			}
-			request.Refresh()
-			return nil
-		}
-		body.Add(action(s.T("ca.external"), theme.FolderOpenIcon(), func() {
-			s.readFile(limits.CertificateFile, loadCSR)
-		}))
-		body.Add(request)
+	if role == issuer.Cluster && len(parent.Chain) == 0 {
+		root = s.addCAFields(body, issuer.Root, 2, false)
+		watch = append(watch, root.controls...)
+	} else if role != issuer.Root {
+		unlock = secretField(s.T("ca.parentPass"))
+		body.Add(bodyText(s.T("ca.parentPass") + " · " + s.caLabel(parent, true)))
 		body.Add(unlock)
+		watch = append(watch, unlock)
 	}
-	body.Add(pass)
-	advanced := container.NewVBox(localAlgorithm,
-		bodyText(s.T("ca.years")), years, bodyText(s.T("ca.depth")), depth)
-	watch := []fyne.CanvasObject{name, pass, unlock, years, depth, algorithm}
-	var withCluster *widget.Check
-	var clusterName, clusterYears, clusterDepth *formEntry
+	fields := s.addCAFields(body, role, depth, root != nil)
+	watch = append(watch, fields.controls...)
 	var delegation delegationFields
-	if role != issuer.Identity {
-		fields, options := container.NewVBox(), container.NewVBox()
-		label := name
-		if role == issuer.Root {
-			withCluster = widget.NewCheck(s.T("ca.withCluster"), nil)
-			clusterName, clusterYears, clusterDepth = newFormEntry(), entryWithText("5"), entryWithText("1")
-			label = clusterName
-			clusterName.SetPlaceHolder(s.T("ca.clusterName"))
-			fields.Add(clusterName)
-			fields.Add(bodyText(s.T("ca.sharedPass")))
-			options.Add(wrappedHeading(s.caRole(issuer.Cluster)))
-			options.Add(bodyText(s.T("ca.years")))
-			options.Add(clusterYears)
-			options.Add(bodyText(s.T("ca.depth")))
-			options.Add(clusterDepth)
-			fields.Hide()
-			options.Hide()
-			withCluster.OnChanged = func(on bool) {
-				if on {
-					fields.Show()
-					options.Show()
-				} else {
-					fields.Hide()
-					options.Hide()
-				}
-			}
-			body.Add(withCluster)
-			watch = append(watch, withCluster)
-		}
+	if role == issuer.Cluster || role == issuer.Site {
+		options := container.NewVBox()
 		var controls []fyne.CanvasObject
-		delegation, controls = s.delegationFields(parent, label, fields, options)
-		body.Add(fields)
-		advanced.Add(options)
-		if role != issuer.Root {
-			watch = append(watch, controls...)
-		}
+		delegation, controls = s.addDelegationFields(parent, fields.name, body, options)
+		watch = append(watch, controls...)
+		body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.scope"), options)))
 	}
-	body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.advanced"), advanced)))
-	crl, ocsp := s.revocationFields(body, issuer.Authority{})
 	e := s.edit(title, body)
-	e.watch(append(watch, crl, ocsp)...)
+	e.watch(watch...)
 	changed := e.dirty
-	e.dirty = func() bool { return len(external.CSR) != 0 || changed() }
+	e.dirty = func() bool { return fields.csr != nil || changed() }
 	e.submit.SetText(s.T("action.create"))
+	if root != nil {
+		e.submit.SetText(s.T("ca.createBoth"))
+	}
 	e.submit.OnTapped = func() {
-		req := external
-		if len(req.CSR) > 0 && !approved.Checked {
-			e.fail(s.T("ca.checked"))
-			return
-		}
 		now := time.Now().UTC().Truncate(time.Second)
-		setTerm := func(cfg *pki.CAProfile, years, depth *formEntry) bool {
-			expires, ok := certificateExpiry(now, years)
-			levels, err := strconv.Atoi(strings.TrimSpace(depth.Text))
-			if !ok || err != nil || levels < -1 || levels > 999 {
-				e.fail(s.T("ca.invalidTerm"))
-				return false
-			}
-			cfg.NotBefore, cfg.NotAfter, cfg.MaxPathLen = now, expires, levels
-			return true
-		}
-		req.Name = strings.TrimSpace(name.Text)
-		req.CRL, req.OCSP = crl.values(), ocsp.values()
-		if len(req.CSR) == 0 {
-			req.Algorithm, req.Password = algorithms[algorithm.SelectedIndex()].id, pass.Text
-		}
-		if !setTerm(&req.Profile, years, depth) {
+		req, err := fields.request(now)
+		if err != nil {
+			e.fail(s.Explain(err))
 			return
 		}
-		var cluster *issuer.CARequest
-		target := &req
-		if withCluster != nil && withCluster.Checked {
-			cluster = new(req)
-			target = cluster
-			cluster.Name = strings.TrimSpace(clusterName.Text)
-			if cluster.Name == "" {
-				e.fail(s.T("ca.clusterName"))
-				return
-			}
-			if !setTerm(&cluster.Profile, clusterYears, clusterDepth) {
-				return
-			}
-		}
-		if cluster != nil || role == issuer.Cluster || role == issuer.Site {
-			if err := delegation.apply(&target.Profile, role != issuer.Site); err != nil {
+		if role == issuer.Cluster || role == issuer.Site {
+			if err = delegation.apply(&req.Profile, role == issuer.Cluster); err != nil {
 				e.fail(s.Explain(err))
 				return
 			}
 		}
-		parentPass := unlock.Text
-		pass.SetText("")
-		unlock.SetText("")
-		var created issuer.Authority
-		s.commit(func(v *issuer.Vault) error {
-			var err error
-			if role == issuer.Root {
-				created, err = v.CreateRoot(req, cluster)
-			} else {
-				signer, unlockErr := v.CAs[parent.ID()].Unlock(parentPass)
-				if unlockErr != nil {
-					return unlockErr
-				}
-				created, err = v.CreateChild(signer, req)
+		var parentPass string
+		var rootRequest issuer.CARequest
+		if root != nil {
+			rootRequest, err = root.request(now)
+			if err != nil {
+				e.fail(s.Explain(err))
+				return
 			}
-			return err
-		}, func() { s.authority(created) })
+			if req.Password == "" && len(req.CSR) == 0 {
+				req.Password = rootRequest.Password
+			}
+			root.pass.SetText("")
+		} else if unlock != nil {
+			parentPass = unlock.Text
+			unlock.SetText("")
+		}
+		fields.pass.SetText("")
+		var created issuer.Authority
+		s.commit(e.parent, func(v *issuer.Vault) error {
+			var issueErr error
+			switch {
+			case root != nil:
+				created, issueErr = v.CreateRoot(rootRequest, &req)
+			case role == issuer.Root:
+				created, issueErr = v.CreateRoot(req, nil)
+			default:
+				current := v.CAs[parent.ID()]
+				if !current.CanSign(time.Now()) {
+					return i18n.Problem{Code: "ca.unavailable"}
+				}
+				signer, err := current.Unlock(parentPass)
+				if err != nil {
+					return err
+				}
+				created, issueErr = v.CreateChild(signer, req)
+			}
+			return issueErr
+		}, func() {
+			if role == issuer.Cluster && len(req.CSR) == 0 {
+				s.selectCluster(created.ID())
+				return
+			}
+			s.authority(created)
+		})
 	}
 }

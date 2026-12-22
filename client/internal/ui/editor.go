@@ -23,11 +23,14 @@ type page struct {
 	submit, cancel, undo *widget.Button
 	message              *widget.Label
 	dirty                func() bool
-	restoreKeys          func()
+	onClose              func()
 	firstSubscriber      int
 	onSaved              func(profile.Record)
 	saveTemplate         func(profile.Record) error
 	refreshPreferences   func()
+	refreshSigning       func()
+	caID                 string
+	title                *widget.Label
 	feedback             func(string)
 }
 
@@ -59,7 +62,8 @@ func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, a
 	for _, item := range actions {
 		trailing.Add(item)
 	}
-	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), trailing, centerY(wrappedHeading(title)))
+	e.title = wrappedHeading(title)
+	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), trailing, centerY(e.title))
 	e.content = container.NewBorder(header, footer, nil, nil, e.scroll)
 	if c.main == nil {
 		c.main = container.NewStack()
@@ -70,7 +74,7 @@ func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, a
 	}
 	cv := c.window.Canvas()
 	cv.Unfocus()
-	e.restoreKeys = bindDismiss(cv, back)
+	e.onClose = bindDismiss(cv, back)
 	if n := len(c.main.Objects); n > 0 {
 		c.main.Objects[n-1].Hide()
 	}
@@ -108,9 +112,9 @@ func (c *client) removePages(keep *page) {
 	c.window.Canvas().Unfocus()
 	for c.page != keep {
 		e := c.page
-		e.restoreKeys()
-		if e.refreshPreferences != nil {
-			c.nav.selectSettings(false)
+		e.onClose()
+		if e.refreshPreferences != nil || e.parent == nil && e.refreshSigning != nil {
+			c.nav.selectSection(nil)
 		}
 		// Subscriptions follow the same stack order as the pages that own them.
 		c.subscribers = slices.Delete(c.subscribers, e.firstSubscriber, len(c.subscribers))

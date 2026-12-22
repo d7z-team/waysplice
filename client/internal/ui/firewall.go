@@ -19,18 +19,20 @@ func (c *client) ruleSummary(rule firewall.Rule) fyne.CanvasObject {
 	if rule.Proto == "any" {
 		proto = c.T("firewall.any")
 	}
-	if rule.Port != "" && rule.Port != "any" {
-		proto += "  ·  " + c.T("firewall.port", rule.Port)
+	box := container.NewVBox()
+	if rule.Port == "" || rule.Port == "any" {
+		box.Add(bodyText(proto))
+	} else {
+		box.Add(kvRow(proto+"  ·  "+c.T("firewall.port"), monoText(rule.Port)))
 	}
-	box := container.NewVBox(bodyText(proto))
 	if len(rule.Groups) > 0 {
 		box.Add(bodyText(c.T("firewall.groups", strings.Join(rule.Groups, " + "))))
 	}
 	if rule.CIDR != "" {
-		box.Add(monoText(c.T("firewall.remote", rule.CIDR)))
+		box.Add(kvRow(c.T("firewall.remote"), monoText(rule.CIDR)))
 	}
 	if rule.LocalCIDR != "" {
-		box.Add(monoText(c.T("firewall.local", rule.LocalCIDR)))
+		box.Add(kvRow(c.T("firewall.local"), monoText(rule.LocalCIDR)))
 	}
 	if rule.Peer != "" && rule.Peer != "any" {
 		box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("firewall.peer"), monoText(rule.Peer))))

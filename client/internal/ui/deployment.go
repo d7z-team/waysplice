@@ -2,8 +2,6 @@ package ui
 
 import (
 	"cmp"
-	"maps"
-	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +10,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/sets"
+	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
@@ -41,19 +40,12 @@ func (c *client) deploymentChanges(old, next profile.Record, warnings []string) 
 		box.Add(bodyText(c.T("import.changed", strings.Join(fields, " · "))))
 	}
 	a, b := old.Info, next.Info
-	diff := func(key, before, after string) {
-		if before != after {
-			box.Add(kvRow(c.T(key), bodyText(cmp.Or(before, c.T("label.none"))+" → "+cmp.Or(after, c.T("label.none")))))
-		}
-	}
-	diff("identity.nodeExpiry", a.NodeExpires.Local().Format(time.DateTime), b.NodeExpires.Local().Format(time.DateTime))
-	diff("identity.grantExpiry", a.GrantExpires.Local().Format(time.DateTime), b.GrantExpires.Local().Format(time.DateTime))
-	diff("identity.groups", strings.Join(a.Member.Groups, " · "), strings.Join(b.Member.Groups, " · "))
+	c.appendChange(box, "identity.nodeExpiry", a.NodeExpires.Local().Format(time.DateTime), b.NodeExpires.Local().Format(time.DateTime))
+	c.appendChange(box, "identity.grantExpiry", a.GrantExpires.Local().Format(time.DateTime), b.GrantExpires.Local().Format(time.DateTime))
+	c.appendGrantChanges(box, a.Member, b.Member)
 	if slices.ContainsFunc(b.Member.Groups, func(group string) bool { return !slices.Contains(a.Member.Groups, group) }) {
 		box.Add(bodyText(c.T("import.groups")))
 	}
-	diff("identity.allowedVIP", addressLines(a.Member.AnycastIPs), addressLines(b.Member.AnycastIPs))
-	diff("identity.prefixes", addressLines(a.Member.RoutedPrefixes), addressLines(b.Member.RoutedPrefixes))
 	for _, warning := range warnings {
 		box.Add(bodyText(warning))
 	}
@@ -64,22 +56,43 @@ func (c *client) deploymentChanges(old, next profile.Record, warnings []string) 
 			}
 		}
 	}
-	diff("identity.peers", strings.Join(old.Entrypoints(), "\n"), strings.Join(next.Entrypoints(), "\n"))
+	c.appendChange(box, "identity.peers", strings.Join(old.Entrypoints(), "\n"), strings.Join(next.Entrypoints(), "\n"))
 	current := c.nodeDetails(before)
 	for i, detail := range c.nodeDetails(after) {
 		original := current[i].text
 		if original != detail.text {
 			fallback := c.T(detail.fallback)
-			diff(detail.key, cmp.Or(original, fallback), cmp.Or(detail.text, fallback))
+			c.appendChange(box, detail.key, cmp.Or(original, fallback), cmp.Or(detail.text, fallback))
 		}
 	}
 	return box
 }
 
+func (c *client) appendChange(box *fyne.Container, key, before, after string) {
+	if before != after {
+		box.Add(kvRow(c.T(key), bodyText(cmp.Or(before, c.T("label.none"))+" → "+cmp.Or(after, c.T("label.none")))))
+	}
+}
+
+func (c *client) appendGrantChanges(box *fyne.Container, old, next pki.Identity) {
+	c.appendChange(box, "identity.groups", strings.Join(old.Groups, " · "), strings.Join(next.Groups, " · "))
+	c.appendChange(box, "identity.allowedVIP", addressLines(old.AnycastIPs), addressLines(next.AnycastIPs))
+	c.appendChange(box, "identity.prefixes", addressLines(old.RoutedPrefixes), addressLines(next.RoutedPrefixes))
+}
+
 func (c *client) deploymentSummary(rec profile.Record) *fyne.Container {
 	box := container.NewVBox(bodyText(c.routeScope(rec)), c.identityFields(rec))
+	c.appendDeployment(box, rec)
+	return box
+}
+
+func (c *client) appendDeployment(box *fyne.Container, rec profile.Record) {
 	box.Add(kvRow(c.T("identity.peers"), bodyText(c.entryHint(rec))))
-	box.Add(c.nodeSummary(rec.Settings()))
+	for _, detail := range c.nodeDetails(rec.Settings()) {
+		if detail.text != "" {
+			box.Add(kvRow(c.T(detail.key), bodyText(detail.text)))
+		}
+	}
 	if rec.Profile.Mode == service.ModeForward {
 		for _, rule := range rec.Profile.Forwards {
 			box.Add(c.forwardLabel(rule))
@@ -98,8 +111,8 @@ func (c *client) deploymentSummary(rec profile.Record) *fyne.Container {
 	box.Add(routes)
 	policy := rec.Paths()
 	box.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(c.translateLabel(policy.Default.String()))))
-	for _, ip := range slices.SortedFunc(maps.Keys(policy.Peers), netip.Addr.Compare) {
-		box.Add(kvRow(c.translateLabel(policy.Peers[ip].String()), monoText(ip.String())))
+	for _, rule := range sortedPathRules(policy) {
+		box.Add(c.pathRuleRow(rule))
 	}
 	if f := rec.Filter(); f != nil {
 		rules := container.NewVBox()
@@ -123,7 +136,6 @@ func (c *client) deploymentSummary(rec profile.Record) *fyne.Container {
 	} else {
 		box.Add(bodyText(c.T("firewall.off")))
 	}
-	return box
 }
 
 type settingDetail struct{ key, text, fallback string }
@@ -186,14 +198,4 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 		{"ALPN", s.TLS.ALPN, "label.auto"},
 		{"advanced.groups", strings.Join(s.TLS.CurvePreferences, " · "), "label.auto"},
 	}
-}
-
-func (c *client) nodeSummary(s service.NodeSettings) *fyne.Container {
-	box := container.NewVBox()
-	for _, detail := range c.nodeDetails(s) {
-		if detail.text != "" {
-			box.Add(kvRow(c.T(detail.key), bodyText(detail.text)))
-		}
-	}
-	return box
 }

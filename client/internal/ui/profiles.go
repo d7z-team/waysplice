@@ -1,14 +1,12 @@
 package ui
 
 import (
-	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/client/internal/workspace"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -46,26 +44,8 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 	c.showMenu(anchor, append(items, fyne.NewMenuItemSeparator(), del), false)
 }
 
-func (c *client) validateNetworkName(name *formEntry, submit *widget.Button, previous string) {
-	name.Validator = func(value string) error {
-		if !workspace.ValidDisplayName(strings.TrimSpace(value)) {
-			return errors.New(c.T("error.name"))
-		}
-		return nil
-	}
-	name.OnChanged = func(value string) {
-		if strings.TrimSpace(value) == previous || name.Validator(value) != nil {
-			submit.Disable()
-		} else {
-			submit.Enable()
-		}
-	}
-	name.OnChanged(name.Text)
-}
-
 func (c *client) renameNetwork(rec profile.Record) {
-	name := newFormEntry()
-	name.SetText(rec.Name)
+	name := entryWithText(rec.Name)
 	failure := bodyText("")
 	failure.Importance = widget.DangerImportance
 	failure.Hide()
@@ -75,7 +55,7 @@ func (c *client) renameNetwork(rec profile.Record) {
 		rec.Name = strings.TrimSpace(name.Text)
 		c.saveForm(d, failure, c.T("network.saveFailed"), func() (profile.Record, error) { return rec, nil }, c.recordSaved, name)
 	}
-	c.validateNetworkName(name, d.submit, rec.Name)
+	c.validateDisplayName(name, d.submit, rec.Name)
 	d.show()
 	c.window.Canvas().Focus(name)
 }
@@ -186,7 +166,7 @@ func (c *client) requestForm(saved func(profile.Record)) {
 			return profile.NewRequest(network, algorithm, password)
 		}, saved, name, key, pass, repeat)
 	}
-	c.validateNetworkName(name, d.submit, "")
+	c.validateDisplayName(name, d.submit, "")
 	d.show()
 	c.window.Canvas().Focus(name)
 }

@@ -8,7 +8,7 @@
 
 1. 在节点上生成私钥和 CSR，私钥留在节点。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR [签发身份与授权](quickstart.md#3-为两个节点签发凭据)。
 2. 签发者按[委派范围分配地址](addressing.md#签发和分配)，记录占用、签发和吊销情况。使用外部 OCSP 时将签发序列号登记给响应者。
-3. 按下表将凭据部署为文件或[内联 PEM](serve-config.md#单文件配置)。签发者保管 CA 私钥和含根的[完整签发链](cli.md#pki-通用约定)。
+3. 按下表将凭据部署为文件或[内联 PEM](serve-config.md#单文件配置)。签发者保管 CA 私钥和含根的[完整签发链](cli.md#pki-issue)。
 
 | 默认文件 | 内容与顺序 |
 | --- | --- |
@@ -75,11 +75,11 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## Go 签发与验证
 
-按[站点 CA 示例](../examples/pki/main.go)创建 `pki.Issuer`。签发时重点检查三个边界。
+按[站点 CA 示例](../examples/pki/main.go)创建 `pki.Issuer`。
 
-- **申请**。`pki.ParseCSR` 验证签名，可用 `errors.Is(err, pki.ErrCSRSignature)` 识别签名错误。申请人的身份和公钥指纹仍需独立核对。
-- **委派**。`CAProfile.MaxPathLen` 为零时只许签叶证书。用 `pki.ValidateGrant` 预检已验证签发链的委派范围，签发后用 `pki.IssuedChain` 按用途组链。
-- **验收**。用 `pki.VerifyNode` 取得身份公钥指纹，调用 `cluster.CheckPinnedCA(nodes, grants)` 核对集群 CA 的位置，将身份指纹和固定集群传入 `pki.VerifyGrant` 核验同钥授权。[加载与复核](integration.md#热加载与宿主授权)
+1. 用 `pki.ParseCSR` 验证申请签名，再独立核对申请人身份和公钥指纹。
+2. 用 `pki.ValidateGrant` 预检已验证签发链的委派范围，签发后用 `pki.IssuedChain` 按用途组链。
+3. 用 `pki.VerifyNode` 取得身份公钥指纹，调用 `cluster.CheckPinnedCA(nodes, grants)` 核对集群 CA 的位置，将指纹和固定集群传入 `pki.VerifyGrant` 核验同钥授权。[加载与复核](integration.md#热加载与宿主授权)
 
 ### 签发端预检与交付
 

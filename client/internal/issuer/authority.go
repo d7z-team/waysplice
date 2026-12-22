@@ -196,9 +196,7 @@ func (a Authority) checkMetadata() error {
 		}
 	}
 	if a.Role == Cluster {
-		cluster := a.Plan()
-		_, err := service.InspectTemplate(&service.Profile{Config: a.Config}, cluster, a.TemplateMember(cluster))
-		return err
+		return a.validateTemplate(a.Config)
 	}
 	if len(a.Config) > 0 {
 		return errors.New("unexpected CA template")
@@ -383,31 +381,56 @@ func SuggestPrefixes() (netip.Prefix, netip.Prefix) {
 	return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, b[1], b[2], 0}), 24), netip.PrefixFrom(netip.AddrFrom16(b), 64)
 }
 
-func (v *Vault) Remove(id string) error {
+func (a Authority) SameSettings(other Authority) bool {
+	return a.Name == other.Name && slices.Equal(a.Key, other.Key) && slices.Equal(a.Config, other.Config) &&
+		slices.Equal(a.CRL, other.CRL) && slices.Equal(a.OCSP, other.OCSP)
+}
+
+type Removal struct {
+	id      string
+	CAs     map[string]Authority
+	records map[string]bool
+}
+
+func (v *Vault) ReviewRemoval(id string) (Removal, error) {
 	a, ok := v.CAs[id]
 	if !ok {
-		return errors.New("unknown CA")
+		return Removal{}, i18n.Problem{Code: "workspace.changed"}
 	}
-	if a.Role == Cluster {
-		for key, other := range v.CAs {
+	plan := Removal{id: id, CAs: map[string]Authority{id: a}, records: make(map[string]bool)}
+	for key, other := range v.CAs {
+		if a.Role == Cluster {
 			if other.ClusterID == id {
-				delete(v.CAs, key)
+				plan.CAs[key] = other
 			}
-		}
-	} else {
-		for _, other := range v.CAs {
-			if other.ParentID() == id {
-				return i18n.Problem{Code: "ca.inUse"}
-			}
-		}
-		for _, r := range v.History {
-			if r.ClusterID != "" && (r.IdentityID == id || r.GrantID == id) {
-				return i18n.Problem{Code: "ca.inUse"}
-			}
+		} else if other.ParentID() == id {
+			return Removal{}, i18n.Problem{Code: "ca.inUse"}
 		}
 	}
-	v.History = slices.DeleteFunc(v.History, func(h Record) bool { return h.ClusterID == id || h.ClusterID == "" && h.IdentityID == id })
-	delete(v.CAs, id)
+	for _, r := range v.History {
+		if r.ownerID() == id {
+			plan.records[r.storageID()] = true
+		} else if r.IdentityID == id || r.GrantID == id {
+			return Removal{}, i18n.Problem{Code: "ca.inUse"}
+		}
+	}
+	return plan, nil
+}
+
+func (r Removal) RecordCount() int { return len(r.records) }
+
+func (r Removal) Apply(v *Vault) error {
+	current, err := v.ReviewRemoval(r.id)
+	if err != nil {
+		return err
+	}
+	if !maps.EqualFunc(current.CAs, r.CAs, Authority.SameSettings) || !maps.Equal(current.records, r.records) {
+		return i18n.Problem{Code: "workspace.changed"}
+	}
+	for id := range r.CAs {
+		delete(v.CAs, id)
+	}
+	v.History = slices.DeleteFunc(v.History, func(h Record) bool { return h.ownerID() == r.id })
 	return nil
 }
 
@@ -427,15 +450,19 @@ func (a Authority) TemplateMember(cluster pki.Cluster) pki.Identity {
 	return m
 }
 
-func (v *Vault) SetTemplate(id string, data []byte) error {
-	a, ok := v.CAs[id]
-	if !ok || a.Role != Cluster {
-		return errors.New("unknown cluster")
+func (a Authority) validateTemplate(data []byte) error {
+	if a.Role != Cluster {
+		return errors.New("cluster CA required")
 	}
-	a.Config = slices.Clone(data)
-	if err := a.checkMetadata(); err != nil {
+	cluster := a.Plan()
+	_, err := service.InspectTemplate(&service.Profile{Config: data}, cluster, a.TemplateMember(cluster))
+	return err
+}
+
+func (a *Authority) SetTemplate(data []byte) error {
+	if err := a.validateTemplate(data); err != nil {
 		return err
 	}
-	v.CAs[id] = a
+	a.Config = slices.Clone(data)
 	return nil
 }

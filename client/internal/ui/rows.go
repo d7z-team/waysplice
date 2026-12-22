@@ -148,3 +148,10 @@ func (b *rowButton) TypedKey(e *fyne.KeyEvent) {
 		b.Button.TypedKey(e)
 	}
 }
+
+func (c *client) compactRow(row *rowButton, lines *fyne.Container) *fyne.Container {
+	text := container.NewThemeOverride(lines, compactTextTheme{c.app.Settings().Theme()})
+	inset := theme.IconInlineSize() + theme.InnerPadding() + dp(8)
+	content := container.New(layout.NewCustomPaddedLayout(dp(3), dp(3), inset, dp(8)), centerY(text))
+	return container.NewStack(row, content)
+}

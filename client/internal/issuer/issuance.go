@@ -3,6 +3,7 @@ package issuer
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
@@ -26,8 +27,47 @@ type Record struct {
 	Previous                             string
 }
 
-// Only combined issuance carries deployment settings, even before both signers are selected.
-func (r Record) Combined() bool { return len(r.Config) != 0 }
+// A node-only certificate belongs to its identity issuer. All sites of a
+// cluster share the same member and address space.
+func (r Record) ownerID() string {
+	return cmp.Or(r.ClusterID, r.IdentityID)
+}
+
+func (r Record) SameMember(other Record) bool {
+	return r.Member.ID == other.Member.ID && r.ownerID() == other.ownerID()
+}
+
+// Issuances separates current certificates from earlier versions, newest first.
+// Address reservations belong only to the allocation ledger.
+func (v *Vault) Issuances() (current, archived []Record) {
+	type member struct {
+		owner string
+		id    pki.PeerID
+	}
+	seen := make(map[member]bool)
+	for _, r := range slices.Backward(v.History) {
+		if len(r.CSR) == 0 {
+			continue
+		}
+		key := member{r.ownerID(), r.Member.ID}
+		if seen[key] {
+			archived = append(archived, r)
+		} else {
+			current = append(current, r)
+			seen[key] = true
+		}
+	}
+	return current, archived
+}
+
+func (v *Vault) Latest(r Record) Record {
+	for _, old := range slices.Backward(v.History) {
+		if old.SameMember(r) {
+			return old
+		}
+	}
+	return Record{}
+}
 
 func (r Record) ID() string {
 	if r.Grant != nil {
@@ -95,22 +135,8 @@ func (v *Vault) Suggest(a Authority) pki.Addresses {
 	return pair
 }
 
-// A node-only certificate belongs to its identity issuer. Grants are unique
-// per cluster, including grants issued through a site.
-func (v *Vault) Latest(r Record) string {
-	for _, old := range slices.Backward(v.History) {
-		if r.Member.ID != old.Member.ID || r.ClusterID != old.ClusterID {
-			continue
-		}
-		if r.ClusterID != "" || r.IdentityID == old.IdentityID {
-			return old.ID()
-		}
-	}
-	return ""
-}
-
 func (v *Vault) checkRecord(r Record) error {
-	if r.Member.ID != (pki.PeerID{}) && r.Previous != v.Latest(r) {
+	if r.Member.ID != (pki.PeerID{}) && r.Previous != v.Latest(r).ID() {
 		return i18n.Problem{Code: "ca.reissueRequired"}
 	}
 	if r.GrantID == "" {
@@ -165,9 +191,14 @@ type Request struct {
 	Approved pki.PeerID
 }
 
+type DeploymentError struct{ Err error }
+
+func (e *DeploymentError) Error() string { return e.Err.Error() }
+func (e *DeploymentError) Unwrap() error { return e.Err }
+
 func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	r := req.Record
-	if r.Combined() != (r.IdentityID != "" && r.GrantID != "") {
+	if (len(r.Config) != 0) != (r.IdentityID != "" && r.GrantID != "") {
 		return Record{}, nil, errors.New("member deployment requires both signing authorities")
 	}
 	if !workspace.ValidDisplayName(r.Name) {
@@ -187,6 +218,7 @@ func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	r.Issued = time.Now().UTC().Truncate(time.Second)
 	r.Expires = r.Expires.UTC().Truncate(time.Second)
 	node, grant := v.CAs[r.IdentityID], v.CAs[r.GrantID]
+	var cluster pki.Cluster
 	if r.IdentityID != "" {
 		if !node.CanSign(r.Issued) || node.Role != Root && node.Role != Identity {
 			return Record{}, nil, errors.New("identity signer required")
@@ -201,7 +233,7 @@ func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 			return Record{}, nil, errors.New("unrelated signing roots")
 		}
 		r.Expires = chainExpiry(grant.Chain, r.Expires)
-		cluster := grant.Plan()
+		cluster = grant.Plan()
 		r.Member.Network = cluster.Network()
 		r.Member.AnycastIPs = slices.Clone(r.Member.AnycastIPs)
 		r.Member.RoutedPrefixes = slices.Clone(r.Member.RoutedPrefixes)
@@ -212,11 +244,6 @@ func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 		if err = pki.ValidateGrant(grant.Chain, r.Member); err != nil {
 			return Record{}, nil, err
 		}
-		if r.IdentityID != "" {
-			if _, err = service.InspectTemplate(&service.Profile{Config: r.Config}, cluster, r.Member); err != nil {
-				return Record{}, nil, err
-			}
-		}
 	} else {
 		if r.IdentityID == "" || r.ClusterID != "" {
 			return Record{}, nil, errors.New("no signing authority")
@@ -226,7 +253,15 @@ func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	if !r.Expires.After(r.Issued) {
 		return Record{}, nil, errors.New("invalid validity")
 	}
-	return r, csr, v.checkRecord(r)
+	if err := v.checkRecord(r); err != nil {
+		return Record{}, nil, err
+	}
+	if len(r.Config) != 0 {
+		if _, err := service.InspectTemplate(&service.Profile{Config: r.Config}, cluster, r.Member); err != nil {
+			return Record{}, nil, &DeploymentError{Err: err}
+		}
+	}
+	return r, csr, nil
 }
 
 func (v *Vault) Issue(req Request, nodePass, grantPass string) (Record, error) {
@@ -278,7 +313,7 @@ func (r Record) checkReferences(cas map[string]Authority) error {
 		return nil
 	}
 	if (r.Node != nil) != (r.IdentityID != "") || (r.Grant != nil) != (r.GrantID != "") ||
-		r.Combined() != (r.Node != nil && r.Grant != nil) {
+		(len(r.Config) != 0) != (r.Node != nil && r.Grant != nil) {
 		return zip.ErrFormat
 	}
 	if r.Node != nil && cas[r.IdentityID].Role != Identity && cas[r.IdentityID].Role != Root {

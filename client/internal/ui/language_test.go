@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
@@ -14,6 +15,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +64,8 @@ func (t *testTray) SetSystemTrayMenu(menu *fyne.Menu) { t.menu = menu }
 
 func TestSettingsChangePreservesSessionAndDraft(t *testing.T) {
 	for _, mode := range []string{service.ModeVPN, service.ModeForward} {
-		t.Run(mode, func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			t.Logf("mode=%s", mode)
 			app := testApp(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -93,8 +96,7 @@ func TestSettingsChangePreservesSessionAndDraft(t *testing.T) {
 			logText := func() string {
 				c.diagnostics(rec)
 				overlay := c.page.content
-				copyLog := button(t, overlay, c.T("diagnostics.copy"))
-				runWithFeedback(t, func() { test.Tap(copyLog) })
+				test.Tap(button(t, overlay, c.T("diagnostics.copy")))
 				c.popPages(nil)
 				sampled, contents, _ := strings.Cut(app.Clipboard().Content(), "\n")
 				require.Equal(t, "snapshot="+c.history.sampled.UTC().Format(time.RFC3339), sampled)
@@ -170,8 +172,13 @@ func TestApplicationSettingsWhileConnected(t *testing.T) {
 	require.Equal(t, service.ModeVPN, c.records[0].Profile.Mode)
 	tapRow(t, c.page.content, c.T("language.title"))
 	menu := controls[*widget.PopUpMenu](cv.Overlays().Top())[0]
+	p := c.app.Settings().Theme().(*palette)
+	p.regular, p.bold = theme.DefaultTextItalicFont(), theme.DefaultTextBoldItalicFont()
 	tapMenuItem(t, menu, "Deutsch")
 	require.Equal(t, i18n.Language("de"), c.Language)
+	for _, style := range []fyne.TextStyle{{}, {Bold: true}} {
+		require.Same(t, p.Theme.Font(style), c.app.Settings().Theme().Font(style))
+	}
 	require.Equal(t, "de", c.app.Preferences().String(prefLanguage))
 	require.NotNil(t, c.page)
 	require.Contains(t, labelText(c.page.content), "Deutsch")

@@ -1,6 +1,6 @@
 # 与网站共享 TCP 和 UDP 端口
 
-同一进程可以在同一地址的 TCP/443 上接收 HTTPS 和 mesh TLS，在 UDP/443 上接收 HTTP/3 和 mesh QUIC。宿主各绑定一次物理端口，将两个 `Mesh()` 分支交给节点，把 `Other()` 交给原有服务。网站仍可按 SNI 选证书、按 HTTP Host 或 `:authority` 路由到多个站点。[可运行示例](../examples/portshare/main.go)
+同一进程可在 TCP/443 接收 HTTPS 和 mesh TLS，在 UDP/443 接收 HTTP/3 和 mesh QUIC。网站仍可按 SNI 选证书、按 HTTP Host 或 `:authority` 路由到多个站点。
 
 ```sh
 go run ./examples/portshare
@@ -8,11 +8,11 @@ go run ./examples/portshare
 go run ./examples/portshare -port 8443 -alpn acme-mesh
 ```
 
-示例打印实际协商的 mesh ALPN，再分别从两个虚拟主机取回 HTTP/2 和 HTTP/3 响应。需要调整节点的入站建链名额时，可另传 `-max-inbound-handshakes`。
+示例打印协商的 mesh ALPN，并分别用 HTTP/2 和 HTTP/3 访问两个虚拟主机。需要调整节点的入站建链名额时，可另传 `-max-inbound-handshakes`。
 
 ## 接入与关闭
 
-以下示例使用 [Mesh v1](develop/mesh.md) 的默认标识 `meshwire.ALPN`。宿主先在同一地址和端口绑定 `listener`、`socket`，并准备好节点的 `opts`、网站证书和处理器。
+在同一地址和端口分别绑定 TCP 和 UDP。创建节点前将 `Mesh()` 分支交给节点，网站使用 `Other()` 分支。完整的启动、错误处理和关闭顺序见[共享端口示例](../examples/portshare/main.go)。
 
 ```go
 tcp := portshare.NewTCP(listener)
@@ -21,31 +21,10 @@ defer tcp.Close()
 defer udp.Close()
 
 opts.Transport.TCP4, opts.Transport.UDP4 = tcp.Mesh(), udp.Mesh()
-node, err := waysplice.New(ctx, opts)
-if err != nil {
-    return err
-}
-defer node.Close()
-if err := node.Start(); err != nil {
-    return err
-}
-
-https := &http.Server{Handler: sites, TLSConfig: websiteTLS.Clone()}
-h3 := &http3.Server{Handler: sites, TLSConfig: websiteTLS.Clone()}
-defer https.Close()
-defer h3.Close()
-serveErr := make(chan error, 2)
-go func() { serveErr <- https.ServeTLS(tcp.Other(), "", "") }()
-go func() { serveErr <- h3.Serve(udp.Other()) }()
-select {
-case err := <-serveErr:
-    return err
-case <-ctx.Done():
-    return ctx.Err()
-}
+httpsListener, http3Socket := tcp.Other(), udp.Other()
 ```
 
-自定义 ALPN 时，将双方节点的 `opts.Transport.ALPN` 同时传给 `NewTCPWithALPN` 和 `NewUDPWithALPN`。网站和 mesh 使用不同的 ALPN。
+默认使用 [Mesh v1](develop/mesh.md) 的 `meshwire.ALPN`。自定义 ALPN 时，将双方节点的 `opts.Transport.ALPN` 同时传给 `NewTCPWithALPN` 和 `NewUDPWithALPN`。网站和 mesh 使用不同的 ALPN。
 
 - TCP 和 UDP 可独立启用。双栈按地址族分别创建分流器，IPv6 分支传给 `TCP6`、`UDP6`。
 - 构造成功后，分流器接管物理套接字。关闭一个分支时，另一分支可继续工作。已经交出的 TCP 连接由接收方关闭。物理监听或读取循环异常退出时，仍打开的分支都会报告错误。

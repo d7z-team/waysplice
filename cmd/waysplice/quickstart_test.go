@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,25 +29,15 @@ func TestCLIQuickstart(t *testing.T) {
 	require.NoError(t, err)
 	preparation, _, ok := strings.Cut(string(text), "\n## 5.")
 	require.True(t, ok)
-	blocks := regexp.MustCompile("(?s)```(sh|yaml)\\n(.*?)\\n```").FindAllStringSubmatch(preparation, -1)
+	blocks := regexp.MustCompile("(?s)```sh\\n(.*?)\\n```").FindAllStringSubmatch(preparation, -1)
 	var script strings.Builder
 	script.WriteString("set -eu\n")
-	names := []string{"alice", "bob"}
-	configs := 0
 	for _, block := range blocks {
-		if block[1] == "sh" {
-			script.WriteString(block[2] + "\n")
-			continue
-		}
-		require.Less(t, configs, len(names))
-		fixture, err := os.ReadFile(filepath.Join("..", "..", "examples", "config", "quickstart", names[configs]+".yml"))
-		require.NoError(t, err)
-		require.YAMLEq(t, string(fixture), block[2])
-		fmt.Fprintf(&script, "cat > %s/node.yml <<'QUICKSTART_CONFIG'\n%s\nQUICKSTART_CONFIG\n", names[configs], block[2])
-		configs++
+		script.WriteString(block[1] + "\n")
 	}
-	require.Equal(t, 2, configs)
 	base := t.TempDir()
+	examples := filepath.Join("examples", "config", "quickstart")
+	require.NoError(t, os.CopyFS(filepath.Join(base, "waysplice", examples), os.DirFS(filepath.Join("..", "..", examples))))
 	setup := exec.CommandContext(t.Context(), bash, "-c", script.String())
 	setup.Env, setup.Dir = env, base
 	output, err := setup.CombinedOutput()

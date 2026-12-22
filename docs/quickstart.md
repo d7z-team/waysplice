@@ -12,6 +12,8 @@ curl → Bob 的 127.0.0.1:28080 → mesh → Alice → 127.0.0.1:18080
 
 [安装](serve.md#安装-linux-服务)或[从源码构建 CLI](develop/testing.md#cli-构建与打包)，确认各终端都能运行同一个 `waysplice`。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
 
+实验会生成明文私钥。请在仓库外创建实验目录，方便第 4 步直接从同级的源码目录复制配置。
+
 ```sh
 waysplice version
 mkdir waysplice-demo
@@ -19,7 +21,7 @@ cd waysplice-demo
 mkdir -p alice/pki bob/pki www
 ```
 
-后续终端都以这个实验目录为工作目录。Alice 使用 `10.13.0.1 / fd13::1`，Bob 使用 `10.13.0.2 / fd13::2`。
+后续终端都以 `waysplice-demo` 为工作目录。Alice 使用 `10.13.0.1 / fd13::1`，Bob 使用 `10.13.0.2 / fd13::2`。
 
 ## 2. 创建签发者
 
@@ -69,35 +71,18 @@ done
 
 ## 4. 保存节点配置
 
-保存以下内容为 `alice/node.yml`。Alice 只允许 `bob` 组访问集群 TCP 8080，并转发到宿主 HTTP 服务。[配置文件](../examples/config/quickstart/alice.yml)
+将两份示例分别保存到下表中的位置。[防火墙](serve-config.md#防火墙)按证书分组放行新连接，自动允许回包。
 
-```yaml
-transport:
-  listen: {udp: ['127.0.0.1:4242']}
-firewall:
-  inbound:
-    - {proto: tcp, port: 8080, groups: bob}
-forwards:
-  - direction: in
-    protocol: tcp
-    listen: ':8080'
-    target: '127.0.0.1:18080'
-```
+| 示例 | 保存位置 | 作用 |
+| --- | --- | --- |
+| [alice.yml](../examples/config/quickstart/alice.yml) | `alice/node.yml` | 监听 UDP 4242，只允许 `bob` 组访问集群 TCP 8080，转发到本机 HTTP 服务。 |
+| [bob.yml](../examples/config/quickstart/bob.yml) | `bob/node.yml` | 连接 Alice，将本机 TCP 28080 转发到 `[fd13::1]:8080`，只允许访问 `alice` 组的 TCP 8080。 |
 
-保存以下内容为 `bob/node.yml`。Bob 只允许向 `alice` 组发起 TCP 8080 连接。宿主 TCP 28080 转发到 Alice 的集群 IPv6 地址，回包由[防火墙](serve-config.md#防火墙)自动放行。[配置文件](../examples/config/quickstart/bob.yml)
+若源码目录 `waysplice` 和实验目录 `waysplice-demo` 同级，可直接复制。
 
-```yaml
-static_peers: [udp://127.0.0.1:4242]
-transport:
-  listen: {udp: ['127.0.0.1:0']}
-firewall:
-  outbound:
-    - {proto: tcp, port: 8080, groups: alice}
-forwards:
-  - direction: out
-    protocol: tcp
-    listen: '127.0.0.1:28080'
-    target: '[fd13::1]:8080'
+```sh
+cp ../waysplice/examples/config/quickstart/alice.yml alice/node.yml
+cp ../waysplice/examples/config/quickstart/bob.yml bob/node.yml
 ```
 
 配置中的相对路径以各自的 `node.yml` 所在目录为基准。离线检查成功时，标准错误会显示 `configuration valid for` 和节点指纹。

@@ -29,7 +29,7 @@ func (c *client) readLanguage() i18n.Language {
 	if err != nil {
 		fyne.LogError("Cannot read language preferences", err)
 		if c.languageManaged {
-			return c.Language
+			return cmp.Or(c.pendingLanguage, c.Language)
 		}
 	}
 	c.languageManaged = settings.App != nil

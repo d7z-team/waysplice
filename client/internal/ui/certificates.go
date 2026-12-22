@@ -12,6 +12,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/pki"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/widget"
 )
@@ -67,6 +68,17 @@ func (s *signing) inspect(item issuer.Inspection) {
 		}
 		body.Add(trust)
 	}
+	s.appendChains(body, item)
+	s.openPage(s.T("ca.inspect"), body, false)
+}
+
+func (s *signing) certificateDetails(item issuer.Inspection) {
+	body := container.NewVBox()
+	s.appendChains(body, item)
+	s.openPage(s.T("ca.certificates"), body, false)
+}
+
+func (s *signing) appendChains(body *fyne.Container, item issuer.Inspection) {
 	for _, part := range []struct {
 		key   string
 		chain []*x509.Certificate
@@ -130,5 +142,4 @@ func (s *signing) inspect(item issuer.Inspection) {
 			body.Add(card(panel, lines))
 		}
 	}
-	s.openPage(s.T("ca.inspect"), body, false)
 }

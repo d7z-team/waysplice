@@ -90,10 +90,12 @@ func (c *client) identityDetails(rec profile.Record) {
 	}
 }
 
-func (c *client) pathSummary(p waysplice.PathStatus) string {
-	kind := c.T("paths.direct", strings.ToUpper(p.Transport))
+func (c *client) pathSummary(p *waysplice.PathStatus) string {
+	var kind string
 	if p.Transport == "relay" {
 		kind = c.T("count.hops", max(0, len(p.Circuit)-2))
+	} else {
+		kind = c.T("paths.direct", strings.ToUpper(p.Transport))
 	}
 	rtt := "-"
 	if p.RTT >= time.Millisecond {
@@ -105,18 +107,20 @@ func (c *client) pathSummary(p waysplice.PathStatus) string {
 }
 
 type pathRow struct {
-	path                waysplice.PathStatus
-	card                *themedCard
-	title, details, ids *widget.Label
+	path           waysplice.PathStatus
+	card           *themedCard
+	title, details *widget.Label
+	ids            *fyne.Container
+	route          string
 }
 
-func (r *pathRow) matches(p waysplice.PathStatus) bool {
+func (r *pathRow) matches(p *waysplice.PathStatus) bool {
 	return r.path.Transport == p.Transport && r.path.Peer == p.Peer &&
 		r.path.Endpoint == p.Endpoint && slices.Equal(r.path.Circuit, p.Circuit)
 }
 
 func (c *client) newPathRow(id string) *pathRow {
-	r := &pathRow{title: bodyText(""), details: bodyText(""), ids: monoText("")}
+	r := &pathRow{title: bodyText(""), details: bodyText(""), ids: container.NewVBox()}
 	r.title.TextStyle.Bold = true
 	queries := container.NewHBox(
 		action("IPv4", theme.SearchIcon(), func() { c.lookup(id, r.path.Addresses.IPv4) }),
@@ -136,23 +140,43 @@ func (c *client) newPathRow(id string) *pathRow {
 
 func pathAddresses(paths []waysplice.PathStatus) map[waysplice.PeerID]netip.Addr {
 	addresses := make(map[waysplice.PeerID]netip.Addr, len(paths))
-	for _, p := range paths {
+	for i := range paths {
+		p := &paths[i]
 		addresses[p.Peer] = p.Addresses.IPv4
 	}
 	return addresses
 }
 
-func (c *client) relayLabels(circuit []waysplice.PeerID, addresses map[waysplice.PeerID]netip.Addr) (hops, ids []string) {
-	for i := 1; i < len(circuit)-1; i++ {
-		peer := circuit[i]
-		name := c.T("paths.relay", i)
+func (c *client) pathRoute(p *waysplice.PathStatus, addresses map[waysplice.PeerID]netip.Addr) (string, []string) {
+	if p.Endpoint.IsValid() {
+		return c.T("paths.endpoint", p.Endpoint.String()), nil
+	}
+	if len(p.Circuit) < 3 {
+		return "", nil
+	}
+	if addresses == nil {
+		addresses = pathAddresses(c.update.Result.Paths)
+	}
+	hops := make([]string, 0, len(p.Circuit)-2)
+	for i := 1; i < len(p.Circuit)-1; i++ {
+		peer := p.Circuit[i]
+		var name string
 		if addr := addresses[peer]; addr.IsValid() {
 			name = addr.String()
+		} else {
+			name = c.T("paths.relay", i)
 		}
 		hops = append(hops, name)
-		ids = append(ids, name+"  "+peer.String())
 	}
-	return hops, ids
+	return c.T("route.via", strings.Join(hops, " → ")), hops
+}
+
+func relayIDs(p *waysplice.PathStatus, hops []string) []fyne.CanvasObject {
+	var ids []fyne.CanvasObject
+	for i, name := range hops {
+		ids = append(ids, kvRow(name, monoText(p.Circuit[i+1].String())))
+	}
+	return ids
 }
 
 // A newly discovered peer can supply the address of a relay in another row.
@@ -164,7 +188,8 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 	}
 	addresses := pathAddresses(paths)
 	rows := make([]*pathRow, len(paths))
-	for i, p := range paths {
+	for i := range paths {
+		p := &paths[i]
 		candidates := byPeer[p.Peer]
 		j := slices.IndexFunc(candidates, func(row *pathRow) bool { return row.matches(p) })
 		if j < 0 {
@@ -173,16 +198,24 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 			rows[i] = candidates[j]
 			byPeer[p.Peer] = slices.Delete(candidates, j, j+1)
 		}
-		hops, ids := c.relayLabels(p.Circuit, addresses)
-		details := c.T("paths.details", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), cmp.Or(strings.Join(p.Groups, " · "), c.T("label.none")))
-		if len(hops) > 0 {
-			details += "\n" + c.T("route.via", strings.Join(hops, " → "))
-		} else if p.Endpoint.IsValid() {
-			details += "\n" + c.T("paths.endpoint", p.Endpoint.String())
+		row := rows[i]
+		route, hops := c.pathRoute(p, addresses)
+		groups := cmp.Or(strings.Join(p.Groups, " · "), c.T("label.none"))
+		details := c.T("paths.details", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), groups)
+		if route != "" {
+			details += "\n" + route
 		}
-		ids = append(ids, c.T("paths.node", p.Peer.String()), c.T("paths.cert", p.NodeSerial), c.T("paths.grant", p.GrantSerial))
-		setLabelText(rows[i].details, details)
-		setLabelText(rows[i].ids, strings.Join(ids, "\n"))
+		setLabelText(row.details, details)
+		if j >= 0 && row.route == route && row.path.NodeSerial == p.NodeSerial && row.path.GrantSerial == p.GrantSerial {
+			continue
+		}
+		row.route = route
+		row.ids.Objects = append(relayIDs(p, hops),
+			kvRow(c.T("paths.node"), monoText(p.Peer.String())),
+			kvRow(c.T("paths.cert"), monoText(p.NodeSerial)),
+			kvRow(c.T("paths.grant"), monoText(p.GrantSerial)),
+		)
+		row.ids.Refresh()
 	}
 	return rows
 }
@@ -256,7 +289,7 @@ func (c *client) paths(id string) {
 		// Most polls change only latency or counters. Keep the expanded widgets intact.
 		sameDetails := slices.EqualFunc(rows, paths, func(row *pathRow, p waysplice.PathStatus) bool {
 			old := &row.path
-			return row.matches(p) && old.Addresses == p.Addresses && old.AuthorizedUntil.Equal(p.AuthorizedUntil) &&
+			return row.matches(&p) && old.Addresses == p.Addresses && old.AuthorizedUntil.Equal(p.AuthorizedUntil) &&
 				old.NodeSerial == p.NodeSerial && old.GrantSerial == p.GrantSerial && slices.Equal(old.Groups, p.Groups)
 		})
 		if !sameDetails {
@@ -276,7 +309,7 @@ func (c *client) paths(id string) {
 				continue
 			}
 			row.path = *p
-			title := p.Addresses.IPv4.String() + "  ·  " + c.pathSummary(*p)
+			title := p.Addresses.IPv4.String() + "  ·  " + c.pathSummary(p)
 			if p.Active {
 				title = c.T("paths.preferred", title)
 			}

@@ -3,6 +3,8 @@ package ui
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,8 +17,33 @@ import (
 	"github.com/go-text/typesetting/fontscan"
 )
 
+type fontPreference struct {
+	sample   rune
+	families []string
+}
+
+// All regional faces of a CJK collection can cover the same Han characters.
+// Prefer the family for the UI language before checking glyph coverage.
+var cjkFonts = map[i18n.Language]fontPreference{
+	"zh-Hans": {'网', []string{
+		"Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
+		"Source Han Sans SC", "Source Han Sans CN",
+	}},
+	"zh-Hant": {'網', []string{
+		"Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC",
+		"Source Han Sans TC", "Source Han Sans TW",
+	}},
+	"ja": {'あ', []string{
+		"Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Noto Sans CJK JP", "Noto Sans JP",
+		"Source Han Sans JP", "Source Han Sans",
+	}},
+	"ko": {'한', []string{
+		"Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "Source Han Sans K",
+	}},
+}
+
 func (p *palette) Font(style fyne.TextStyle) fyne.Resource {
-	if p.regular == nil || style.Monospace || style.Symbol || style.Italic {
+	if p.regular == nil || style.Monospace || style.Symbol {
 		return p.Theme.Font(style)
 	}
 	if style.Bold && p.bold != nil {
@@ -27,57 +54,55 @@ func (p *palette) Font(style fyne.TextStyle) fyne.Resource {
 
 func (p *palette) setFonts(tag i18n.Language) {
 	p.regular, p.bold = nil, nil
-	if runtime.GOOS != "android" {
-		return
-	}
-	var sample rune
-	var region string
-	switch tag {
-	case "zh-Hans":
-		sample, region = '网', "SC"
-	case "zh-Hant":
-		sample, region = '網', "TC"
-	case "ja":
-		sample, region = 'あ', "JP"
-	case "ko":
-		sample, region = '한', "KR"
-	default:
+	pref, ok := cjkFonts[tag]
+	if !ok {
 		return
 	}
 
-	path, index := platform.MatchFont(tag, sample, int(font.WeightNormal))
-	p.regular = loadFace(path, index, sample)
-	if p.regular == nil {
-		// Share Fyne's system index on Android 8/9 and when the matcher misses.
-		installed, _ := fontscan.SystemFonts(nil, filepath.Join(os.Getenv("FILESDIR"), "fontcache"))
-		p.regular = regionalFace(installed, region, sample, font.WeightNormal)
-		if p.regular != nil {
-			p.bold = regionalFace(installed, region, sample, font.WeightBold)
+	path, index := platform.MatchFont(tag, pref.sample, int(font.WeightNormal))
+	p.regular = loadFontFace(path, index, pref.sample)
+	if p.regular != nil {
+		boldPath, boldIndex := platform.MatchFont(tag, pref.sample, int(font.WeightBold))
+		if path != boldPath || index != boldIndex {
+			p.bold = loadFontFace(boldPath, boldIndex, pref.sample)
 		}
 		return
 	}
-	boldPath, boldIndex := platform.MatchFont(tag, sample, int(font.WeightBold))
-	if path != boldPath || index != boldIndex {
-		p.bold = loadFace(boldPath, boldIndex, sample)
+
+	// Use the same process-wide index and cache directory as Fyne.
+	var cacheDir string
+	if runtime.GOOS == "android" {
+		cacheDir = filepath.Join(os.Getenv("FILESDIR"), "fontcache")
 	}
+	installed, _ := fontscan.SystemFonts(log.New(io.Discard, "", 0), cacheDir)
+	p.regular, p.bold = pref.loadInstalled(installed)
 }
 
-func regionalFace(installed []fontscan.Footprint, region string, sample rune, weight font.Weight) fyne.Resource {
-	for _, family := range []string{"Noto Sans CJK " + region, "Noto Sans " + region, "Source Han Sans " + region} {
-		name := font.NormalizeFamily(family)
-		for _, f := range installed {
-			if f.Family != name || f.Aspect.Weight != weight || f.Aspect.Style == font.StyleItalic {
+func (pref fontPreference) loadInstalled(installed []fontscan.Footprint) (fyne.Resource, fyne.Resource) {
+	load := func(family string, weight font.Weight) fyne.Resource {
+		for i := range installed {
+			f := &installed[i]
+			if f.Family != family || f.Aspect.Weight != weight || f.Aspect.Style == font.StyleItalic {
 				continue
 			}
-			if face := loadFace(f.Location.File, int(f.Location.Index), sample); face != nil {
+			// A replaced collection can have a different family at the cached index.
+			face := loadFontFace(f.Location.File, int(f.Location.Index), pref.sample)
+			if face != nil && font.NormalizeFamily(face.Name()) == family {
 				return face
 			}
 		}
+		return nil
 	}
-	return nil
+	for _, family := range pref.families {
+		name := font.NormalizeFamily(family)
+		if regular := load(name, font.WeightNormal); regular != nil {
+			return regular, load(name, font.WeightBold)
+		}
+	}
+	return nil, nil
 }
 
-func loadFace(path string, index int, sample rune) fyne.Resource {
+func loadFontFace(path string, index int, sample rune) fyne.Resource {
 	if path == "" || index < 0 {
 		return nil
 	}

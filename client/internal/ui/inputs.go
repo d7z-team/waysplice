@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"unicode"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -29,6 +31,19 @@ func newFormEntry() *formEntry {
 	return e
 }
 
+func secretField(label string) *formEntry {
+	entry := newFormEntry()
+	entry.Password = true
+	entry.SetPlaceHolder(label)
+	return entry
+}
+
+func entryWithText(text string) *formEntry {
+	e := newFormEntry()
+	e.SetText(text)
+	return e
+}
+
 func (e *formEntry) TypedKey(key *fyne.KeyEvent) {
 	if key.Name == fyne.KeyEscape || key.Name == mobile.KeyBack {
 		if cv := fyne.CurrentApp().Driver().CanvasForObject(e); cv != nil && cv.OnTypedKey() != nil {
@@ -37,6 +52,23 @@ func (e *formEntry) TypedKey(key *fyne.KeyEvent) {
 		return
 	}
 	e.Entry.TypedKey(key)
+}
+
+func (c *client) validateDisplayName(name *formEntry, submit *widget.Button, previous string) {
+	name.Validator = func(value string) error {
+		if !workspace.ValidDisplayName(strings.TrimSpace(value)) {
+			return errors.New(c.T("error.name"))
+		}
+		return nil
+	}
+	name.OnChanged = func(value string) {
+		if strings.TrimSpace(value) == previous || name.Validator(value) != nil {
+			submit.Disable()
+		} else {
+			submit.Enable()
+		}
+	}
+	name.OnChanged(name.Text)
 }
 
 type valueList struct {

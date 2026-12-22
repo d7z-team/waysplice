@@ -33,6 +33,13 @@ type recordMetadata struct {
 	Issued     time.Time      `yaml:",omitempty"`
 }
 
+func (r Record) storageID() string {
+	if len(r.CSR) == 0 {
+		return r.Member.IPv4.String()
+	}
+	return r.ID()
+}
+
 func (v *Vault) encodeFiles() (workspace.Files, error) {
 	files := workspace.Files{}
 	dirs := make(map[string]string, len(v.CAs))
@@ -79,15 +86,13 @@ func (v *Vault) encodeFiles() (workspace.Files, error) {
 			return nil, err
 		}
 		ca := dirs[cmp.Or(r.GrantID, r.IdentityID)]
-		id := r.ID()
 		m := recordMetadata{Name: r.Name, Previous: r.Previous}
-		if id == "" {
+		if len(r.CSR) == 0 {
 			m.Addresses, m.Issued = &r.Member.Addresses, r.Issued
-			id = m.Addresses.IPv4.String()
 		} else if r.Node != nil && r.Grant != nil {
 			m.IdentityID = r.IdentityID
 		}
-		dir := ca + "/records/" + id + "/"
+		dir := ca + "/records/" + r.storageID() + "/"
 		data, err := yaml.Marshal(m)
 		if err != nil {
 			return nil, err

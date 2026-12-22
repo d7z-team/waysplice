@@ -29,16 +29,16 @@ var (
 )
 
 type navigation struct {
-	client            *client
-	dock              *fyne.Container
-	sidebar           fyne.CanvasObject
-	menu, add         *rowButton
-	headerWidth       float32
-	list              *container.Scroll
-	current, settings *themedCard
-	drawer            *networkDrawer
-	cancelExpiry      context.CancelFunc
-	updateCurrent     func(profile.Record)
+	client                     *client
+	dock                       *fyne.Container
+	sidebar                    fyne.CanvasObject
+	menu, add                  *rowButton
+	headerWidth                float32
+	list                       *container.Scroll
+	current, settings, signing *themedCard
+	drawer                     *networkDrawer
+	cancelExpiry               context.CancelFunc
+	updateCurrent              func(profile.Record)
 }
 
 func (c *client) bindNetworkActions(busy *widget.Activity, actions ...fyne.Disableable) {
@@ -118,7 +118,8 @@ func (c *client) newNavigation(busy *widget.Activity) *navigation {
 		c.leave(nil, c.openSigning)
 	})
 	sign.Text, sign.dismiss = sign.title, n.dismiss
-	footer := container.NewVBox(widget.NewSeparator(), sign, n.settings)
+	n.signing = newThemedCard(panel, 18, 0, 0, sign)
+	footer := container.NewVBox(widget.NewSeparator(), n.signing, n.settings)
 	// Let very short windows scroll the entire sidebar when the fixed parts no longer fit.
 	body := container.NewVScroll(container.NewBorder(top, footer, nil, nil, n.list))
 	n.sidebar = newThemedCard(panel, 0, 12, 12, body)
@@ -180,10 +181,7 @@ func (n *navigation) networkRow(rec profile.Record) *themedCard {
 			status.setStatus(text, importance)
 		})
 	}
-	text := container.NewThemeOverride(lines, compactTextTheme{c.app.Settings().Theme()})
-	inset := theme.IconInlineSize() + theme.InnerPadding() + dp(8)
-	content := container.New(layout.NewCustomPaddedLayout(dp(3), dp(3), inset, dp(8)), centerY(text))
-	return newThemedCard(panel, 18, 0, 0, container.NewStack(row, content))
+	return newThemedCard(panel, 18, 0, 0, c.compactRow(row, lines))
 }
 
 func (n *navigation) scheduleExpiry(since time.Time) {
@@ -218,16 +216,20 @@ func (n *navigation) scheduleExpiry(since time.Time) {
 	})
 }
 
-func (n *navigation) selectSettings(on bool) {
+func (n *navigation) selectSection(active *themedCard) {
 	if n == nil {
 		return
 	}
-	n.current.bg, n.settings.bg = selected, panel
-	if on {
-		n.current.bg, n.settings.bg = panel, selected
+	if active == nil {
+		active = n.current
 	}
-	n.current.Refresh()
-	n.settings.Refresh()
+	for _, item := range []*themedCard{n.current, n.signing, n.settings} {
+		item.bg = panel
+		if item == active {
+			item.bg = selected
+		}
+		item.Refresh()
+	}
 }
 
 func (n *navigation) revealCurrent() {

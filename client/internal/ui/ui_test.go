@@ -525,6 +525,9 @@ func TestGatewayLookup(t *testing.T) {
 	d.Path.Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	require.Contains(t, result(), d.Path.Addresses.IPv4.String())
 	require.Contains(t, result(), c.T("count.hops", 1))
+	require.Contains(t, result(), c.T("route.via", c.T("paths.relay", 1)))
+	d.Path = &waysplice.PathStatus{Transport: "udp", Endpoint: netip.MustParseAddrPort("192.0.2.2:4242")}
+	require.Contains(t, result(), c.T("paths.endpoint", d.Path.Endpoint.String()))
 	snap.Addresses.IPv4 = c.records[0].Info.Member.IPv4
 	snap.Destination = &localapi.Destination{IP: snap.Addresses.IPv4, Kind: "primary"}
 	require.Contains(t, result(), c.T("lookup.local"))
@@ -669,13 +672,14 @@ func TestPathDetailsSurviveUpdates(t *testing.T) {
 	c.showState(update)
 	c.paths("one")
 	overlay := c.page.content
-	controls[*widget.Accordion](overlay)[0].Open(0)
+	details := controls[*widget.Accordion](overlay)[0]
+	details.Open(0)
 	path.Groups = []string{"Engineering"}
 	relay := waysplice.PathStatus{Transport: "udp", Peer: waysplice.PeerID{2}, Endpoint: netip.MustParseAddrPort("192.0.2.1:4242")}
 	relay.Addresses.IPv4 = netip.MustParseAddr("10.13.0.2")
 	update.Result.Paths = []waysplice.PathStatus{path, relay}
 	c.showState(update)
-	require.True(t, controls[*widget.Accordion](overlay)[0].Items[0].Open)
+	require.True(t, details.Items[0].Open)
 	require.Contains(t, labelText(overlay), "Engineering")
 	require.Contains(t, labelText(overlay), c.T("route.via", relay.Addresses.IPv4.String()))
 	update.Result.Paths[0].RTT = 23 * time.Millisecond
@@ -687,7 +691,28 @@ func TestPathDetailsSurviveUpdates(t *testing.T) {
 	cv := c.window.Canvas()
 	cv.OnTypedKey()(&fyne.KeyEvent{Name: mobile.KeyBack})
 	require.Same(t, overlay, c.page.content)
-	require.True(t, controls[*widget.Accordion](overlay)[0].Items[0].Open)
+	require.True(t, details.Items[0].Open)
+	details.Open(1)
+	update.Result.Paths[0].NodeSerial = "1234abcd"
+	c.showState(update)
+	require.True(t, details.Items[1].Open)
+	require.Contains(t, labelText(overlay), relay.Peer.String())
+	for _, label := range controls[*widget.Label](overlay) {
+		if label.Text == "1234abcd" {
+			for _, child := range test.WidgetRenderer(label).Objects() {
+				if selectable, ok := child.(fyne.DoubleTappable); ok {
+					test.DoubleTap(selectable)
+				}
+			}
+		}
+	}
+	update.Result.Paths[0].Groups = []string{"Ops"}
+	c.showState(update)
+	var selected string
+	for _, label := range controls[*widget.Label](overlay) {
+		selected += label.SelectedText()
+	}
+	require.Equal(t, "1234abcd", selected)
 	cv.OnTypedKey()(&fyne.KeyEvent{Name: fyne.KeyEscape})
 	require.Empty(t, c.subscribers)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/mldsa"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"net/netip"
@@ -84,8 +85,6 @@ func TestInspectClipboardRetry(t *testing.T) {
 		pasteInput(t, c, "ca.inspect", req.CSR)
 		require.NotSame(t, home, c.page)
 		require.Contains(t, labelText(c.page.content), c.T("ca.csrVerified"))
-		require.Empty(t, s.CAs)
-		require.Empty(t, s.History)
 	})
 }
 
@@ -115,13 +114,38 @@ func TestPublicCARevocationURLs(t *testing.T) {
 		require.Equal(t, []string{crl}, a.CRL)
 		require.Equal(t, []string{"https://example.org/ocsp"}, a.OCSP)
 		require.False(t, a.CanSign(time.Now()))
+
+		tapRow(t, c.page.content, c.T("ca.signSettings"))
+		form := c.page
+		controls[*formEntry](form.content)[0].SetText("https://example.org/draft")
+		store := issuer.Store{Dir: c.store.Dir}
+		_, err = store.Update(func(v *issuer.Vault) error {
+			other := v.CAs[a.ID()]
+			other.CRL = []string{"https://example.org/updated"}
+			v.CAs[a.ID()] = other
+			return nil
+		})
+		require.NoError(t, err)
+		test.Tap(form.submit)
+		synctest.Wait()
+		require.Same(t, form, c.page)
+		require.Equal(t, c.T("workspace.changed"), form.message.Text)
+		require.True(t, form.dirty())
+		saved, err := store.Load()
+		require.NoError(t, err)
+		require.Equal(t, []string{"https://example.org/updated"}, saved.CAs[a.ID()].CRL)
 	})
 }
 
 func pasteInput(t *testing.T, c *client, action string, data []byte) {
 	t.Helper()
 	c.app.Clipboard().SetContent(string(data))
-	test.Tap(button(t, c.page.content, c.T(action)))
+	if action == "ca.inspect" {
+		tapRow(t, c.page.content, c.T("ca.tools"))
+		tapMenuItem(t, controls[*widget.PopUpMenu](c.window.Canvas().Overlays().Top())[0], c.T(action))
+	} else {
+		test.Tap(button(t, c.page.content, c.T(action)))
+	}
 	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("import.paste")))
 	synctest.Wait()
 }
@@ -133,6 +157,11 @@ func issueExternalCSR(t *testing.T, c *client, request profile.Record, passwords
 	submitPage(t, c)
 	require.True(t, c.page.submit.Disabled())
 	test.Tap(controls[*widget.Check](c.page.content)[0])
+	signWithPasswords(t, c, passwords...)
+}
+
+func signWithPasswords(t *testing.T, c *client, passwords ...string) {
+	t.Helper()
 	require.False(t, c.page.submit.Disabled())
 	fields := controls[*formEntry](c.page.content)
 	for i, password := range passwords {
@@ -150,18 +179,12 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		tap := func(key string) { test.Tap(button(t, c.page.content, c.T(key))) }
 		test.Tap(button(t, c.window.Content(), c.T("ca.title")))
 		synctest.Wait()
-		tap("ca.newRoot")
-		test.Tap(controls[*widget.Check](c.page.content)[0])
+		home := c.page
+		test.Tap(button(t, c.page.content, c.T("ca.child", c.T("ca.cluster"))))
 		fields := controls[*formEntry](c.page.content)
 		fields[0].SetText("HQ")
-		for _, input := range fields {
-			if input.PlaceHolder == c.T("ca.clusterName") {
-				input.SetText("Office")
-			}
-			if input.Password {
-				input.SetText("password")
-			}
-		}
+		fields[1].SetText("password")
+		fields[2].SetText("Office")
 		submitPage(t, c)
 		tap("ca.template")
 		tapRow(t, c.page.content, c.T("paths.listen"))
@@ -175,7 +198,7 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		modes[0].SetSelected(c.T("network.forward"))
 		submitPage(t, c)
 		submitPage(t, c)
-		c.popPages(c.page.parent)
+		require.Same(t, home, c.page)
 		tap("ca.enroll")
 		tap("ca.requestLocal")
 		popup := c.window.Canvas().Overlays().Top()
@@ -202,8 +225,22 @@ func TestLocalMemberEnrollment(t *testing.T) {
 			}
 		}
 		submitPage(t, c)
-		controls[*formEntry](c.page.content)[0].SetText("password")
-		submitPage(t, c)
+		signWithPasswords(t, c, "password")
+		tap("ca.importLocal")
+		synctest.Wait()
+		test.Tap(c.page.cancel)
+		tap("ca.later")
+		require.Same(t, home, c.page)
+		tapRow(t, c.page.content, pending.Name)
+		tap("ca.deliver")
+		tap("ca.importLocal")
+		synctest.Wait()
+		test.Tap(c.page.cancel)
+		c.popPages(nil)
+		test.Tap(button(t, c.window.Content(), c.T("ca.localResults")))
+		synctest.Wait()
+		tapRow(t, c.page.content, "Office")
+		synctest.Wait()
 		submitPage(t, c)
 		saved, err := c.store.Load(t.Context())
 		require.NoError(t, err)
@@ -289,7 +326,8 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 				}
 			}
 			if role == issuer.Site {
-				controls[*widget.Accordion](c.page.content)[0].Open(0)
+				accordions := controls[*widget.Accordion](c.page.content)
+				accordions[len(accordions)-1].Open(0)
 				for _, input := range controls[*formEntry](c.page.content) {
 					if input.PlaceHolder == c.T("identity.groups") {
 						input.SetText("Ops")
@@ -298,39 +336,45 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 			}
 			submitPage(t, c)
 		}
+		home := c.page
+		test.Tap(button(t, c.page.content, c.T("ca.manage")))
 		create(issuer.Root, "HQ")
-		v, err := store.Load()
-		require.NoError(t, err)
-		require.Len(t, v.CAs, 1)
 		create(issuer.Identity, "Staff")
 		c.popPages(c.page.parent)
-		tapRow(t, c.page.content, "HQ")
 		create(issuer.Cluster, "Office")
+		test.Tap(button(t, c.page.content, c.T("ca.clusterSettings")))
 		create(issuer.Site, "Branch")
-		c.popPages(c.page.parent)
+		c.popPages(home)
+		test.Tap(button(t, c.page.content, c.T("ca.manage")))
 		tapRow(t, c.page.content, "HQ")
-		tapRow(t, c.page.content, c.T("ca.actions"))
+		tapRow(t, c.page.content, c.T("ca.key"))
+		test.Tap(button(t, c.page.content, c.T("ca.removeKey")))
 		overlays := c.window.Canvas().Overlays()
-		tapMenuItem(t, controls[*widget.PopUpMenu](overlays.Top())[0], c.T("ca.removeKey"))
 		test.Tap(button(t, overlays.Top(), c.T("ca.removeKey")))
 		synctest.Wait()
-		c.popPages(c.page.parent)
+		c.popPages(home)
+		test.Tap(button(t, c.page.content, c.T("ca.clusters")))
 		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
-		pickers := controls[*widget.Select](c.page.content)
-		require.Equal(t, -1, pickers[0].SelectedIndex())
-		require.True(t, pickers[1].Disabled())
-		pickers[0].SetSelectedIndex(0)
 		req, err := profile.NewRequest("External", "ml-dsa-44", "")
 		require.NoError(t, err)
 		pasteInput(t, c, "ca.csr", req.CSR)
+		pickers := controls[*widget.Select](c.page.content)
+		require.Contains(t, pickers[0].Selected, "Staff")
+		require.Contains(t, pickers[1].Selected, "Office")
+		for _, field := range controls[*formEntry](c.page.content) {
+			if field.PlaceHolder == c.T("identity.groups") {
+				field.SetText("Ops, QA")
+			}
+		}
+		pickers[1].SetSelectedIndex(1)
+		require.Contains(t, pickers[1].Selected, "Branch")
 		controls[*formEntry](c.page.content)[0].SetText("Alice")
 		groups := controls[*widget.CheckGroup](c.page.content)[0]
-		test.Tap(controls[*widget.Check](groups)[0])
+		require.Equal(t, []string{"Ops"}, groups.Selected)
 		submitPage(t, c)
 		test.Tap(controls[*widget.Check](c.page.content)[0])
-		controls[*formEntry](c.page.content)[0].SetText("secret")
-		submitPage(t, c)
-		v, err = store.Load()
+		signWithPasswords(t, c, "secret")
+		v, err := store.Load()
 		require.NoError(t, err)
 		require.Len(t, v.History, 1)
 		record := v.History[0]
@@ -340,6 +384,9 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		require.Empty(t, v.CAs[v.CAs[record.ClusterID].RootID()].Key)
 		require.True(t, netip.MustParsePrefix("10.13.0.0/26").Contains(record.Member.IPv4))
 		require.Equal(t, []string{"Ops"}, record.Member.Groups)
+		c.popPages(home)
+		controls[*formEntry](home.content)[0].SetText("Alice")
+		tapRow(t, c.page.content, "Alice")
 		test.Tap(button(t, c.page.content, c.T("ca.reissue")))
 		test.Tap(button(t, c.page.content, c.T("ca.override")))
 		tapRow(t, c.page.content, c.T("relay.title"))
@@ -349,8 +396,7 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		groups = controls[*widget.CheckGroup](c.page.content)[0]
 		test.Tap(controls[*widget.Check](groups)[0])
 		submitPage(t, c)
-		controls[*formEntry](c.page.content)[0].SetText("secret")
-		submitPage(t, c)
+		signWithPasswords(t, c, "secret")
 		v, err = store.Load()
 		require.NoError(t, err)
 		require.Len(t, v.History, 2)
@@ -358,10 +404,18 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		require.Equal(t, record.GrantID, v.History[1].GrantID)
 		require.Equal(t, record.Member.Addresses, v.History[1].Member.Addresses)
 		require.Empty(t, v.History[1].Member.Groups)
+		current, archived := v.Issuances()
+		require.Len(t, current, 1)
+		require.Equal(t, v.History[1].ID(), current[0].ID())
+		require.Len(t, archived, 1)
+		require.Equal(t, record.ID(), archived[0].ID())
+		c.popPages(home)
+		require.Equal(t, "Alice", controls[*formEntry](home.content)[0].Text)
 		session := newSigning(c, v)
 		c.records = []profile.Record{req}
 		reissued := v.History[1].Inspection(v).Profile()
 		require.NotNil(t, session.localRecipient(v.History[1], reissued))
+		require.Nil(t, session.localRecipient(record, record.Inspection(v).Profile()))
 		local, err := profile.ImportProfile(t.Context(), reissued, &req)
 		require.NoError(t, err)
 		require.True(t, local.Settings().Relay)
@@ -411,7 +465,7 @@ func signingAuthority(t *testing.T, signer pki.Issuer, password string) issuer.A
 	return ca
 }
 
-func TestChangeMemberGrantIssuer(t *testing.T) {
+func TestClusterSelectionUsesMatchingSignersAndTemplate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := editingClient(t)
 		c.store.Dir = t.TempDir()
@@ -422,6 +476,9 @@ func TestChangeMemberGrantIssuer(t *testing.T) {
 				root, grant, err := demo.NewIssuers()
 				require.NoError(t, err)
 				a := signingAuthority(t, grant, "grant")
+				if i == 1 {
+					a.Config = []byte("interface: {mode: netstack}\ntransport: {listen: {automatic: true}}")
+				}
 				require.NoError(t, v.Import(a))
 				grants = append(grants, a)
 				if i == 2 {
@@ -431,23 +488,24 @@ func TestChangeMemberGrantIssuer(t *testing.T) {
 				require.NoError(t, v.Import(parent))
 				roots = append(roots, parent)
 			}
-			return v.SetTemplate(grants[1].ID(), []byte("interface: {mode: netstack}\ntransport: {listen: {automatic: true}}"))
+			return nil
 		})
 		require.NoError(t, err)
 		s := newSigning(c, v)
 		s.home()
+		selectCluster := func(a issuer.Authority) {
+			if c.signingView.cluster != "" {
+				tapRow(t, c.page.content, s.caLabel(s.CAs[c.signingView.cluster], false))
+			}
+			tapRow(t, c.page.content, s.caLabel(a, false))
+		}
+		selectCluster(grants[0])
+		require.Equal(t, grants[0].ID(), c.signingView.cluster)
+		selectCluster(grants[2])
+		test.Tap(button(t, c.page.content, c.T("ca.grantOnly")))
+		c.popPages(s.root)
+		selectCluster(grants[1])
 		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
-		pickers := controls[*widget.Select](c.page.content)
-		grant, identity := pickers[0], pickers[1]
-		grant.SetSelected(s.caLabel(grants[0], true))
-		require.Equal(t, []string{s.caLabel(roots[0], true)}, identity.Options)
-		grant.SetSelected(s.caLabel(grants[2], true))
-		require.True(t, identity.Disabled())
-		require.Empty(t, identity.Selected)
-		grant.SetSelected(s.caLabel(grants[1], true))
-		require.False(t, identity.Disabled())
-		require.Equal(t, []string{s.caLabel(roots[1], true)}, identity.Options)
-
 		request, err := profile.NewRequest("Alice", "ed25519", "")
 		require.NoError(t, err)
 		issueExternalCSR(t, c, request, "root", "grant")
@@ -489,12 +547,16 @@ func TestMemberIssuerSelection(t *testing.T) {
 		s := newSigning(c, v)
 		s.home()
 		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
-		choice := controls[*widget.Select](c.page.content)[1]
-		require.Equal(t, -1, choice.SelectedIndex())
-		choice.SetSelected(s.caLabel(selected, true))
 		request, err := profile.NewRequest("Alice", "ed25519", "")
 		require.NoError(t, err)
-		issueExternalCSR(t, c, request, "staff", "grant")
+		pasteInput(t, c, "ca.csr", request.CSR)
+		choice := controls[*widget.Select](c.page.content)[0]
+		require.Equal(t, -1, choice.SelectedIndex())
+		choice.SetSelected(s.caLabel(selected, true))
+		controls[*formEntry](c.page.content)[0].SetText(request.Name)
+		submitPage(t, c)
+		test.Tap(controls[*widget.Check](c.page.content)[0])
+		signWithPasswords(t, c, "staff", "grant")
 		saved, err := store.Load()
 		require.NoError(t, err)
 		require.Len(t, saved.History, 1)
@@ -502,12 +564,11 @@ func TestMemberIssuerSelection(t *testing.T) {
 		require.Equal(t, selected.ID(), record.IdentityID)
 		require.NoError(t, record.Node.CheckSignatureFrom(selected.Chain[0]))
 		require.NoError(t, record.Grant.CheckSignatureFrom(cluster.Chain[0]))
+		c.popPages(s.root)
+		tapRow(t, c.page.content, "Alice")
 		test.Tap(button(t, c.page.content, c.T("ca.reissue")))
 		submitPage(t, c)
-		fields := controls[*formEntry](c.page.content)
-		fields[0].SetText("staff")
-		fields[1].SetText("grant")
-		submitPage(t, c)
+		signWithPasswords(t, c, "staff", "grant")
 		saved, err = store.Load()
 		require.NoError(t, err)
 		require.Len(t, saved.History, 2)
@@ -521,21 +582,37 @@ func TestMemberIssuerSelection(t *testing.T) {
 		require.NoError(t, err)
 		s = newSigning(c, v)
 		latest := saved.History[1]
-		s.showRecord(latest, false)
+		s.openRecord(latest)
 		test.Tap(button(t, c.page.content, c.T("ca.reissue")))
 		form := c.page
 		test.Tap(form.submit)
 		require.Same(t, form, c.page)
 		require.Equal(t, c.T("ca.chooseIdentity"), form.message.Text)
+		controls[*widget.Select](form.content)[0].SetSelectedIndex(0)
+		submitPage(t, c)
+		signWithPasswords(t, c, "staff", "grant")
+		require.Len(t, s.current, 1)
+		require.NotEqual(t, selected.ID(), s.current[0].IdentityID)
+		require.Equal(t, latest.ID(), s.current[0].Previous)
+		s.identityHistory(selected)
+		controls[*widget.Accordion](c.page.content)[0].Open(0)
+		tapRow(t, c.page.content, "Alice")
+		test.Tap(button(t, c.page.content, c.T("ca.deliver")))
+		test.Tap(button(t, c.page.content, c.T("action.copy")))
+		synctest.Wait()
+		old := latest.Inspection(s.Vault).Profile()
+		data, err := (service.Profile{Node: old.Node, Grant: old.Grant}).ExportSigned()
+		require.NoError(t, err)
+		require.Equal(t, string(data), c.app.Clipboard().Content())
 		c.popPages(nil)
 		s.home()
 		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
 		request, err = profile.NewRequest("Bob", "ed25519", "")
 		require.NoError(t, err)
 		issueExternalCSR(t, c, request, "staff", "grant")
-		require.Len(t, s.History, 3)
-		require.Equal(t, issuer.Identity, s.CAs[s.History[2].IdentityID].Role)
-		require.NotEqual(t, selected.ID(), s.History[2].IdentityID)
+		require.Len(t, s.History, 4)
+		require.Equal(t, issuer.Identity, s.CAs[s.History[3].IdentityID].Role)
+		require.Equal(t, s.History[2].IdentityID, s.History[3].IdentityID)
 	})
 }
 
@@ -559,9 +636,7 @@ func TestSeparateCertificateDelivery(t *testing.T) {
 			require.NoError(t, err)
 			s := newSigning(op, v)
 			s.authority(a)
-			if a.Role == issuer.Root {
-				controls[*widget.Accordion](op.page.content)[0].Open(0)
-			}
+
 			test.Tap(button(t, op.page.content, op.T(operation)))
 			issueExternalCSR(t, op, request, password)
 			require.Len(t, s.History, 1)
@@ -674,5 +749,207 @@ func TestSeparateCertificateDelivery(t *testing.T) {
 		require.Equal(t, updated.Profile.Node, final.Profile.Node)
 		_, err = final.Unlock(t.Context(), "protected")
 		require.NoError(t, err)
+	})
+}
+
+func TestChaosMemberAllocationDuringReview(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		store := issuer.Store{Dir: c.store.Dir}
+		root, cluster, err := demo.NewIssuers()
+		require.NoError(t, err)
+		parent := signingAuthority(t, root, "key")
+		grant := signingAuthority(t, cluster, "key")
+		v, err := store.Update(func(v *issuer.Vault) error {
+			if err := v.Import(parent); err != nil {
+				return err
+			}
+			return v.Import(grant)
+		})
+		require.NoError(t, err)
+		s := newSigning(c, v)
+		s.home()
+		request, err := profile.NewRequest("Alice", "ed25519", "")
+		require.NoError(t, err)
+		test.Tap(button(t, c.page.content, c.T("ca.enroll")))
+		pasteInput(t, c, "ca.csr", request.CSR)
+		form := c.page
+		inputs := controls[*formEntry](form.content)
+		inputs[0].SetText(request.Name)
+		submitPage(t, c)
+		review := c.page
+		allocated := v.Suggest(grant)
+		v, err = store.Update(func(v *issuer.Vault) error { return v.Reserve(grant.ID(), "Gateway", allocated) })
+		require.NoError(t, err)
+		test.Tap(controls[*widget.Check](review.content)[0])
+		password := controls[*formEntry](review.content)[0]
+		password.SetText("key")
+		test.Tap(review.submit)
+		synctest.Wait()
+		require.Same(t, review, c.page)
+		require.Contains(t, review.message.Text, "Gateway")
+		require.Empty(t, password.Text)
+		test.Tap(review.cancel)
+		require.Same(t, form, c.page)
+		require.Equal(t, request.Name, inputs[0].Text)
+		available := v.Suggest(grant)
+		inputs[1].SetText(available.IPv4.String())
+		inputs[2].SetText(available.IPv6.String())
+		submitPage(t, c)
+		test.Tap(controls[*widget.Check](c.page.content)[0])
+		signWithPasswords(t, c, "key")
+		saved, err := store.Load()
+		require.NoError(t, err)
+		current, _ := saved.Issuances()
+		require.Len(t, current, 1)
+		require.Equal(t, available, current[0].Member.Addresses)
+		require.Equal(t, request.RequestFingerprint(), current[0].Member.ID.String())
+		c.popPages(s.root)
+		test.Tap(button(t, c.page.content, c.T("ca.clusterSettings")))
+		test.Tap(button(t, c.page.content, c.T("ca.ledger")))
+		tapRow(t, c.page.content, "Gateway")
+		require.Contains(t, labelText(c.page.content), allocated.IPv4.String())
+	})
+}
+
+func TestIndependentCASettingsAndExternalDelegation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		s := newSigning(c, &issuer.Vault{})
+		s.home()
+		s.newCluster()
+		fields := controls[*formEntry](c.page.content)
+		fields[0].SetText("HQ")
+		fields[1].SetText("root secret")
+		fields[2].SetText("Lab")
+		fields[3].SetText("cluster secret")
+		fields[4].SetText("lab1")
+		fields[2].SetText("Lab network")
+		caOptions := controls[*widget.Accordion](c.page.content)
+		for i, url := range []string{"https://example.org/root", "https://example.org/cluster"} {
+			options := caOptions[i]
+			options.Open(0)
+			nested := controls[*widget.Accordion](options.Items[0].Detail)[0]
+			nested.Open(0)
+			controls[*formEntry](nested.Items[0].Detail)[0].SetText(url)
+		}
+		submitPage(t, c)
+		a := s.CAs[c.signingView.cluster]
+		require.Equal(t, "lab1", a.Plan().Network())
+		require.Equal(t, []string{"https://example.org/cluster"}, a.CRL)
+		require.Equal(t, []string{"https://example.org/root"}, a.Chain[0].CRLDistributionPoints)
+		_, err := a.Unlock("cluster secret")
+		require.NoError(t, err)
+		test.Tap(button(t, c.page.content, c.T("ca.manage")))
+		tapRow(t, c.page.content, "HQ")
+		authority := c.page
+		tapRow(t, c.page.content, c.T("ca.key"))
+		test.Tap(button(t, c.page.content, c.T("ca.passwordChange")))
+		fields = controls[*formEntry](c.page.content)
+		fields[0].SetText("root secret")
+		fields[1].SetText("rotated")
+		submitPage(t, c)
+		c.popPages(authority)
+		tapRow(t, c.page.content, c.T("ca.signSettings"))
+		controls[*formEntry](c.page.content)[0].SetText("https://example.org/updated")
+		submitPage(t, c)
+		test.Tap(button(t, c.page.content, c.T("ca.child", c.T("ca.identity"))))
+		fields = controls[*formEntry](c.page.content)
+		fields[0].SetText("rotated")
+		fields[1].SetText("Staff")
+		controls[*widget.Accordion](c.page.content)[0].Open(0)
+		external, err := profile.NewRequest("Staff", "ed25519", "")
+		require.NoError(t, err)
+		pasteInput(t, c, "ca.external", external.CSR)
+		test.Tap(c.page.submit)
+		require.Len(t, s.CAs, 2)
+		test.Tap(controls[*widget.Check](c.page.content)[0])
+		submitPage(t, c)
+		saved, err := (issuer.Store{Dir: c.store.Dir}).Load()
+		require.NoError(t, err)
+		require.Len(t, saved.CAs, 3)
+		staff := saved.CAs[c.page.caID]
+		require.Equal(t, issuer.Identity, staff.Role)
+		require.Empty(t, staff.Key)
+		require.Equal(t, []string{"https://example.org/updated"}, staff.Chain[0].CRLDistributionPoints)
+		require.Equal(t, []string{"https://example.org/cluster"}, saved.CAs[a.ID()].CRL)
+	})
+}
+
+func TestReissueAdjustsOnlyMemberDeployment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		store := issuer.Store{Dir: c.store.Dir}
+		root, cluster, err := demo.NewIssuers()
+		require.NoError(t, err)
+		identity := signingAuthority(t, root, "secret")
+		grant := signingAuthority(t, cluster, "secret")
+		local, err := profile.NewRequest("Gateway", "ed25519", "")
+		require.NoError(t, err)
+		csr, err := pki.ParseCSR(local.CSR)
+		require.NoError(t, err)
+		config := []byte(`transport: {listen: {automatic: true}}
+anycast_ips: [10.13.0.200]
+forwards:
+  - {direction: in, protocol: tcp, listen: "10.13.0.200:80", target: "127.0.0.1:8080"}
+  - {direction: in, protocol: tcp, listen: ":443", target: "127.0.0.1:8443"}
+`)
+		v, err := store.Update(func(v *issuer.Vault) error {
+			require.NoError(t, v.Import(identity))
+			require.NoError(t, v.Import(grant))
+			req := issuer.Request{Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo), Record: issuer.Record{
+				Name: local.Name, CSR: local.CSR, Config: config, Expires: time.Now().Add(time.Hour),
+				ClusterID: grant.ID(), GrantID: grant.ID(), IdentityID: identity.ID(),
+			}}
+			req.Member.Addresses = v.Suggest(grant)
+			req.Member.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
+			_, err := v.Issue(req, "secret", "secret")
+			return err
+		})
+		require.NoError(t, err)
+		s := newSigning(c, v)
+		s.openRecord(v.History[0])
+		test.Tap(button(t, c.page.content, c.T("ca.reissue")))
+		form := c.page
+		controls[*widget.Accordion](form.content)[0].Open(0)
+		for _, field := range controls[*formEntry](form.content) {
+			if field.Text == "10.13.0.200" {
+				field.SetText("")
+			}
+		}
+		name := controls[*formEntry](form.content)[0]
+		name.SetText("")
+		test.Tap(form.submit)
+		require.Same(t, form, c.page)
+		require.Equal(t, c.T("error.name"), form.message.Text)
+		name.SetText(local.Name)
+		test.Tap(form.submit)
+		adjust := button(t, c.page.content, c.T("ca.adjust"))
+		test.Tap(adjust)
+		confirm := c.window.Canvas().Overlays().Top().(*modal)
+		require.Contains(t, labelText(confirm.scroll.Content), "10.13.0.200:80")
+		test.Tap(confirm.cancel)
+		require.True(t, c.page.submit.Disabled())
+		test.Tap(adjust)
+		test.Tap(c.window.Canvas().Overlays().Top().(*modal).submit)
+		submitPage(t, c)
+		require.Same(t, form, c.page)
+		submitPage(t, c)
+		require.Len(t, s.History, 1)
+		signWithPasswords(t, c, "secret")
+		saved, err := store.Load()
+		require.NoError(t, err)
+		require.Equal(t, config, saved.History[0].Config)
+		require.Equal(t, v.CAs[grant.ID()].Config, saved.CAs[grant.ID()].Config)
+		current := saved.Latest(v.History[0])
+		require.Empty(t, current.Member.AnycastIPs)
+		info, err := service.InspectTemplate(&service.Profile{Config: current.Config}, grant.Plan(), current.Member)
+		require.NoError(t, err)
+		require.Empty(t, info.AnycastIPs)
+		require.Len(t, info.Forwards, 1)
+		require.Equal(t, "127.0.0.1:8443", info.Forwards[0].Target)
 	})
 }

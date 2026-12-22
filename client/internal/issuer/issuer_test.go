@@ -215,6 +215,8 @@ func TestDelegation(t *testing.T) {
 	_, external := request(t, v, cluster, node, "ed25519")
 	csr, err := pki.ParseCSR(external.CSR)
 	require.NoError(t, err)
+	beforeSite, err := v.ReviewRemoval(cluster.ID())
+	require.NoError(t, err)
 	site, err := v.CreateChild(signer, CARequest{Name: "Branch", CSR: csr.Raw, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo), Profile: pki.CAProfile{
 		NotBefore: time.Now(), NotAfter: time.Now().AddDate(2, 0, 0),
 		Scope:        &pki.Scope{Network: "office", Groups: []string{"Ops"}},
@@ -222,6 +224,7 @@ func TestDelegation(t *testing.T) {
 	}})
 	require.NoError(t, err)
 	require.Empty(t, site.Key)
+	require.ErrorIs(t, beforeSite.Apply(v), i18n.Problem{Code: "workspace.changed"})
 	isolated := &Vault{CAs: map[string]Authority{}}
 	invalid := site
 	invalid.CRL = []string{"invalid"}
@@ -259,14 +262,17 @@ func TestDelegation(t *testing.T) {
 	require.True(t, signed.Expires.Equal(site.Chain[0].NotAfter))
 	require.Error(t, v.Reserve(cluster.ID(), "other", signed.Member.Addresses))
 	require.Equal(t, site.ID(), signed.GrantID)
-	require.Error(t, v.Remove(site.ID()))
-	require.Error(t, v.Remove(node.ID()))
-	require.Error(t, v.Remove(root.ID()))
-	require.NoError(t, v.Remove(cluster.ID()))
+	for _, a := range []Authority{site, node, root} {
+		_, err = v.ReviewRemoval(a.ID())
+		require.ErrorIs(t, err, i18n.Problem{Code: "ca.inUse"})
+	}
+	for _, a := range []Authority{cluster, node, root} {
+		plan, err := v.ReviewRemoval(a.ID())
+		require.NoError(t, err)
+		require.NoError(t, plan.Apply(v))
+	}
 	require.Empty(t, v.History)
-	require.Len(t, v.CAs, 2)
-	require.NoError(t, v.Remove(node.ID()))
-	require.NoError(t, v.Remove(root.ID()))
+	require.Empty(t, v.CAs)
 }
 
 func TestCredentialBudget(t *testing.T) {
@@ -319,6 +325,8 @@ func TestChaosIssuerCommit(t *testing.T) {
 		return fail
 	})
 	require.ErrorIs(t, err, fail)
+	removal, err := v.ReviewRemoval(cluster.ID())
+	require.NoError(t, err)
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	for range 4 {
@@ -330,10 +338,19 @@ func TestChaosIssuerCommit(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, int32(1), wins.Load())
+	_, err = store.Update(removal.Apply)
+	require.ErrorIs(t, err, i18n.Problem{Code: "workspace.changed"})
 	stored, err := store.Load()
 	require.NoError(t, err)
 	require.Len(t, stored.History, 1)
 	require.Equal(t, node.ID(), stored.History[0].IdentityID)
+	removal, err = stored.ReviewRemoval(cluster.ID())
+	require.NoError(t, err)
+	require.Equal(t, 1, removal.RecordCount())
+	stored, err = store.Update(removal.Apply)
+	require.NoError(t, err)
+	require.Empty(t, stored.History)
+	require.NotContains(t, stored.CAs, cluster.ID())
 }
 
 func TestInspectionErrors(t *testing.T) {
@@ -428,7 +445,12 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	renew.Previous = identity.ID()
 	next, err := v.Issue(renew, "rotated", "")
 	require.NoError(t, err)
-	require.Equal(t, next.ID(), v.Latest(identity))
+	current, archived := v.Issuances()
+	require.Len(t, current, 2)
+	require.Equal(t, next.ID(), current[0].ID())
+	require.Equal(t, grant.ID(), current[1].ID())
+	require.Len(t, archived, 1)
+	require.Equal(t, identity.ID(), archived[0].ID())
 	backup, err := v.Backup()
 	require.NoError(t, err)
 	copy, err := ReadBackup(backup)
@@ -461,13 +483,12 @@ func TestTemplateAndDelegation(t *testing.T) {
 	_, _, err = v.Prepare(crossRoot)
 	require.ErrorContains(t, err, "unrelated signing roots")
 	template := []byte("static_peers: [udp://127.0.0.1:4242]")
-	require.NoError(t, v.SetTemplate(second.ID(), template))
+	require.NoError(t, second.SetTemplate(template))
 	clear(template)
-	require.Error(t, v.SetTemplate(second.ID(), []byte("interface: {mtu: 300}")))
-	require.Error(t, v.SetTemplate(second.ID(), []byte("probe: {interval: -1s}")))
+	require.Error(t, second.SetTemplate([]byte("interface: {mtu: 300}")))
+	require.Error(t, second.SetTemplate([]byte("probe: {interval: -1s}")))
+	v.CAs[second.ID()] = second
 	req, _ := request(t, v, second, node, "ed25519")
-	require.NoError(t, v.Reserve(cluster.ID(), "Remote", req.Member.Addresses))
-	require.NotEqual(t, req.Member.Addresses, v.Suggest(cluster))
 	req.Member.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.10")}
 	req.Member.RoutedPrefixes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/26")}
 	port := uint16(4242)
@@ -484,8 +505,13 @@ func TestTemplateAndDelegation(t *testing.T) {
 	require.NoError(t, v.History[len(v.History)-1].verify(v))
 	require.Equal(t, port, info.Listen[0].Address.Port())
 	require.Len(t, info.Entrypoints, 1)
-	require.Error(t, v.Remove(node.ID()))
-	require.NoError(t, v.Remove(second.ID()))
+	_, err = v.ReviewRemoval(node.ID())
+	require.ErrorIs(t, err, i18n.Problem{Code: "ca.inUse"})
+	plan, err := v.ReviewRemoval(second.ID())
+	require.NoError(t, err)
+	require.NoError(t, v.Reserve(cluster.ID(), "Remote", req.Member.Addresses))
+	require.NotEqual(t, req.Member.Addresses, v.Suggest(cluster))
+	require.NoError(t, plan.Apply(v))
 	require.Len(t, v.History, 1)
 	require.Equal(t, "Remote", v.History[0].Name)
 	backup, err := v.Backup()

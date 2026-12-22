@@ -58,7 +58,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 	case d.Route != nil && d.Gateway == nil:
 		conclusion = c.T("lookup.waiting")
 	case d.Path != nil:
-		conclusion = c.T("lookup.path", c.pathSummary(*d.Path))
+		conclusion = c.T("lookup.path", c.pathSummary(d.Path))
 	case d.Kind == "primary" || d.Kind == "downstream":
 		conclusion = c.T("lookup.none")
 	}
@@ -70,7 +70,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 	}
 	view.Add(kvRow(kind, monoText(d.IP.String())))
 	view.Add(bodyText(c.T("lookup.sample", time.Now().Format(time.TimeOnly))))
-	var ids []string
+	var ids []fyne.CanvasObject
 	if d.Route != nil {
 		view.Add(kvRow(c.T("lookup.route"), monoText(d.Route.Prefix.String())))
 		if d.Route.Via.IsValid() {
@@ -78,7 +78,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 		}
 	}
 	if d.Gateway != nil {
-		ids = append(ids, c.T("lookup.selected")+"  "+d.Gateway.String())
+		ids = append(ids, kvRow(c.T("lookup.selected"), monoText(d.Gateway.String())))
 		gateway := bodyText(c.T("label.selected"))
 		if addr := selectedGateway(d); addr.IsValid() {
 			gateway = monoText(addr.String())
@@ -86,7 +86,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 		view.Add(kvRow(c.T("lookup.selected"), gateway))
 	}
 	if d.Owner != nil {
-		ids = append(ids, c.T("paths.node", d.Owner.String()))
+		ids = append(ids, kvRow(c.T("paths.node"), monoText(d.Owner.String())))
 	}
 	if policy := d.PathPolicy; policy != nil {
 		mode := c.translateLabel(policy.Configured)
@@ -96,13 +96,9 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 		view.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(mode)))
 	}
 	if d.Path != nil {
-		if d.Path.Endpoint.IsValid() {
-			view.Add(bodyText(c.T("paths.endpoint", d.Path.Endpoint.String())))
-		}
-		if len(d.Path.Circuit) > 2 {
-			hops, relays := c.relayLabels(d.Path.Circuit, pathAddresses(c.update.Result.Paths))
-			view.Add(bodyText(c.T("route.via", strings.Join(hops, " → "))))
-			ids = append(ids, relays...)
+		if route, hops := c.pathRoute(d.Path, nil); route != "" {
+			view.Add(bodyText(route))
+			ids = append(ids, relayIDs(d.Path, hops)...)
 		}
 	}
 	if len(d.Observations) > 0 {
@@ -123,8 +119,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 		view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("lookup.observations"), observations)))
 	}
 	if len(ids) > 0 {
-		values := monoText(strings.Join(ids, "\n"))
-		view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("paths.ids"), values)))
+		view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("paths.ids"), container.NewVBox(ids...))))
 	}
 	return card(panel, view)
 }

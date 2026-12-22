@@ -242,13 +242,12 @@ func (c *client) confirmImport(rec profile.Record, previous *profile.Record, upd
 		c.reviewUpdate(*previous, rec, updating)
 		return
 	}
-	name := newFormEntry()
-	name.SetText(rec.Name)
+	name := entryWithText(rec.Name)
 	body := container.NewVBox(widget.NewLabel(c.T("import.name")), name,
 		c.fingerprint(c.T("identity.root"), rec.Info.Root), c.deploymentSummary(rec))
 	e := c.edit(c.T("import.check"), body)
 	e.submit.SetText(c.T("import.confirm"))
-	c.validateNetworkName(name, e.submit, "")
+	c.validateDisplayName(name, e.submit, "")
 	e.watch(name)
 	e.submit.OnTapped = func() {
 		if e.beginSave() {

@@ -24,7 +24,8 @@ import (
 const prefLastNetwork = "last_network:"
 
 type client struct {
-	homeDirty bool
+	homeDirty   bool
+	signingView signingSelection
 	i18n.Language
 	languagePreference i18n.Language
 	languageManaged    bool
@@ -164,9 +165,7 @@ func (c *client) readDisplay(p *palette) bool {
 
 func (c *client) refreshSettings() {
 	p := c.app.Settings().Theme().(*palette)
-	if c.readDisplay(p) {
-		c.app.Settings().SetTheme(p)
-	}
+	appearanceChanged := c.readDisplay(p)
 	next := c.readLanguage()
 	if next != cmp.Or(c.pendingLanguage, c.Language) {
 		platform.UpdateNotificationLanguage(next)
@@ -176,6 +175,9 @@ func (c *client) refreshSettings() {
 		}
 	}
 	if !c.applyPendingSettings() {
+		if appearanceChanged {
+			c.app.Settings().SetTheme(p)
+		}
 		c.notify()
 		if c.page != nil && c.page.refreshPreferences != nil {
 			c.page.refreshPreferences()
@@ -196,14 +198,12 @@ func (c *client) applyPendingSettings() bool {
 	if !displayChanged && c.pendingLanguage == "" {
 		return false
 	}
-	if c.mobile && c.pendingLanguage != "" {
-		p.setFonts(c.pendingLanguage)
+	if c.pendingLanguage != "" {
+		c.Language, c.pendingLanguage = c.pendingLanguage, ""
+		p.setFonts(c.Language)
 	}
-	if displayChanged || c.mobile {
-		p.display, p.scale = c.display, scale
-		c.app.Settings().SetTheme(p)
-	}
-	c.Language, c.pendingLanguage = cmp.Or(c.pendingLanguage, c.Language), ""
+	p.display, p.scale = c.display, scale
+	c.app.Settings().SetTheme(p)
 	if preferences {
 		c.removePages(nil)
 	}
@@ -354,6 +354,7 @@ func (c *client) showHome() {
 			c.fingerprint("SPKI", r.RequestFingerprint()),
 			c.copyAndExport(c.T("request.copy"), c.T("request.export"), workspace.PortableName(r.Name)+".csr", func() string { return string(r.CSR) }),
 			pad(0, 4, activate),
+			action(c.T("ca.localResults"), theme.DocumentIcon(), func() { c.localResults(r) }),
 		)))
 	} else {
 		c.dashboard(content, r)

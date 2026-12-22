@@ -47,9 +47,9 @@ opts := service.Options{
 return service.Check(ctx, "", opts)
 ```
 
-用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后，路径参数被忽略。预检、启动和重载各读取一次快照。更新时由回调返回新的不可变快照。
+用同一组选项调用 `service.Start(ctx, "", opts)`。`Options.Profile` 优先于文件路径。预检、启动和重载各读取一次快照。更新时让回调返回新的不可变快照。
 
-同钥换证时，若只传入证书，`ReadProfile` 返回的 `Config` 为空。宿主须补齐原设置、私钥和缺省的根证书，再用 `profile.MissingFile()` 检查缺项。
+只含公开凭据的换证 YAML 读出后 `Config` 为空。宿主须补齐原设置、私钥和缺省的根证书，再用 `profile.MissingFile()` 检查缺项。
 
 ### 预览和导出部署
 
@@ -57,7 +57,7 @@ return service.Check(ctx, "", opts)
 
 | 需求 | 做法 |
 | --- | --- |
-| 覆盖设置 | [`Profile.Overrides`](../service/profile.go) 按[设置组](serve-config.md#客户端本机设置)替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。 |
+| 覆盖设置 | [`Profile.Overrides`](../service/overrides.go) 按组替换监听、通告、限额等设置，`nil` 继承原值，`DenyPeers` 追加到导入名单。入口、接收路由、路径策略和防火墙直接在 [`Profile`](../service/profile.go) 上指定。 |
 | 切换模式 | 显式指定 `Profile.Mode` 时，`Profile.Forwards` 替换 YAML 转发规则。`ModeVPN` 要求转发列表为空。 |
 | 预览编辑 | `info.Settings(overrides)` 返回合并值。`info.Listen` 为 `nil` 时自动监听 UDP，非 `nil` 的空切片表示仅向外拨 TCP。 |
 | 预检变更 | `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较启动设置和拒绝名单。模式、转发、入口、接收路由、路径策略与防火墙需另行比较。 |
@@ -137,7 +137,7 @@ opts.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool
 - `Node` 用 `tls.LoadX509KeyPair` 加载。加密 PKCS#8 用 `pki.ParseKeyPEM` 解锁，将签名器赋给 `Node.PrivateKey`，身份链 DER 填入 `Node.Certificate`。
 - `Grant` 填入 `pki.ParseCertificatesPEM` 读出的授权链各证书的 `Raw`，包含末尾的固定集群 CA。
 
-换证时用 `node.ReloadCertificates(ctx, set)` 提交整组材料。验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对双方的身份与授权序列号。
+换证时用 `node.ReloadCertificates(ctx, set)` 提交整组材料。验证失败保留旧凭据。已有会话按握手时的证书复核，授权收窄后关闭超出范围的会话。用 `node.Paths()` 核对实际握手的身份与授权序列号。
 
 `New` 离线校验证书，`Start` 后按两条链的声明取得[吊销证据](pki.md#吊销检查)。`Auth.RevocationCacheDir` 留空使用内存，指定私有目录可跨重启复用。自定义 `Transport.DialTCP` 应支持域名和 IP，并让 DNS 走同一物理路径。
 
@@ -153,14 +153,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 }
 ```
 
-创建节点前配置上述回调。运行中更新策略后复核本机凭据、会话和已缓存的介绍。
-
-```go
-denied.Store(peerID, struct{}{})
-if err := node.Revalidate(ctx); err != nil {
-    return err
-}
-```
+创建节点前设置回调。运行中用 `denied.Store(peerID, struct{}{})` 加入拒绝名单后，调用 `node.Revalidate(ctx)` 复核本机凭据、会话和已缓存的介绍。
 
 ## 跨机器连接
 
@@ -215,24 +208,7 @@ if err := node.Revalidate(ctx); err != nil {
 
 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制，可在发现前预设。`Auto` 清除附加限制，`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 阻止建链和接收该成员的签名介绍。用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。按地址调用 `PeerPathPolicyByIP` 时，若返回零 ID，只能确定配置策略。
 
-```go
-if err := node.ApplyPathPolicy(waysplice.PathPolicy{
-    Peers: map[netip.Addr]waysplice.PathMode{peerIP: waysplice.RelayOnly},
-}); err != nil {
-    return err
-}
-if err := node.ConnectPeer(ctx, peerIP); err != nil {
-    return err
-}
-peerID, _, _ := node.PeerPathPolicyByIP(peerIP)
-if path, ok := node.PreferredPath(peerID); ok {
-    next := path.Peer
-    if len(path.Circuit) > 1 {
-        next = path.Circuit[1]
-    }
-    log.Printf("next=%s transport=%s circuit=%v", next, path.Transport, path.Circuit)
-}
-```
+例如，要求某个成员只经中继连接时，可用 `node.SetPeerPathPolicy(peerID, waysplice.RelayOnly)`，再调用 `node.ConnectPeerID(ctx, peerID)`。到中继本身的路径仍需允许直连。
 
 用 `PreferredPath` 核对实际路径。直连时 `Endpoint` 是远端物理地址。中继时 `Circuit` 从本机到对端逐跳列出成员。发往下游地址时先用 `DownstreamGateway(dst)` 查看候选网关，单包结果见 `ObserveTransmit`。
 
@@ -257,7 +233,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 用 `ControlStatus().Circuits` 查看总占用。入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务另有[每邻居上限](serve-config.md#连接与带宽上限)。
 
-`BytesPerSecond` 限制本机 IP 包与中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
+本机 `Member.BytesPerSecond` 限制发送 IP 包和中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
 
 维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。[中继示例](../examples/relay/main.go)
 
@@ -279,7 +255,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 过滤 | 出站拒绝由 `ObserveTransmit` 报告 `ErrFirewallDenied`。`port.Stats()` 的 `FirewallInbound`、`FirewallOutbound` 统计双向拒绝数。 |
 | 交付 | 用请求 ID 和预期成员核对远端业务回执。 |
 
-原生 TUN 和 `service` 的 `external` 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继电路)
+原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继电路)
 
 ### 选择接入方式
 

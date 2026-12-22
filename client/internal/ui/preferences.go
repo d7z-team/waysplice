@@ -13,7 +13,9 @@ func (c *client) applicationSettings() {
 	c.backgroundPending = false
 	body := container.NewVBox()
 	page := c.openPage(c.T("preferences.title"), body, false)
-	c.nav.selectSettings(true)
+	if c.nav != nil {
+		c.nav.selectSection(c.nav.settings)
+	}
 	var languageButton *rowButton
 	languageButton = newRowButton(c.T("language.title"), languageIcon, func() { c.showLanguages(languageButton) })
 	rows := container.New(layout.NewCustomPaddedVBoxLayout(0))
