@@ -22,6 +22,12 @@ import (
 func (c *client) deploymentChanges(old, next profile.Record, warnings []string) *fyne.Container {
 	box := container.NewVBox()
 	var fields []string
+	if !profile.SamePEM(old.Profile.Node, next.Profile.Node) {
+		fields = append(fields, c.T("ca.nodeCert"))
+	}
+	if !profile.SamePEM(old.Profile.Grant, next.Profile.Grant) {
+		fields = append(fields, c.T("ca.grantCert"))
+	}
 	for _, category := range old.Differences(next) {
 		fields = append(fields, c.T(string(category)))
 	}

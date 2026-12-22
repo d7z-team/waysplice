@@ -86,6 +86,11 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	require.Equal(t, pending.ID, rec.ID)
 	require.Equal(t, pending.Profile.Key, rec.Profile.Key)
 	require.Equal(t, []string{"Dev"}, rec.Info.Member.Groups)
+	same := rec
+	same.Profile.Node = bytes.ReplaceAll(rec.Profile.Node, []byte("\n"), []byte("\r\n"))
+	same.Profile.Grant = bytes.TrimSpace(rec.Profile.Grant)
+	require.Equal(t, SaveOnly, rec.ChangeTo(same))
+	require.False(t, rec.Edited(same))
 	rec.DNS = DNS{Servers: []string{"10.13.0.200"}, Search: []string{"corp.example"}}
 	rec.Profile.Mode = service.ModeForward
 	rec.Profile.Forwards = []service.ForwardRule{{Direction: "mesh_to_host", Protocol: "udp", Listen: ":53", Target: "127.0.0.1:5353"}}

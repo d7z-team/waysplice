@@ -26,6 +26,9 @@ type Record struct {
 	Previous                             string
 }
 
+// Only combined issuance carries deployment settings, even before both signers are selected.
+func (r Record) Combined() bool { return len(r.Config) != 0 }
+
 func (r Record) ID() string {
 	if r.Grant != nil {
 		return Fingerprint(r.Grant)
@@ -164,10 +167,13 @@ type Request struct {
 
 func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	r := req.Record
+	if r.Combined() != (r.IdentityID != "" && r.GrantID != "") {
+		return Record{}, nil, errors.New("member deployment requires both signing authorities")
+	}
 	if !workspace.ValidDisplayName(r.Name) {
 		return Record{}, nil, i18n.Problem{Code: "error.name"}
 	}
-	csr, err := pki.ParseCSR(r.CSR)
+	csr, err := ParseCSR(r.CSR)
 	if err != nil {
 		return Record{}, nil, err
 	}
@@ -272,7 +278,7 @@ func (r Record) checkReferences(cas map[string]Authority) error {
 		return nil
 	}
 	if (r.Node != nil) != (r.IdentityID != "") || (r.Grant != nil) != (r.GrantID != "") ||
-		(len(r.Config) > 0) != (r.Node != nil && r.Grant != nil) {
+		r.Combined() != (r.Node != nil && r.Grant != nil) {
 		return zip.ErrFormat
 	}
 	if r.Node != nil && cas[r.IdentityID].Role != Identity && cas[r.IdentityID].Role != Root {

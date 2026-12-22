@@ -1,4 +1,4 @@
-// Package keyfile reads bounded, single-key PKCS#8 PEM files.
+// Package keyfile reads bounded PKCS#8 private keys and PKIX public keys.
 package keyfile
 
 import (
@@ -18,7 +18,11 @@ func Encrypted(data []byte) bool {
 }
 
 func Decode(data []byte, label string) ([]byte, error) {
-	if err := limits.KeyFile.Check(len(data)); err != nil {
+	limit := limits.KeyFile
+	if label == "PUBLIC KEY" {
+		limit = limits.CertificateFile
+	}
+	if err := limit.Check(len(data)); err != nil {
 		return nil, err
 	}
 	if bytes.HasPrefix(data, []byte("-----BEGIN "+label+"-----")) && bytes.Count(data, []byte("-----BEGIN ")) == 1 {
@@ -30,7 +34,7 @@ func Decode(data []byte, label string) ([]byte, error) {
 			clear(block.Bytes)
 		}
 	}
-	return nil, errors.New("expected one PKCS#8 " + label)
+	return nil, errors.New("expected one " + label)
 }
 
 // ParseDER rejects trailing objects that x509.ParsePKCS8PrivateKey would ignore.

@@ -55,13 +55,11 @@ func (c *client) openPage(title string, body fyne.CanvasObject, editable bool, a
 		e.undo.Hide()
 		footer = container.NewVBox(e.undo, e.message, container.New(&actionLayout{equal: true}, e.cancel, e.submit))
 	}
-	headingLabel := heading(title)
-	headingLabel.Wrapping = fyne.TextWrapWord
 	trailing := container.NewHBox(centerY(label))
 	for _, item := range actions {
 		trailing.Add(item)
 	}
-	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), trailing, centerY(headingLabel))
+	header := container.NewBorder(nil, nil, action("", theme.NavigateBackIcon(), back), trailing, centerY(wrappedHeading(title)))
 	e.content = container.NewBorder(header, footer, nil, nil, e.scroll)
 	if c.main == nil {
 		c.main = container.NewStack()

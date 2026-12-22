@@ -19,7 +19,7 @@ import (
 func (c *client) workspaceSettings() fyne.CanvasObject {
 	reload := action(c.T("workspace.reload"), theme.ViewRefreshIcon(), func() { c.reloadWorkspace(nil) })
 	restore := action(c.T("workspace.import"), theme.FolderOpenIcon(), func() {
-		openFile(c, c.T("workspace.import"), []string{".zip"}, limits.Backup.Read, func(data []byte) error {
+		openFile(c, inputPrompt{title: c.T("workspace.import"), extensions: []string{".zip"}}, limits.Backup.Read, func(data []byte) error {
 			c.reloadWorkspace(data)
 			return nil
 		})

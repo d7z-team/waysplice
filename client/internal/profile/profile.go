@@ -64,7 +64,8 @@ func (r Record) RequestFingerprint() string {
 	return fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))
 }
 
-func samePEM(a, b []byte) bool {
+// SamePEM ignores line ending differences between files and the clipboard.
+func SamePEM(a, b []byte) bool {
 	if bytes.Equal(a, b) {
 		return true
 	}
@@ -74,12 +75,16 @@ func samePEM(a, b []byte) bool {
 	return bytes.Equal(normalize(a), normalize(b))
 }
 
+func SameChains(a, b service.Profile) bool {
+	return SamePEM(a.Node, b.Node) && SamePEM(a.Grant, b.Grant)
+}
+
 func (r Record) useLocalCredentials(p *service.Profile) error {
 	if p.Key != nil {
 		if name := p.MissingFile(); name != "" {
 			return i18n.Problem{Code: "error.missing", Value: name}
 		}
-		if !samePEM(p.Key, r.Profile.Key) {
+		if !SamePEM(p.Key, r.Profile.Key) {
 			return i18n.Problem{Code: "error.keyChanged"}
 		}
 	}

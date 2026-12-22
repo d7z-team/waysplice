@@ -5,12 +5,16 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
+	"io"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
+
+	"go.yaml.in/yaml/v3"
 )
 
 type Inspection struct {
@@ -19,72 +23,160 @@ type Inspection struct {
 	Config                []byte
 }
 
-func (item Inspection) Profile(replacement bool) service.Profile {
-	p := service.Profile{Node: pki.EncodeCertificatesPEM(item.Node), Grant: pki.EncodeCertificatesPEM(item.Grant)}
-	if !replacement {
-		p.Config, p.Root = item.Config, pki.EncodeCertificatesPEM(item.Root)
+func (item Inspection) Profile() service.Profile {
+	return service.Profile{
+		Config: item.Config, Root: pki.EncodeCertificatesPEM(item.Root),
+		Node: pki.EncodeCertificatesPEM(item.Node), Grant: pki.EncodeCertificatesPEM(item.Grant),
 	}
-	return p
 }
 
-func Inspect(data []byte) (Inspection, error) {
-	if err := limits.CertificateFile.Check(len(data)); err != nil {
+func ParseCSR(data []byte) (*x509.CertificateRequest, error) {
+	csr, err := pki.ParseCSR(data)
+	if err == nil {
+		return csr, nil
+	}
+	if errors.Is(err, pki.ErrCSRSignature) {
+		return nil, i18n.Problem{Code: "error.signature"}
+	}
+	if _, ok := errors.AsType[*limits.Error](err); ok {
+		return nil, err
+	}
+	return nil, i18n.Problem{Code: "ca.invalidCSR"}
+}
+
+func Inspect(r io.Reader) (Inspection, error) {
+	data, err := limits.CertificateFile.Read(r)
+	if err != nil {
 		return Inspection{}, err
 	}
-	var item Inspection
 	trimmed := bytes.TrimSpace(data)
-	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) && (len(data) == 0 || data[0] != 0x30) {
-		deployment, err := service.ReadProfile(bytes.NewReader(data))
-		if err != nil {
+	unknown := i18n.Problem{Code: "ca.unknownInput"}
+	switch {
+	case len(trimmed) == 0:
+		return Inspection{}, i18n.Problem{Code: "ca.emptyFile"}
+	case bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE REQUEST-----")):
+		csr, err := ParseCSR(trimmed)
+		return Inspection{CSR: csr}, err
+	case bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----")):
+		return inspectChain(trimmed)
+	case data[0] == 0x30:
+		// DER certificates and requests both begin with an ASN.1 SEQUENCE.
+		if item, err := inspectChain(data); err == nil {
+			return item, nil
+		}
+		csr, err := ParseCSR(data)
+		if errors.Is(err, i18n.Problem{Code: "ca.invalidCSR"}) {
+			return Inspection{}, unknown
+		}
+		return Inspection{CSR: csr}, err
+	case bytes.HasPrefix(trimmed, []byte("-----BEGIN")):
+		header, _, _ := bytes.Cut(trimmed, []byte("\n"))
+		if bytes.Contains(header, []byte("PRIVATE KEY-----")) {
+			return Inspection{}, i18n.Problem{Code: "ca.privateKey"}
+		}
+		return Inspection{}, unknown
+	}
+
+	var item Inspection
+	deployment, err := service.ReadProfile(bytes.NewReader(data))
+	if err != nil {
+		if _, ok := errors.AsType[*limits.Error](err); ok {
 			return item, err
 		}
-		clear(deployment.Key)
-		item.Config = deployment.Config
-		for _, file := range []struct {
-			data  []byte
-			chain *[]*x509.Certificate
-		}{{deployment.Root, &item.Root}, {deployment.Node, &item.Node}, {deployment.Grant, &item.Grant}} {
-			if len(file.data) == 0 {
-				continue
-			}
-			*file.chain, err = pki.ParseCertificatesPEM(file.data)
-			if err != nil {
-				return item, err
-			}
+		// A scalar on the clipboard may be valid YAML but is not a deployment.
+		var fields struct{ PKI yaml.Node }
+		if yaml.Unmarshal(data, &fields) == nil && fields.PKI.Kind != 0 {
+			return item, i18n.Problem{Code: "ca.invalidConfig"}
 		}
-		if len(item.Root) > 1 || len(item.Node)+len(item.Grant) == 0 {
-			return item, errors.New("invalid certificate bundle")
+		return item, unknown
+	}
+	clear(deployment.Key)
+	if len(deployment.Node)+len(deployment.Grant) == 0 {
+		return item, i18n.Problem{Code: "ca.noCertificates"}
+	}
+	item.Config = deployment.Config
+	for _, file := range []struct {
+		field string
+		data  []byte
+		chain *[]*x509.Certificate
+	}{
+		{"pki.root_ca", deployment.Root, &item.Root},
+		{"pki.cert", deployment.Node, &item.Node},
+		{"pki.grant", deployment.Grant, &item.Grant},
+	} {
+		if len(file.data) == 0 {
+			continue
 		}
-		return item, nil
+		*file.chain, err = pki.ParseCertificatesPEM(file.data)
+		if err != nil {
+			return Inspection{}, i18n.Problem{Code: "ca.invalidConfigCert", Value: file.field}
+		}
 	}
-	if csr, err := pki.ParseCSR(data); err == nil {
-		item.CSR = csr
-		return item, nil
-	} else if bytes.Contains(data, []byte("BEGIN CERTIFICATE REQUEST")) {
-		return item, err
+	if len(item.Root) > 1 {
+		return Inspection{}, i18n.Problem{Code: "ca.invalidConfigCert", Value: "pki.root_ca"}
 	}
+	return item, nil
+}
+
+type CertificatePart int
+
+const (
+	RootCertificate CertificatePart = iota
+	NodeCertificate
+	GrantCertificate
+)
+
+type Delivery struct {
+	Part    CertificatePart
+	PEM     []byte
+	Issuer  string
+	Expires time.Time
+}
+
+func ReadDelivery(r io.Reader) (Delivery, error) {
+	data, err := limits.CertificateFile.Read(r)
+	if err != nil {
+		return Delivery{}, err
+	}
+	item, err := inspectChain(data)
+	if err != nil {
+		return Delivery{}, err
+	}
+	part, chain := NodeCertificate, item.Node
+	switch {
+	case len(item.CA) > 0:
+		if len(item.CA) != 1 || pki.ValidateRoot(item.CA[0]) != nil {
+			return Delivery{}, i18n.Problem{Code: "ca.invalidRoot"}
+		}
+		part, chain = RootCertificate, item.CA
+	case len(item.Grant) > 0:
+		if _, err := pki.ReadClusterCA(item.Grant[len(item.Grant)-1]); err != nil {
+			return Delivery{}, i18n.Problem{Code: "ca.incompleteGrant"}
+		}
+		part, chain = GrantCertificate, item.Grant
+	}
+	return Delivery{Part: part, PEM: pki.EncodeCertificatesPEM(chain), Issuer: chain[0].Issuer.CommonName, Expires: chain[0].NotAfter}, nil
+}
+
+func inspectChain(data []byte) (Inspection, error) {
 	var chain []*x509.Certificate
 	var err error
-	if bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
-		chain, err = pki.ParseCertificatesPEM(data)
-	} else {
+	if len(data) > 0 && data[0] == 0x30 {
 		chain, err = x509.ParseCertificates(data)
+	} else {
+		chain, err = pki.ParseCertificatesPEM(bytes.TrimSpace(data))
 	}
-	if err != nil {
-		return item, err
-	}
-	if len(chain) == 0 {
-		return item, errors.New("empty certificate chain")
+	if err != nil || len(chain) == 0 {
+		return Inspection{}, i18n.Problem{Code: "ca.invalidCert"}
 	}
 	switch {
 	case chain[0].IsCA:
-		item.CA = chain
+		return Inspection{CA: chain}, nil
 	case len(chain[0].IPAddresses) > 0:
-		item.Grant = chain
+		return Inspection{Grant: chain}, nil
 	default:
-		item.Node = chain
+		return Inspection{Node: chain}, nil
 	}
-	return item, nil
 }
 
 // Verify uses a separately selected local anchor, even when the file includes a root.
@@ -142,7 +234,7 @@ func (item Inspection) Verify(anchor Authority, now time.Time) error {
 	}
 	p := service.Profile{Config: item.Config}
 	if len(item.Node) > 0 {
-		p = item.Profile(false)
+		p = item.Profile()
 	}
 	if len(p.Config) == 0 {
 		p.Config = []byte("{}")

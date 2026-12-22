@@ -32,7 +32,7 @@ func certificateAlgorithms(publicKey any, algorithm x509.PublicKeyAlgorithm, sig
 
 func (s *signing) inspect(item issuer.Inspection) {
 	if csr := item.CSR; csr != nil {
-		body := container.NewVBox(heading(s.T("ca.csrVerified")))
+		body := container.NewVBox(wrappedHeading(s.T("ca.csrVerified")))
 		if subject := csr.Subject.String(); subject != "" {
 			body.Add(bodyText(subject))
 		}
@@ -43,19 +43,21 @@ func (s *signing) inspect(item issuer.Inspection) {
 	}
 	result := bodyText(s.T("ca.parsed"))
 	body := container.NewVBox(result, bodyText(s.T("ca.offline")))
-	var choices []issuer.Authority
-	var names []string
-	for _, a := range authorities(s.Vault) {
-		if len(item.Grant) > 0 && a.Role == issuer.Cluster || len(item.Grant) == 0 && a.Role == issuer.Root {
-			choices = append(choices, a)
-			names = append(names, a.Name+" · "+a.ID()[:8])
+	var choices []string
+	anchorRole := issuer.Root
+	if len(item.Grant) > 0 {
+		anchorRole = issuer.Cluster
+	}
+	for _, id := range s.order {
+		if a := s.CAs[id]; a.Role == anchorRole {
+			choices = append(choices, id)
 		}
 	}
 	if len(choices) > 0 {
-		trust := widget.NewSelect(names, nil)
+		trust := widget.NewSelect(s.caLabels(choices), nil)
 		trust.PlaceHolder = s.T("ca.verify")
 		trust.OnChanged = func(string) {
-			if err := item.Verify(choices[trust.SelectedIndex()], time.Now()); err != nil {
+			if err := item.Verify(s.CAs[choices[trust.SelectedIndex()]], time.Now()); err != nil {
 				result.Importance = widget.DangerImportance
 				result.SetText(s.Explain(err))
 			} else {
@@ -79,15 +81,15 @@ func (s *signing) inspect(item issuer.Inspection) {
 				case cert.Equal(part.chain[len(part.chain)-1]) && pki.ValidateRoot(cert) == nil:
 					title = s.T("ca.root")
 				case len(cert.PermittedIPRanges) > 0:
-					title = s.T("ca.site")
+					title = s.caRole(issuer.Site)
 					if scoped && scope.Cluster {
-						title = s.T("ca.cluster")
+						title = s.caRole(issuer.Cluster)
 					}
 				default:
-					title = s.T("ca.identity")
+					title = s.caRole(issuer.Identity)
 				}
 			}
-			lines := container.NewVBox(heading(title), bodyText(cert.Subject.String()), bodyText(cert.NotBefore.Local().Format(time.DateTime)+" – "+cert.NotAfter.Local().Format(time.DateTime)))
+			lines := container.NewVBox(wrappedHeading(title), bodyText(cert.Subject.String()), bodyText(cert.NotBefore.Local().Format(time.DateTime)+" – "+cert.NotAfter.Local().Format(time.DateTime)))
 			if cert.IsCA && len(cert.PermittedIPRanges) > 0 {
 				lines.Add(kvRow(s.T("ca.prefixes"), monoText(addressLines(cert.PermittedIPRanges))))
 			}

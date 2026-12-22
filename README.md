@@ -5,7 +5,7 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 | Goal | Start here |
 | --- | --- |
 | Use VPN or port forwarding on Linux, Windows or Android | [Network client](docs/client.md) |
-| Set up a CA and issue node credentials | [Client](docs/client.md#ca-与证书) · [Offline issuance](docs/pki.md) |
+| Set up a CA and issue node credentials | [Client](docs/client.md#ca-与证书) · [Separate signers](docs/client.md#分别签发) · [CLI](docs/pki.md#交付客户端配置) |
 | Run a node or gateway | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
 | Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 

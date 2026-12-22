@@ -82,16 +82,18 @@ pki:
     -----END CERTIFICATE-----
 ```
 
-[客户端导入](client.md#导入与换证)和 [Go 的 `service.ReadProfile`](integration.md#内存部署) 只接受内联凭据。输入和导出的 YAML 各限 2 MiB。
+[客户端导入](client.md#导入与换证)和 [Go 的 `service.ReadProfile`](integration.md#内存部署) 只接受内联凭据。单文件导入和导出各限 2 MiB。
 
 | 用途 | 网络设置 | `pki` 内容 |
 | --- | --- | --- |
-| 迁移节点 | 提供 | `root_ca`、`cert`、`grant`、`key`。保留私钥原有的加密状态，口令另行传递。 |
+| 迁移节点 | 可省略，使用默认值 | `root_ca`、`cert`、`grant`、`key`。保留私钥原有的加密状态，口令另行传递。 |
 | 交付签发结果 | 提供 | `root_ca`、`cert`、`grant`。申请设备补齐私钥。 |
 | 同钥换证 | 省略，沿用原设置 | `cert`、`grant`，可附带原 `root_ca`。 |
-| 更新部署 | 提供 | 沿用凭据时省略 `pki`，也可同时更新两条链。 |
+| 更新部署 | 提供 | 省略 `pki` 沿用凭据，或同时提供 `cert` 和 `grant`。 |
 
-网络设置按完整部署读取。`{}` 使用默认设置，`relay: false` 也会让其他省略的字段取默认值。生成签发配置时建议明确写入 `interface.mode`。
+**仅含 `pki` 且不含私钥的 YAML 才沿用原网络设置。** 提供私钥或任一网络字段时按完整部署读取。例如只写 `relay: false`，其余网络字段均取默认值。首次交付签发结果时请明确写入 `interface.mode`。
+
+通过 YAML 换证须同时提供两条链。只更换其中一条时，在客户端选择[分别导入证书](client.md#导入与换证)。
 
 客户端使用 `vpn` 或 `netstack`，导入 `tun`、`external` 时由平台接管 VPN 接口。宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface`、`transport.socket_mark` 应省略。[VPN DNS](client.md#vpn-dns) 留在本机。
 

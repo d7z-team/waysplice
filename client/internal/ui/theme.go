@@ -192,6 +192,12 @@ func heading(text string) *widget.Label {
 	return l
 }
 
+func wrappedHeading(text string) *widget.Label {
+	l := heading(text)
+	l.Wrapping = fyne.TextWrapWord
+	return l
+}
+
 func setLabelText(label *widget.Label, text string) {
 	setLabelStatus(label, text, label.Importance)
 }

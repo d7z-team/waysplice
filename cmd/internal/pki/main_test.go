@@ -46,12 +46,22 @@ func TestOfflinePKICommands(t *testing.T) {
 	require.NoError(t, execute(t.Context(), []string{"request", "--key", "cluster.key", "--password-stdin", "--out", "cluster.csr"}, strings.NewReader(password+"\r\n"), io.Discard, &diagnostics))
 	require.Empty(t, diagnostics.String())
 	approved := strings.TrimSpace(command("inspect", "--in", "cluster.csr", "--fingerprint", "spki"))
+	request, err := os.ReadFile("cluster.csr")
+	require.NoError(t, err)
+	block, _ := pem.Decode(request)
+	block.Bytes[len(block.Bytes)-1] ^= 1
+	for _, data := range [][]byte{block.Bytes, pem.EncodeToMemory(block)} {
+		_, err := inspect(data, "spki", "text")
+		require.ErrorIs(t, err, pki.ErrCSRSignature)
+	}
 	ca := command("issue", "ca", "--cluster", "--network", "demo", "--name", "Cluster",
 		"--permit-ips", "10.13.0.0/24,fd13::/64", "--ca", "root.pem", "--ca-key", "root.key",
 		"--password", password, "--in", "cluster.csr", "--approved-key", approved,
 		"--ocsp-url", "http://ocsp.example.test/root", "--ocsp-url", "http://ocsp.example.test/root",
 		"--crl-url", "https://127.0.0.1:1/root.crl")
 	require.NoError(t, os.WriteFile("cluster.pem", []byte(ca), 0o600))
+	_, err = inspect([]byte("-----BEGIN CERTIFICATE-----\ntruncated\n"+ca), "certificate", "text")
+	require.Error(t, err)
 	command("keygen", "--out", "site.key")
 	command("request", "--key", "site.key", "--out", "site.csr")
 	siteKey := strings.TrimSpace(command("inspect", "--in", "site.csr", "--fingerprint", "spki"))
@@ -115,6 +125,20 @@ func TestKeyPublicationAndInspection(t *testing.T) {
 	require.Len(t, files, 1)
 	id, err := inspect(current, "spki", "text")
 	require.NoError(t, err)
+	key, err := pki.ParseKeyPEM(current, "")
+	require.NoError(t, err)
+	der, err := x509.MarshalPKIXPublicKey(key.Public())
+	require.NoError(t, err)
+	public := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+	for _, data := range [][]byte{public, der} {
+		got, err := inspect(data, "spki", "text")
+		require.NoError(t, err)
+		require.Equal(t, id, got)
+	}
+	for _, prefix := range [][]byte{public, []byte("-----BEGIN PUBLIC KEY-----\ntruncated\n")} {
+		_, err := inspect(append(prefix, public...), "spki", "text")
+		require.Error(t, err)
+	}
 	block, _ := pem.Decode(current)
 	raw, err := inspect(block.Bytes, "spki", "text")
 	require.NoError(t, err)

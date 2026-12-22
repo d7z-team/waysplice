@@ -153,7 +153,7 @@ func certificateExpiry(now time.Time, years *formEntry) (time.Time, bool) {
 }
 
 func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
-	title := s.T("ca.child", s.T("ca."+string(role)))
+	title := s.T("ca.child", s.caRole(role))
 	name := newFormEntry()
 	name.SetPlaceHolder(s.T("ca.name"))
 	algorithm := s.algorithmField("ml-dsa-87")
@@ -167,7 +167,7 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 		years.SetText("10")
 		depth.SetText("2")
 	} else {
-		body.Add(bodyText(s.T("ca.parent", parent.Name)))
+		body.Add(kvRow(s.T("ca.parent"), bodyText(s.caLabel(parent, true))))
 		if role == issuer.Cluster && parent.RemainingDepth() != 1 {
 			depth.SetText("1")
 		}
@@ -185,7 +185,7 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 			localAlgorithm.Show()
 		})
 		loadCSR := func(data []byte) error {
-			csr, err := pki.ParseCSR(data)
+			csr, err := issuer.ParseCSR(data)
 			if err != nil {
 				return err
 			}
@@ -225,7 +225,7 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 			clusterName.SetPlaceHolder(s.T("ca.clusterName"))
 			fields.Add(clusterName)
 			fields.Add(bodyText(s.T("ca.sharedPass")))
-			options.Add(heading(s.T("ca.cluster")))
+			options.Add(wrappedHeading(s.caRole(issuer.Cluster)))
 			options.Add(bodyText(s.T("ca.years")))
 			options.Add(clusterYears)
 			options.Add(bodyText(s.T("ca.depth")))

@@ -3,7 +3,6 @@ package pki
 import (
 	"bytes"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 )
@@ -20,12 +19,9 @@ func ParseFullCRL(data []byte, issuer *x509.Certificate) (*x509.RevocationList, 
 	if len(data) > MaxCRLBytes*3/2 {
 		return nil, ErrCRLTooLarge
 	}
-	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("-----BEGIN")) {
-		block, rest := pem.Decode(data)
-		if block == nil || block.Type != "X509 CRL" || len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("expected one PEM CRL")
-		}
-		data = block.Bytes
+	data, err := singleDER(data, "X509 CRL")
+	if err != nil {
+		return nil, err
 	}
 	if len(data) > MaxCRLBytes {
 		return nil, ErrCRLTooLarge

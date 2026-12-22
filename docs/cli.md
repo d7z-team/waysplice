@@ -17,8 +17,8 @@ waysplice-client [--data-dir DIR]
 ## 输入、输出与路径
 
 - CLI 路径相对当前工作目录，节点配置中的路径相对 YAML 所在目录。
-- 支持 `--in` 的命令默认从标准输入读取（`--in -`）。`issue` 接受 PEM 或 DER CSR，`verify` 接受 PEM 证书链，`inspect` 接受 PEM 或 DER。[文件与证书链大小限制](pki.md#部署检查)
-- `pki keygen` 和 `config export` 的 `--out` 必须指定新文件。其余带 `--out` 的命令默认写入标准输出（`-`）。在 Unix 上，命令创建的文件权限为 0600。用 `>` 重定向时，权限和覆盖行为由 Shell 决定。
+- `--in` 默认从标准输入读取（`-`）。[文件与证书链大小限制](pki.md#部署检查)
+- `--out` 写文件时只创建新文件，Unix 权限为 0600。`pki keygen` 和 `config export` 必须指定文件，其余命令默认写入标准输出（`-`）。用 `>` 重定向时，权限和覆盖行为由 Shell 决定。
 - 命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
 - `--routes`、`--anycast-ips`、`--anycast-pools`、`--permit-ips` 使用逗号分隔，重复传入时追加。未设置或仅传一个空值时为空列表。`--crl-url` 和 `--ocsp-url` 每次增加一个完整 URI。
 
@@ -73,7 +73,7 @@ waysplice config export -c node.yml --out signed.yml
 waysplice config export -c node.yml --include-key --out portable.yml
 ```
 
-`--include-key` 保留私钥原有的加密状态。导出加密私钥时只检查密钥格式，迁移后用 `waysplice run --check -c portable.yml` 解锁并核对密钥与证书。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
+`--include-key` 保留私钥原有的加密状态。导出时只检查加密私钥的格式。迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
 
 ## status
 
@@ -134,7 +134,7 @@ waysplice pki inspect --in node.pem --format json
 waysplice pki keygen --algorithm ed25519 --out node.key
 ```
 
-`--out` 必须指定新文件。`--algorithm` 支持 `ed25519`、`p256`、`rsa`（3072 位）、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
+`--algorithm` 支持 `ed25519`、`p256`、`rsa`（3072 位）、`ml-dsa-44`、`ml-dsa-65`、`ml-dsa-87`，默认 ed25519。指定[密钥口令](#密钥口令)后加密 PKCS#8。
 
 ## pki root
 
@@ -156,7 +156,7 @@ waysplice pki request --key node.key --out node.csr
 
 ## pki issue
 
-`--ca`、`--ca-key` 和 `--approved-key` 必填。先将通过独立渠道确认的公钥指纹存入 `approved_key`。以下示例签发节点身份。
+`--in` 接受 PEM 或 DER 格式的 CSR。`--ca`、`--ca-key` 和 `--approved-key` 必填。先将通过独立渠道确认的公钥指纹存入 `approved_key`。以下示例签发节点身份。
 
 ```sh
 waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
@@ -167,19 +167,19 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 ### 角色参数组合
 
-| 子命令 | 必要参数 | 可选权限参数 |
-| --- | --- | --- |
-| `issue node` | 共同参数 | 固定主题，不接受网络参数。 |
-| `issue grant` | `--ipv4 IP --ipv6 IP` | `--name`、`--routes CIDRS`、`--anycast-ips IPS`、`--groups Ops,Web`。 |
-| `issue ca` 身份 CA | `--name TEXT` | `--path-len`、`--signature-algorithm`。 |
-| `issue ca` 集群 CA | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools`、`--path-len`、`--signature-algorithm`。 |
-| `issue ca` 站点 CA | `--name TEXT --permit-ips V4,V6` | `--permit-groups Ops,Web`、`--routes`、`--anycast-pools`、`--path-len`、`--signature-algorithm`。 |
+| 子命令 | 直属签发者 | 额外必填 | 角色选项 |
+| --- | --- | --- | --- |
+| `issue node` | 普通根或身份 CA | 无 | 无，主题固定 |
+| `issue grant` | 集群或站点 CA | `--ipv4 IP --ipv6 IP` | `--name`、`--routes CIDRS`、`--anycast-ips IPS`、`--groups Ops,Web` |
+| `issue ca` 身份 CA | 普通根或身份 CA | `--name TEXT` | 无 |
+| `issue ca` 集群 CA | 普通根 | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools` |
+| `issue ca` 站点 CA | 集群或站点 CA | `--name TEXT --permit-ips V4,V6` | `--permit-groups Ops,Web`、`--routes`、`--anycast-pools` |
 
-集群 CA 的 `--path-len` 默认 1，其他下级 CA 默认 0。分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。[地址分配](addressing.md#签发和分配)
+各类 `issue ca` 均支持 [`--signature-algorithm` 和 `--path-len`](#pki-root)。集群 CA 的默认深度为 1，其他下级 CA 为 0。分组用单个逗号列表传入，格式和委派限制见[证书分组](pki.md#证书分组)。[地址分配](addressing.md#签发和分配)
 
 ## pki inspect
 
-`--in` 接受 PEM 或 DER 编码的证书、CSR、未加密 PKCS#8 私钥或 PKIX 公钥。PEM 链只读取第一张证书。`inspect` 提取字段和指纹，CSR 签名由 `issue` 核验，证书信任链用 `verify` 核验。
+`--in` 接受 PEM 或 DER 编码的证书、CSR、未加密 PKCS#8 私钥或 PKIX 公钥。每次只检查一份 CSR 或一把密钥，CSR 会自动核验签名。输入 PEM 证书链时，解析整条链并显示首张证书的字段和指纹。用 `verify` 核验信任链。
 
 结果可用 `--out` 保存。`--format text|json` 默认 text，`--fingerprint spki|certificate` 仅输出摘要。JSON 的 `groups` 和 `permitted_groups` 数组分别显示成员分组和站点 CA 委派范围，无组时省略。`crl_distribution_points` 和 `ocsp_servers` 给出证书声明的地址。
 
@@ -192,6 +192,6 @@ waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem \
   --peer "$peer" --in grant.pem
 ```
 
-`--root` 必须提供一张普通根。默认 `--role node` 同时检查客户端和服务端用途。`--role grant` 取 `--cluster-ca` 文件中的首张证书作为固定集群 CA，授权链以该证书结尾且仅包含它一次。
+`--in` 接受 PEM 证书链，`--root` 必须提供一张普通根。默认 `--role node` 同时检查客户端和服务端用途。`--role grant` 取 `--cluster-ca` 文件中的首张证书作为固定集群 CA，授权链以该证书结尾且仅包含它一次。
 
 `--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。支持 `--in`、`--out`。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。

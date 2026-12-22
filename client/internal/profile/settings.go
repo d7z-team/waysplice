@@ -54,7 +54,7 @@ func (r Record) ChangeTo(next Record) Change {
 
 	// The host can apply one live change at a time.
 	change := SaveOnly
-	if !samePEM(r.Profile.Node, next.Profile.Node) || !samePEM(r.Profile.Grant, next.Profile.Grant) {
+	if !SameChains(r.Profile, next.Profile) {
 		change = ReplaceCertificates
 	}
 	if !r.Paths().Equal(next.Paths()) {
@@ -125,7 +125,7 @@ func (r Record) Edited(next Record) bool {
 		}
 	}
 	return r.Name != next.Name || a.Mode != b.Mode || !r.DNS.equal(next.DNS) ||
-		!bytes.Equal(a.Config, b.Config) || !bytes.Equal(a.Node, b.Node) || !bytes.Equal(a.Grant, b.Grant) ||
+		!bytes.Equal(a.Config, b.Config) || !SameChains(a, b) ||
 		!slices.Equal(a.Forwards, b.Forwards) || !a.Firewall.Equal(b.Firewall) || a.DisableFirewall != b.DisableFirewall ||
 		(a.Entrypoints == nil) != (b.Entrypoints == nil) || !slices.Equal(r.Entrypoints(), next.Entrypoints()) ||
 		(a.Imports == nil) != (b.Imports == nil) || !slices.Equal(r.Imports(), next.Imports()) ||

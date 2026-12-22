@@ -1,11 +1,11 @@
 package pki
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -127,17 +127,22 @@ func newVerifyCommand() *cobra.Command {
 	return cmd
 }
 
-func inspect(inputData []byte, fingerprint, format string) ([]byte, error) {
-	original := inputData
-	block, _ := pem.Decode(inputData)
-	if block != nil {
-		defer clear(block.Bytes)
-		inputData = block.Bytes
+func inspect(input []byte, fingerprint, format string) ([]byte, error) {
+	var cert *x509.Certificate
+	trimmed := bytes.TrimSpace(input)
+	if bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE-----")) {
+		chain, err := pki.ParseCertificatesPEM(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		cert = chain[0]
+	} else {
+		cert, _ = x509.ParseCertificate(input)
 	}
 	var spki, certificate []byte
 	var detail string
 	var crlURLs, ocspURLs, groups, permitted []string
-	if cert, err := x509.ParseCertificate(inputData); err == nil {
+	if cert != nil {
 		spki = cert.RawSubjectPublicKeyInfo
 		certificate = cert.Raw
 		crlURLs, ocspURLs = cert.CRLDistributionPoints, cert.OCSPServer
@@ -177,31 +182,16 @@ func inspect(inputData []byte, fingerprint, format string) ([]byte, error) {
 			groups = identity.Groups
 			detail += fmt.Sprintf(" network=%s peer=%s ipv4=%s ipv6=%s routes=%v anycastIPs=%v", identity.Network, identity.ID, identity.IPv4, identity.IPv6, identity.RoutedPrefixes, identity.AnycastIPs)
 		}
-	} else if csr, err := x509.ParseCertificateRequest(inputData); err == nil {
+	} else if csr, err := pki.ParseCSR(input); err == nil {
 		spki = csr.RawSubjectPublicKeyInfo
 		detail = "CSR " + csr.Subject.String()
-	} else if _, err := x509.ParsePKIXPublicKey(inputData); err == nil {
-		spki = inputData
-		detail = "public key"
+	} else if errors.Is(err, pki.ErrCSRSignature) || bytes.HasPrefix(trimmed, []byte("-----BEGIN CERTIFICATE REQUEST-----")) {
+		return nil, err
 	} else {
-		var signer crypto.Signer
-		var err error
-		if block != nil {
-			signer, err = pki.ParseKeyPEM(original, "")
-		} else {
-			signer, err = keyfile.ParseDER(inputData)
-		}
-		if err != nil {
-			if _, oversize := errors.AsType[*limits.Error](err); oversize {
-				return nil, err
-			}
-			return nil, errors.New("unrecognized certificate, CSR, or key")
-		}
-		spki, err = x509.MarshalPKIXPublicKey(signer.Public())
+		spki, detail, err = inspectKey(input)
 		if err != nil {
 			return nil, err
 		}
-		detail = "private key"
 	}
 	spkiHash := fmt.Sprintf("%x", sha256.Sum256(spki))
 	certHash := ""
@@ -235,4 +225,34 @@ func inspect(inputData []byte, fingerprint, format string) ([]byte, error) {
 		}{Groups: groups, Permitted: permitted, Details: detail, SPKI: spkiHash, Certificate: certHash, CRL: crlURLs, OCSP: ocspURLs})
 	}
 	return fmt.Appendf(nil, "%s SPKI-SHA256=%s certificate-SHA256=%s\n", detail, spkiHash, certHash), nil
+}
+
+func inspectKey(input []byte) ([]byte, string, error) {
+	trimmed := bytes.TrimSpace(input)
+	var signer crypto.Signer
+	var err error
+	switch {
+	case bytes.HasPrefix(trimmed, []byte("-----BEGIN PUBLIC KEY-----")):
+		der, err := keyfile.Decode(trimmed, "PUBLIC KEY")
+		if err != nil {
+			return nil, "", err
+		}
+		_, err = x509.ParsePKIXPublicKey(der)
+		return der, "public key", err
+	case bytes.HasPrefix(trimmed, []byte("-----BEGIN")):
+		signer, err = pki.ParseKeyPEM(input, "")
+	default:
+		if _, err := x509.ParsePKIXPublicKey(input); err == nil {
+			return input, "public key", nil
+		}
+		signer, err = keyfile.ParseDER(input)
+		if _, oversize := errors.AsType[*limits.Error](err); err != nil && !oversize {
+			return nil, "", errors.New("unrecognized certificate, CSR, or key")
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	spki, err := x509.MarshalPKIXPublicKey(signer.Public())
+	return spki, "private key", err
 }

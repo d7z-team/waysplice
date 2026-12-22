@@ -12,13 +12,15 @@
 
 按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。[从源码打包](develop/testing.md#cli-构建与打包)
 
-软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，默认配置使用 netstack、UDP 4242 和本机管理接口。安装后先将节点的配置和引用的文件交付到 `/etc/waysplice/`，保留相对路径，含私钥的文件设为仅 root 可读。如果替换默认 `node.yml`，在新配置中写入 `management: true` 以使用状态查询。服务以 root 运行。[凭据签发](pki.md#签发证书)
+软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，服务以 root 运行。将节点配置和引用的文件放入 `/etc/waysplice/`，保留相对路径，含私钥的文件设为仅 root 可读。
+
+包内配置使用 netstack、UDP 4242 和本机管理接口。替换配置后如需查询状态，在新配置中保留 [`management: true`](serve-config.md#凭据与服务)。
 
 ```sh
 sudo waysplice run --check -c /etc/waysplice/node.yml
 ```
 
-节点私钥加密时，手动检查可在终端输入口令。后台运行时，在服务启动命令中追加 [`--password-file FILE`](cli.md#密钥口令)，并将口令文件设为仅 root 可读。启动前用同一口令文件执行上述检查。
+节点私钥加密时，在检查和服务启动命令中都追加 [`--password-file FILE`](cli.md#密钥口令)，口令文件设为仅 root 可读。
 
 **systemd** 使用单个 `waysplice.service`。校验通过后启用服务。[服务单元](../packaging/waysplice.service)
 
@@ -51,11 +53,10 @@ sudo waysplice status
 
 ## 查询正在运行的节点
 
-在 Linux 上[启用管理接口](cli.md#run)后，以服务用户运行以下命令。查询只读取本机快照。
+Linux 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
 
 ```sh
 waysplice status
-waysplice status --ip 10.13.0.8
 waysplice status --ip fd13::2 --json
 ```
 
@@ -149,7 +150,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 `netstack` 模式可在普通用户权限下提供 TCP 和 UDP 转发。所有映射共用一个用户态栈。目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
 
-按[端口转发配置](serve-config.md#端口转发)设置监听和目标。查看启动日志中的 `forward` 行。启用管理接口后也可在 `waysplice status --json` 的 `forwards` 数组中查看实际绑定的 `listen`。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
+按[端口转发配置](serve-config.md#端口转发)设置监听和目标。从启动日志的 `forward` 行或 [JSON 状态](#读取状态)的 `forwards[].listen` 查看实际绑定地址。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
 
 ### 通过任播地址提供 DNS
 

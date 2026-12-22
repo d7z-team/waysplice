@@ -23,6 +23,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPEMBlockBoundaries(t *testing.T) {
+	key, err := GenerateKey("ed25519")
+	require.NoError(t, err)
+	now := time.Now()
+	root, err := CreateRoot(key, CAProfile{Subject: pkix.Name{CommonName: "Root"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour)})
+	require.NoError(t, err)
+	csr, err := CreateCSR(key, pkix.Name{})
+	require.NoError(t, err)
+	crl, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number: big.NewInt(1), ThisUpdate: now, NextUpdate: now.Add(time.Hour),
+	}, root, key)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		label string
+		der   []byte
+		parse func([]byte) error
+	}{
+		{"CERTIFICATE", root.Raw, func(data []byte) error { _, err := ParseCertificatesPEM(data); return err }},
+		{"CERTIFICATE REQUEST", csr.Raw, func(data []byte) error { _, err := ParseCSR(data); return err }},
+		{"X509 CRL", crl, func(data []byte) error { _, err := ParseFullCRL(data, root); return err }},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			data := pem.EncodeToMemory(&pem.Block{Type: tc.label, Bytes: tc.der})
+			require.NoError(t, tc.parse(data))
+			truncated := []byte("-----BEGIN " + tc.label + "-----\ntruncated\n")
+			require.Error(t, tc.parse(append(truncated, data...)))
+		})
+	}
+}
+
 func TestIssuanceBoundaries(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	key, err := GenerateKey("ed25519")

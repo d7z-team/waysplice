@@ -90,9 +90,6 @@ func (c *settings) readCredentials(includeKey bool) (*Profile, error) {
 
 func parseChain(name string, data []byte) ([]*x509.Certificate, error) {
 	certs, err := pki.ParseCertificatesPEM(data)
-	if err == nil && bytes.Count(data, []byte("-----BEGIN ")) != len(certs) {
-		return nil, fmt.Errorf("%s: malformed PEM chain", name)
-	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}

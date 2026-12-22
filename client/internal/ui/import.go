@@ -1,14 +1,20 @@
 package ui
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"slices"
 	"strings"
+	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/internal/limits"
+	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -18,64 +24,81 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func chooseInput[T any](c *client, title string, ext []string, read func(io.Reader) (T, error), use func(T) error) {
+type inputPrompt struct {
+	title       string
+	extensions  []string
+	failure     string
+	alternative *fyne.MenuItem
+}
+
+func (p inputPrompt) failureKey() string {
+	return cmp.Or(p.failure, "import.failed")
+}
+
+func chooseInput[T any](c *client, prompt inputPrompt, read func(io.Reader) (T, error), use func(T) error) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
 	body := container.NewVBox()
-	d := c.newDialog(title, "", body)
+	d := c.newDialog(prompt.title, "", body)
 	d.cancel.SetText(c.T("action.cancel"))
 	body.Add(action(c.T("import.file"), theme.FolderOpenIcon(), func() {
 		d.close()
-		openFile(c, title, ext, read, use)
+		openFile(c, prompt, read, use)
 	}))
 	body.Add(action(c.T("import.paste"), theme.ContentPasteIcon(), func() {
 		d.close()
 		text := c.app.Clipboard().Content()
 		if strings.TrimSpace(text) == "" {
-			c.details(c.T("import.failed"), bodyText(c.T("import.empty")))
+			c.details(c.T(prompt.failureKey()), bodyText(c.T("import.empty")))
 			return
 		}
-		readInput(c, io.NopCloser(strings.NewReader(text)), read, use)
+		readInput(c, prompt.failureKey(), func() (T, error) { return read(strings.NewReader(text)) }, use)
 	}))
+	if item := prompt.alternative; item != nil {
+		body.Add(action(item.Label, item.Icon, func() { d.close(); item.Action() }))
+	}
 	d.show()
 }
 
-func openFile[T any](c *client, title string, ext []string, read func(io.Reader) (T, error), use func(T) error) {
+func openFile[T any](c *client, prompt inputPrompt, read func(io.Reader) (T, error), use func(T) error) {
 	if c.busy || c.update.State == platform.Stopping {
 		return
 	}
 	page := c.page
 	picker := dialog.NewFileOpen(func(reader fyne.URIReadCloser, err error) {
-		if err != nil {
-			c.details(c.T("import.openFailed"), bodyText(c.Explain(err)))
+		if c.page != page || err != nil {
+			if reader != nil {
+				_ = reader.Close()
+			}
+			if err != nil && c.page == page {
+				c.details(c.T("import.openFailed"), bodyText(c.Explain(err)))
+			}
 			return
 		}
 		if reader == nil {
 			return
 		}
-		if c.page != page {
-			_ = reader.Close()
-			return
-		}
-		readInput(c, reader, read, use)
+		readInput(c, prompt.failureKey(), func() (T, error) {
+			value, err := read(reader)
+			return value, errors.Join(err, reader.Close())
+		}, use)
 	}, c.window)
-	if !c.mobile && len(ext) > 0 {
-		picker.SetFilter(storage.NewExtensionFileFilter(ext))
+	if !c.mobile && len(prompt.extensions) > 0 {
+		picker.SetFilter(storage.NewExtensionFileFilter(prompt.extensions))
 	}
-	picker.SetTitleText(title)
+	picker.SetTitleText(prompt.title)
 	picker.SetConfirmText(c.T("action.open"))
 	picker.SetDismissText(c.T("action.cancel"))
 	c.showFileDialog(picker)
 }
 
 // Only the page that initiated the operation may consume its result.
-func readInput[T any](c *client, reader io.ReadCloser, read func(io.Reader) (T, error), use func(T) error) {
+func readInput[T any](c *client, failure string, read func() (T, error), use func(T) error) {
 	page := c.page
 	c.setBusy(true)
 	go func() {
-		value, err := read(reader)
-		err = errors.Join(err, reader.Close())
+		value, err := read()
 		fyne.Do(func() {
 			c.setBusy(false)
 			if c.page != page {
@@ -85,7 +108,7 @@ func readInput[T any](c *client, reader io.ReadCloser, read func(io.Reader) (T, 
 				err = use(value)
 			}
 			if err != nil {
-				c.details(c.T("import.failed"), bodyText(c.Explain(err)))
+				c.details(c.T(failure), bodyText(c.Explain(err)))
 			}
 		})
 	}()
@@ -101,13 +124,106 @@ func (c *client) importConfig(previous *profile.Record, update bool) {
 	case previous != nil:
 		title = "action.replace"
 	}
-	chooseInput(c, c.T(title), []string{".yml", ".yaml"}, func(reader io.Reader) (profile.Record, error) {
+	prompt := inputPrompt{title: c.T(title), extensions: []string{".yml", ".yaml"}}
+	if previous != nil && !update {
+		prompt.alternative = fyne.NewMenuItemWithIcon(c.T("import.separate"), theme.DocumentIcon(), func() { c.importCertificates(*previous) })
+	}
+	chooseInput(c, prompt, func(reader io.Reader) (profile.Record, error) {
 		if update {
 			return previous.Update(context.Background(), reader)
 		}
 		return profile.Import(context.Background(), reader, previous)
 	}, func(rec profile.Record) error {
 		c.confirmImport(rec, previous, update)
+		return nil
+	})
+}
+
+func (c *client) importCertificates(previous profile.Record) {
+	pending := len(previous.CSR) > 0
+	var draft service.Profile
+	if pending {
+		draft.Config = []byte(issuer.DefaultTemplate)
+	} else {
+		draft.Node, draft.Grant = previous.Profile.Node, previous.Profile.Grant
+	}
+	initial := draft
+	body := container.NewVBox()
+	e := c.edit(c.T("import.separate"), body)
+	e.submit.SetText(c.T("import.replace"))
+	e.submit.Disable()
+	e.dirty = func() bool {
+		return len(draft.Root) > 0 || !profile.SameChains(draft, initial) || !bytes.Equal(draft.Config, initial.Config)
+	}
+	refresh := func() {
+		if e.dirty() && len(draft.Node) > 0 && len(draft.Grant) > 0 && (!pending || len(draft.Root) > 0) {
+			e.submit.Enable()
+		} else {
+			e.submit.Disable()
+		}
+	}
+	addChain := func(part issuer.CertificatePart, label, file string, dst *[]byte) {
+		original := *dst
+		title := c.T(label)
+		summary := bodyText(file)
+		if !pending {
+			summary.SetText(c.T("import.keep"))
+		}
+		use := func(delivery issuer.Delivery) error {
+			if delivery.Part != part {
+				return errors.New(c.T("import.expected", title))
+			}
+			*dst = delivery.PEM
+			if !pending && profile.SamePEM(*dst, original) {
+				summary.SetText(c.T("import.keep"))
+			} else {
+				summary.SetText(delivery.Issuer + " · " + delivery.Expires.Local().Format(time.DateOnly))
+			}
+			refresh()
+			return nil
+		}
+		row := newRowButton(title, theme.FolderOpenIcon(), func() {
+			chooseInput(c, inputPrompt{title: title, extensions: []string{".pem", ".crt", ".der"}}, issuer.ReadDelivery, use)
+		})
+		body.Add(row.withLabel(summary))
+	}
+	if pending {
+		addChain(issuer.RootCertificate, "identity.root", "root.pem", &draft.Root)
+	}
+	addChain(issuer.NodeCertificate, "ca.nodeCert", "node.pem", &draft.Node)
+	addChain(issuer.GrantCertificate, "ca.grantCert", "grant.pem", &draft.Grant)
+	if pending {
+		summary := bodyText(c.T("import.defaultVPN"))
+		row := newRowButton("node.yml", theme.SettingsIcon(), func() {
+			chooseInput(c, inputPrompt{title: "node.yml", extensions: []string{".yml", ".yaml"}}, func(r io.Reader) ([]byte, error) {
+				data, err := limits.Profile.Read(r)
+				if err != nil {
+					return nil, err
+				}
+				return (service.Profile{Config: data}).ExportTemplate(nil)
+			}, func(config []byte) error {
+				draft.Config = config
+				summary.SetText(c.T("label.selected"))
+				refresh()
+				return nil
+			})
+		})
+		body.Add(row.withLabel(summary))
+	}
+	e.submit.OnTapped = func() { c.previewImport(draft, &previous, false) }
+}
+
+func (c *client) previewImport(p service.Profile, previous *profile.Record, update bool) {
+	if c.busy || c.update.State == platform.Stopping {
+		return
+	}
+	readInput(c, "import.failed", func() (profile.Record, error) {
+		if update {
+			return previous.UpdateProfile(context.Background(), p)
+		}
+		return profile.ImportProfile(context.Background(), p, previous)
+	}, func(next profile.Record) error {
+		c.confirmImport(next, previous, update)
 		return nil
 	})
 }
@@ -147,7 +263,7 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 	if updating {
 		title = c.T("action.update")
 	}
-	body := container.NewVBox(heading(rec.Name))
+	body := container.NewVBox(wrappedHeading(rec.Name))
 	e := c.edit(title, body)
 	draft := rec
 	changed := e.bindDraft(previous, &draft)

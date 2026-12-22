@@ -3,6 +3,7 @@ package issuer
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
@@ -136,7 +138,7 @@ func TestEnrollAndReplace(t *testing.T) {
 		req.Config = []byte("interface: {mode: netstack}\n" + config + "\n")
 		signed, err := v.Issue(req, "secret", "secret")
 		require.NoError(t, err)
-		data, err := signed.Inspection(v).Profile(false).ExportSigned()
+		data, err := signed.Inspection(v).Profile().ExportSigned()
 		require.NoError(t, err)
 		delivery, err := service.ReadProfile(bytes.NewReader(data))
 		require.NoError(t, err)
@@ -168,7 +170,8 @@ func TestEnrollAndReplace(t *testing.T) {
 	req.Member.Groups = []string{"IT"}
 	replaced, err := v.Issue(req, "secret", "secret")
 	require.NoError(t, err)
-	data, err := replaced.Inspection(v).Profile(true).ExportSigned()
+	deployment := replaced.Inspection(v).Profile()
+	data, err := (service.Profile{Node: deployment.Node, Grant: deployment.Grant}).ExportSigned()
 	require.NoError(t, err)
 	updated, err := profile.Import(t.Context(), bytes.NewReader(data), &alice)
 	require.NoError(t, err)
@@ -190,7 +193,7 @@ func TestEnrollAndReplace(t *testing.T) {
 		}
 	}
 	require.NotNil(t, match.Grant)
-	data, err = match.Inspection(restored).Profile(false).ExportSigned()
+	data, err = match.Inspection(restored).Profile().ExportSigned()
 	require.NoError(t, err)
 	pkg, err := service.ReadProfile(bytes.NewReader(data))
 	require.NoError(t, err)
@@ -285,12 +288,29 @@ func TestCredentialBudget(t *testing.T) {
 }
 
 func TestChaosIssuerCommit(t *testing.T) {
-	v, cluster, node := testAuthorities(t, "ed25519", 1)
+	v, cluster, root := testAuthorities(t, "ed25519", 1)
+	node := identityCA(t, v, root, "ed25519")
 	store := Store{Dir: t.TempDir()}
 	_, err := store.Update(func(dst *Vault) error { dst.CAs = v.CAs; return nil })
 	require.NoError(t, err)
 	req, _ := request(t, v, cluster, node, "ed25519")
 	save := func(v *Vault) error { _, err := v.Issue(req, "secret", "secret"); return err }
+	_, _, err = v.Prepare(req)
+	require.NoError(t, err)
+
+	// A second operator takes the selected key offline after review.
+	_, err = store.Update(func(v *Vault) error {
+		public := node
+		public.Key = nil
+		v.CAs[node.ID()] = public
+		return nil
+	})
+	require.NoError(t, err)
+	_, err = store.Update(save)
+	require.ErrorContains(t, err, "identity signer required")
+	_, err = store.Update(func(v *Vault) error { return v.Import(node) })
+	require.NoError(t, err)
+
 	fail := errors.New("cancel commit")
 	_, err = store.Update(func(v *Vault) error {
 		if err := save(v); err != nil {
@@ -313,6 +333,24 @@ func TestChaosIssuerCommit(t *testing.T) {
 	stored, err := store.Load()
 	require.NoError(t, err)
 	require.Len(t, stored.History, 1)
+	require.Equal(t, node.ID(), stored.History[0].IdentityID)
+}
+
+func TestInspectionErrors(t *testing.T) {
+	for _, tc := range []struct{ input, code, field string }{
+		{"", "ca.emptyFile", ""},
+		{"unrelated text pki: config", "ca.unknownInput", ""},
+		{"\x30\x82\x01", "ca.unknownInput", ""},
+		{"-----BEGIN PRIVATE KEY-----\nsecret", "ca.privateKey", ""},
+		{"-----BEGIN CERTIFICATE REQUEST-----\ntruncated", "ca.invalidCSR", ""},
+		{"-----BEGIN CERTIFICATE-----\ntruncated", "ca.invalidCert", ""},
+		{"interface: {mode: vpn}", "ca.noCertificates", ""},
+		{`"pki": {cert: node.pem}`, "ca.invalidConfig", ""},
+		{"pki:\n  grant: |\n    -----BEGIN CERTIFICATE-----\n    truncated", "ca.invalidConfigCert", "pki.grant"},
+	} {
+		_, err := Inspect(strings.NewReader(tc.input))
+		require.ErrorIs(t, err, i18n.Problem{Code: tc.code, Value: tc.field})
+	}
 }
 
 func TestImportedRootAndSplitIssuance(t *testing.T) {
@@ -328,14 +366,23 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 		require.NoError(t, v.Import(imported))
 	}
 	req, local := request(t, v, cluster, root, "ml-dsa-44")
-	inspection, err := Inspect(req.CSR)
+	inspection, err := Inspect(bytes.NewReader(req.CSR))
 	require.NoError(t, err)
 	require.Equal(t, local.RequestFingerprint(), req.Approved.String())
 	corrupted := bytes.Clone(inspection.CSR.Raw)
 	corrupted[len(corrupted)-1] ^= 1
-	_, err = Inspect(corrupted)
-	require.Error(t, err)
+	for _, data := range [][]byte{corrupted, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: corrupted})} {
+		_, err = Inspect(bytes.NewReader(data))
+		require.ErrorIs(t, err, i18n.Problem{Code: "error.signature"})
+	}
 	bad := req
+	bad.IdentityID = cluster.ID()
+	_, _, err = v.Prepare(bad)
+	require.ErrorContains(t, err, "identity signer required")
+	bad.IdentityID = ""
+	_, _, err = v.Prepare(bad)
+	require.Error(t, err)
+	bad = req
 	bad.Approved[0] ^= 1
 	_, _, err = v.Prepare(bad)
 	require.Error(t, err)
@@ -351,16 +398,16 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	require.NotContains(t, string(signed), "PRIVATE KEY")
 	full, err := delivery.ExportYAML()
 	require.NoError(t, err)
-	inspected, err := Inspect(full)
+	inspected, err := Inspect(bytes.NewReader(full))
 	require.NoError(t, err)
 	require.NotContains(t, string(inspected.Config), "PRIVATE KEY")
-	inspected, err = Inspect(signed)
+	inspected, err = Inspect(bytes.NewReader(signed))
 	require.NoError(t, err)
 	require.NoError(t, inspected.Verify(cluster, time.Now()))
 	require.Error(t, inspected.Verify(root, time.Now()))
 	require.Error(t, inspected.Verify(cluster, req.Expires.Add(time.Second)))
 	for _, data := range [][]byte{root.Chain[0].Raw, delivery.Node, delivery.Grant, pki.EncodeCertificatesPEM(cluster.Chain)} {
-		item, err := Inspect(data)
+		item, err := Inspect(bytes.NewReader(data))
 		require.NoError(t, err)
 		anchor := root
 		if len(item.Grant) > 0 {
@@ -371,6 +418,10 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	received, err := profile.Import(t.Context(), bytes.NewReader(signed), &local)
 	require.NoError(t, err)
 	require.Equal(t, req.Approved, received.Info.Member.ID)
+	other, err := profile.NewRequest("Bob", "ed25519", "protected")
+	require.NoError(t, err)
+	_, err = profile.Import(t.Context(), bytes.NewReader(signed), &other)
+	require.Error(t, err)
 	renew := Request{Record: identity, Approved: req.Approved}
 	_, _, err = v.Prepare(renew)
 	require.Error(t, err)

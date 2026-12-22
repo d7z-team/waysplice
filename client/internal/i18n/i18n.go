@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/internal/limits"
 
+	"go.yaml.in/yaml/v3"
 	"golang.org/x/text/language"
 )
 
@@ -161,6 +162,14 @@ func Describe(err error) Problem {
 		if code != "" {
 			prefix, suffix, _ := strings.Cut(text, size.Error())
 			return Problem{Code: code, Value: fmt.Sprintf("%d / %d", size.Actual, size.Limit), Prefix: prefix, Suffix: suffix}
+		}
+	}
+	// yaml.TypeError includes input values and the decoder's Go types.
+	if invalid, ok := errors.AsType[*yaml.TypeError](err); ok && len(invalid.Errors) > 0 {
+		var line int
+		if _, err := fmt.Sscanf(invalid.Errors[0], "line %d:", &line); err == nil {
+			prefix, suffix, _ := strings.Cut(text, invalid.Error())
+			return Problem{Code: "error.yamlLine", Value: fmt.Sprint(line), Prefix: prefix, Suffix: suffix}
 		}
 	}
 	if p, ok := errors.AsType[Problem](err); ok {

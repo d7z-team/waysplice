@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
+	"gopkg.d7z.net/waysplice/internal/keyfile"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -25,6 +26,24 @@ import (
 type signing struct {
 	*client
 	*issuer.Vault
+	order      []string
+	nameCounts map[caNameKey]int
+}
+
+type caNameKey struct {
+	role issuer.Role
+	name string
+}
+
+func newSigning(c *client, v *issuer.Vault) signing {
+	ids := slices.SortedFunc(maps.Keys(v.CAs), func(a, b string) int {
+		return cmp.Or(strings.Compare(v.CAs[a].Name, v.CAs[b].Name), strings.Compare(a, b))
+	})
+	counts := make(map[caNameKey]int, len(ids))
+	for _, a := range v.CAs {
+		counts[caNameKey{a.Role, a.Name}]++
+	}
+	return signing{client: c, Vault: v, order: ids, nameCounts: counts}
 }
 
 func (c *client) openSigning() {
@@ -40,7 +59,7 @@ func (c *client) openSigning() {
 				c.details(c.T("error.load"), bodyText(c.Explain(err)))
 				return
 			}
-			s := &signing{c, v}
+			s := newSigning(c, v)
 			s.home()
 		})
 	}()
@@ -65,7 +84,7 @@ func (s *signing) commit(change func(*issuer.Vault) error, done func()) {
 				s.saveFailed(err)
 				return
 			}
-			s.Vault = v
+			*s = newSigning(s.client, v)
 			s.setBusy(false)
 			s.popPages(nil)
 			s.home()
@@ -78,20 +97,38 @@ func (s *signing) commit(change func(*issuer.Vault) error, done func()) {
 }
 
 func (s *signing) readFile(limit limits.File, use func([]byte) error) {
-	openFile(s.client, s.T("action.open"), nil, limit.Read, use)
+	openFile(s.client, inputPrompt{title: s.T("action.open")}, limit.Read, use)
 }
 
-func authorities(v *issuer.Vault) []issuer.Authority {
-	return slices.SortedFunc(maps.Values(v.CAs), func(a, b issuer.Authority) int {
-		if order := strings.Compare(a.Name, b.Name); order != 0 {
-			return order
-		}
-		return strings.Compare(a.ID(), b.ID())
-	})
+func (s *signing) caRole(role issuer.Role) string {
+	name := s.T("ca." + string(role))
+	if role == issuer.Root {
+		return name
+	}
+	return s.T("ca.intermediate", name)
+}
+
+func (s *signing) caLabel(a issuer.Authority, withRole bool) string {
+	label := a.Name
+	if withRole {
+		label += " · " + s.caRole(a.Role)
+	}
+	if s.nameCounts[caNameKey{a.Role, a.Name}] > 1 {
+		label += " · " + a.ID()[:8]
+	}
+	return label
+}
+
+func (s *signing) caLabels(choices []string) []string {
+	labels := make([]string, len(choices))
+	for i, id := range choices {
+		labels[i] = s.caLabel(s.CAs[id], true)
+	}
+	return labels
 }
 
 func (s *signing) caStatus(a issuer.Authority) string {
-	status := s.T("ca." + string(a.Role))
+	status := s.caRole(a.Role)
 	if !time.Now().Before(a.Expires()) {
 		status += " · " + s.T("ca.expired")
 	}
@@ -102,17 +139,37 @@ func (s *signing) caStatus(a issuer.Authority) string {
 }
 
 func (s *signing) home() {
-	add := action(s.T("ca.newRoot"), theme.ContentAddIcon(), func() { s.createCA(issuer.Authority{}, issuer.Root) })
-	add.Importance = widget.HighImportance
-	imp := action(s.T("ca.import"), theme.FolderOpenIcon(), func() { s.readFile(limits.CertificateFile, s.importCA) })
-	body := container.NewVBox(container.New(&actionLayout{}, add, imp))
-	children := make(map[string][]issuer.Authority)
-	for _, a := range authorities(s.Vault) {
+	children := make(map[string][]string)
+	var grants []string
+	now := time.Now()
+	for _, id := range s.order {
+		a := s.CAs[id]
 		parent := a.ParentID()
-		children[parent] = append(children[parent], a)
+		children[parent] = append(children[parent], id)
+		if (a.Role == issuer.Cluster || a.Role == issuer.Site) && a.CanSign(now) {
+			grants = append(grants, id)
+		}
 	}
-	var branch func(*fyne.Container, issuer.Authority)
-	branch = func(list *fyne.Container, a issuer.Authority) {
+
+	body := container.NewVBox()
+	add := action(s.T("ca.newRoot"), theme.ContentAddIcon(), func() { s.createCA(issuer.Authority{}, issuer.Root) })
+	imp := action(s.T("ca.import"), theme.FolderOpenIcon(), func() { s.readFile(limits.CertificateFile, s.importCA) })
+	if len(grants) > 0 {
+		member := action(s.T("ca.enroll"), theme.AccountIcon(), func() { s.addMember(grants) })
+		member.Importance = widget.HighImportance
+		body.Add(member)
+	} else {
+		add.Importance = widget.HighImportance
+	}
+	body.Add(container.New(&actionLayout{equal: true}, add, imp))
+	if len(s.CAs) == 0 {
+		body.Add(bodyText(s.T("ca.empty")))
+	} else if len(grants) == 0 {
+		body.Add(bodyText(s.T("ca.noGrant")))
+	}
+	var branch func(*fyne.Container, string)
+	branch = func(list *fyne.Container, id string) {
+		a := s.CAs[id]
 		icon := theme.DocumentIcon()
 		switch a.Role {
 		case issuer.Root:
@@ -122,10 +179,10 @@ func (s *signing) home() {
 		case issuer.Cluster:
 			icon = theme.GridIcon()
 		}
-		row := newRowButton(a.Name, icon, func() { s.authority(a) }).withLabel(bodyText(s.caStatus(a)))
+		row := newRowButton(s.caLabel(a, false), icon, func() { s.authority(a) }).withLabel(bodyText(s.caStatus(a)))
 		inset := dp(16) * float32(min(5, len(a.Chain)-1))
 		list.Add(container.New(layout.NewCustomPaddedLayout(0, 0, inset, 0), row))
-		for _, child := range children[a.ID()] {
+		for _, child := range children[id] {
 			branch(list, child)
 		}
 	}
@@ -134,17 +191,9 @@ func (s *signing) home() {
 		branch(list, root)
 		body.Add(card(panel, list))
 	}
-	if len(s.CAs) == 0 {
-		body.Add(bodyText(s.T("ca.empty")))
-	}
 	body.Add(action(s.T("ca.inspect"), theme.SearchIcon(), func() {
-		chooseInput(s.client, s.T("ca.inspect"), nil, func(r io.Reader) (issuer.Inspection, error) {
-			data, err := limits.CertificateFile.Read(r)
-			if err != nil {
-				return issuer.Inspection{}, err
-			}
-			return issuer.Inspect(data)
-		}, func(item issuer.Inspection) error { s.inspect(item); return nil })
+		prompt := inputPrompt{title: s.T("ca.inspect"), failure: "ca.inspectFailed"}
+		chooseInput(s.client, prompt, issuer.Inspect, func(item issuer.Inspection) error { s.inspect(item); return nil })
 	}))
 	if len(s.CAs) > 0 {
 		body.Add(action(s.T("ca.backup"), theme.DocumentSaveIcon(), func() {
@@ -154,7 +203,7 @@ func (s *signing) home() {
 		}))
 	}
 	body.Add(action(s.T("ca.restore"), theme.FolderOpenIcon(), func() {
-		openFile(s.client, s.T("ca.restore"), nil, func(r io.Reader) (*issuer.Vault, error) {
+		openFile(s.client, inputPrompt{title: s.T("ca.restore")}, func(r io.Reader) (*issuer.Vault, error) {
 			data, err := limits.Backup.Read(r)
 			if err != nil {
 				return nil, err
@@ -166,25 +215,11 @@ func (s *signing) home() {
 	s.openPage(s.T("ca.title"), body, false)
 }
 
-func (s *signing) identitySigners(a issuer.Authority) []issuer.Authority {
-	now, root := time.Now(), a.RootID()
-	var signers []issuer.Authority
-	for _, ca := range authorities(s.Vault) {
-		if ca.Role == issuer.Identity && ca.RootID() == root && ca.CanSign(now) {
-			signers = append(signers, ca)
-		}
-	}
-	if ca := s.CAs[root]; ca.CanSign(now) {
-		signers = append(signers, ca)
-	}
-	return signers
-}
-
 func (s *signing) authority(a issuer.Authority) {
 	id := a.ID()
-	box := container.NewVBox(heading(s.caStatus(a)))
+	box := container.NewVBox(wrappedHeading(s.caStatus(a)))
 	if parent := a.ParentID(); parent != "" {
-		box.Add(bodyText(s.T("ca.parent", s.CAs[parent].Name)))
+		box.Add(kvRow(s.T("ca.parent"), bodyText(s.caLabel(s.CAs[parent], true))))
 	}
 	if a.ClusterID != "" {
 		box.Add(kvRow(s.T("network.title"), bodyText(a.Plan().Network())))
@@ -193,39 +228,35 @@ func (s *signing) authority(a issuer.Authority) {
 	box.Add(kvRow(s.T("ca.expires"), bodyText(a.Expires().Local().Format(time.DateOnly))))
 	body := container.NewVBox(card(panel, box))
 	if a.CanSign(time.Now()) {
-		var single *widget.Button
-		if a.ClusterID != "" {
-			base := issuer.Record{ClusterID: a.ClusterID, GrantID: id}
-			signers := s.identitySigners(a)
-			if len(signers) > 0 {
-				sign := action(s.T("ca.enroll"), theme.AccountIcon(), func() {
-					member := base
-					member.IdentityID = signers[0].ID()
-					member.Config = s.CAs[a.ClusterID].Config
-					s.enroll(member)
-				})
-				sign.Importance = widget.HighImportance
-				body.Add(sign)
-			} else {
-				body.Add(bodyText(s.T("ca.missing")))
-			}
-			single = action(s.T("ca.grantOnly"), theme.DocumentCreateIcon(), func() { s.enroll(base) })
-		} else {
-			single = action(s.T("ca.nodeOnly"), theme.DocumentCreateIcon(), func() { s.enroll(issuer.Record{IdentityID: id}) })
+		var children []issuer.Role
+		var base issuer.Record
+		switch a.Role {
+		case issuer.Root:
+			children = []issuer.Role{issuer.Cluster, issuer.Identity}
+			base.IdentityID = id
+		case issuer.Identity:
+			children = []issuer.Role{issuer.Identity}
+			base.IdentityID = id
+		case issuer.Cluster, issuer.Site:
+			children = []issuer.Role{issuer.Site}
+			base.ClusterID, base.GrantID = a.ClusterID, id
+		}
+		title := s.issuanceTitle(base)
+		sign := action(title, theme.DocumentCreateIcon(), func() {
+			s.openPage(title, container.NewVBox(bodyText(s.caLabel(a, true)), s.requestSources(base)), false)
+		})
+		if a.Role != issuer.Root {
+			sign.Importance = widget.HighImportance
+			body.Add(sign)
 		}
 		if a.RemainingDepth() != 0 {
-			children := []issuer.Role{issuer.Site}
-			switch a.Role {
-			case issuer.Root:
-				children = []issuer.Role{issuer.Cluster, issuer.Identity}
-			case issuer.Identity:
-				children = []issuer.Role{issuer.Identity}
-			}
 			for _, role := range children {
 				body.Add(action(s.T("ca.child", s.T("ca."+string(role))), theme.ContentAddIcon(), func() { s.createCA(a, role) }))
 			}
 		}
-		body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.advancedActions"), single)))
+		if a.Role == issuer.Root {
+			body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.advancedActions"), sign)))
+		}
 	}
 	if a.Role == issuer.Cluster {
 		body.Add(action(s.T("ca.template"), theme.DocumentCreateIcon(), func() { s.template(a, pki.Identity{}, a.Config, nil) }))
@@ -236,7 +267,7 @@ func (s *signing) authority(a issuer.Authority) {
 	}
 	var more *rowButton
 	more = newRowButton(s.T("ca.actions"), theme.MoreVerticalIcon(), func() { s.authorityMenu(more, a) })
-	s.openPage(a.Name, body, false, more)
+	s.openPage(s.caLabel(a, false), body, false, more)
 }
 
 func (s *signing) history(a issuer.Authority) fyne.CanvasObject {
@@ -270,7 +301,7 @@ func (s *signing) history(a issuer.Authority) fyne.CanvasObject {
 			} else if time.Now().After(r.Expires) {
 				subtitle = s.T("ca.expired")
 			}
-			rows = append(rows, newRowButton(r.Name+" · "+subtitle, theme.HistoryIcon(), func() { s.record(r) }).withLabel(monoText(addresses)))
+			rows = append(rows, newRowButton(r.Name+" · "+subtitle, theme.HistoryIcon(), func() { s.showRecord(r, false) }).withLabel(monoText(addresses)))
 		}
 		if len(rows) == 0 {
 			rows = append(rows, bodyText(s.T("label.none")))
@@ -320,7 +351,8 @@ func (s *signing) authorityMenu(anchor fyne.CanvasObject, a issuer.Authority) {
 		warning := s.T("ca.delete", a.Name)
 		if a.Role == issuer.Cluster {
 			warning = s.T("ca.deleteCluster", a.Name)
-			for _, child := range authorities(s.Vault) {
+			for _, childID := range s.order {
+				child := s.CAs[childID]
 				if child.Role == issuer.Site && child.ClusterID == id {
 					warning += "\n" + s.T("ca.site") + " · " + child.Name
 				}
@@ -374,7 +406,7 @@ func (s *signing) keyForm(a issuer.Authority, importing bool) {
 	if exists {
 		a = s.CAs[a.ID()]
 	}
-	body := container.NewVBox(heading(a.Name), bodyText(s.T("ca."+string(a.Role))))
+	body := container.NewVBox(wrappedHeading(a.Name), bodyText(s.caRole(a.Role)))
 	if importing {
 		body.Add(s.fingerprint(s.T("identity.root"), a.RootID()))
 		if a.Role != issuer.Root {
@@ -395,7 +427,7 @@ func (s *signing) keyForm(a issuer.Authority, importing bool) {
 				clear(key)
 				key = data
 				selected.SetText(s.T("ca.keyReady"))
-				if bytes.HasPrefix(data, []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+				if keyfile.Encrypted(data) {
 					old.Show()
 					pass.SetPlaceHolder(s.T("ca.different"))
 				} else {
@@ -457,14 +489,16 @@ func (s *signing) restore(archive *issuer.Vault) error {
 	body := container.NewVBox()
 	common := secretField(s.T("ca.password"))
 	entries := map[string]*formEntry{}
-	for _, a := range authorities(archive) {
-		body.Add(bodyText(a.Name + " · " + s.T("ca."+string(a.Role))))
+	backup := newSigning(s.client, archive)
+	for _, id := range backup.order {
+		a := archive.CAs[id]
+		body.Add(bodyText(backup.caLabel(a, true)))
 		if a.Role == issuer.Root {
 			body.Add(s.fingerprint(s.T("identity.root"), a.ID()))
 		}
 		if len(a.Key) > 0 {
 			field := secretField(s.T("ca.different"))
-			entries[a.ID()] = field
+			entries[id] = field
 			body.Add(field)
 		}
 	}

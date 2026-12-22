@@ -248,24 +248,31 @@ func CreateCSR(key crypto.Signer, subject pkix.Name) (*x509.CertificateRequest, 
 	return x509.ParseCertificateRequest(der)
 }
 
+// ErrCSRSignature indicates a well-formed request whose signature failed verification.
+var ErrCSRSignature = errors.New("invalid CSR signature")
+
+func checkCSRSignature(csr *x509.CertificateRequest) error {
+	if err := csr.CheckSignature(); err != nil {
+		return fmt.Errorf("%w: %w", ErrCSRSignature, err)
+	}
+	return nil
+}
+
 // ParseCSR reads a single PKCS#10 request and verifies proof of possession.
 func ParseCSR(data []byte) (*x509.CertificateRequest, error) {
 	if err := limits.CertificateFile.Check(len(data)); err != nil {
 		return nil, err
 	}
-	if trimmed := bytes.TrimSpace(data); bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
-		block, rest := pem.Decode(trimmed)
-		if block == nil || block.Type != "CERTIFICATE REQUEST" || len(bytes.TrimSpace(rest)) != 0 {
-			return nil, errors.New("expected one CERTIFICATE REQUEST")
-		}
-		data = block.Bytes
+	data, err := singleDER(data, "CERTIFICATE REQUEST")
+	if err != nil {
+		return nil, err
 	}
 	csr, err := x509.ParseCertificateRequest(data)
 	if err != nil {
 		return nil, err
 	}
-	if err := csr.CheckSignature(); err != nil {
-		return nil, fmt.Errorf("CSR signature: %w", err)
+	if err := checkCSRSignature(csr); err != nil {
+		return nil, err
 	}
 	return csr, nil
 }
@@ -294,8 +301,8 @@ func verifyRequest(csr *x509.CertificateRequest, approvedKeyHash [sha256.Size]by
 	if csr == nil {
 		return errors.New("certificate request required")
 	}
-	if err := csr.CheckSignature(); err != nil {
-		return fmt.Errorf("CSR signature: %w", err)
+	if err := checkCSRSignature(csr); err != nil {
+		return err
 	}
 	if sha256.Sum256(csr.RawSubjectPublicKeyInfo) != approvedKeyHash {
 		return errors.New("CSR public key does not match approved SPKI fingerprint")

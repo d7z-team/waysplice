@@ -22,6 +22,8 @@ import (
 	"gopkg.d7z.net/waysplice/service"
 )
 
+const DefaultTemplate = "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n"
+
 type Role string
 
 const (
@@ -237,7 +239,7 @@ func (v *Vault) Import(a Authority) error {
 			}
 		}
 		if parent.Role == Cluster && len(parent.Config) == 0 {
-			parent.Config = []byte("interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n")
+			parent.Config = []byte(DefaultTemplate)
 		}
 		if err := parent.checkMetadata(); err != nil {
 			return err
@@ -346,7 +348,7 @@ func (v *Vault) CreateChild(parent pki.Issuer, r CARequest) (Authority, error) {
 	var encrypted []byte
 	var err error
 	if len(r.CSR) > 0 {
-		csr, err = pki.ParseCSR(r.CSR)
+		csr, err = ParseCSR(r.CSR)
 	} else {
 		var key crypto.Signer
 		key, encrypted, err = r.generateKey()

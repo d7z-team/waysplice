@@ -25,11 +25,27 @@ func ValidName(s string) bool {
 	return len(s) > 0 && len(s) <= 128 && strings.Trim(s, "abcdefghijklmnopqrstuvwxyz0123456789-_.") == ""
 }
 
+func singleDER(data []byte, label string) ([]byte, error) {
+	trimmed := bytes.TrimSpace(data)
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN")) {
+		return data, nil
+	}
+	if bytes.HasPrefix(trimmed, []byte("-----BEGIN "+label+"-----")) && bytes.Count(trimmed, []byte("-----BEGIN ")) == 1 {
+		block, rest := pem.Decode(trimmed)
+		if block != nil && block.Type == label && len(bytes.TrimSpace(rest)) == 0 {
+			return block.Bytes, nil
+		}
+	}
+	return nil, errors.New("expected one " + label)
+}
+
 // ParseCertificatesPEM reads one or more PEM certificates in the order supplied.
 func ParseCertificatesPEM(b []byte) ([]*x509.Certificate, error) {
 	if err := limits.CertificateFile.Check(len(b)); err != nil {
 		return nil, err
 	}
+	// pem.Decode can skip a damaged block and return a later certificate.
+	blocks := bytes.Count(b, []byte("-----BEGIN "))
 	var out []*x509.Certificate
 	for len(bytes.TrimSpace(b)) > 0 {
 		block, rest := pem.Decode(b)
@@ -45,6 +61,9 @@ func ParseCertificatesPEM(b []byte) ([]*x509.Certificate, error) {
 	}
 	if len(out) == 0 {
 		return nil, errors.New("empty certificate chain")
+	}
+	if len(out) != blocks {
+		return nil, errors.New("malformed PEM chain")
 	}
 	return out, nil
 }

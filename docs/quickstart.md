@@ -23,7 +23,7 @@ mkdir -p alice/pki bob/pki www
 
 ## 2. 创建签发者
 
-先创建普通根，用它签发身份和集群 CA。
+本例用普通根直接签发集群 CA 和两个节点的身份证书，再由集群 CA 签发成员授权。
 
 ```sh
 waysplice pki keygen --out root.key

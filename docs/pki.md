@@ -1,14 +1,14 @@
 # 节点身份与离线签发
 
-普通根直接签发集群 CA，也可直接签发节点身份或经身份中间 CA 签发。节点用身份链认证，用同钥集群授权取得双栈地址和权限。签发完全本地化，实际准入由使用证书的节点验证。[CLI](cli.md) · [完整实验](quickstart.md)
+节点用身份链认证，用集群授权取得双栈地址和权限。两条链必须绑定同一公钥并归于同一普通根。签发可离线完成，实际准入由各节点验证。[CLI](cli.md) · [双节点示例](quickstart.md)
 
 ## 签发证书
 
 可使用[客户端离线签发](client.md#ca-与证书)或 CLI。两者共用 PKCS#10 申请、PEM 证书链和 PKCS#8 密钥格式。
 
-1. 在节点上生成私钥和 CSR，私钥留在节点。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR 分别签发身份与授权。[双节点签发流程](quickstart.md#3-为两个节点签发凭据)
-2. 签发者维护地址占用、签发与吊销台账。使用外部 OCSP 时将签发序列号登记给响应者。集群 CA 由根直接签发，站点 CA 必须显式获得上级允许的 IPv4 和 IPv6 范围。路由、分组和服务地址按级委派。[角色参数](cli.md#角色参数组合) · [地址分配](addressing.md#签发和分配)
-3. 按下表准备凭据，可使用文件或[内联 PEM](serve-config.md#单文件配置)。`issue ca` 的输出可直接作为下一级的签发链，CA 私钥由签发者保管。
+1. 在节点上生成私钥和 CSR，私钥留在节点。签发者通过独立渠道核对申请方的[公钥指纹](cli.md#两类指纹)，使用同一份 CSR [签发身份与授权](quickstart.md#3-为两个节点签发凭据)。
+2. 签发者按[委派范围分配地址](addressing.md#签发和分配)，记录占用、签发和吊销情况。使用外部 OCSP 时将签发序列号登记给响应者。
+3. 按下表将凭据部署为文件或[内联 PEM](serve-config.md#单文件配置)。签发者保管 CA 私钥和含根的[完整签发链](cli.md#pki-通用约定)。
 
 | 默认文件 | 内容与顺序 |
 | --- | --- |
@@ -19,7 +19,7 @@
 
 ### 部署检查
 
-- 单独读取的证书链或 CSR 文件最多 4 MiB，PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。客户端交换时还须满足[单文件限制](serve-config.md#单文件配置)。[CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
+- 每份 CSR 或证书链最多 4 MiB。每个 CSR 文件只放一份申请，证书链按上表顺序拼接完整的 PEM 块。PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。客户端交换时还须满足[单文件限制](serve-config.md#单文件配置)。[CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
 - 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
 - 完整的签名介绍还须为转发路径和查询签名留出空间。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
 
@@ -48,9 +48,7 @@ waysplice config export -c node.yml --out signed.yml
 waysplice pki inspect --in pki/root.pem --fingerprint certificate
 ```
 
-将 `signed.yml` 交还申请人，通过独立渠道发送根证书指纹。申请人在原设备的对应申请中导入，配对本机私钥。需要迁移到 CLI 时，从该设备[导出配置](client.md#导出配置)。
-
-同钥换证可复用原 CSR 和地址。只更换证书时交付[换证 YAML](serve-config.md#单文件配置)，同时更改部署时交付签发配置。
+将 `signed.yml` 交还申请人，通过独立渠道发送根证书指纹。两位管理员[分别签发](client.md#分别签发)时，可直接交付各自的 PEM 文件。同钥换证可复用原 CSR 和地址。[导入与换证](client.md#导入与换证)
 
 ## 身份标识
 
@@ -77,18 +75,19 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## Go 签发与验证
 
-- 用 `pki.GenerateKey` 生成签名密钥，或直接提供 `crypto.Signer`。`pki.EncodeKeyPEM` 和 `pki.ParseKeyPEM` 读写单个 PKCS#8 密钥，空口令对应明文。`pki.ValidateEncryptedKeyPEM` 仅检查加密格式和参数，解锁后再用 `pki.MatchesKey` 核对证书。
-- `pki.ParseCSR` 读取 PEM 或 DER 并验证申请签名。独立核对公钥后，用 `pki.ValidateGrant` 预检已验证签发链的委派范围。`pki.IssuedChain` 按证书用途组链，再用 `pki.EncodeCertificatesPEM` 编码。
-- `pki.Issuer` 提供 `IssueCA`、`IssueNode` 和 `IssueGrant`。通过 `CRLURLs` 和 `OCSPURLs` 写入吊销端点。`CAProfile.MaxPathLen` 为零时只许签叶证书。`SignatureAlgorithm` 取零值时由 Go 按签发密钥选择。[站点 CA 示例](../examples/pki/main.go)
-- `pki.VerifyNode` 按用途返回身份公钥指纹和验证路径。用 `cluster.CheckPinnedCA(nodes, grants)` 核对部署链中集群 CA 的位置，再将身份指纹和固定集群传入 `pki.VerifyGrant`，核验同钥授权。[节点加载与复核](integration.md#热加载与宿主授权)
+按[站点 CA 示例](../examples/pki/main.go)创建 `pki.Issuer`。签发时重点检查三个边界。
+
+- **申请**。`pki.ParseCSR` 验证签名，可用 `errors.Is(err, pki.ErrCSRSignature)` 识别签名错误。申请人的身份和公钥指纹仍需独立核对。
+- **委派**。`CAProfile.MaxPathLen` 为零时只许签叶证书。用 `pki.ValidateGrant` 预检已验证签发链的委派范围，签发后用 `pki.IssuedChain` 按用途组链。
+- **验收**。用 `pki.VerifyNode` 取得身份公钥指纹，调用 `cluster.CheckPinnedCA(nodes, grants)` 核对集群 CA 的位置，将身份指纹和固定集群传入 `pki.VerifyGrant` 核验同钥授权。[加载与复核](integration.md#热加载与宿主授权)
 
 ### 签发端预检与交付
 
 用 `service.InspectTemplate` 预检成员部署，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后会核对固定集群 CA、成员公钥、授权范围和控制帧容量。另提供普通根时，验证两条链到根的签名和用途。调用者须独立确认根的可信性。
 
-- 仅检查[双链容量](#部署检查)用 `waysplice.CheckCredentialSize`。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
+- [分别签发](client.md#分别签发)时用 `waysplice.CheckCredentialSize` 检查单链容量，另一条传 `nil`。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
 - 授权收窄时，`service.RestrictTemplate` 返回调整后的 YAML 和待撤回的通告、关联转发。确认后用 `InspectTemplate` 校验。
-- 首次交付时填写 `service.Profile` 的 `Config`、`Root`、`Node` 和 `Grant`。仅换证时填写 `Node` 和 `Grant`。用 `profile.ExportSigned()` 生成[申请端可导入的配置](client.md#导入与换证)。[模板与其他导出方式](integration.md#预览和导出部署)
+- 用 `profile.ExportSigned()` 生成[签发配置或换证 YAML](serve-config.md#单文件配置)。仅换证时省略 `Config`。[模板与其他导出方式](integration.md#预览和导出部署)
 
 ## 证书规范
 
@@ -125,7 +124,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 身份链和授权链逐级检查至普通根之前，包含中间 CA。已确认吊销始终拒绝。声明了地址却没有可用证据时，依赖这条路径的准入失败。信任根由部署方直接更换。
 
-- [CRL](https://www.rfc-editor.org/rfc/rfc5280) 使用直属 CA 签发的完整 DER 名单，最大 16 MiB，签发者需有 `cRLSign` 用途。
+- [CRL](https://www.rfc-editor.org/rfc/rfc5280) 下载端点须返回直属 CA 签发的完整 DER 名单，最大 16 MiB，签发者需有 `cRLSign` 用途。
 - [OCSP](https://www.rfc-editor.org/rfc/rfc6960) 服务须支持 SHA-256 CertID。响应最大 256 KiB，须有 `nextUpdate`，由签发者或其直接授权的 `OCSPSigning` 响应者签名。委托响应者证书另含吊销地址时须有 `id-pkix-ocsp-nocheck`。
 - [`noRevAvail`](https://www.rfc-editor.org/rfc/rfc9608) 仅用于终端证书，不能与 CRL 或 OCSP 地址并存。
 

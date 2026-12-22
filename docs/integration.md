@@ -53,17 +53,17 @@ return service.Check(ctx, "", opts)
 
 ### 预览和导出部署
 
-明文私钥可用 `service.InspectProfile(ctx, profile)` 读取部署详情。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
+明文私钥可用 `service.InspectProfile(ctx, profile)` 读取部署详情。加密私钥用 `service.Check` 和 `Options.KeyPassword` 解锁校验。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
 
 | 需求 | 做法 |
 | --- | --- |
 | 覆盖设置 | [`Profile.Overrides`](../service/profile.go) 按[设置组](serve-config.md#客户端本机设置)替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。 |
 | 切换模式 | 显式指定 `Profile.Mode` 时，`Profile.Forwards` 替换 YAML 转发规则。`ModeVPN` 要求转发列表为空。 |
 | 预览编辑 | `info.Settings(overrides)` 返回合并值。`info.Listen` 为 `nil` 时自动监听 UDP，非 `nil` 的空切片表示仅向外拨 TCP。 |
-| 预检变更 | `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较启动设置和拒绝名单，模式、转发、入口、接收路由和策略需另行比较。 |
+| 预检变更 | `info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 比较启动设置和拒绝名单。模式、转发、入口、接收路由、路径策略与防火墙需另行比较。 |
 | 导出 YAML | `profile.ExportYAML()` 含原始私钥，`profile.ExportSigned()` 仅交付公开凭据和可选设置，`profile.ExportTemplate(nil)` 仅导出设置。 |
 
-受信任的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。用 `errors.Is(err, service.ErrProfileTooLarge)` 判断交换文件是否超限。
+仅对可信的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。内存部署的设置和凭据合计限 2 MiB，超限可用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
 
 ### 接入宿主 VPN 接口
 
@@ -279,7 +279,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 过滤 | 出站拒绝由 `ObserveTransmit` 报告 `ErrFirewallDenied`。`port.Stats()` 的 `FirewallInbound`、`FirewallOutbound` 统计双向拒绝数。 |
 | 交付 | 用请求 ID 和预期成员核对远端业务回执。 |
 
-原生 TUN 和 `service` 的 `external` 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到本地生成的 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继跳数与路由跟踪)
+原生 TUN 和 `service` 的 `external` 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `IPPortOptions.CountRelayHops` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](develop/mesh.md#中继电路)
 
 ### 选择接入方式
 

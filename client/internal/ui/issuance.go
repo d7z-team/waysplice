@@ -3,7 +3,6 @@ package ui
 import (
 	"bytes"
 	"cmp"
-	"context"
 	"crypto/sha256"
 	"net/netip"
 	"slices"
@@ -35,18 +34,105 @@ func memberAddresses(v4, v6 *formEntry) (pki.Addresses, error) {
 
 func (s *signing) issuanceTitle(r issuer.Record) string {
 	switch {
-	case r.IdentityID == "":
-		return s.T("ca.grantOnly")
-	case r.GrantID == "":
-		return s.T("ca.nodeOnly")
-	default:
+	case r.Previous != "":
+		return s.T("ca.reissue")
+	case r.Combined():
 		return s.T("ca.enroll")
+	case r.GrantID != "":
+		return s.T("ca.grantOnly")
+	default:
+		return s.T("ca.nodeOnly")
 	}
 }
 
-func (s *signing) enroll(base issuer.Record) {
+func (s *signing) identityOptions(r issuer.Record) ([]string, int) {
+	if r.GrantID == "" {
+		return nil, -1
+	}
+	now, root := time.Now(), s.CAs[r.GrantID].RootID()
+	var ids []string
+	for _, id := range s.order {
+		if a := s.CAs[id]; a.Role == issuer.Identity && a.RootID() == root && a.CanSign(now) {
+			ids = append(ids, id)
+		}
+	}
+	identities := len(ids)
+	if s.CAs[root].CanSign(now) {
+		ids = append(ids, root)
+	}
+	selected := slices.Index(ids, r.IdentityID)
+	// Changing the identity issuer on reissue requires an explicit choice.
+	if selected < 0 && r.Previous == "" && (identities == 1 || len(ids) == 1) {
+		selected = 0
+	}
+	return ids, selected
+}
+
+func (s *signing) bindIdentityPicker(picker *widget.Select, r *issuer.Record, changed func()) {
+	signers, selected := s.identityOptions(*r)
+	picker.PlaceHolder = s.T("ca.chooseIdentity")
+	picker.SetOptions(s.caLabels(signers))
+	picker.OnChanged = func(string) {
+		r.IdentityID = ""
+		if i := picker.SelectedIndex(); i >= 0 {
+			r.IdentityID = signers[i]
+		}
+		if changed != nil {
+			changed()
+		}
+	}
+	if len(signers) == 0 {
+		picker.Disable()
+	} else {
+		picker.Enable()
+	}
+	if selected < 0 {
+		picker.ClearSelected()
+	} else {
+		picker.SetSelectedIndex(selected)
+	}
+}
+
+func (s *signing) addMember(grants []string) {
+	grant := widget.NewSelect(s.caLabels(grants), nil)
+	grant.PlaceHolder = s.T("ca.chooseGrant")
+	identity := widget.NewSelect(nil, nil)
+	identity.PlaceHolder = s.T("ca.chooseIdentity")
+	identity.Disable()
+	info, sources := container.NewVBox(), container.NewVBox()
+	body := container.NewVBox(bodyText(s.T("ca.grant")), grant, info,
+		bodyText(s.T("ca.identitySigner")), identity, sources)
+
+	var selected issuer.Record
+	grant.OnChanged = func(string) {
+		info.RemoveAll()
+		if i := grant.SelectedIndex(); i >= 0 {
+			a := s.CAs[grants[i]]
+			cluster := s.CAs[a.ClusterID]
+			selected.GrantID, selected.ClusterID, selected.Config = grants[i], a.ClusterID, cluster.Config
+			info.Add(kvRow(s.T("network.title"), bodyText(cluster.Plan().Network())))
+			info.Add(kvRow(s.T("ca.root"), bodyText(s.caLabel(s.CAs[a.RootID()], false))))
+		} else {
+			selected = issuer.Record{}
+		}
+		s.bindIdentityPicker(identity, &selected, func() {
+			sources.RemoveAll()
+			if selected.IdentityID != "" {
+				sources.Add(s.requestSources(selected))
+			} else if identity.Disabled() && selected.GrantID != "" {
+				sources.Add(bodyText(s.T("ca.missing")))
+			}
+		})
+	}
+	if len(grants) == 1 {
+		grant.SetSelectedIndex(0)
+	}
+	s.openPage(s.T("ca.enroll"), body, false)
+}
+
+func (s *signing) requestSources(base issuer.Record) *fyne.Container {
 	start := func(data []byte, name string, local bool) error {
-		csr, err := pki.ParseCSR(data)
+		csr, err := issuer.ParseCSR(data)
 		if err != nil {
 			return err
 		}
@@ -56,52 +142,37 @@ func (s *signing) enroll(base issuer.Record) {
 		s.memberForm(issuer.Request{Record: r, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo)}, local)
 		return nil
 	}
-	input := newFormEntry()
-	input.MultiLine = true
-	input.SetMinRowsVisible(4)
-	input.SetPlaceHolder("-----BEGIN CERTIFICATE REQUEST-----")
-	body := container.NewVBox(action(s.T("ca.csr"), theme.FolderOpenIcon(), func() {
-		s.readFile(limits.CertificateFile, func(data []byte) error { return start(data, "", false) })
-	}), input)
-	if base.IdentityID != "" && base.GrantID != "" {
-		body.Add(action(s.T("ca.local"), theme.AccountIcon(), func() {
+	body := container.NewVBox()
+	useLocal := func(rec profile.Record) {
+		if err := start(rec.CSR, rec.Name, true); err != nil {
+			s.details(s.T("import.failed"), bodyText(s.Explain(err)))
+		}
+	}
+	addPending := func(rec profile.Record) {
+		body.Add(newRowButton(rec.Name, theme.DocumentIcon(), func() { useLocal(rec) }).withLabel(bodyText(s.T("request.pending"))))
+	}
+	if base.Combined() {
+		body.Add(action(s.T("ca.requestLocal"), theme.AccountIcon(), func() {
 			s.requestForm(func(rec profile.Record) {
 				s.records = append(s.records, rec)
 				s.sortRecords()
 				s.homeDirty = true
 				s.setBusy(false)
-				if err := start(rec.CSR, rec.Name, true); err != nil {
-					s.page.fail(s.Explain(err))
-				}
+				addPending(rec)
+				useLocal(rec)
 			})
 		}))
 	}
+	body.Add(action(s.T("ca.csr"), theme.FolderOpenIcon(), func() {
+		chooseInput(s.client, inputPrompt{title: s.T("ca.csr")}, limits.CertificateFile.Read,
+			func(data []byte) error { return start(data, "", false) })
+	}))
 	for _, rec := range s.records {
-		if len(rec.CSR) == 0 {
-			continue
-		}
-		body.Add(newRowButton(rec.Name, theme.DocumentIcon(), func() {
-			if err := start(rec.CSR, rec.Name, true); err != nil {
-				s.page.fail(s.Explain(err))
-			}
-		}).withLabel(bodyText(s.T("request.pending"))))
-	}
-	e := s.edit(s.issuanceTitle(base), body)
-	e.watch(input)
-	e.submit.SetText(s.T("action.open"))
-	e.submit.Disable()
-	input.OnChanged = func(text string) {
-		if strings.TrimSpace(text) == "" {
-			e.submit.Disable()
-		} else {
-			e.submit.Enable()
+		if len(rec.CSR) != 0 {
+			addPending(rec)
 		}
 	}
-	e.submit.OnTapped = func() {
-		if err := start([]byte(input.Text), "", false); err != nil {
-			e.fail(s.Explain(err))
-		}
-	}
+	return body
 }
 
 func (s *signing) memberForm(req issuer.Request, local bool) {
@@ -111,46 +182,22 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 	body := container.NewVBox(name, bodyText(s.T("ca.years")), years)
 	cluster := s.CAs[req.ClusterID]
 	var v4, v6 *formEntry
-	both := req.IdentityID != "" && req.GrantID != ""
+	combined := req.Combined()
 	var routes, vips *valueList
 	var groups func() []string
 	watch := []fyne.CanvasObject{name, years}
-	if both {
-		signers := s.identitySigners(cluster)
-		if len(signers) == 0 {
-			s.details(s.T("ca.enroll"), bodyText(s.T("ca.missing")))
-			return
-		}
-		labels := make([]string, len(signers))
-		selected := -1
-		for i, a := range signers {
-			labels[i] = s.T("ca."+string(a.Role)) + " · " + a.Name
-			if slices.Contains(labels[:i], labels[i]) {
-				labels[i] += " · " + a.ID()[:8]
-			}
-			if a.ID() == req.IdentityID {
-				selected = i
-			}
-		}
-		if len(signers) == 1 && selected == 0 {
-			body.Add(kvRow(s.T("ca.identitySigner"), bodyText(labels[0])))
-		} else {
-			picker := widget.NewSelect(labels, nil)
-			picker.PlaceHolder = s.T("ca.identitySigner")
-			if selected >= 0 {
-				picker.SetSelectedIndex(selected)
-			}
-			picker.OnChanged = func(string) { req.IdentityID = signers[picker.SelectedIndex()].ID() }
-			body.Add(bodyText(s.T("ca.identitySigner")))
-			body.Add(picker)
-			watch = append(watch, picker)
-		}
+	if combined && req.Previous != "" {
+		picker := widget.NewSelect(nil, nil)
+		s.bindIdentityPicker(picker, &req.Record, nil)
+		body.Add(bodyText(s.T("ca.identitySigner")))
+		body.Add(picker)
+		watch = append(watch, picker)
 	} else if req.IdentityID != "" {
-		body.Add(kvRow(s.T("ca.identitySigner"), bodyText(s.CAs[req.IdentityID].Name)))
+		body.Add(kvRow(s.T("ca.identitySigner"), bodyText(s.caLabel(s.CAs[req.IdentityID], true))))
 	}
 	if req.GrantID != "" {
 		a := s.CAs[req.GrantID]
-		body.Add(kvRow(s.T("ca.grant"), bodyText(a.Name)))
+		body.Add(kvRow(s.T("ca.grant"), bodyText(s.caLabel(a, true))))
 		v4, v6 = newFormEntry(), newFormEntry()
 		v4.SetPlaceHolder("IPv4")
 		v6.SetPlaceHolder("IPv6")
@@ -185,8 +232,8 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 	initial := req.Config
 	e.dirty = func() bool { return dirty() || !bytes.Equal(initial, req.Config) }
 	read := func() bool {
-		if both && !s.CAs[req.IdentityID].CanSign(time.Now()) {
-			e.fail(s.T("ca.identitySigner"))
+		if combined && !s.CAs[req.IdentityID].CanSign(time.Now()) {
+			e.fail(s.T("ca.chooseIdentity"))
 			return false
 		}
 		expires, ok := certificateExpiry(time.Now().UTC().Truncate(time.Second), years)
@@ -215,7 +262,7 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 		}
 		return true
 	}
-	if both {
+	if combined {
 		body.Add(action(s.T("ca.override"), theme.SettingsIcon(), func() {
 			if read() {
 				s.template(cluster, req.Member, req.Config, func(data []byte) { req.Config = data })
@@ -238,13 +285,14 @@ func (s *signing) memberForm(req issuer.Request, local bool) {
 }
 
 func (s *signing) memberSummary(r issuer.Record) *fyne.Container {
-	body := container.NewVBox(heading(r.Name))
+	body := container.NewVBox(wrappedHeading(r.Name))
 	if r.IdentityID != "" {
 		a := s.CAs[r.IdentityID]
-		body.Add(kvRow(s.T("ca.identitySigner"), bodyText(s.T("ca."+string(a.Role))+" · "+a.Name)))
+		body.Add(kvRow(s.T("ca.identitySigner"), bodyText(s.caLabel(a, true))))
 	}
 	if r.GrantID != "" {
-		body.Add(kvRow(s.T("ca.grant"), bodyText(s.CAs[r.GrantID].Name)))
+		body.Add(kvRow(s.T("network.title"), bodyText(s.CAs[r.ClusterID].Plan().Network())))
+		body.Add(kvRow(s.T("ca.grant"), bodyText(s.caLabel(s.CAs[r.GrantID], true))))
 		body.Add(kvRow("IPv4", monoText(r.Member.IPv4.String())))
 		body.Add(kvRow("IPv6", monoText(r.Member.IPv6.String())))
 		if len(r.Member.Groups) > 0 {
@@ -260,7 +308,7 @@ func (s *signing) memberSummary(r issuer.Record) *fyne.Container {
 	if !r.Expires.IsZero() {
 		body.Add(kvRow(s.T("ca.expires"), bodyText(r.Expires.Local().Format(time.DateTime))))
 	}
-	if len(r.Config) > 0 {
+	if r.Combined() {
 		info, err := service.InspectTemplate(&service.Profile{Config: r.Config}, s.CAs[r.ClusterID].Plan(), r.Member)
 		if err == nil {
 			body.Add(kvRow(s.T("identity.peers"), bodyText(s.entryHint(profile.Record{Base: info, Info: info}))))
@@ -274,18 +322,25 @@ func (s *signing) memberSummary(r issuer.Record) *fyne.Container {
 func (s *signing) review(req issuer.Request, local bool) {
 	body := s.memberSummary(req.Record)
 	body.Add(s.fingerprint("SPKI", req.Approved.String()))
-	checked := widget.NewCheck(s.T("ca.checked"), nil)
+	var checked *widget.Check
 	if !local {
+		checked = widget.NewCheck(s.T("ca.checked"), nil)
 		body.Add(checked)
 	}
-	pass, other := secretField(s.T("ca.password")), secretField(s.T("ca.grant")+" · "+s.T("ca.different"))
-	body.Add(pass)
-	if req.IdentityID != "" && req.GrantID != "" {
-		body.Add(other)
+	label := "ca.identityPassword"
+	if req.IdentityID == "" {
+		label = "ca.grantPassword"
+	}
+	password := secretField(s.T(label))
+	body.Add(password)
+	var grantPassword *formEntry
+	if req.Combined() {
+		grantPassword = secretField(s.T("ca.grantPassword") + " · " + s.T("ca.different"))
+		body.Add(grantPassword)
 	}
 	e := s.edit(s.T("ca.review"), body)
 	e.submit.SetText(s.T("ca.issue"))
-	if !local {
+	if checked != nil {
 		e.submit.Disable()
 		checked.OnChanged = func(yes bool) {
 			if yes {
@@ -296,66 +351,95 @@ func (s *signing) review(req issuer.Request, local bool) {
 		}
 	}
 	e.submit.OnTapped = func() {
-		if !local && !checked.Checked {
+		if checked != nil && !checked.Checked {
 			return
 		}
-		secret, grant := pass.Text, cmp.Or(other.Text, pass.Text)
-		pass.SetText("")
-		other.SetText("")
+		identity, grant := password.Text, password.Text
+		password.SetText("")
+		if grantPassword != nil {
+			grant = cmp.Or(grantPassword.Text, identity)
+			grantPassword.SetText("")
+		}
 		var result issuer.Record
 		s.commit(func(v *issuer.Vault) error {
 			var err error
-			result, err = v.Issue(req, secret, grant)
+			result, err = v.Issue(req, identity, grant)
 			return err
 		}, func() {
-			s.authority(s.CAs[cmp.Or(result.GrantID, result.IdentityID)])
-			s.record(result)
-			if local && result.Previous == "" && result.IdentityID != "" && result.GrantID != "" {
-				s.offerImport(result, false)
+			if !result.Combined() {
+				s.authority(s.CAs[cmp.Or(result.GrantID, result.IdentityID)])
 			}
+			s.showRecord(result, local && result.Previous == "")
 		})
 	}
 }
 
-func (s *signing) record(r issuer.Record) {
+func (s *signing) showRecord(r issuer.Record, importLocal bool) {
 	body := s.memberSummary(r)
 	body.Add(kvRow(s.T("ca.issued"), bodyText(r.Issued.Local().Format(time.DateTime))))
 	if len(r.CSR) == 0 {
 		s.openPage(s.T("ca.reserved"), body, false)
 		return
 	}
-	ids := container.NewVBox(s.fingerprint("SPKI", r.Member.ID.String()))
+	signer := s.CAs[cmp.Or(r.GrantID, r.IdentityID)]
+	root := s.CAs[signer.RootID()]
+	ids := container.NewVBox(s.fingerprint("SPKI", r.Member.ID.String()), s.fingerprint(s.T("identity.root"), root.ID()))
 	if a, ok := s.CAs[r.ClusterID]; ok {
-		ids.Add(s.fingerprint(s.T("identity.root"), a.RootID()))
 		ids.Add(s.fingerprint(s.T("identity.cluster"), a.ID()))
 	}
 	body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("identity.fingerprints"), ids)))
 	item := r.Inspection(s.Vault)
 	body.Add(action(s.T("action.details"), theme.InfoIcon(), func() { s.inspect(item) }))
-	if r.Grant != nil && r.Node != nil {
+	latest := s.Latest(r) == r.ID()
+	canReissue := latest && signer.CanSign(time.Now())
+	var enroll func()
+	if r.Combined() {
 		name := workspace.PortableName(r.Name)
+		signed := item.Profile()
+		replacement := service.Profile{Node: signed.Node, Grant: signed.Grant}
 		if r.Previous != "" {
-			body.Add(s.publicYAML(s.T("ca.replacement"), name+"-certs", item.Profile(true).ExportSigned))
+			body.Add(s.publicYAML(s.T("ca.replacement"), name+"-certs", replacement.ExportSigned))
 		}
-		body.Add(s.publicYAML(s.T("ca.signed"), name, item.Profile(false).ExportSigned))
-		if local := s.localRecord(r); local != nil {
-			if len(local.CSR) == 0 {
-				body.Add(action(s.T("action.replace"), theme.LoginIcon(), func() { s.offerImport(r, false) }))
-				body.Add(action(s.T("action.update"), theme.LoginIcon(), func() { s.offerImport(r, true) }))
-			} else {
-				body.Add(action(s.T("request.import"), theme.LoginIcon(), func() { s.offerImport(r, false) }))
-			}
+		body.Add(s.publicYAML(s.T("ca.signed"), name, signed.ExportSigned))
+		var local *profile.Record
+		if latest {
+			local = s.localRecipient(r, signed)
+			choices, _ := s.identityOptions(r)
+			canReissue = canReissue && len(choices) > 0
 		}
-	} else if r.Node != nil {
-		body.Add(s.copyAndExport(s.T("action.copy"), s.T("ca.chain"), "node.pem", func() string { return string(pki.EncodeCertificatesPEM(item.Node)) }))
+		if local != nil && len(local.CSR) > 0 {
+			enroll = func() { s.previewImport(signed, local, false) }
+			body.Add(action(s.T("request.import"), theme.LoginIcon(), enroll))
+		} else if local != nil {
+			body.Add(action(s.T("action.replace"), theme.LoginIcon(), func() { s.previewImport(replacement, local, false) }))
+			body.Add(action(s.T("action.update"), theme.LoginIcon(), func() { s.previewImport(signed, local, true) }))
+		}
 	} else {
-		body.Add(s.copyAndExport(s.T("action.copy"), s.T("ca.chain"), "grant.pem", func() string { return string(pki.EncodeCertificatesPEM(item.Grant)) }))
+		filename, chain := "node.pem", item.Node
+		if r.Grant != nil {
+			filename, chain = "grant.pem", item.Grant
+		}
+		body.Add(heading(filename))
+		body.Add(s.copyAndExport(s.T("action.copy"), s.T("ca.chain"), filename, func() string {
+			return string(pki.EncodeCertificatesPEM(chain))
+		}))
+		if r.Node != nil {
+			body.Add(heading("root.pem"))
+			body.Add(s.copyAndExport(s.T("action.copy"), s.T("action.save"), "root.pem", func() string {
+				return string(pki.EncodeCertificatesPEM(root.Chain))
+			}))
+		} else {
+			cluster := s.CAs[r.ClusterID]
+			body.Add(s.publicYAML(s.T("ca.template"), "node", func() ([]byte, error) {
+				p := service.Profile{Config: cluster.Config}
+				if _, err := service.InspectTemplate(&p, cluster.Plan(), r.Member); err != nil {
+					return nil, err
+				}
+				return p.ExportTemplate(nil)
+			}))
+		}
 	}
-	canReissue := s.CAs[cmp.Or(r.GrantID, r.IdentityID)].CanSign(time.Now())
-	if r.IdentityID != "" && r.GrantID != "" {
-		canReissue = canReissue && len(s.identitySigners(s.CAs[r.GrantID])) > 0
-	}
-	if canReissue && s.Latest(r) == r.ID() {
+	if canReissue {
 		body.Add(action(s.T("ca.reissue"), theme.ViewRefreshIcon(), func() {
 			next := r
 			next.Previous = r.ID()
@@ -363,12 +447,12 @@ func (s *signing) record(r issuer.Record) {
 		}))
 	}
 	s.openPage(s.T("ca.history"), body, false)
+	if importLocal && enroll != nil {
+		enroll()
+	}
 }
 
-func (s *signing) localRecord(r issuer.Record) *profile.Record {
-	if s.Latest(r) != r.ID() {
-		return nil
-	}
+func (s *signing) localRecipient(r issuer.Record, signed service.Profile) *profile.Record {
 	for i := range s.records {
 		local := &s.records[i]
 		if len(local.CSR) > 0 {
@@ -377,38 +461,10 @@ func (s *signing) localRecord(r issuer.Record) *profile.Record {
 			}
 			continue
 		}
-		if r.Previous != "" && local.Info.Member.ID == r.Member.ID && local.Info.Cluster == r.ClusterID {
-			chain, err := pki.ParseCertificatesPEM(local.Profile.Grant)
-			if err == nil && !chain[0].Equal(r.Grant) {
-				return local
-			}
+		if r.Previous != "" && local.Info.Member.ID == r.Member.ID && local.Info.Cluster == r.ClusterID &&
+			!profile.SameChains(local.Profile, signed) {
+			return local
 		}
 	}
 	return nil
-}
-
-func (s *signing) offerImport(r issuer.Record, update bool) {
-	local := s.localRecord(r)
-	if local == nil || s.busy {
-		return
-	}
-	s.setBusy(true)
-	go func() {
-		signed := r.Inspection(s.Vault).Profile(len(local.CSR) == 0 && !update)
-		var next profile.Record
-		var err error
-		if update {
-			next, err = local.UpdateProfile(context.Background(), signed)
-		} else {
-			next, err = profile.ImportProfile(context.Background(), signed, local)
-		}
-		fyne.Do(func() {
-			s.setBusy(false)
-			if err != nil {
-				s.details(s.T("import.failed"), bodyText(s.Explain(err)))
-				return
-			}
-			s.confirmImport(next, local, update)
-		})
-	}()
 }
