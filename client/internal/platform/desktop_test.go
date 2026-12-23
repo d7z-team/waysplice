@@ -28,7 +28,7 @@ func testProfile(t *testing.T) *service.Profile {
 	t.Helper()
 	opts, err := demo.NodeOptions(demo.NewHost(2))
 	require.NoError(t, err)
-	return deploymentFixture(t, opts[0].Auth, service.ModeVPN, "{}")
+	return deploymentFixture(t, opts[0].Auth, service.ModeVPN, "transport: {listen: {automatic: true}}")
 }
 
 func deploymentFixture(t *testing.T, auth waysplice.AuthOptions, mode, config string) *service.Profile {

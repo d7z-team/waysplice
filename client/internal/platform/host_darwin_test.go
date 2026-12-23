@@ -47,7 +47,6 @@ func TestNativeMacVPN(t *testing.T) {
 		t.Skip("requires an isolated macOS runner with administrator privileges")
 	}
 	p := testProfile(t)
-	p.Config = []byte("transport: {listen: {automatic: true}}")
 	// DNS validation runs after route installation. A failed setup must
 	// release those routes before the next connection can use them.
 	bad := host{mode: service.ModeVPN}
