@@ -3,25 +3,28 @@ package waysplice
 import (
 	"context"
 	"net/netip"
-	"slices"
 )
 
-const maxPendingLookups = 8
+const (
+	maxPendingLookups = 8
+	maxDiscoveryQueue = 64
+)
 
 type pendingLookup struct {
 	cancel  context.CancelFunc
 	packets []*outboundPacket
 }
 
-func (p *IPPort) queueForDiscoveryLocked(cfg *topologyView, ip innerPacket, b []byte) error {
+func (p *IPPort) queueForDiscoveryLocked(cfg *topologyView, packet *outboundPacket) error {
+	addr := packet.destination
 	n := p.node
 	if !n.ready(cfg) {
 		return ErrPathPolicy
 	}
-	q := p.pending[ip.destination]
-	if p.stats.Queued >= maxPortQueue || q == nil && len(p.pending) >= maxPendingLookups || q != nil && len(q.packets) >= maxTargetQueue {
-		p.stats.RejectedOutbound++
-		p.stats.LastDrop = ErrQueueFull.Error()
+	q := p.pending[addr]
+	if p.stats.Queued >= maxPortQueue || q == nil && len(p.pending) >= maxPendingLookups || q != nil && len(q.packets) >= maxDiscoveryQueue {
+		p.stats.DiscoveryQueueDrops++
+		p.rejectOutboundLocked(ErrQueueFull, 1)
 		return ErrQueueFull
 	}
 	if q == nil {
@@ -30,11 +33,11 @@ func (p *IPPort) queueForDiscoveryLocked(cfg *topologyView, ip innerPacket, b []
 		if p.pending == nil {
 			p.pending = make(map[netip.Addr]*pendingLookup)
 		}
-		p.pending[ip.destination] = q
-		via := cfg.importRoute(ip.destination).Via
-		n.wg.Go(func() { p.discover(ctx, ip.destination, via, q) })
+		p.pending[addr] = q
+		via := cfg.importRoute(addr).Via
+		n.wg.Go(func() { p.discover(ctx, addr, via, q) })
 	}
-	q.packets = append(q.packets, &outboundPacket{innerPacket: ip, data: slices.Clone(b)})
+	q.packets = append(q.packets, packet)
 	p.stats.Queued++
 	return nil
 }
@@ -55,7 +58,7 @@ func (p *IPPort) discover(ctx context.Context, addr, via netip.Addr, q *pendingL
 		_, err = n.RefreshIP(ctx, addr)
 	}
 	p.mu.Lock()
-	if p.pending[addr] != q {
+	if p.pending[addr] != q || ctx.Err() != nil {
 		p.mu.Unlock()
 		return
 	}
@@ -67,10 +70,10 @@ func (p *IPPort) discover(ctx context.Context, addr, via netip.Addr, q *pendingL
 	}
 	cfg := n.policy.Load()
 	var failures []TransmitResult
-	for _, b := range q.packets {
+	for _, packet := range q.packets {
 		failure := err
 		if !primary {
-			id, b.pinAfterSend, _ = p.resolveGatewayLocked(b.innerPacket, b.data, true)
+			id, packet.pinAfterSend, _ = p.resolveGatewayLocked(packet.innerPacket, packet.payload(), true)
 			if id != (PeerID{}) {
 				failure = nil
 			} else if failure == nil {
@@ -78,22 +81,23 @@ func (p *IPPort) discover(ctx context.Context, addr, via netip.Addr, q *pendingL
 			}
 		}
 		if failure == nil {
-			failure = p.checkSourceLocked(cfg, b.source)
+			failure = p.checkSourceLocked(cfg, packet.source)
 		}
-		if failure == nil {
-			var target *ipQueue
-			target, failure = p.peerQueueLocked(cfg, id, b.innerPacket)
+		if failure != nil {
+			p.rejectOutboundLocked(failure, 1)
+		} else {
+			failure = p.enqueuePeerLocked(cfg, id, packet)
 			if failure == nil {
-				target.packets = append(target.packets, b)
-				p.stats.Queued++
 				continue
 			}
+			if failure != ErrQueueFull {
+				p.rejectOutboundLocked(failure, 1)
+			}
 		}
-		p.stats.RejectedOutbound++
-		p.stats.LastDrop = failure.Error()
 		if p.opts.ObserveTransmit != nil {
-			failures = append(failures, TransmitResult{Peer: id, Source: b.source, Destination: addr, Err: failure})
+			failures = append(failures, TransmitResult{Peer: id, Source: packet.source, Destination: addr, Err: failure})
 		}
+		packet.release()
 	}
 	n.mu.Unlock()
 	p.mu.Unlock()

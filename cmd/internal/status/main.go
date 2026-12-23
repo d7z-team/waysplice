@@ -31,6 +31,9 @@ func formatStatus(s localapi.Snapshot) string {
 	if len(s.Node.Groups) > 0 {
 		fmt.Fprintf(&b, "Groups: %s\n", strings.Join(s.Node.Groups, ","))
 	}
+	if t := s.Traffic; t.PeerQueueDrops != 0 || t.DiscoveryQueueDrops != 0 {
+		fmt.Fprintf(&b, "Queue drops: %d peer, %d discovery\n", t.PeerQueueDrops, t.DiscoveryQueueDrops)
+	}
 	if f := s.Node.Firewall; f != nil {
 		fmt.Fprintf(&b, "Firewall: %d inbound rules, %d outbound rules, %d active flows\nDropped: %d inbound, %d outbound\n", f.InboundRules, f.OutboundRules, f.ActiveFlows, f.DroppedInbound, f.DroppedOutbound)
 	}

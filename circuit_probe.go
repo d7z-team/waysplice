@@ -162,7 +162,7 @@ func (p *IPPort) probeExpiredPacket(s *session, packet *outboundPacket, hop int)
 		return ctx.Err() == nil && n.port == p && n.ready(policy) && !n.reviewing.Load() &&
 			time.Now().Before(until) && mode != Blocked && !n.addressConflictLocked(identity) &&
 			n.usableLocked(s) && packet.authorizedOn(n, s.localIdentity, s.remoteIdentity) &&
-			s.firewallAllowsLocked(packet.innerPacket, packet.data, false, false)
+			s.firewallAllowsLocked(packet.innerPacket, packet.payload(), false, false)
 	}
 	if !allowed() {
 		return

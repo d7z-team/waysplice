@@ -11,7 +11,7 @@ import (
 // Only the final outgoing unicast path consumes hops. A probe runs outside
 // the peer's send queue so one unresponsive relay cannot stall later traffic.
 func (p *IPPort) applyRelayHops(ctx context.Context, s *session, packet *outboundPacket) error {
-	b := packet.data
+	b := packet.payload()
 	hops := byte(len(s.path) - 2)
 	ttl := b[7]
 	if packet.source.Is4() {
@@ -32,7 +32,10 @@ func (p *IPPort) applyRelayHops(ctx context.Context, s *session, packet *outboun
 		return err
 	}
 	if ttl != 0 && mayReportExpiry(b) && s.n.circuitProbeRate.Allow() {
-		s.n.tryTask(s.n.circuitProbeSlots, func() { p.probeExpiredPacket(s, packet, int(ttl)) })
+		// The probe may still quote the packet after the send queue advances.
+		if s.n.tryTask(s.n.circuitProbeSlots, func() { p.probeExpiredPacket(s, packet, int(ttl)) }) {
+			packet.pooled = false
+		}
 	}
 	return ErrHopLimitExceeded
 }
@@ -71,25 +74,26 @@ func mayReportExpiry(b []byte) bool {
 func (packet *outboundPacket) timeExceeded(relay netip.Addr, hop int) []byte {
 	// The reply traverses the preceding relays in reverse order.
 	remaining := byte(64 - (hop - 1))
+	data := packet.payload()
 	if relay.Is4() {
-		b := make([]byte, min(576, 28+len(packet.data)))
+		b := make([]byte, min(576, 28+len(data)))
 		b[0], b[8], b[9] = 0x45, remaining, 1
 		binary.BigEndian.PutUint16(b[2:], uint16(len(b)))
 		copy(b[12:16], relay.AsSlice())
 		copy(b[16:20], packet.source.AsSlice())
 		binary.BigEndian.PutUint16(b[10:], internetChecksum(b[:20], 0))
 		b[20] = 11
-		copy(b[28:], packet.data)
+		copy(b[28:], data)
 		binary.BigEndian.PutUint16(b[22:], internetChecksum(b[20:], 0))
 		return b
 	}
-	b := make([]byte, min(1280, 48+len(packet.data)))
+	b := make([]byte, min(1280, 48+len(data)))
 	b[0], b[6], b[7] = 0x60, 58, remaining
 	binary.BigEndian.PutUint16(b[4:], uint16(len(b)-40))
 	copy(b[8:24], relay.AsSlice())
 	copy(b[24:40], packet.source.AsSlice())
 	b[40] = 3
-	copy(b[48:], packet.data)
+	copy(b[48:], data)
 	// Source and destination precede ICMPv6. Add the other pseudo-header words.
 	binary.BigEndian.PutUint16(b[42:], internetChecksum(b[8:], uint32(len(b)-40)+58))
 	return b

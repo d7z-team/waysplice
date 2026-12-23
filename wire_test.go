@@ -73,7 +73,7 @@ func TestWireStreams(t *testing.T) {
 	})
 	t.Run("IP receive limit and stream reuse", func(t *testing.T) {
 		packets := make(chan []byte, 2)
-		port, err := relay.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { packets <- bytes.Clone(b) }})
+		port, err := relay.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { packets <- b }})
 		require.NoError(t, err)
 		defer port.Close()
 		// The receiver decides at the header, before waiting for any payload.
@@ -114,6 +114,102 @@ func TestWireStreams(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, byte(0x01), ack[0])
 	})
+}
+
+func TestChaosIPPortReattachment(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.ID()))
+	out, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+	require.NoError(t, err)
+
+	var retained, want [][]byte
+	for round, borrow := range []bool{true, false, true, false} {
+		received := make(chan []byte, 1)
+		in, err := b.OpenIPPort(IPPortOptions{
+			BorrowReceiveBuffer: borrow,
+			Deliver: func(_ PeerID, data []byte) {
+				if borrow {
+					data = bytes.Clone(data)
+				}
+				received <- data
+			},
+		})
+		require.NoError(t, err)
+		// The last buffer fits the next receiver's first frame on this stream.
+		for _, size := range []int{maxReusableIPSize, 56, maxReusableIPSize + 1, maxReusableIPSize} {
+			pkt := testIPv4(f.ips[0], f.ips[1], strings.Repeat(string(rune('A'+round)), size-20))
+			want = append(want, bytes.Clone(pkt))
+			require.NoError(t, out.WriteIP(b.ID(), pkt))
+			clear(pkt)
+			select {
+			case data := <-received:
+				retained = append(retained, data)
+			case <-time.After(3 * time.Second):
+				t.Fatal("delivery stalled after port reattachment")
+			}
+		}
+		in.Close()
+	}
+	require.Equal(t, want, retained)
+}
+
+type shortIPStream struct {
+	net.Conn
+	frame []byte
+}
+
+func (s *shortIPStream) Write(data []byte) (int, error) {
+	s.frame = bytes.Clone(data)
+	return len(data) - 1, nil
+}
+
+func TestIPStreamShortWriteRecovery(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.ID()))
+	s := a.preferredSession(b.ID(), false)
+	local, remote := net.Pipe()
+	defer remote.Close()
+	require.NoError(t, remote.SetReadDeadline(time.Now().Add(3*time.Second)))
+	broken := &shortIPStream{Conn: local}
+	s.ipStream = broken
+	results := make(chan error, 1)
+	result := func() error {
+		t.Helper()
+		select {
+		case err := <-results:
+			return err
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing transmit result")
+			return nil
+		}
+	}
+	out, err := a.OpenIPPort(IPPortOptions{
+		Deliver:         func(PeerID, []byte) {},
+		ObserveTransmit: func(r TransmitResult) { results <- r.Err },
+	})
+	require.NoError(t, err)
+	received := make(chan []byte, 1)
+	_, err = b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, data []byte) { received <- data }})
+	require.NoError(t, err)
+	pkt := testIPv4(f.ips[0], f.ips[1], "complete frame")
+	require.NoError(t, out.WriteIP(b.ID(), pkt))
+	require.ErrorIs(t, result(), io.ErrShortWrite)
+	require.Equal(t, append(binary.BigEndian.AppendUint32(nil, uint32(len(pkt))), pkt...), broken.frame)
+	_, err = remote.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	require.NoError(t, out.WriteIP(b.ID(), pkt))
+	require.NoError(t, result())
+	require.EqualValues(t, len(pkt), out.Stats().SentBytes)
+	select {
+	case got := <-received:
+		require.Equal(t, pkt, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("new data stream did not deliver the packet")
+	}
 }
 
 func TestQUICStreamCloseDuringWrite(t *testing.T) {

@@ -72,24 +72,32 @@ func TestBoundedGroupQueues(t *testing.T) {
 	write := func(dst netip.Addr) error { return p.WriteIP(PeerID{}, testIPv4(f.ips[0], dst, "bounded")) }
 	require.NoError(t, write(f.ips[1]))
 	require.Eventually(t, func() bool { return p.Stats().Queued == 0 }, time.Second, time.Millisecond)
-	for range 64 {
+	for range maxPeerQueue {
 		require.NoError(t, write(f.ips[1]))
 	}
 	require.NoError(t, write(limitedBroadcast))
-	require.Eventually(t, func() bool { return p.Stats().Queued == 64 }, time.Second, time.Millisecond)
-	for range 64 {
+	require.Eventually(t, func() bool { return p.Stats().Queued == maxPeerQueue }, time.Second, time.Millisecond)
+	for range maxPeerQueue {
 		require.NoError(t, write(f.ips[2]))
 	}
 	require.ErrorIs(t, write(limitedBroadcast), ErrQueueFull)
 	require.EqualValues(t, 3, p.Stats().RejectedOutbound)
 	f.cfg.EnableBroadcast = false
 	require.NoError(t, n.ApplyTopology(t.Context(), f.cfg))
-	require.Eventually(t, func() bool { return p.Stats().RejectedOutbound == 4 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		stats := p.Stats()
+		return stats.RejectedOutbound == 4 && stats.Queued == 2*maxPeerQueue-1
+	}, time.Second, time.Millisecond)
 	require.ErrorIs(t, write(limitedBroadcast), ErrPathPolicy)
-	for _, peer := range f.nodes[1:] {
-		p.ClearPending(peer.ID())
-	}
-	require.Zero(t, p.Stats().SentPackets)
+	before := p.Stats()
+	require.NoError(t, n.Close())
+	after := p.Stats()
+	// Each peer has one packet in flight. Shutdown discards the backlog.
+	require.Equal(t, before.RejectedOutbound+2, after.RejectedOutbound)
+	require.EqualValues(t, 3, after.PeerQueueDrops)
+	require.Zero(t, after.DiscoveryQueueDrops)
+	require.Zero(t, after.Queued)
+	require.Zero(t, after.SentPackets)
 }
 
 func TestIngressVIPAndGroupAuthority(t *testing.T) {

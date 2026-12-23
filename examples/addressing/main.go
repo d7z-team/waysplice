@@ -45,13 +45,16 @@ func run() error {
 	received := make(chan receipt, 8)
 	var tx *waysplice.IPPort
 	for i, n := range nodes {
-		port, err := n.OpenIPPort(waysplice.IPPortOptions{Deliver: func(_ waysplice.PeerID, b []byte) {
-			dst := netip.AddrFrom4([4]byte(b[16:20]))
-			select {
-			case received <- receipt{n.Addresses().IPv4, dst}:
-			case <-ctx.Done():
-			}
-		}})
+		port, err := n.OpenIPPort(waysplice.IPPortOptions{
+			BorrowReceiveBuffer: true,
+			Deliver: func(_ waysplice.PeerID, b []byte) {
+				dst := netip.AddrFrom4([4]byte(b[16:20]))
+				select {
+				case received <- receipt{n.Addresses().IPv4, dst}:
+				case <-ctx.Done():
+				}
+			},
+		})
 		if err != nil {
 			return err
 		}

@@ -183,7 +183,10 @@ func TestInboundCircuitLimits(t *testing.T) {
 	require.Error(t, a.ConnectPeerID(t.Context(), y.id)) // The destination enforces the common hub's ceiling.
 	require.Positive(t, y.RelayStatus().RejectedPeerLimit)
 	require.NoError(t, b.SetPeerPathPolicy(y.id, Blocked))
-	require.Eventually(t, func() bool { return y.ControlStatus().Circuits == 0 }, time.Second, time.Millisecond)
+	// The hub releases reservations independently of Y. Only B to X stays open.
+	require.Eventually(t, func() bool {
+		return left.RelayStatus().TransitCircuits == 1 && y.ControlStatus().Circuits == 0
+	}, time.Second, time.Millisecond)
 	require.NoError(t, a.ConnectPeerID(t.Context(), y.id))
 }
 

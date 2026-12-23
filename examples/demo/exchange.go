@@ -17,7 +17,7 @@ func ExchangeIPv6(ctx context.Context, client, server *waysplice.Node, target wa
 	receive := func(inbox chan<- []byte) func(waysplice.PeerID, []byte) {
 		return func(_ waysplice.PeerID, packet []byte) {
 			select {
-			case inbox <- bytes.Clone(packet):
+			case inbox <- packet:
 			case <-ctx.Done():
 			}
 		}

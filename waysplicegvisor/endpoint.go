@@ -58,18 +58,23 @@ func NewEndpoint(node *waysplice.Node, opts Options) (*Endpoint, error) {
 	// channel.Endpoint supplies a headerless dispatcher. TX uses the port's
 	// bounded per-peer queues directly, so the channel needs no TX queue.
 	link := channel.New(0, mtu, "")
-	port, err := node.OpenIPPort(waysplice.IPPortOptions{ResolveNextHop: opts.ResolveNextHop, ObserveTransmit: opts.ObserveTransmit, Deliver: func(from waysplice.PeerID, ip []byte) {
-		if opts.ObserveReceive != nil {
-			opts.ObserveReceive(from, ip)
-		}
-		proto := ipv4.ProtocolNumber
-		if ip[0]>>4 == 6 {
-			proto = ipv6.ProtocolNumber
-		}
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ip)})
-		link.InjectInbound(proto, pkt)
-		pkt.DecRef()
-	}})
+	port, err := node.OpenIPPort(waysplice.IPPortOptions{
+		ResolveNextHop:      opts.ResolveNextHop,
+		ObserveTransmit:     opts.ObserveTransmit,
+		BorrowReceiveBuffer: true,
+		Deliver: func(from waysplice.PeerID, ip []byte) {
+			if opts.ObserveReceive != nil {
+				opts.ObserveReceive(from, ip)
+			}
+			proto := ipv4.ProtocolNumber
+			if ip[0]>>4 == 6 {
+				proto = ipv6.ProtocolNumber
+			}
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(ip)})
+			link.InjectInbound(proto, pkt)
+			pkt.DecRef()
+		},
+	})
 	if err != nil {
 		link.Close()
 		return nil, err

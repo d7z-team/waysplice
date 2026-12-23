@@ -111,8 +111,8 @@ type session struct {
 	confirmProbe                  bool      // a collision requires a fresh ping; protected by n.mu
 	lastProbe                     time.Time // protected by n.mu
 	nextHello                     time.Time // local introduction refresh or retry; protected by n.mu
-	dataMu                        sync.Mutex
-	data                          net.Conn
+	ipStreamMu                    sync.Mutex
+	ipStream                      net.Conn
 	budget                        atomic.Int64
 	overflow                      atomic.Uint64
 }
@@ -425,28 +425,45 @@ func (n *Node) serveSession(s *session) {
 	}
 }
 
+const frameHeaderSize = 4
+
+func writeExact(w io.Writer, b []byte) error {
+	n, err := w.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
 func writeFrame(w io.Writer, b []byte) error {
-	var size [4]byte
+	var size [frameHeaderSize]byte
 	binary.BigEndian.PutUint32(size[:], uint32(len(b)))
-	if _, err := w.Write(size[:]); err != nil {
+	if err := writeExact(w, size[:]); err != nil {
 		return err
 	}
-	_, err := w.Write(b)
-	return err
+	return writeExact(w, b)
 }
 
 var errFrameTooLarge = errors.New("frame too large")
 
 func readFrame(r io.Reader, limit int) ([]byte, error) {
-	var size [4]byte
-	if _, err := io.ReadFull(r, size[:]); err != nil {
+	return readFrameInto(r, limit, make([]byte, frameHeaderSize))
+}
+
+// The scratch buffer must fit the length prefix. The payload replaces it.
+func readFrameInto(r io.Reader, limit int, buf []byte) ([]byte, error) {
+	header := buf[:frameHeaderSize]
+	if _, err := io.ReadFull(r, header); err != nil {
 		return nil, err
 	}
-	n := binary.BigEndian.Uint32(size[:])
+	n := binary.BigEndian.Uint32(header)
 	if uint64(n) > uint64(limit) {
 		return nil, errFrameTooLarge
 	}
-	b := make([]byte, int(n))
+	if cap(buf) < int(n) {
+		buf = make([]byte, int(n))
+	}
+	b := buf[:n]
 	_, err := io.ReadFull(r, b)
 	return b, err
 }
@@ -471,7 +488,7 @@ func (s *session) openRequest(ctx context.Context, op byte, body []byte) (net.Co
 	if !s.n.usable(s) {
 		err = ErrPathPolicy
 	} else if err = c.SetDeadline(s.n.exchangeDeadline(ctx)); err == nil {
-		if _, err = c.Write([]byte{op}); err == nil {
+		if err = writeExact(c, []byte{op}); err == nil {
 			err = writeFrame(c, body)
 		}
 	}
@@ -503,8 +520,10 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		if err := c.SetDeadline(time.Time{}); err != nil {
 			return
 		}
+		header := make([]byte, frameHeaderSize)
+		buf := header
 		for {
-			b, err := readFrame(c, n.o.MaxIPSize)
+			b, err := readFrameInto(c, n.o.MaxIPSize, buf)
 			if err != nil {
 				if err == errFrameTooLarge {
 					n.mu.Lock()
@@ -516,7 +535,10 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 				}
 				return
 			}
-			n.receiveIP(s, b)
+			buf = n.receiveIP(s, b)
+			if buf == nil || cap(buf) > maxReusableIPSize {
+				buf = header
+			}
 		}
 	}
 	limit := maxControlFrame

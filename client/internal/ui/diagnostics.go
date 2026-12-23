@@ -235,6 +235,7 @@ func (h *sessionHistory) exportLog() string {
 	if snapshot.Node.Started {
 		t := snapshot.Traffic
 		fmt.Fprintf(&log, "sent_bytes=%d received_bytes=%d\ndirect_paths=%d relay_paths=%d\n", t.SentBytes, t.ReceivedBytes, snapshot.DirectPaths, snapshot.RelayPaths)
+		fmt.Fprintf(&log, "peer_queue_drops=%d discovery_queue_drops=%d\n", t.PeerQueueDrops, t.DiscoveryQueueDrops)
 		fmt.Fprintf(&log, "dial_failures=%d rejected_handshakes=%d\nfirewall_in=%d firewall_out=%d\n", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes, t.FirewallInbound, t.FirewallOutbound)
 	}
 	for _, e := range h.events {

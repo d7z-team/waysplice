@@ -108,10 +108,18 @@ var (
 	allNodes         = netip.MustParseAddr("ff02::1")
 )
 
+func (s *topologyView) isBroadcast(dst netip.Addr) bool {
+	return dst == limitedBroadcast || dst == s.directedBroadcast && dst.IsValid()
+}
+
+func (s *topologyView) isGroup(dst netip.Addr) bool {
+	return dst.IsMulticast() || s.isBroadcast(dst)
+}
+
 // groupRecipients classifies group addresses even when distribution is disabled.
 func (s *topologyView) groupRecipients(dst netip.Addr) ([]PeerID, bool, error) {
 	switch {
-	case dst == limitedBroadcast || dst == s.directedBroadcast && dst.IsValid():
+	case s.isBroadcast(dst):
 		if !s.broadcast {
 			return nil, true, ErrPathPolicy
 		}

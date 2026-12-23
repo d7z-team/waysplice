@@ -33,6 +33,7 @@ type Device struct {
 // Attach takes ownership of file on success. Closing file must interrupt reads and writes.
 // onWriteError receives host delivery failures when the host treats them as fatal.
 func Attach(node *waysplice.Node, file io.ReadWriteCloser, opts waysplice.IPPortOptions, onWriteError func(error)) (*Device, error) {
+	opts.BorrowReceiveBuffer = true
 	opts.Deliver = func(_ waysplice.PeerID, b []byte) {
 		n, err := file.Write(b)
 		if err == nil && n != len(b) {

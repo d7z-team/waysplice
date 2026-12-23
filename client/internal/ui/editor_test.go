@@ -326,6 +326,7 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	u.Result.Snapshot.Node.Started = true
 	u.Result.Snapshot.DirectPaths, u.Result.Snapshot.RelayPaths = 12, 3
 	u.Result.Snapshot.Traffic.ReceivedBytes = 12345
+	u.Result.Snapshot.Traffic.PeerQueueDrops, u.Result.Snapshot.Traffic.DiscoveryQueueDrops = 7, 2
 	u.Result.Snapshot.Node.LastError = "dial tcp 192.0.2.3:8443: timeout"
 	u.Result.Snapshot.Node.ListenerErrors = map[string]string{"udp4": "bind 192.0.2.3:4242: address in use"}
 	c.showState(u)
@@ -342,6 +343,7 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	runWithFeedback(t, func() { test.Tap(copyLog) })
 	log := c.app.Clipboard().Content()
 	require.Contains(t, log, "received_bytes=12345")
+	require.Contains(t, log, "peer_queue_drops=7 discovery_queue_drops=2")
 	require.Contains(t, log, "direct_paths=1 relay_paths=3")
 	require.Contains(t, log, "snapshot=")
 	require.Contains(t, log, "last_dial_failed=true")

@@ -51,7 +51,7 @@ require (
 	golang.org/x/image v0.24.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
-	gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.2 // indirect
+	gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.3 // indirect
 	gvisor.dev/gvisor v0.0.0-20261123062844-83df8eae069e // indirect
 )
 

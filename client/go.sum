@@ -96,8 +96,8 @@ golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeu
 golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
 golang.zx2c4.com/wireguard/windows v1.1.1 h1:8/H97U1v1PNDNcBsMZgU3KFuND9MQdTsU2NOwmCXArE=
 golang.zx2c4.com/wireguard/windows v1.1.1/go.mod h1:+fbT3FFdX4zzYDLwJh5+HPEcNN/3HyNdzhNSVsQM+zs=
-gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.2 h1:9aG2Qy1TdbBYpyeyHGc2hVctoDqfE3SFZ22vbd1EJfk=
-gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.2/go.mod h1:K7OjHLiS/cO5La7miXjmDcSYymf2d8sE5lCRXMbWIWU=
+gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.3 h1:a9XiMsPIbWDidtqDZGgkAPvbt7Fx9g043vlskIinc68=
+gopkg.d7z.net/waysplice/yamux v0.1.3-waysplice.3/go.mod h1:K7OjHLiS/cO5La7miXjmDcSYymf2d8sE5lCRXMbWIWU=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 gvisor.dev/gvisor v0.0.0-20261123062844-83df8eae069e h1:AOEgKul/jtl8q7XRztTsV/yRXpLy1P7n8d9h8sQ9854=

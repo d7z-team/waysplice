@@ -521,15 +521,11 @@ func TestParallelCircuitFailover(t *testing.T) {
 }
 
 func BenchmarkMeshIP(b *testing.B) {
-	for _, network := range []string{"udp", "udp-shared", "tcp"} {
+	for _, network := range []string{"udp", "udp-shared", "tcp", "tcp-borrowed"} {
 		b.Run(network, func(b *testing.B) {
-			transport := network
-			shared := network == "udp-shared"
-			if shared {
-				transport = "udp"
-			}
+			transport, mode, _ := strings.Cut(network, "-")
 			f := newFixture(b, transport, transport)
-			if shared {
+			if mode == "shared" {
 				for i := range f.opts {
 					mux := portshare.NewUDP(f.opts[i].Transport.UDP4)
 					b.Cleanup(func() { mux.Close() })
@@ -542,19 +538,25 @@ func BenchmarkMeshIP(b *testing.B) {
 			recv := make(chan struct{}, 1)
 			port, err := client.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
 			require.NoError(b, err)
-			_, err = server.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) { recv <- struct{}{} }})
+			_, err = server.OpenIPPort(IPPortOptions{
+				BorrowReceiveBuffer: mode == "borrowed",
+				Deliver:             func(PeerID, []byte) { recv <- struct{}{} },
+			})
 			require.NoError(b, err)
 			pkt := testIPv4(client.Addresses().IPv4, server.Addresses().IPv4, string(make([]byte, 1004)))
-			durations := make([]time.Duration, 0)
+			var durations []time.Duration
+			timeout := time.NewTimer(2 * time.Second)
+			defer timeout.Stop()
 			b.SetBytes(int64(len(pkt)))
 			for b.Loop() {
+				timeout.Reset(2 * time.Second)
 				start := time.Now()
 				if err := port.WriteIP(server.id, pkt); err != nil {
 					b.Fatal(err)
 				}
 				select {
 				case <-recv:
-				case <-time.After(2 * time.Second):
+				case <-timeout.C:
 					b.Fatal("delivery timeout")
 				}
 				durations = append(durations, time.Since(start))

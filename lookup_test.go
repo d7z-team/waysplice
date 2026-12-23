@@ -622,11 +622,15 @@ func TestClosePortDuringPrimaryDiscovery(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("discovery did not reach verification")
 	}
-	for i := 1; i < maxTargetQueue; i++ {
+	for i := 1; i < maxDiscoveryQueue; i++ {
 		require.NoError(t, port.WriteIP(PeerID{}, first))
 	}
 	require.ErrorIs(t, port.WriteIP(PeerID{}, first), ErrQueueFull)
-	require.Equal(t, maxTargetQueue, port.Stats().Queued)
+	stats := port.Stats()
+	require.Equal(t, maxDiscoveryQueue, stats.Queued)
+	require.EqualValues(t, 1, stats.RejectedOutbound)
+	require.EqualValues(t, 1, stats.DiscoveryQueueDrops)
+	require.Zero(t, stats.PeerQueueDrops)
 	port.Close()
 	require.Zero(t, port.Stats().Queued)
 	close(release)

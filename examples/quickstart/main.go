@@ -58,7 +58,7 @@ func run(hybrid bool) error {
 	received := make(chan []byte, 1)
 	_, err = alice.OpenIPPort(waysplice.IPPortOptions{Deliver: func(_ waysplice.PeerID, b []byte) {
 		select {
-		case received <- bytes.Clone(b):
+		case received <- b:
 		case <-ctx.Done():
 		}
 	}})
