@@ -19,7 +19,7 @@ waysplice-client [--data-dir DIR]
 - 命令行路径相对当前工作目录，配置内的路径相对 YAML 所在目录。`--socket` 要求绝对路径。
 - `--in` 默认从标准输入读取（`-`）。[文件与证书链大小限制](pki.md#部署检查)
 - `--out` 写文件时只创建新文件，Unix 权限为 0600。`pki keygen` 和 `config export` 必须指定文件，其余命令默认写入标准输出（`-`）。用 `>` 重定向时，权限和覆盖行为由 Shell 决定。
-- 命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
+- `waysplice` 将命令结果写入标准输出，诊断和服务日志写入标准错误。成功退出码为 0，失败为 1。`run` 收到 SIGINT 或 SIGTERM 后正常退出返回 0，设备清理失败仍返回 1。
 
 ## 密钥口令
 
@@ -42,7 +42,11 @@ waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out 
 
 ## waysplice-client
 
-桌面端使用 `waysplice-client --data-dir DIR` 指定[工作目录](client.md#工作目录)。相对路径从当前目录解析，目录不存在时创建。省略参数使用系统用户配置目录下的 `waysplice`。
+桌面端使用 `waysplice-client --data-dir DIR` 指定[工作目录](client.md#工作目录)。相对路径从当前目录解析，目录不存在时创建。macOS 安装后可这样启动。
+
+```sh
+/Applications/Waysplice.app/Contents/MacOS/waysplice-client --data-dir "$HOME/waysplice"
+```
 
 ## run
 
@@ -59,9 +63,9 @@ waysplice run -c node.yml
 | --- | --- | --- |
 | `--config FILE`、`-c FILE` | `node.yml` | [节点 YAML](serve-config.md#节点配置)，支持凭据路径与内联 PEM。 |
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
-| `--socket PATH` | 空 | 在 Linux 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
+| `--socket PATH` | 空 | 在 Linux 和 macOS 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
 
-Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。物理网络变化时的恢复条件见 [Linux 物理网卡绑定](serve.md#linux-物理网卡绑定)和 [Windows 原生 TUN](serve.md#windows-原生-tun)。
+Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。[物理出口与断线恢复](serve.md#物理出口与断线恢复)
 
 ## config export
 
@@ -76,7 +80,7 @@ waysplice config export -c node.yml --include-key --out portable.yml
 
 ## status
 
-在 Linux 上以服务用户查询[运行中的节点](serve.md#查询正在运行的节点)。
+在 Linux 和 macOS 上以服务用户查询[运行中的节点](serve.md#查询正在运行的节点)。
 
 ```sh
 waysplice status --ip fd13::2 --json
@@ -88,7 +92,7 @@ waysplice status --ip fd13::2 --json
 | `--ip IP` | 空 | 从本机快照查询主地址的成员与路径、VIP 的实例声明或下游地址的网关。[排查 NAT 直连](serve.md#排查-nat-直连) |
 | `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
 
-[状态解读与 JSON 字段](serve.md#查询正在运行的节点) · [本机 HTTP 接口](serve.md#unix-http-api)
+[状态解读与 JSON 字段](serve.md#读取状态) · [本机 HTTP 接口](serve.md#unix-http-api)
 
 ## version
 

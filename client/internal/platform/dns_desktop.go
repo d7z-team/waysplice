@@ -1,4 +1,4 @@
-//go:build (linux && !android) || windows
+//go:build (linux && !android) || windows || (darwin && !ios)
 
 package platform
 
@@ -6,6 +6,8 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +34,26 @@ func configureVPN(ctx context.Context, opts *service.Options, dns profile.DNS) e
 		return installDNS(ctx, index, valid)
 	}
 	return nil
+}
+
+type resolverList []netip.AddrPort
+
+func (servers *resolverList) add(ip netip.Addr, index int) {
+	ip = ip.Unmap()
+	if ip.Is6() && ip.IsLinkLocalUnicast() {
+		if index > 0 {
+			ip = ip.WithZone(strconv.Itoa(index))
+		}
+		if ip.Zone() == "" {
+			return
+		}
+	} else if !ip.IsGlobalUnicast() {
+		return
+	}
+	server := netip.AddrPortFrom(ip, 53)
+	if !slices.Contains(*servers, server) {
+		*servers = append(*servers, server)
+	}
 }
 
 // Always dial a numeric upstream with the same socket policy as the outer transport.

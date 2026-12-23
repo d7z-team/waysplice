@@ -33,7 +33,7 @@ func run() (result error) {
 	for _, n := range nodes {
 		defer n.Close()
 	}
-	device, err := waysplicetun.Open(nodes[0], waysplicetun.Options{Name: "mesh-demo"})
+	device, err := waysplicetun.Open(nodes[0], waysplicetun.Options{})
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,17 @@ func run() (result error) {
 			result = err
 		}
 	}()
-	l, err := service.ListenTCP(netip.AddrPortFrom(nodes[1].Addresses().IPv6, 8443))
+	remote := nodes[1].Addresses()
+	for _, ip := range []netip.Addr{remote.IPv4, remote.IPv6} {
+		if err := exchange(ctx, service, ip); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func exchange(ctx context.Context, service *waysplicegvisor.Network, ip netip.Addr) error {
+	l, err := service.ListenTCP(netip.AddrPortFrom(ip, 8443))
 	if err != nil {
 		return err
 	}
@@ -68,7 +78,7 @@ func run() (result error) {
 			_, _ = io.WriteString(c, "hello from the mesh\n")
 		}
 	}()
-	c, err := (&net.Dialer{}).DialContext(ctx, "tcp6", l.Addr().String())
+	c, err := (&net.Dialer{}).DialContext(ctx, "tcp", l.Addr().String())
 	if err != nil {
 		return err
 	}
@@ -81,6 +91,6 @@ func run() (result error) {
 	if err != nil {
 		return err
 	}
-	fmt.Print(string(b))
+	fmt.Printf("%s: %s", ip, b)
 	return nil
 }

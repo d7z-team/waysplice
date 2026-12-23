@@ -10,7 +10,7 @@ curl → Bob 的 127.0.0.1:28080 → mesh → Alice → 127.0.0.1:18080
 
 ## 1. 准备实验目录
 
-[安装](serve.md#安装-linux-服务)或[从源码构建 CLI](develop/testing.md#cli-构建与打包)，确认各终端都能运行同一个 `waysplice`。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
+使用 [Linux 软件包](serve.md#安装-linux-服务)、[macOS 版 CLI](serve.md#macos-原生-tun) 或[从源码构建](develop/testing.md#cli-构建与打包)。确认各终端都能运行同一个 `waysplice`。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
 
 实验会生成明文私钥。请在仓库外创建实验目录，方便第 4 步直接从同级的源码目录复制配置。
 

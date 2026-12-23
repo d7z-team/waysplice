@@ -20,8 +20,8 @@ import (
 	"gopkg.d7z.net/waysplice"
 )
 
-// ErrInterfaceUnavailable indicates that a bound physical interface is down,
-// missing or replaced. Start a new service to acquire its current index.
+// ErrInterfaceUnavailable indicates that the physical interface or default
+// route changed or became unavailable. Restart the service to select an uplink.
 var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
 
 // Endpoints groups physical addresses by transport protocol.

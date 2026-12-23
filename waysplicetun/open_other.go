@@ -1,4 +1,4 @@
-//go:build (!linux || android) && !windows
+//go:build (!linux || android) && !windows && (!darwin || ios)
 
 package waysplicetun
 
@@ -9,7 +9,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 )
 
-var errUnsupported = errors.New("native TUN requires Linux or Windows")
+var errUnsupported = errors.New("native TUN requires Linux, macOS or Windows")
 
 // ValidateRoutes rejects native TUN on platforms using a host VPN interface.
 func (Options) ValidateRoutes([]netip.Prefix) error { return errUnsupported }

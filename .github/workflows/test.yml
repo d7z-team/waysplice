@@ -24,10 +24,47 @@ jobs:
       - run: go test ./...
       - run: go test ./...
         working-directory: yamux
-      - name: Test the Windows client and named pipe identity
-        if: runner.os == 'Windows'
+      - name: Test the desktop client and local process identity
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         working-directory: client
         run: go test -tags ci ./...
+      - name: Verify both disk images and install the native Mac client
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          make client-macos
+          for image in build/client/macos-*.dmg; do
+            hdiutil verify "$image"
+          done
+          native="build/client/macos-$(go env GOHOSTARCH)"
+          mountpoint="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" "$native.dmg"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          sudo installer -pkg "$mountpoint/Waysplice.pkg" -target /
+          for file in MacOS/waysplice-client Helpers/waysplice-vpn; do
+            installed="/Applications/Waysplice.app/Contents/$file"
+            cmp "$native/Waysplice.app/Contents/$file" "$installed"
+            test "$(stat -f '%u:%Lp' "$installed")" = 0:755
+          done
+      - name: Exercise macOS utun and DNS
+        if: runner.os == 'macOS'
+        run: |
+          go build -o "$RUNNER_TEMP/tun-demo" ./examples/tun
+          sudo "$RUNNER_TEMP/tun-demo"
+          (cd client && go test -c -tags ci -o "$RUNNER_TEMP/platform.test" ./internal/platform)
+          sudo env WAYSPLICE_TEST_MACOS=1 "$RUNNER_TEMP/platform.test" -test.run '^TestNativeMacVPN$' -test.timeout 1m
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          path: build/client/macos-arm64.dmg
+          archive: false
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'macOS'
+        with:
+          path: build/client/macos-amd64.dmg
+          archive: false
+          if-no-files-found: error
       - name: Run the public examples
         working-directory: examples
         shell: bash

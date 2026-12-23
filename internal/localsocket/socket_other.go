@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build (!linux || android) && (!darwin || ios)
 
 package localsocket
 
@@ -7,9 +7,10 @@ import (
 	"net"
 )
 
-var errUnsupported = errors.New("local status requires Linux")
+var errUnsupported = errors.New("local management requires Linux or macOS")
+
+func CheckPath(string) error { return errUnsupported }
 
 func CheckDir(string, bool) error { return errUnsupported }
 
-// Listen reports that the local status listener requires Linux.
 func Listen(string) (net.Listener, error) { return nil, errUnsupported }

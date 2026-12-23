@@ -1,4 +1,4 @@
-//go:build linux
+//go:build (linux && !android) || (darwin && !ios)
 
 package localsocket
 
@@ -14,10 +14,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A socket is accessible only inside its owner's private directory.
-func CheckDir(path string, create bool) error {
+// CheckPath verifies the filesystem socket address without opening it.
+func CheckPath(path string) error {
 	if !filepath.IsAbs(path) {
-		return errors.New("absolute socket path required")
+		return errors.New("management socket requires an absolute path")
+	}
+	if maxLen := len(unix.RawSockaddrUnix{}.Path) - 1; len(path) > maxLen {
+		return fmt.Errorf("management socket path exceeds %d bytes: %s", maxLen, path)
+	}
+	return nil
+}
+
+// CheckDir restricts access to the service user's private directory.
+func CheckDir(path string, create bool) error {
+	if err := CheckPath(path); err != nil {
+		return err
 	}
 	dir := filepath.Dir(path)
 	if create {
@@ -47,7 +58,7 @@ func (l *lockedListener) Close() error {
 }
 
 // Listen opens the local status listener at the specified absolute path.
-func Listen(path string) (net.Listener, error) {
+func Listen(path string) (_ net.Listener, result error) {
 	if err := CheckDir(path, true); err != nil {
 		return nil, err
 	}
@@ -55,8 +66,12 @@ func Listen(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if result != nil {
+			_ = lock.Close()
+		}
+	}()
 	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		_ = lock.Close()
 		return nil, fmt.Errorf("lock socket %s: %w", path, err)
 	}
 	// Only the lock owner can replace a stale socket from the previous run.
@@ -78,17 +93,14 @@ func Listen(path string) (net.Listener, error) {
 		err = nil
 	}
 	if err != nil {
-		_ = lock.Close()
 		return nil, err
 	}
 	l, err := net.Listen("unix", path)
 	if err != nil {
-		_ = lock.Close()
 		return nil, err
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		l.Close()
-		_ = lock.Close()
 		return nil, err
 	}
 	return &lockedListener{l, lock}, nil
@@ -100,12 +112,8 @@ func (l *lockedListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		raw, err := c.(*net.UnixConn).SyscallConn()
-		var cred *unix.Ucred
-		if err == nil {
-			err = raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) })
-		}
-		if err == nil && cred != nil && cred.Uid == uint32(os.Geteuid()) {
+		_, uid, err := Credentials(c.(*net.UnixConn))
+		if err == nil && uid == uint32(os.Geteuid()) {
 			return c, nil
 		}
 		c.Close()

@@ -32,7 +32,7 @@ func TestNativeHelperDisconnect(t *testing.T) {
 	conn, err := l.Accept()
 	require.NoError(t, err)
 	defer conn.Close()
-	require.True(t, verifiedHelper(conn, cmd.Process.Pid))
+	require.True(t, matchUnixPeer(conn, cmd.Process.Pid, 0))
 	require.NoError(t, conn.SetDeadline(time.Now().Add(8*time.Second)))
 	req := Request{Profile: p}
 	if os.Getenv("WAYSPLICE_TEST_RESOLVED") == "1" {

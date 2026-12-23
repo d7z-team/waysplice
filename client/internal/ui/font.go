@@ -26,19 +26,19 @@ type fontPreference struct {
 // Prefer the family for the UI language before checking glyph coverage.
 var cjkFonts = map[i18n.Language]fontPreference{
 	"zh-Hans": {'网', []string{
-		"Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
+		"PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
 		"Source Han Sans SC", "Source Han Sans CN",
 	}},
 	"zh-Hant": {'網', []string{
-		"Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC",
+		"PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC",
 		"Source Han Sans TC", "Source Han Sans TW",
 	}},
 	"ja": {'あ', []string{
-		"Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Noto Sans CJK JP", "Noto Sans JP",
+		"Hiragino Sans", "Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Noto Sans CJK JP", "Noto Sans JP",
 		"Source Han Sans JP", "Source Han Sans",
 	}},
 	"ko": {'한', []string{
-		"Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "Source Han Sans K",
+		"Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", "Source Han Sans KR", "Source Han Sans K",
 	}},
 }
 

@@ -1,6 +1,7 @@
 package netlisten
 
 import (
+	"cmp"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -8,10 +9,14 @@ import (
 )
 
 // Uplink identifies the preferred physical interface for one address family.
-type Uplink struct{ Index, Metric uint32 }
+type Uplink struct {
+	Index  int
+	Metric uint32
+}
 
 // PhysicalUplinks returns IPv4 and IPv6 default interfaces, excluding the overlay.
 func PhysicalUplinks(name string) ([2]Uplink, error) {
+	name = cmp.Or(name, "waysplice0")
 	var best [2]Uplink
 	routes, err := winipcfg.GetIPForwardTable2(windows.AF_UNSPEC)
 	if err != nil {
@@ -37,7 +42,7 @@ func PhysicalUplinks(name string) ([2]Uplink, error) {
 		}
 		cost := row.Metric + r.Metric
 		if best[i].Index == 0 || best[i].Metric > cost {
-			best[i] = Uplink{r.InterfaceIndex, cost}
+			best[i] = Uplink{Index: int(r.InterfaceIndex), Metric: cost}
 		}
 	}
 	return best, nil

@@ -25,6 +25,9 @@ import (
 // Exercise the same deployment across device loss and restart. The physical
 // neighbor and its authenticated mesh port stay up throughout the test.
 func TestExternalDeviceRecovery(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Setenv("GOTMPDIR", "/tmp")
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	a, b := demo.NewHost(1), demo.NewHost(2)
@@ -123,7 +126,7 @@ func TestExternalDeviceRecovery(t *testing.T) {
 
 	// Fail after acquisition and verify that startup closes the transferred
 	// device before returning, even though the packet pump never started.
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		device, app = net.Pipe()
 		defer app.Close()
 		broken := host

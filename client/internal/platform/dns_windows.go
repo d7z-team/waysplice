@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"slices"
-	"strconv"
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/internal/netlisten"
@@ -14,42 +12,12 @@ import (
 	"golang.zx2c4.com/wireguard/windows/tunnel/winipcfg"
 )
 
-func uplinkDNS(_ context.Context) ([]netip.AddrPort, error) {
-	links, err := netlisten.PhysicalUplinks("waysplice0")
+func interfaceDNS(link netlisten.Uplink) ([]netip.Addr, error) {
+	luid, err := winipcfg.LUIDFromIndex(uint32(link.Index))
 	if err != nil {
 		return nil, err
 	}
-	var servers []netip.AddrPort
-	for i, link := range links {
-		if link.Index == 0 {
-			continue
-		}
-		luid, err := winipcfg.LUIDFromIndex(link.Index)
-		if err != nil {
-			return nil, err
-		}
-		addresses, err := luid.DNS()
-		if err != nil {
-			return nil, err
-		}
-		for _, ip := range addresses {
-			ip = ip.Unmap()
-			if ip.Is4() != (i == 0) {
-				continue
-			}
-			// LUID.DNS returns just the address bytes, without the IPv6 scope.
-			if ip.Is6() && ip.IsLinkLocalUnicast() {
-				ip = ip.WithZone(strconv.FormatUint(uint64(link.Index), 10))
-			} else if !ip.IsGlobalUnicast() {
-				continue
-			}
-			server := netip.AddrPortFrom(ip, 53)
-			if !slices.Contains(servers, server) {
-				servers = append(servers, server)
-			}
-		}
-	}
-	return servers, nil
+	return luid.DNS()
 }
 
 func installDNS(ctx context.Context, index int, dns profile.DNS) (func() error, error) {

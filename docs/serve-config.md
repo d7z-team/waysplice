@@ -16,7 +16,7 @@
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#run)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
-| `management` | `false` | 在 Linux 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
+| `management` | `false` | 在 Linux 和 macOS 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
 | `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
 | `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向业务流量。 |
 | `forwards` | 空列表 | netstack 端口转发列表，见[端口转发](#端口转发)。 |
@@ -29,7 +29,7 @@
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式通告去重后最多 16 项。具体监听地址和 NAT 观测按剩余容量补充。 |
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
-| `transport.interface` | 系统选路 | Linux 物理网卡名，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[网卡失效与恢复](serve.md#linux-物理网卡绑定) |
+| `transport.interface` | 空 | 仅 Linux 可指定物理网卡，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[物理出口与断线恢复](serve.md#物理出口与断线恢复) |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
@@ -40,9 +40,9 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `interface.mode` | `netstack` | 用户态栈 `netstack`、自动管理的 `vpn`、Linux 或 Windows 原生 `tun`、[宿主接口](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
-| `interface.name` | `waysplice0` | 仅用于 `tun`。Linux 接口名最多 15 字节。[Windows 适配器名](serve.md#windows-原生-tun)最多 128 个 UTF-16 代码单元。 |
-| `interface.route_table` | `0`（主表） | 仅用于 Linux TUN。253、255 保留，254 为主表。导入默认路由须使用独立表并设置[策略规则](serve.md#配置默认路由)。 |
+| `interface.mode` | `netstack` | 用户态栈 `netstack`、自动管理的 `vpn`、Linux、macOS 或 Windows 原生 `tun`、[宿主接口](integration.md#接入宿主-vpn-接口) `external` 或仅传输、发现与中继的 `none`。 |
+| `interface.name` | Linux、Windows 为 `waysplice0` | 仅用于 `tun`。[macOS](serve.md#macos-原生-tun) 由系统分配接口名，省略此项。Linux 接口名最多 15 字节。[Windows 适配器名](serve.md#windows-原生-tun)最多 128 个 UTF-16 代码单元。 |
+| `interface.route_table` | `0`（主表） | 仅用于 Linux 的 `tun` 模式。253、255 保留，254 为主表。导入默认路由须使用独立表并设置[策略规则](serve.md#配置默认路由)。 |
 | `interface.mtu` | `1300` | `vpn`、`tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
 | `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
@@ -50,7 +50,7 @@
 | `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
 | `multicast.enabled`、`multicast.groups` | `false`、空列表 | 启用组播后可订阅组播地址。IPv6 地址省略接口标识，作用域 0 和 15 保留。[组播投递范围](addressing.md#广播与组播) |
 
-`vpn` 由平台管理接口、路由表和外层套接字策略，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。手动管理策略路由时用 [`tun`](serve.md#配置默认路由)。
+`vpn` 由平台管理接口、路由表和外层套接字策略，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。[各平台的物理出口](serve.md#物理出口与断线恢复)
 
 `external` 仅供嵌入式宿主使用。`run --check` 可离线检查该配置，实际启动须由宿主向 `service.Start` 提供 `OpenInterface`。`none` 不挂接 IP 接口，`routes`、`anycast_ips`、`interface.mtu` 和 `forwards` 留空。
 

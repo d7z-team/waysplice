@@ -99,8 +99,10 @@ func TestMain(m *testing.M) {
 // Both command processes know only the hub. The first UDP request must survive
 // discovery, and two TCP proxies must preserve EOF while the target writes a reply.
 func TestRunProcesses(t *testing.T) {
-	onLinux := runtime.GOOS == "linux"
-	if onLinux {
+	management := runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+	if management {
+		// macOS test directory names can exceed the Unix socket path limit.
+		t.Setenv("GOTMPDIR", "/tmp")
 		t.Setenv("XDG_RUNTIME_DIR", filepath.Join(t.TempDir(), "run"))
 	}
 	a, b, h := demo.NewHost(1), demo.NewHost(2), demo.NewHost(3)
@@ -157,7 +159,7 @@ func TestRunProcesses(t *testing.T) {
 		}
 		var socketArgs []string
 		client := localapi.Client{}
-		if onLinux {
+		if management {
 			if i == 0 {
 				config += "management: true\n"
 			} else {
@@ -167,7 +169,7 @@ func TestRunProcesses(t *testing.T) {
 		}
 		require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
 		output := startCLINode(t, exe, env, path, socketArgs...)
-		if onLinux {
+		if management {
 			require.Eventually(t, func() bool {
 				s, err := client.Status(ctx, netip.Addr{})
 				return err == nil && s.Node.Ready && s.DirectNeighbors == 1

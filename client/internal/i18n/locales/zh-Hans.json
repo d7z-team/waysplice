@@ -262,6 +262,7 @@
   "error.keyChanged": "换钥请导入为新网络",
   "error.keyMismatch": "申请与本机密钥不匹配",
   "error.load": "无法打开应用存储",
+  "error.macInstall": "请打开 DMG，运行 Waysplice.pkg 安装后再连接 VPN。",
   "error.lookup": "查询失败",
   "error.missing": "缺少 %s",
   "error.mode": "未知连接模式",

@@ -262,6 +262,7 @@
   "error.keyChanged": "鍵を変更するには新しいネットワークとしてインポートしてください",
   "error.keyMismatch": "申請がローカルの鍵と一致しません",
   "error.load": "ストレージを開けません",
+  "error.macInstall": "VPN に接続する前に、DMG を開いて Waysplice.pkg からアプリをインストールしてください。",
   "error.lookup": "検索失敗",
   "error.missing": "%s がありません",
   "error.mode": "不明な接続モード",

@@ -1,4 +1,4 @@
-//go:build windows || linux
+//go:build windows || linux || (darwin && !ios)
 
 // Command waysplice-client runs the desktop and Android network client.
 package main

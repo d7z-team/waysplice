@@ -21,7 +21,7 @@ func NewCommand() *cobra.Command {
 	cmd.Long = "Load YAML with inline PEM or local credential paths and run until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
 	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml"
 	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML file")
-	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path")
+	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path (Linux and macOS)")
 	cmd.Flags().BoolVar(&check, "check", false, "validate credential structure and configuration offline")
 	command.Files(cmd, "config", "socket")
 	password.Bind(cmd)

@@ -262,6 +262,7 @@
   "error.keyChanged": "更換金鑰請匯入為新網路",
   "error.keyMismatch": "申請與本機金鑰不符",
   "error.load": "無法開啟應用程式儲存空間",
+  "error.macInstall": "請開啟 DMG，執行 Waysplice.pkg 安裝後再連線至 VPN。",
   "error.lookup": "查詢失敗",
   "error.missing": "缺少 %s",
   "error.mode": "未知的連線模式",

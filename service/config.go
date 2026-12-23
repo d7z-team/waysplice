@@ -55,14 +55,17 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 			return nil, profile, errors.New("vpn manages the interface, route table and socket policy")
 		}
 		c.vpn = true
-		c.Interface.Mode = "tun"
-		switch {
-		case opts.OpenInterface != nil || runtime.GOOS != "linux" && runtime.GOOS != "windows":
-			c.Interface.Mode = "external"
-		case runtime.GOOS == "linux":
-			c.Interface.RouteTable = 31842
-			c.policyMark = 0x5753
-			c.Transport.SocketMark = c.policyMark
+		c.Interface.Mode = "external"
+		if opts.OpenInterface == nil {
+			switch runtime.GOOS {
+			case "darwin", "windows":
+				c.Interface.Mode = "tun"
+			case "linux":
+				c.Interface.Mode = "tun"
+				c.Interface.RouteTable = 31842
+				c.policyMark = 0x5753
+				c.Transport.SocketMark = c.policyMark
+			}
 		}
 	}
 	return c, profile, nil

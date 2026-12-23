@@ -40,6 +40,19 @@ sudo waysplice status
 
 升级时包管理器按各自的配置保护规则处理 `node.yml`。升级后重启服务，使用 systemd 时先执行 `sudo systemctl daemon-reload`。卸载前停止并取消开机启动，凭据和状态目录可用于恢复部署。
 
+## macOS 原生 TUN
+
+在 macOS 13 及以上版本，独立 CLI 位于[本地构建](develop/testing.md#网络客户端)生成的 `macos-arm64.zip`（Apple 芯片）或 `macos-amd64.zip`（Intel）。图形应用使用 [DMG 安装](client.md#macos-安装)。
+
+设置 `interface: {mode: vpn}` 或 `interface: {mode: tun}`，省略接口名，由系统分配 `utunN`。在解压目录运行。
+
+```sh
+./waysplice run --check -c node.yml
+sudo ./waysplice run -c node.yml
+```
+
+导入默认路由时，`utun` 用两条 `/1` 覆盖该地址族，更具体的路由仍优先。与已有路由发生同前缀冲突时启动失败。关闭接口时系统回收关联路由。
+
 ## Windows 原生 TUN
 
 解压[对应架构的 Windows 客户端包](develop/testing.md#网络客户端)，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
@@ -49,19 +62,30 @@ sudo waysplice status
 .\waysplice.exe run -c node.yml
 ```
 
-服务按地址族选择物理默认接口。运行中所选接口或总跃点数变化时，`run` 在清理成功后自动重新选取接口并启动节点。导入默认路由时，若同族物理默认路由的总跃点数不超过 1，需先解决路由冲突再启动。按网络设置 DNS 请用[网络客户端](client.md#vpn-dns)。
+导入默认路由时，若同族物理默认路由的总跃点数不超过 1，需先解决路由冲突再启动。
+
+## 物理出口与断线恢复
+
+导入默认路由时，节点间的外层连接仍需走物理网络。[VPN DNS](client.md#vpn-dns) 由图形客户端设置。
+
+| 平台 | 外层连接与恢复条件 |
+| --- | --- |
+| Linux | `vpn` 自动设置[策略路由](serve-config.md#ip-接口与路由)。手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 绑定网卡，网卡停用、消失或索引变化后按名称重试。 |
+| macOS | `vpn` 和 `tun` 按地址族绑定物理默认接口。接口、网关或路由源地址改变时重新选择。 |
+| Windows | `vpn` 和 `tun` 按地址族绑定物理默认接口。接口或总跃点数改变时重新选择。 |
+
+检测到上述变化后，`run` 关闭节点并重新加载部署。若出口仍不可用，每秒重试一次。设备清理失败时进程报错退出，需检查残留路由和策略规则。
 
 ## 查询正在运行的节点
 
-Linux 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
+Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
 
-从启动日志的 `management socket` 行确认实际路径。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。只有同一有效 UID 的进程可访问。
+从启动日志的 `management socket` 行确认路径。多实例部署时，每个实例使用独立路径，启动和查询时指定相同的 [`--socket`](cli.md#status)。
 
-| 部署方式 | 默认套接字 |
-| --- | --- |
-| Linux 安装包 | `/run/waysplice/waysplice.sock`，以 root 运行 `sudo waysplice status`。 |
-| 源码构建 | 使用绝对路径 `$XDG_RUNTIME_DIR/waysplice.sock`。运行目录未设或非绝对路径时，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。 |
-| 多实例 | 每个实例使用独立路径，启动和查询时指定相同的 [`--socket`](cli.md#status)。 |
+- Linux 安装包默认使用 `/run/waysplice/waysplice.sock`。用 `sudo waysplice status` 查询。
+- 其他构建默认使用 `$XDG_RUNTIME_DIR/waysplice.sock`。若运行目录未设或非绝对路径，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。
+
+套接字的绝对路径在 Linux 上最长 107 字节，在 macOS 上最长 103 字节。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。
 
 ### 读取状态
 
@@ -93,14 +117,14 @@ Linux 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice
 
 无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
 
-以下示例使用安装包的套接字。暂停接纳后等待 `relay.TransitCircuits` 降到零。
+以下命令适用于以 root 运行的 Linux 服务。其他部署将 `sock` 换为日志中的实际路径，以服务用户执行命令。暂停接纳后等待 `relay.Draining` 为真且 `relay.TransitCircuits` 降到零。
 
 ```sh
 sock=/run/waysplice/waysplice.sock
 sudo curl --unix-socket "$sock" http://localhost/paths
 sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
   --data '{"enabled":true}' http://localhost/relay/drain
-sudo waysplice status --json
+sudo waysplice status --socket "$sock" --json
 ```
 
 维护结束后恢复接纳。
@@ -109,10 +133,6 @@ sudo waysplice status --json
 sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
   --data '{"enabled":false}' http://localhost/relay/drain
 ```
-
-## Linux 物理网卡绑定
-
-手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 指定外层网卡。网卡停用、消失或索引变化时，`run` 关闭节点，每秒按名称重试并重新加载部署。若设备清理失败，进程会报错退出，需检查残留路由和策略规则。
 
 ## 自动发现与中继
 
@@ -140,6 +160,12 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 - `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员签名通告的候选。新建连接时通告可能稍晚到达。持续缺少公网映射时，检查 UDP 监听和[端点通告设置](serve-config.md#外层传输与探活)。
 
 在 A 上向 B 发起业务请求，再在 A 上查询 B 的主地址。查看 `destination.preferred_path`，`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
+
+### 跟踪中继路径
+
+原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。在 Linux 上用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。开启 `relay` 的节点即使采用 `interface.mode: none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。
+
+中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
 
 ## 用户态端口映射
 
@@ -192,8 +218,6 @@ dig +tcp @127.0.0.1 -p 1053 example.org
 
 设置 `interface.mode: tun`。进程需要访问 `/dev/net/tun`，并持有所处网络命名空间的 `CAP_NET_ADMIN`。TUN 的双栈地址取自本机授权，成员网段取自集群 CA。进程退出时内核回收接口及其路由。[接口名、MTU 和路由表](serve-config.md#ip-接口与路由)
 
-原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。中继节点设置 `relay: true` 后，即使 `interface.mode` 为 `none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
-
 ### 转发到站点 LAN
 
 先在 CA 和网关授权中许可下游前缀，再由站点网关通告这些网段。
@@ -225,11 +249,11 @@ IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 �
 
 网关须开启 Linux IP 转发，放行对应流量。LAN 主机需有经网关返回成员网段的路由，或在网关配置 SNAT。
 
-### 配置默认路由
+## 配置默认路由
 
 在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
 
-Linux 的 `vpn` 模式自动设置[策略路由](serve-config.md#ip-接口与路由)。以下步骤适用于手动管理的 `tun` 模式。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
+`vpn` 模式自动管理[物理出口](#物理出口与断线恢复)。以下步骤仅适用于 Linux 的 `tun` 模式。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
 
 ```yaml
 interface:
@@ -244,7 +268,7 @@ routes:
     - prefix: "::/0"
 ```
 
-示例中的[物理网卡绑定](#linux-物理网卡绑定)可选。使用时将 `eth0` 换成实际网卡名。
+示例中的[物理网卡绑定](#物理出口与断线恢复)可选。使用时将 `eth0` 换成实际网卡名。
 
 在运行节点的网络命名空间以管理员权限配置策略规则。表号、优先级和 mark 需与已有规则协调。示例为入口所在的物理网段保留主表路由，便于严格 IPv4 反向路径过滤通过校验。其他流量除 mark 42 外先查表 200。
 
@@ -262,10 +286,10 @@ ip -6 route get 2001:db8:99::2
 
 修改 YAML 中的内联 PEM、凭据路径或相应文件。若同时更换私钥口令，先核对[口令来源与重启要求](cli.md#密钥口令)。所有文件就位后再重载。
 
-凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。某项失败时，其他已应用的更改仍然有效。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。
+凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。某项失败时，其他已应用的更改仍然有效。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。下例沿用[本机管理接口](#unix-http-api)的 `sock`。
 
 ```sh
-sudo curl --unix-socket /run/waysplice/waysplice.sock -X POST http://localhost/reload
+sudo curl --unix-socket "$sock" -X POST http://localhost/reload
 ```
 
 | 响应字段 | 处理方式 |

@@ -30,10 +30,7 @@ func listen() (net.Listener, func(), error) {
 	return l, func() {}, err
 }
 
-func elevate(ctx context.Context, dir, addr string) (int, func(), error) {
-	if err := ctx.Err(); err != nil {
-		return 0, nil, err
-	}
+func elevate(exe, addr string) (func(net.Conn) bool, func(), error) {
 	// SEE_MASK_NOCLOSEPROCESS keeps the elevated process handle for authentication.
 	type shellExecuteInfo struct {
 		size, mask                        uint32
@@ -47,20 +44,20 @@ func elevate(ctx context.Context, dir, addr string) (int, func(), error) {
 	}
 	info := shellExecuteInfo{
 		mask: 0x40 | 0x100, verb: windows.StringToUTF16Ptr("runas"),
-		file:       windows.StringToUTF16Ptr(filepath.Join(dir, "waysplice-vpn.exe")),
+		file:       windows.StringToUTF16Ptr(filepath.Join(filepath.Dir(exe), "waysplice-vpn.exe")),
 		parameters: windows.StringToUTF16Ptr(addr + " " + strconv.Itoa(os.Getpid())),
 	}
 	info.size = uint32(unsafe.Sizeof(info))
 	ok, _, err := windows.NewLazySystemDLL("shell32.dll").NewProc("ShellExecuteExW").Call(uintptr(unsafe.Pointer(&info)))
 	if ok == 0 {
-		return 0, nil, err
+		return nil, nil, err
 	}
 	pid, err := windows.GetProcessId(info.process)
 	if err != nil {
 		_ = windows.CloseHandle(info.process)
-		return 0, nil, err
+		return nil, nil, err
 	}
-	return int(pid), func() {
+	return func(c net.Conn) bool { return verifiedHelper(c, int(pid)) }, func() {
 		_, _ = windows.WaitForSingleObject(info.process, windows.INFINITE)
 		_ = windows.CloseHandle(info.process)
 	}, nil

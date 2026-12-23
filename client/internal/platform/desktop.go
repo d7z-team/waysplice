@@ -1,4 +1,4 @@
-//go:build (linux && !android) || windows
+//go:build (linux && !android) || windows || (darwin && !ios)
 
 package platform
 
@@ -82,7 +82,10 @@ func connectHelper(ctx context.Context) (net.Conn, <-chan struct{}, error) {
 	}
 	defer cleanup()
 	defer listener.Close()
-	pid, wait, err := elevate(ctx, filepath.Dir(exe), listener.Addr().String())
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	verify, wait, err := elevate(exe, listener.Addr().String())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -100,7 +103,7 @@ func connectHelper(ctx context.Context) (net.Conn, <-chan struct{}, error) {
 	if err != nil {
 		return nil, nil, i18n.Problem{Code: "error.vpnStart"}
 	}
-	if !verifiedHelper(conn, pid) {
+	if !verify(conn) {
 		_ = conn.Close()
 		return nil, nil, i18n.Problem{Code: "error.vpnIdentity"}
 	}

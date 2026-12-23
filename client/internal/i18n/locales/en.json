@@ -268,6 +268,7 @@
   "error.keyChanged": "Import as a new network to change keys",
   "error.keyMismatch": "Request does not match the local key",
   "error.load": "Cannot open app storage",
+  "error.macInstall": "Open the DMG and run Waysplice.pkg to install the app before connecting to the VPN.",
   "error.lookup": "Lookup failed",
   "error.missing": "Missing %s",
   "error.mode": "Unknown connection mode",

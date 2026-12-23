@@ -1,4 +1,4 @@
-//go:build (linux && !android) || windows
+//go:build (linux && !android) || windows || (darwin && !ios)
 
 // Command waysplice-vpn hosts the node for one authenticated desktop session.
 package main

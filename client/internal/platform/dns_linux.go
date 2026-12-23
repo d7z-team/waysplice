@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -41,13 +40,7 @@ func resolved(ctx context.Context) dbus.BusObject {
 func uplinkDNS(parent context.Context) ([]netip.AddrPort, error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
-	var servers []netip.AddrPort
-	add := func(ip netip.Addr) {
-		ap := netip.AddrPortFrom(ip, 53)
-		if (ip.IsGlobalUnicast() || ip.Is6() && ip.IsLinkLocalUnicast() && ip.Zone() != "") && !slices.Contains(servers, ap) {
-			servers = append(servers, ap)
-		}
-	}
+	var servers resolverList
 	if manager := resolved(ctx); manager != nil {
 		var value dbus.Variant
 		if err := manager.CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, resolveManager, "DNS").Store(&value); err != nil {
@@ -70,12 +63,8 @@ func uplinkDNS(parent context.Context) ([]netip.AddrPort, error) {
 			}) {
 				continue
 			}
-			ip, ok := netip.AddrFromSlice(s.Address)
-			if ok {
-				if ip.Is6() && ip.IsLinkLocalUnicast() && s.Index > 0 {
-					ip = ip.WithZone(strconv.Itoa(int(s.Index)))
-				}
-				add(ip)
+			if ip, ok := netip.AddrFromSlice(s.Address); ok {
+				servers.add(ip, int(s.Index))
 			}
 		}
 		if len(servers) > 0 {
@@ -93,7 +82,7 @@ func uplinkDNS(parent context.Context) ([]netip.AddrPort, error) {
 		fields := strings.Fields(line)
 		if len(fields) >= 2 && fields[0] == "nameserver" {
 			if addr, e := netip.ParseAddr(fields[1]); e == nil {
-				add(addr)
+				servers.add(addr, 0)
 			}
 		}
 	}

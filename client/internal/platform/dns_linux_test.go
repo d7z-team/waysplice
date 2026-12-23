@@ -5,21 +5,15 @@ package platform
 import (
 	"context"
 	"errors"
-	"net"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
-	"syscall"
 	"testing"
-	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/dns/dnsmessage"
 )
 
 type linkManager struct {
@@ -76,64 +70,4 @@ esac
 	require.Equal(t, "nameserver 10.13.0.200\nnameserver fd13::2\nsearch corp.example lab.example\n", string(data))
 	require.NoError(t, undo())
 	require.NoFileExists(t, path+".state")
-}
-
-func TestUplinkResolution(t *testing.T) {
-	target, err := net.Listen("tcp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer target.Close()
-	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-	require.NoError(t, err)
-	defer server.Close()
-	addr := server.LocalAddr().(*net.UDPAddr).AddrPort()
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			n, peer, err := server.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			var query dnsmessage.Message
-			if query.Unpack(buf[:n]) != nil || len(query.Questions) != 1 {
-				continue
-			}
-			q := query.Questions[0]
-			query.Response = true
-			query.RecursionAvailable = true
-			if q.Type == dnsmessage.TypeA && q.Name.String() == "crl.example." {
-				query.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, Type: q.Type}, Body: &dnsmessage.AResource{A: [4]byte{127, 0, 0, 1}}}}
-			}
-			raw, e := query.Pack()
-			if e == nil {
-				_, _ = server.WriteToUDP(raw, peer)
-			}
-		}
-	}()
-	var queries, connects atomic.Int32
-	d := &net.Dialer{Control: func(_, address string, _ syscall.RawConn) error {
-		switch address {
-		case addr.String():
-			queries.Add(1)
-		case target.Addr().String():
-			connects.Add(1)
-		default:
-			return errors.New("unexpected uplink " + address)
-		}
-		return nil
-	}}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	lookup := physicalResolver([]netip.AddrPort{addr})
-	_, port, err := net.SplitHostPort(target.Addr().String())
-	require.NoError(t, err)
-	conn, err := lookup.dialTCP(ctx, d, "tcp4", net.JoinHostPort("crl.example", port))
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
-	count := queries.Load()
-	require.Positive(t, count)
-	conn, err = lookup.dialTCP(ctx, d, "tcp4", target.Addr().String())
-	require.NoError(t, err)
-	require.NoError(t, conn.Close())
-	require.Equal(t, count, queries.Load())
-	require.EqualValues(t, 2, connects.Load())
 }

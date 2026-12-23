@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/service/internal/localsocket"
+	"gopkg.d7z.net/waysplice/internal/localsocket"
 )
 
 // Package builds can set defaultSocketPath with a linker flag.
@@ -34,7 +34,7 @@ func DefaultSocket() string {
 	return filepath.Join(dir, "waysplice.sock")
 }
 
-// Client manages a running service on a private Linux Unix socket.
+// Client manages a running service on a private Unix socket.
 // The zero value uses DefaultSocket. A Client is safe for concurrent use.
 type Client struct{ SocketPath string }
 

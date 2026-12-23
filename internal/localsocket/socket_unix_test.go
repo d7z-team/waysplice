@@ -1,16 +1,25 @@
+//go:build (linux && !android) || (darwin && !ios)
+
 package localsocket
 
 import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestStatusListenerRestarts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "run", "waysplice.sock")
+	t.Setenv("GOTMPDIR", "/tmp")
+	dir := filepath.Join(t.TempDir(), "run")
+	path := filepath.Join(dir, strings.Repeat("x", len(unix.RawSockaddrUnix{}.Path)-len(dir)-2))
+	_, err := Listen(path + "x")
+	require.ErrorContains(t, err, "path exceeds")
+	require.NoDirExists(t, dir)
 	l, err := Listen(path)
 	require.NoError(t, err)
 	socketInfo, err := os.Stat(path)
@@ -33,7 +42,7 @@ func TestStatusListenerRestarts(t *testing.T) {
 	l, err = Listen(path)
 	require.NoError(t, err)
 	defer l.Close()
-	info, err := os.Stat(filepath.Dir(path))
+	info, err := os.Stat(dir)
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o700), info.Mode().Perm())
 }

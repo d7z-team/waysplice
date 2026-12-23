@@ -29,7 +29,7 @@ return svc.Wait()
 - 主动关闭成功返回 `nil`。取消原因或运行故障可与清理错误同时返回。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败，再决定是否重试。若只遇到 `service.ErrInterfaceUnavailable`，待物理网络可用后重新调用 `service.Start`，获取当前网卡和路由。
 - `Reload(ctx)` 的 `ctx` 限制排队时间。重载开始后使用服务自身的 context，调用方等待它完成。调用成功后仍需检查报告中的 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
-Linux 上可通过 [localapi.Client](../service/localapi) 调用独立进程的[管理接口](serve.md#unix-http-api)。零值使用 `localapi.DefaultSocket()`，需要时设置 `SocketPath` 指向[实际套接字](serve.md#查询正在运行的节点)。
+在 Linux 和 macOS 上，用 `service.Options.SocketPath` 指定绝对路径可开启[本机管理接口](serve.md#unix-http-api)。同一用户的其他进程用 [`localapi.Client`](../service/localapi) 访问。客户端零值使用 `localapi.DefaultSocket()`，自定义路径时给 `Client.SocketPath` 传入[相同路径](serve.md#查询正在运行的节点)。
 
 ### 内存部署
 
@@ -70,8 +70,8 @@ return service.Check(ctx, "", opts)
 | `service.Options` 回调 | 宿主职责 |
 | --- | --- |
 | `OpenInterface` | `external` 模式必须提供此回调。`vpn` 模式可用它替代原生 TUN。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
-| `ConfigureLink` | Linux 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
-| `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 `transport.interface` 和 `transport.socket_mark` 互斥，包括 Linux 原生 VPN 自动设置的 mark。 |
+| `ConfigureLink` | Linux、macOS 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
+| `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 Linux 的 `transport.interface`、`transport.socket_mark` 及原生 `vpn` 自动设置的 mark 互斥。在 macOS 和 Windows 上使用原生 TUN 时，传入此回调即由宿主接管物理出口选择和变化检测。 |
 | `DialTCP` | 覆盖外层 TCP 拨号。使用传入的拨号器保留套接字策略，域名解析也应走物理网络。 |
 
 `OpenInterface` 的每次读写传递一个以 IP 头开头的完整包。设备须支持并发写和关闭，`Close` 必须能唤醒阻塞的读写。成功返回后由服务关闭设备，失败时由宿主清理资源。Android 宿主可包装 VPN 文件描述符，并用 `VpnService.protect` 排除外层连接。[接口定义](../service/service.go)
@@ -263,11 +263,15 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | --- | --- |
 | 完整 IP 包 | `OpenIPPort`。关注入队与异步提交两阶段的结果。[示例](../example_test.go) |
 | Android 或 iOS 系统 VPN | `service.Options.OpenInterface`。[宿主接口](#接入宿主-vpn-接口) |
-| Linux 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时检查 `device.Close()` 返回的清理错误。[TUN 示例](../examples/tun/main.go) |
+| Linux、macOS 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时检查 `device.Close()` 返回的清理错误。[TUN 示例](../examples/tun/main.go) |
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
 
-使用原生 TUN 时，宿主负责为外层套接字保留物理路径。Linux 的 `waysplicetun.Options.PolicyMark` 非零时须指定独立的 `RouteTable`，并给外层套接字设置相同的 mark。Windows 需要管理员权限及与可执行文件同目录的 `wintun.dll`。
+直接调用 `waysplicetun.Open` 时，宿主负责为外层套接字保留物理路径。[物理出口自动管理](serve.md#物理出口与断线恢复)由 `service` 提供。
+
+- [Linux](serve.md#linux-主机与站点网关) 需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`。`waysplicetun.Options.PolicyMark` 非零时须指定独立的 `RouteTable`，并给外层套接字设置相同的 mark。
+- [macOS](serve.md#macos-原生-tun) 需要 root 权限，留空 `waysplicetun.Options.Name`。
+- [Windows](serve.md#windows-原生-tun) 需要管理员权限及与可执行文件同目录的 `wintun.dll`。
 
 `Options.MaxIPSize` 默认为 65535，范围 1280 至 65535 字节。用 `node.LinkMTU(0)` 取得默认接口 MTU，用 `RecommendedMTU` 估算指定路径的 MTU。静态网关表由 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建。
 

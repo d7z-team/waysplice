@@ -30,6 +30,8 @@ func (l *nativeLink) Close() error {
 
 // Options describes a host interface and its downstream gateways.
 type Options struct {
+	// Name defaults to waysplice0 on Linux and Windows. Leave it empty on
+	// macOS so the kernel can allocate a utun interface.
 	Name      string
 	Configure ConfigureLink
 	MTU       uint32

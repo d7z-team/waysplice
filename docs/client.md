@@ -1,16 +1,25 @@
 # 网络客户端
 
-Waysplice 在 Linux、Windows 和 Android 上一次连接一个网络。需要让系统应用直接访问集群地址时选 **VPN**，只访问指定 TCP 或 UDP 服务时选 **端口转发**。[从源码构建](develop/testing.md#网络客户端) · [独立运行节点](serve.md)
+Waysplice 在 Linux、macOS、Windows 和 Android 上一次连接一个网络。需要让系统应用直接访问集群地址时选 **VPN**，只访问指定 TCP 或 UDP 服务时选 **端口转发**。[从源码构建](develop/testing.md#网络客户端) · [独立运行节点](serve.md)
 
 ## 安装与权限
 
 | 平台 | 安装与连接 |
 | --- | --- |
 | Linux | 将 `waysplice-client` 和 `waysplice-vpn` 放在同一管理员维护的目录。普通用户启动前者。VPN 通过 `pkexec` 授权，需 Polkit 认证代理和 `/dev/net/tun`。 |
+| macOS 13 及以上 | Apple 芯片选 `macos-arm64.dmg`，Intel 选 `macos-amd64.dmg`。[安装与授权](#macos-安装) |
 | Windows | 按处理器架构将完整 ZIP 解压到管理员维护的目录，保留同目录的 `wintun.dll`。运行 `waysplice-client.exe`，连接 VPN 时批准 UAC。 |
 | Android 8.0 及以上 | 按设备架构安装 `arm64-v8a` 或 `x86_64` APK。连接 VPN 时按系统提示授权。 |
 
 端口转发使用普通应用权限。Linux 桌面菜单使用包内的 `waysplice.desktop` 和 `waysplice.svg`，分别安装到 `~/.local/share/applications/` 和 `~/.local/share/icons/hicolor/scalable/apps/`，并将 `waysplice-client` 所在目录加入桌面会话的 PATH。
+
+### macOS 安装
+
+从 GitHub Actions 的 Test 构建产物下载对应架构的 DMG。打开映像，双击 `Waysplice.pkg` 并按提示授权。安装器会将应用放到 `/Applications`，同时设置 VPN 辅助程序的权限。安装后推出映像，从“应用程序”打开 Waysplice。
+
+连接 VPN 时按系统提示授权，断开后辅助程序退出。macOS 15 起如系统询问，请允许访问本地网络。
+
+当前安装包未经 Developer ID 签名和公证，系统可能阻止打开。独立 CLI 见 [macOS 节点部署](serve.md#macos-原生-tun)。
 
 ### Android 后台运行
 
@@ -31,7 +40,7 @@ VPN 和端口转发共用 **应用设置 → 后台运行**。手动连接进入
 
 中文、日语和韩语界面优先使用对应地区的系统字体。桌面端若字形有误，安装对应地区的 Noto Sans CJK 或思源黑体后重启客户端。
 
-界面跟随系统明暗模式。Android 12 起使用动态配色，Windows 和支持的 Linux 桌面使用系统强调色。
+界面跟随系统明暗模式。Android 12 起使用动态配色，macOS、Windows 和支持的 Linux 桌面使用系统强调色。
 
 ## CA 与证书
 
@@ -87,7 +96,7 @@ VPN 和端口转发共用 **应用设置 → 后台运行**。手动连接进入
 | 更新网络设置 | 选择网络 **⋮ → 更新配置**，核对部署变更，可同时换证。 |
 | 只换证书 | 选择 **身份与授权 → 替换证书**。用换证 YAML 更新两条链，或选“分别导入证书”更新其中一条或两条。未选择的链和网络设置保持原样。 |
 
-首次导入时，通过独立渠道核对整张根证书的 SHA-256 指纹，检查静态入口、监听范围、中继、默认路由、转发目标和防火墙。桌面端用 `Ctrl+N` 创建申请，`Ctrl+I` 导入完整配置。
+首次导入时，通过独立渠道核对整张根证书的 SHA-256 指纹，检查静态入口、监听范围、中继、默认路由、转发目标和防火墙。桌面端用 `Ctrl+N` 创建申请，`Ctrl+I` 导入完整配置。macOS 将 `Ctrl` 换为 `⌘`。
 
 重复导入时可直接打开已有网络。更新和换证保留本机密钥、双栈主地址、根证书和集群 CA。携带私钥时须提供完整配置，且私钥与本机一致。换证前检查新授权能否覆盖本机通告的网段和任播地址。新增分组在重新握手后生效。
 
@@ -100,6 +109,7 @@ VPN 和端口转发共用 **应用设置 → 后台运行**。手动连接进入
 | 平台 | 默认位置 |
 | --- | --- |
 | Linux | `$XDG_CONFIG_HOME/waysplice`，通常为 `~/.config/waysplice` |
+| macOS | `~/Library/Application Support/waysplice` |
 | Windows | `%AppData%\waysplice` |
 | Android | 应用私有目录下的 `files/waysplice` |
 
@@ -145,7 +155,7 @@ VPN 和端口转发共用 **应用设置 → 后台运行**。手动连接进入
 - **VPN** 将成员网段、任播池和接收的路由安装到系统。导入 `0.0.0.0/0` 或 `::/0` 前确认已部署[默认网关](serve.md#配置默认路由)，否则该地址族的流量可能中断。
 - **端口转发** 只在用户态网络栈中选路。“本机 → Mesh”默认监听回环地址，例如将 `127.0.0.1:8080` 转到 `10.13.0.6:80`。绑定其他本机地址可能允许外部访问。“Mesh → 本机”向获准的成员开放目标服务。指定监听 IP 后可自动分配端口，双栈主地址同时监听需指定固定端口。连接后可在首页复制实际地址。[规则与端口冲突](serve-config.md#端口转发)
 
-Linux VPN 自动设置[策略路由](serve-config.md#ip-接口与路由)。Windows 使用 Wintun 并将外层连接绑定到物理接口。Android 由系统 VPN 服务排除外层连接。
+[桌面端](serve.md#物理出口与断线恢复)和 Android 系统 VPN 服务会将节点间的外层连接保留在物理网络上。
 
 ### VPN DNS
 
@@ -153,7 +163,7 @@ Linux VPN 自动设置[策略路由](serve-config.md#ip-接口与路由)。Windo
 
 用中英文逗号或空白批量粘贴，用上下箭头调整顺序。改值时先删除再添加。“系统默认”清空两项。
 
-DNS 随 VPN 接口应用和撤销。Linux 优先用 systemd-resolved，设置默认查询路由 `~.`，也支持 resolvconf。Windows 设置网卡 DNS，Android 使用系统 VPN 接口。多网卡策略、私人 DNS 和应用内加密 DNS 都可能影响实际解析。
+DNS 随 VPN 接口应用和撤销。Linux 优先用 systemd-resolved，设置默认查询路由 `~.`，也支持 resolvconf。macOS 注册临时系统解析器，Windows 设置网卡 DNS，Android 使用系统 VPN 接口。多网卡策略、私人 DNS 和应用内加密 DNS 都可能影响实际解析。
 
 ## 连接路径和路由
 

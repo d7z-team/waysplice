@@ -83,7 +83,7 @@ package:
 	rm -rf build/packages; \
 	mv "$$stage/packages" build/packages
 
-.PHONY: logos client-linux client-windows client-android
+.PHONY: logos client-linux client-windows client-macos client-android
 
 logos:
 	rsvg-convert -w 512 -h 512 logos/waysplice.svg -o logos/waysplice.png
@@ -97,6 +97,9 @@ client-linux:
 
 client-windows:
 	bash client/windows.sh
+
+client-macos:
+	VERSION="$(VERSION)" bash client/macos.sh
 
 client-android:
 	bash client/android/build.sh

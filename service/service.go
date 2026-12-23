@@ -9,15 +9,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"path/filepath"
-	"runtime"
 	"sync"
 	"syscall"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/ipdevice"
-	"gopkg.d7z.net/waysplice/service/internal/localsocket"
+	"gopkg.d7z.net/waysplice/internal/localsocket"
 	"gopkg.d7z.net/waysplice/service/localapi"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 	"gopkg.d7z.net/waysplice/waysplicetun"
@@ -35,8 +33,10 @@ type Options struct {
 	DialTCP func(context.Context, *net.Dialer, string, string) (net.Conn, error)
 	// ConfigureLink applies host settings to a native TUN device.
 	ConfigureLink waysplicetun.ConfigureLink
-	SocketPath    string
-	Diagnostics   io.Writer
+	// SocketPath enables local management at this absolute Unix socket path,
+	// overriding the YAML management setting on Linux and macOS.
+	SocketPath  string
+	Diagnostics io.Writer
 	// OpenInterface is required for external mode in standalone YAML.
 	// In vpn mode it replaces the native TUN device.
 	// Each Read or Write transfers one IP datagram without a link header. Close
@@ -44,7 +44,8 @@ type Options struct {
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
 	// SocketControl runs before binding physical listeners or dialing physical TCP,
 	// CRL and OCSP endpoints, and their DNS servers. It is mutually exclusive with
-	// transport.socket_mark and transport.interface.
+	// transport.socket_mark and transport.interface. On macOS and Windows it
+	// replaces automatic uplink binding and change detection for native TUN.
 	SocketControl func(network, address string, conn syscall.RawConn) error
 }
 
@@ -143,6 +144,13 @@ func (s *Service) Close() error {
 	return s.Wait()
 }
 
+func (c *config) managementSocket() string {
+	if c.Management && c.host.SocketPath == "" {
+		return localapi.DefaultSocket()
+	}
+	return c.host.SocketPath
+}
+
 func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *trustPolicy, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, nil, err
@@ -155,13 +163,10 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 			return nil, nil, err
 		}
 	}
-	opts := c.host
-	management := c.Management || opts.SocketPath != ""
-	if management && runtime.GOOS != "linux" {
-		return nil, nil, errors.New("local management requires Linux")
-	}
-	if opts.SocketPath != "" && !filepath.IsAbs(opts.SocketPath) {
-		return nil, nil, errors.New("management socket requires an absolute path")
+	if path := c.managementSocket(); path != "" {
+		if err := localsocket.CheckPath(path); err != nil {
+			return nil, nil, err
+		}
 	}
 	revoked := new(trustPolicy)
 	if _, err := revoked.load(c.settings); err != nil {
@@ -268,11 +273,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		s.forwards = append(s.forwards, forward.status)
 		logger.Printf("forward %s %s -> %s", b.Protocol, forward.status.Listen, b.Target)
 	}
-	if c.Management || opts.SocketPath != "" {
-		path := opts.SocketPath
-		if path == "" {
-			path = localapi.DefaultSocket()
-		}
+	if path := c.managementSocket(); path != "" {
 		l, err := localsocket.Listen(path)
 		if err != nil {
 			return fmt.Errorf("management %s: %w", path, err)
