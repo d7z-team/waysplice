@@ -250,9 +250,9 @@ func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
 	n := p.node
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for peer, q := range p.queues {
-		p.reconcileQueueLocked(peer)
-		if p.queues[peer] == nil {
+	for peer := range p.queues {
+		q, _ := p.reconcileQueueLocked(peer)
+		if q == nil {
 			continue
 		}
 		if n.peerPathModeLocked(peer) == Blocked || expiredPeers[peer] && n.peers[peer] == nil {

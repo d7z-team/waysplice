@@ -351,7 +351,7 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro l
 	if n.policy.Load() != p || n.peerPathOverrides[peer] == Blocked {
 		return false
 	}
-	bound, _ := n.deliveryInstanceLocked(peer)
+	bound := n.deliveryTargetLocked(peer).instance
 	if peer == n.id {
 		bound = n.instance
 	}

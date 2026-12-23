@@ -1,6 +1,6 @@
 # 集群地址与 IP 交付
 
-集群 CA 声明成员子网、下游路由上限和服务地址池。每个成员通过节点公钥认证，集群授权叶证书指定其一对主地址。节点通过已有邻居发现成员。宿主可显式配置远端网关、VIP 和组订阅，也可启用自动发现，采用本机策略允许的签名通告。下面的示例用三个节点验证广播、组播和任播交付。[示例源码](../examples/addressing/main.go)
+集群 CA 声明成员网段、下游路由范围和任播地址池。成员授权指定一对主地址。宿主可显式指定网关和任播成员，也可按本机策略采用签名通告。[三节点示例](../examples/addressing/main.go)演示广播、组播和任播交付。
 
 ```sh
 go run ./examples/addressing
@@ -60,7 +60,9 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 `Via` 指定网关的集群主地址，可与目的地址跨族。固定规则约束出站、回包和宿主显式选择的下一跳。入站仍需检查来源授权，限制入站网关另用 `Options.InboundPolicy`。
 
-自动选择时，新流优先最长匹配，等长候选按流哈希选择。活动流沿用有效绑定，回包优先经入站网关。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。空闲绑定会过期，表满时已有绑定继续生效。[发送与排队](integration.md#ip-收发与网关)
+自动选路先为流选择网关或任播成员。新流优先匹配最长前缀，等长候选按流哈希选择。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。已有流沿用有效绑定，尚未绑定的回程可沿用入站网关。空闲绑定会过期，表满时保留已有绑定。
+
+成员确定后，节点在[发包时选择到该成员的路径](integration.md#选择直连或中继)。同一条流可随路径健康度变化切换直连或中继。
 
 ## 下一跳与回程
 
@@ -75,13 +77,15 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 并复核所选成员的授权。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给[自动选路](#自动选路)。其他错误直接返回。回调返回零 ID 且无错误时，写入失败并返回 `ErrNextHopRequired`。
 
-网关的 `RoutedPrefixes` 同时批准目的和源地址。例如获准 `0.0.0.0/0` 的网关也能代表某个站点 /24 发包。用 `DownstreamGateway(dst)` 查看规则与候选，用 `RefreshIP(ctx, dst)` 查询新网关。[双出口示例](../examples/gateway/main.go) · [发送结果](integration.md#ip-收发与网关)
+网关的 `RoutedPrefixes` 同时批准目的和源地址。例如获准 `0.0.0.0/0` 的网关也能代表某个站点 /24 发包。
+
+`DownstreamGateway(dst)` 从本机视图返回匹配的导入规则和一个候选网关。要主动查找网关，用 `RefreshIP(ctx, dst)`。要确认某个包选中了哪个成员，查看 [`ObserveTransmit`](integration.md#ip-收发与网关) 的 `Peer`。[双出口示例](../examples/gateway/main.go)
 
 ## 任播服务
 
 例如 `10.13.0.2` 和 `10.13.0.3` 共同提供 `10.13.0.200`。两个节点各自取得该 VIP 的授权，再在 `Member.AnycastIPs` 中启用。回包可以用该 VIP 作源，接收端仍校验拓扑和授权。拥有默认路由的网关也须单独取得 VIP 授权。
 
-有状态服务由宿主为每条 TCP 连接绑定服务成员的 `PeerID`。定向探测时向该成员的 VIP 和业务端口发起请求。计划排空时，新连接改选其他成员，旧连接保留绑定和 VIP 授权直至结束。紧急撤权时从显式拓扑撤回该成员的 VIP，端口会清理失权的等待包。[TCP 排空示例](../examples/anycast/main.go)
+需要主动排空有状态服务时，宿主可为每条 TCP 连接指定服务成员的 `PeerID`。新连接改选其他成员，旧连接保留绑定和 VIP 授权直至结束。紧急撤权时从显式拓扑撤回该成员的 VIP，端口会清理失权的等待包。[TCP 排空示例](../examples/anycast/main.go)
 
 ```sh
 go run ./examples/anycast

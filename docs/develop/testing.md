@@ -1,16 +1,16 @@
 # 构建、测试与故障重放
 
-在仓库根目录按[验证约定](../../AGENTS.md#验证)运行 [Makefile](../../Makefile) 目标。单独复现网络问题时可选以下命令。
+常规检查见[验证约定](../../AGENTS.md#验证)。在仓库根目录按场景运行以下命令。重放故障时将 `-seed` 的值换成日志中的种子。
 
 ```sh
 go test -race -count=1 -run '^TestNAT' ./e2e
-go test -race -count=1 ./e2e -args -portshare
+go test -race -count=1 ./e2e -args -extended -portshare
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 go test -count=1 -run '^TestRelay(Capacity|Scale)$' . -args -full-relay-capacity -relay-scale
 go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 ```
 
-[`BenchmarkMeshIP`](../../mesh_test.go) 的 `tcp-burst32` 按每批 32 个 1300 字节包统计，其余场景按单个 1 KiB 包统计。P95 和 P99 取最近至多 65,536 个样本。
+[`BenchmarkMeshIP`](../../mesh_test.go) 测量从写入到对端接收的耗时。`tcp-burst32` 按整批 32 个包统计，其余场景按单包统计。
 
 [共享 UDP 队列模糊测试](../../.github/workflows/fuzz.yml)仅在 GitHub Actions 手动触发，作业上限为一小时。
 
@@ -29,13 +29,13 @@ GOWORK="$work/go.work" make race
 
 ## CLI 构建与打包
 
-- `make build` 生成 `build/waysplice`。
+- `make build` 生成 `build/waysplice`。本地运行示例时，可在仓库根目录用 `export PATH="$PWD/build:$PATH"` 将它加入当前终端的搜索路径。
 - `make package` 输出 Linux 包和校验和到 `build/packages/`。`make cli-assets` 单独生成补全与手册。
 - 解压[发布源码包](../../.github/workflows/packages.yml)后用 `go build -mod=vendor ./cmd/waysplice` 离线构建。
 
 ## 网络客户端
 
-桌面包输出到 `build/client/`。macOS 的 [DMG](../client.md#macos-安装) 和[含 CLI 的 ZIP](../serve.md#macos-原生-tun) 可用 `VERSION=X.Y.Z` 指定版本。
+[桌面包](../../Makefile)输出到 `build/client/`。macOS 的 [DMG](../client.md#macos-安装) 和[含 CLI 的 ZIP](../serve.md#macos-原生-tun) 可用 `VERSION=X.Y.Z` 指定版本。
 
 | 构建目标 | 环境 |
 | --- | --- |

@@ -102,7 +102,7 @@ func (n *Node) idleSessionLocked(now time.Time) *session {
 	return oldest
 }
 
-func (s *session) cost() time.Duration {
+func (s *session) pathCost() time.Duration {
 	s.healthMu.Lock()
 	defer s.healthMu.Unlock()
 	rtt, jitter := s.rtt, s.jitter
@@ -126,27 +126,30 @@ func (s *session) cost() time.Duration {
 	return base
 }
 
-func (n *Node) preferredSession(peer PeerID, direct bool) *session {
+func (n *Node) preferredSession(peer PeerID, directOnly bool) *session {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.preferredSessionLocked(n.peers[peer], direct, nil)
+	return n.preferredSessionLocked(n.peers[peer], directOnly, nil)
 }
 
 // preferredSessionLocked applies health scores and hysteresis without changing the selection.
-func (n *Node) preferredSessionLocked(paths *peerPaths, direct bool, packet *innerPacket) *session {
+func (n *Node) preferredSessionLocked(paths *peerPaths, directOnly bool, packet *innerPacket) *session {
 	if paths == nil {
 		return nil
 	}
 	var best *session
 	var lowest, activeCost time.Duration
 	for _, s := range paths.sessions {
-		if s.closed.Load() || direct && len(s.path) > 0 || !n.sessionAllowedLocked(s) {
+		if s.closed.Load() || directOnly && len(s.path) > 0 || !n.sessionAllowedLocked(s) {
 			continue
 		}
 		if packet != nil && !packet.authorizedOn(n, s.localIdentity, s.remoteIdentity) {
 			continue
 		}
-		cost := s.cost()
+		if len(paths.sessions) == 1 {
+			return s
+		}
+		cost := s.pathCost()
 		if s == paths.active {
 			activeCost = cost
 		}
@@ -154,7 +157,7 @@ func (n *Node) preferredSessionLocked(paths *peerPaths, direct bool, packet *inn
 			best, lowest = s, cost
 		}
 	}
-	if !direct && activeCost > 0 && activeCost <= lowest+lowest/5 {
+	if !directOnly && activeCost > 0 && activeCost <= lowest+lowest/5 {
 		return paths.active
 	}
 	return best

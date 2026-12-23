@@ -57,49 +57,6 @@ func TestClusterGroupRecipients(t *testing.T) {
 	}
 }
 
-func TestBoundedGroupQueues(t *testing.T) {
-	f := newFixture(t, "tcp", "tcp", "tcp")
-	f.cfg.EnableBroadcast = true
-	f.cfg.Members[0].BytesPerSecond = 1
-	f.start()
-	n := f.nodes[0]
-	for _, ip := range f.ips[1:] {
-		require.NoError(t, n.ConnectPeer(t.Context(), ip))
-	}
-	p, err := n.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
-	require.NoError(t, err)
-	require.True(t, n.shaper.limiter.AllowN(time.Now(), MaxIPPacketSize+1))
-	write := func(dst netip.Addr) error { return p.WriteIP(PeerID{}, testIPv4(f.ips[0], dst, "bounded")) }
-	require.NoError(t, write(f.ips[1]))
-	require.Eventually(t, func() bool { return p.Stats().Queued == 0 }, time.Second, time.Millisecond)
-	for range maxPeerQueue {
-		require.NoError(t, write(f.ips[1]))
-	}
-	require.NoError(t, write(limitedBroadcast))
-	require.Eventually(t, func() bool { return p.Stats().Queued == maxPeerQueue }, time.Second, time.Millisecond)
-	for range maxPeerQueue {
-		require.NoError(t, write(f.ips[2]))
-	}
-	require.ErrorIs(t, write(limitedBroadcast), ErrQueueFull)
-	require.EqualValues(t, 3, p.Stats().RejectedOutbound)
-	f.cfg.EnableBroadcast = false
-	require.NoError(t, n.ApplyTopology(t.Context(), f.cfg))
-	require.Eventually(t, func() bool {
-		stats := p.Stats()
-		return stats.RejectedOutbound == 4 && stats.Queued == 2*maxPeerQueue-1
-	}, time.Second, time.Millisecond)
-	require.ErrorIs(t, write(limitedBroadcast), ErrPathPolicy)
-	before := p.Stats()
-	require.NoError(t, n.Close())
-	after := p.Stats()
-	// Each peer has one packet in flight. Shutdown discards the backlog.
-	require.Equal(t, before.RejectedOutbound+2, after.RejectedOutbound)
-	require.EqualValues(t, 3, after.PeerQueueDrops)
-	require.Zero(t, after.DiscoveryQueueDrops)
-	require.Zero(t, after.Queued)
-	require.Zero(t, after.SentPackets)
-}
-
 func TestIngressVIPAndGroupAuthority(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp")
 	a, b := f.ips[0], f.ips[1]

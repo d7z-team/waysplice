@@ -53,6 +53,7 @@ func TestPrimaryPathPolicy(t *testing.T) {
 	path, found := a.PreferredPath(b.ID())
 	require.True(t, found)
 	require.Equal(t, []PeerID{a.ID(), h.ID(), b.ID()}, path.Circuit)
+	require.Nil(t, a.preferredSession(b.ID(), true), "a relay circuit cannot serve as a direct hop")
 	id, configured, effective := a.PeerPathPolicyByIP(bMember.IPv6)
 	require.Equal(t, b.ID(), id)
 	require.Equal(t, RelayOnly, configured)

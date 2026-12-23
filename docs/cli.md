@@ -90,7 +90,7 @@ waysplice status --ip fd13::2 --json
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `--socket PATH` | 当前构建的默认套接字 | 须与运行节点的[管理套接字路径](serve.md#查询正在运行的节点)一致。 |
-| `--ip IP` | 空 | 从本机快照查询主地址的成员与路径、VIP 的实例声明或下游地址的网关。[排查 NAT 直连](serve.md#排查-nat-直连) |
+| `--ip IP` | 空 | 从本机快照查询主地址的成员与路径、VIP 的实例声明或下游地址的候选网关。查询不会触发探测。[排查 NAT 直连](serve.md#排查-nat-直连) |
 | `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
 
 [状态解读与 JSON 字段](serve.md#读取状态) · [本机 HTTP 接口](serve.md#unix-http-api)

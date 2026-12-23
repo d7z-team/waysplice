@@ -78,8 +78,9 @@ func (m Member) authorizedVIPs(id pki.Identity) []netip.Addr {
 	return out
 }
 
-// DownstreamGateway reports the matching local rule and a currently eligible
-// advertised gateway. A zero peer means no gateway is known. It performs no network I/O.
+// DownstreamGateway reports the matching local rule and one eligible gateway,
+// or a zero peer if none is known. It performs no network I/O. Individual flows
+// may use different gateways. ObserveTransmit reports the peer for each attempt.
 func (n *Node) DownstreamGateway(dst netip.Addr) (ImportedRoute, PeerID) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

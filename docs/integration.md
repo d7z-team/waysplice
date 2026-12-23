@@ -23,7 +23,7 @@ log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
-`status.Node.Ready` 表示本机具备收发资格。用 `status.Listeners` 和 `status.Forwards` 查实际绑定端口，用 `svc.Paths(ctx)` 查已建路径。[状态解读](serve.md#读取状态)
+用 `status.Node.Ready` 检查本机授权，`status.Listeners` 和 `status.Forwards` 查实际绑定端口，`svc.Paths(ctx)` 查已建路径。[状态解读](serve.md#读取状态)
 
 - `Close` 主动停止服务，`Wait` 等待退出。两者在清理完成后返回相同结果。需要异步等待时监听 `svc.Done()`。
 - 退出错误可能包含多个原因。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败。仅遇到 `service.ErrInterfaceUnavailable` 时，待物理网络可用后重新启动服务。
@@ -47,7 +47,7 @@ opts := service.Options{
 return service.Check(ctx, "", opts)
 ```
 
-用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。
+用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。直接构造 `Profile` 时，`Config` 仅放[网络设置](serve-config.md#单文件配置)，PEM 分别放入 `Root`、`Node`、`Grant` 和 `Key`。
 
 读取只含公开凭据的换证 YAML 时，`profile.Config` 为空。补齐原设置、私钥和缺省的根证书后，用 `profile.MissingFile()` 检查缺项。
 
@@ -59,7 +59,7 @@ return service.Check(ctx, "", opts)
 | --- | --- |
 | 覆盖设置 | [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。入口、接收路由、路径策略和防火墙在 [`Profile`](../service/profile.go) 上指定。 |
 | 切换模式 | 将 `Profile.Mode` 设为 `service.ModeForward` 或 `service.ModeVPN` 时，`Profile.Forwards` 替换 YAML 规则。VPN 模式须清空转发列表。 |
-| 编辑和预检 | `info.Settings(overrides)` 返回合并值。`info.ValidateForwards(rules)` 校验转发，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[`StartupChanges`](../service/profile.go) 只比较节点启动设置和拒绝名单。 |
+| 编辑和预检 | `info.Settings(overrides)` 返回合并值。`info.ValidateForwards(rules)` 校验转发，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。 |
 | 导出 YAML | `profile.ExportYAML()` 含原始私钥，`profile.ExportSigned()` 仅交付公开凭据和可选设置，`profile.ExportTemplate(nil)` 仅导出设置。 |
 
 仅对可信的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。内存部署的设置和凭据合计限 2 MiB，超限可用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
@@ -82,7 +82,7 @@ return service.Check(ctx, "", opts)
 ### 节点生命周期
 
 1. `waysplice.New(ctx, opts)` 成功后节点接管传入的套接字和监听器，失败时由宿主关闭。创建成功即安排 `defer node.Close()`。
-2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。`ControlStatus().Ready` 表示本机获准收发，连接状态另看[路径](#运行状态)。
+2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。[运行状态](#运行状态)分别报告启动、本机授权和路径。
 3. 单次拨号使用独立超时。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
 
 [双节点示例](../examples/quickstart/main.go)可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
@@ -205,7 +205,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 用 `Options.PathPolicy` 配置[默认方式和主地址例外](serve-config.md#路径策略)，用 `ApplyPathPolicy` 在线替换。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 清除附加限制。使用 `RelayOnly` 时须允许直连中继本身。
 
-用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。`PeerPathPolicyByIP` 返回零 ID 时，只能确定配置策略。实际路径看 `PreferredPath(peerID)`，其中 `Endpoint` 为直连地址，`Circuit` 为从本机到对端的中继路径。下游目的先用 `DownstreamGateway(dst)` 查看候选网关，单包结果见 `ObserveTransmit`。
+用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。`PeerPathPolicyByIP` 返回零 ID 时，只能确定配置策略。
+
+节点在同一成员的可用路径间按健康度选路。`PreferredPath(peerID)` 返回当前首选路径，`Endpoint` 为直连地址，`Circuit` 为中继路径。单包可能因地址授权或路径变化改走其他会话，实际提交结果见 [`ObserveTransmit`](#ip-收发与网关)。
 
 UDP 映射可能晚于会话建立才到达。已通过中继连接时，后续拨号或路径恢复仍可利用新端点尝试直连。[排查 NAT 直连](serve.md#排查-nat-直连)
 
@@ -213,7 +215,7 @@ UDP 映射可能晚于会话建立才到达。已通过中继连接时，后续�
 
 [`Options`](../options.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。建链返回 `ErrQueueFull` 时，用 `Paths()` 核对会话占用。达到上限后，只有符合[闲置回收条件](serve-config.md#连接与带宽上限)的直连可以腾出名额。[共享端口容量](portshare.md#部署边界)
 
-`DialTimeout` 影响建链和控制交换，中继按剩余跳数分配预算。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
+`DialTimeout` 影响建链和控制交换。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
 
 ### 中继额度、权重与排空
 
@@ -242,18 +244,18 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 默认可在回调返回后[保留收到的切片](../examples/quickstart/main.go)。[同步处理](../examples/addressing/main.go)时可设 `BorrowReceiveBuffer: true` 复用缓冲区，此时 `packet` 仅在回调内有效。
 
-`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。
+`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。发往同一成员的流量共用队列。已连接且本机未限速时，新队列可吸收短时突发。
 
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
-| 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。`ClearPending(peerID)` 只清空指定成员的队列并返回移除数，等待发现的包仍会继续解析。 |
-| 提交 | `ObserveTransmit` 报告发现失败和出队后的提交结果。未确定成员时 `Peer` 为零，超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
+| 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
+| 提交 | `ObserveTransmit` 报告发现或转入成员队列时的失败，以及出队后的提交结果。未确定成员时 `Peer` 为零。超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
 | 过滤 | 出站防火墙拒绝通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 统计双向防火墙拒绝数。 |
 
-`ClearPending` 也会尝试取消正在提交的包，已交给传输层的包无法撤回。远端交付用业务回执确认。
+直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 
-队列中直接丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均已计入 `RejectedOutbound`，组投递按被拒成员计数。
+`ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。等待地址发现的包仍会继续解析。提交成功只表示传输层已接收，无法撤回。远端交付用业务回执确认。
 
 原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `CountRelayHops: true` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](serve.md#跟踪中继路径)
 
@@ -284,4 +286,4 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 收发与本机资格 | `ControlStatus().Started` 表示收发已启动。`Ready` 表示凭据、成员视图和所需证据有效，启动前也可能为真。`AuthorizedUntil` 是综合授权期限，`NodeExpires` 和 `GrantExpires` 是两张叶证书的到期时刻。 |
 | 入口与容量 | `ListenerErrors` 按入口记录异常退出。`RejectedInboundHandshakes` 累计因节点建链名额耗尽而拒绝的连接。 |
 | 拨号失败 | 先看调用错误，再看 `LastError` 和累计端点拨号失败数 `DialFailures`。 |
-| 路径与流量 | `PathCounts()` 统计邻居与路径，`Paths()` 列出已建路径，`PreferredPath(peerID)` 查询当前首选。`DefaultRoutes()` 统计各默认路由的通告与已建路径。`PortStats()` 返回当前 [IP 端口统计](#ip-收发与网关)。 |
+| 路径与流量 | `PathCounts()` 统计直连邻居与路径，`Paths()` 列出已建路径，`Active` 标记[首选路径](#选择直连或中继)。`DefaultRoutes()` 按默认路由统计候选网关数和其中已有可用路径的网关数。`PortStats()` 返回当前 [IP 端口统计](#ip-收发与网关)。 |

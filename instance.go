@@ -100,20 +100,25 @@ func (c *instanceConflict) addClaim(w instanceClaim) bool {
 	return true
 }
 
-// deliveryInstanceLocked returns the bound run and whether a confirmed
-// collision has suspended delivery after the incumbent lost its last path.
-func (n *Node) deliveryInstanceLocked(peer PeerID) (InstanceID, bool) {
+// A conflict can pin an instance even while it has no usable session.
+type deliveryTarget struct {
+	instance  InstanceID
+	connected bool
+	suspended bool
+}
+
+func (n *Node) deliveryTargetLocked(peer PeerID) deliveryTarget {
 	if paths := n.peers[peer]; paths != nil {
 		for _, s := range paths.sessions {
 			if !s.closed.Load() && n.sessionAllowedLocked(s) {
-				return s.instance, false
+				return deliveryTarget{instance: s.instance, connected: true}
 			}
 		}
 	}
 	if c, ok := n.conflicts[peer]; ok && !c.confirmedAt.IsZero() {
-		return c.keep, !c.selected
+		return deliveryTarget{instance: c.keep, suspended: !c.selected}
 	}
-	return InstanceID{}, false
+	return deliveryTarget{}
 }
 
 // admitSessionLocked checks path policy and pins the member to one run before

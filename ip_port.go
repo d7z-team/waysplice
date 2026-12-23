@@ -19,6 +19,8 @@ const MaxIPPacketSize = 65535
 const (
 	maxPortQueue      = 512
 	maxPeerQueue      = 64
+	maxPeerBurst      = 128
+	peerBurstWindow   = time.Millisecond
 	maxReusableIPSize = 1536
 )
 
@@ -68,9 +70,9 @@ type IPPortOptions struct {
 	// for the duration of the call. Return ErrNextHopRequired to use automatic
 	// discovery when enabled. Any other error is returned to the writer.
 	ResolveNextHop func(destination netip.Addr, packet []byte) (PeerID, error)
-	// ObserveTransmit reports each dequeued attempt and any discovery failure.
-	// Packets discarded from a backlog have no individual callback. Check Stats
-	// for queue overflows and policy drops. Return promptly to unblock the queue.
+	// ObserveTransmit reports each dequeued attempt and failures during discovery
+	// or handoff to a peer queue. Immediate write errors and bulk discards have
+	// no individual callback. Return promptly to unblock the queue.
 	ObserveTransmit func(TransmitResult)
 }
 
@@ -98,9 +100,10 @@ func (packet *outboundPacket) release() {
 }
 
 type ipQueue struct {
-	instance InstanceID // Protected by Node.mu; bound once the destination run is known.
-	packets  []*outboundPacket
-	current  ipSubmission
+	instance   InstanceID // Protected by Node.mu; bound once the destination run is known.
+	burstUntil time.Time
+	packets    []*outboundPacket
+	current    ipSubmission
 }
 
 // bindInstance pins the queue to the first known run. An unknown destination
@@ -224,14 +227,15 @@ func (p *IPPort) syncInstanceQueue(peer PeerID) {
 	p.reconcileQueueLocked(peer)
 }
 
-// reconcileQueueLocked discards stale work and returns the current admission
-// for new packets. The caller holds the port and node locks, in that order.
-func (p *IPPort) reconcileQueueLocked(peer PeerID) (instance InstanceID, suspended bool) {
-	instance, suspended = p.node.deliveryInstanceLocked(peer)
-	if q := p.queues[peer]; q != nil && (suspended || !q.bindInstance(instance)) {
+// The caller holds the port and node locks, in that order.
+func (p *IPPort) reconcileQueueLocked(peer PeerID) (*ipQueue, deliveryTarget) {
+	target := p.node.deliveryTargetLocked(peer)
+	q := p.queues[peer]
+	if q != nil && (target.suspended || !q.bindInstance(target.instance)) {
 		p.discardQueueLocked(peer, ErrInstanceConflict)
+		return nil, target
 	}
-	return instance, suspended
+	return q, target
 }
 
 func (p *IPPort) rejectOutboundLocked(err error, count int) {
@@ -254,7 +258,8 @@ func (p *IPPort) Stats() PortStats {
 // WriteIP queues a copy for the specified member. With a zero next hop, primary
 // addresses are discovered on demand and groups resolve locally. VIPs and
 // downstream destinations use ResolveNextHop or automatic route discovery. Group
-// delivery can succeed for a subset when queues fill.
+// delivery can succeed for a subset when queues fill. Traffic to the same
+// peer shares one bounded queue. ErrQueueFull signals local backpressure.
 // A packet exceeding the selected peer's receive limit reports ErrPacketTooLarge
 // through ObserveTransmit when dequeued.
 func (p *IPPort) WriteIP(via PeerID, b []byte) error {
@@ -400,18 +405,27 @@ func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outbo
 	if n.peerPathModeLocked(peer) == Blocked || !n.ready(cfg) && n.preferredSessionLocked(n.peers[peer], false, &packet.innerPacket) == nil {
 		return ErrPathPolicy
 	}
-	instance, suspended := p.reconcileQueueLocked(peer)
-	if suspended {
+	q, target := p.reconcileQueueLocked(peer)
+	if target.suspended {
 		return ErrInstanceConflict
 	}
-	q := p.queues[peer]
-	if p.stats.Queued >= maxPortQueue || q == nil && len(p.queues) >= maxPortQueue || q != nil && len(q.packets) >= maxPeerQueue {
+	canBurst := func() bool {
+		return target.connected && cfg.members[n.id].BytesPerSecond == 0
+	}
+	portFull := p.stats.Queued >= maxPortQueue || q == nil && len(p.queues) >= maxPortQueue
+	peerFull := q != nil && len(q.packets) >= maxPeerQueue &&
+		(len(q.packets) >= maxPeerBurst || !canBurst() || !time.Now().Before(q.burstUntil))
+	if portFull || peerFull {
 		p.stats.PeerQueueDrops++
 		p.rejectOutboundLocked(ErrQueueFull, 1)
 		return ErrQueueFull
 	}
 	if q == nil {
-		q = &ipQueue{instance: instance}
+		q = &ipQueue{instance: target.instance}
+		// Only a fresh queue gets extra room. Sustained backlog must not renew it.
+		if canBurst() {
+			q.burstUntil = time.Now().Add(peerBurstWindow)
+		}
 		p.queues[peer] = q
 		n.wg.Go(func() { p.drainPeerQueue(peer, q) })
 	}

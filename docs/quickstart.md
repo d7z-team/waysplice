@@ -12,7 +12,7 @@ curl → Bob 的 127.0.0.1:28080 → mesh → Alice → 127.0.0.1:18080
 
 准备 Bash、Python 3、curl 7.71 或更高版本，以及 [Linux](serve.md#安装-linux-服务)、[macOS](serve.md#macos-原生-tun) 或 [Windows](serve.md#windows-原生-tun) 版 CLI。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
 
-从源码运行时，在仓库根目录执行 `make build`，并在每个终端用 `export PATH="$PWD/build:$PATH"` 加入 CLI 路径。再切换到仓库外创建实验目录，避免误提交明文私钥。
+从源码运行时，先[构建 CLI](develop/testing.md#cli-构建与打包)，确认各终端均可执行 `waysplice`。在仓库外创建实验目录，避免误提交明文私钥。
 
 ```sh
 waysplice version

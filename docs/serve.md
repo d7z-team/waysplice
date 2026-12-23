@@ -99,11 +99,15 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
-| 流量与队列 | 文本出现 `Queue drops` 时，`traffic.PeerQueueDrops` 增长可检查目标路径和限速，`traffic.DiscoveryQueueDrops` 增长可检查入口与地址通告。两项均已计入 `traffic.RejectedOutbound`。 |
+| 流量与队列 | `traffic.Queued` 是当前等待发送或发现的包数，不含在途包。文本中的 `Queue drops` 是累计溢出次数，已计入 `traffic.RejectedOutbound`。 |
 | 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
-| 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和 `gateway`。自动选路时不同流可能选中不同成员。 |
+| 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和候选 `gateway`。[自动选路](addressing.md#自动选路)时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
+
+排查丢包时，对比两次状态快照。若 `traffic.PeerQueueDrops` 增长，检查目标路径和[本机限速](serve-config.md#连接与带宽上限)，必要时降低发送速率。若 `traffic.DiscoveryQueueDrops` 增长，检查入口连接和目标地址通告。
+
+启动时 quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)涉及外层套接字。仅凭该提示无法判断是否丢包。上面的队列计数只反映节点内部的 IP 排队情况。
 
 ### Unix HTTP API
 
