@@ -27,8 +27,8 @@ httpsListener, http3Socket := tcp.Other(), udp.Other()
 默认使用 [Mesh v1](develop/mesh.md) 的 `meshwire.ALPN`。自定义 ALPN 时，将双方节点的 `opts.Transport.ALPN` 同时传给 `NewTCPWithALPN` 和 `NewUDPWithALPN`。网站和 mesh 使用不同的 ALPN。
 
 - TCP 和 UDP 可独立启用。双栈按地址族分别创建分流器，IPv6 分支传给 `TCP6`、`UDP6`。
-- 构造成功后，分流器接管物理套接字。关闭一个分支时，另一分支可继续工作。已经交出的 TCP 连接由接收方关闭。物理监听或读取循环异常退出时，仍打开的分支都会报告错误。
-- 退出时先关闭节点和网站，再关闭分流器。节点关闭时为 QUIC 的最后一次写入留出最多一个 `DialTimeout`。
+- 分流器接管物理套接字，节点和网站各自管理所用分支。关闭一个分支不影响另一分支。已接收的 TCP 连接由接收方关闭。
+- 退出时等待 `node.Close()` 和网站服务关闭后，再关闭分流器，给 QUIC 留出发送关闭通知的机会。节点将最后一次 UDP 写入的截止时间设为关闭开始后的一个 `DialTimeout`。
 
 统计整个端口的流量时，在 `NewUDP` 前包装物理套接字。只统计 mesh 时，包装 `udp.Mesh()`，嵌入 [meshwire.SharedSocket](../meshwire/transport.go) 后覆盖 `ReadFrom` 或 `WriteTo`，保留节点调用的 `ConfigureMeshQUIC`。
 
@@ -47,6 +47,6 @@ socket.ConfigureMeshQUIC(transport, config)
 
 - TCP 分流用于客户端先发数据的服务。客户端 ALPN 列表只含约定的 mesh 标识时进入 `Mesh()`，其他可识别的 TCP 流量进入 `Other()`。TCP 交付从第一个原始字节开始，由接收方握手。
 - mesh 使用 QUIC v1。网站可以独立使用 HTTP/3、QUIC v2、TLS 和客户端认证。mesh 认证及路径策略只影响 mesh 分支。UDP 单字节 `00` 保留给 NAT 打洞。
-- TCP 分类与交付的总时限为 2 秒。两个 UDP 分支各自设置读写截止时间，队满时丢弃新报文。
-- UDP 分支保留 `net.PacketConn` 的载荷、报文边界和源地址，包括零长度数据报。需按入站目的 IP 选择回包源地址时，分别绑定本地 IP。逻辑接口不传递逐包目的地址、ECN 或批量收发辅助信息。内核缓冲在物理套接字上配置。
+- TCP 分类与交付的总时限为 2 秒。UDP 分支各自设置读写截止时间。某一分支队满时只丢弃发往该分支的新报文。物理监听或读取失败会通知两个仍打开的分支。
+- UDP 保留报文边界和源地址，支持零长度报文。`ReadFrom` 的缓冲区过小时，超出部分会被丢弃。逻辑分支不提供逐包目的地址或 ECN 信息。需要按入站目的 IP 选择回包源地址时，分别绑定本地 IP。内核缓冲在物理套接字上配置。
 - 节点入站容量使用 `MaxInboundHandshakes`。网站接收方负责自己的连接容量。[节点参数](integration.md#拨号探活与容量参数)

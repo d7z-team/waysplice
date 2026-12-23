@@ -23,9 +23,9 @@ log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
-`status.Node.Ready` 表示本机具备收发资格。凭据过期或等待吊销证据时，可通过 `Status` 排查。实际端口见 `status.Listeners` 和 `status.Forwards`，已建路径见 `svc.Paths(ctx)`。
+`status.Node.Ready` 表示本机具备收发资格。用 `status.Listeners` 和 `status.Forwards` 查实际绑定端口，用 `svc.Paths(ctx)` 查已建路径。[状态解读](serve.md#读取状态)
 
-- `Close` 主动停止服务，`Wait` 等待退出。两者在清理完成后返回相同结果。在 `select` 中可监听 `svc.Done()`，再调用 `svc.Wait()` 取结果。
+- `Close` 主动停止服务，`Wait` 等待退出。两者在清理完成后返回相同结果。需要异步等待时监听 `svc.Done()`。
 - 退出错误可能包含多个原因。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败。仅遇到 `service.ErrInterfaceUnavailable` 时，待物理网络可用后重新启动服务。
 - `Reload(ctx)` 的 `ctx` 只限制排队时间。重载开始后调用方等待完成，成功返回时也要检查 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
 
@@ -47,7 +47,7 @@ opts := service.Options{
 return service.Check(ctx, "", opts)
 ```
 
-用同一组选项调用 `service.Start(ctx, "", opts)`。`Options.Profile` 优先于文件路径。预检、启动和重载各读取一次快照。更新时让回调返回新的不可变快照。
+用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。
 
 读取只含公开凭据的换证 YAML 时，`profile.Config` 为空。补齐原设置、私钥和缺省的根证书后，用 `profile.MissingFile()` 检查缺项。
 
@@ -58,8 +58,8 @@ return service.Check(ctx, "", opts)
 | 需求 | 做法 |
 | --- | --- |
 | 覆盖设置 | [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。入口、接收路由、路径策略和防火墙在 [`Profile`](../service/profile.go) 上指定。 |
-| 切换模式 | `Profile.Mode` 设为 `service.ModeForward` 或 `service.ModeVPN` 时，`Profile.Forwards` 替换 YAML 规则。VPN 模式须清空转发列表。 |
-| 编辑和预检 | `info.Settings(overrides)` 返回合并值。`info.ValidateForwards(rules)` 校验转发。`info.StartupChanges(next)` 只比较节点启动设置和拒绝名单，模式、转发、入口、接收路由、路径策略与防火墙另行比较。 |
+| 切换模式 | 将 `Profile.Mode` 设为 `service.ModeForward` 或 `service.ModeVPN` 时，`Profile.Forwards` 替换 YAML 规则。VPN 模式须清空转发列表。 |
+| 编辑和预检 | `info.Settings(overrides)` 返回合并值。`info.ValidateForwards(rules)` 校验转发，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。[`StartupChanges`](../service/profile.go) 只比较节点启动设置和拒绝名单。 |
 | 导出 YAML | `profile.ExportYAML()` 含原始私钥，`profile.ExportSigned()` 仅交付公开凭据和可选设置，`profile.ExportTemplate(nil)` 仅导出设置。 |
 
 仅对可信的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。内存部署的设置和凭据合计限 2 MiB，超限可用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
@@ -116,7 +116,7 @@ opts.Firewall = &firewall.Config{
 
 ### 只通告指定物理端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经过筛选、去重后合计最多 16 项。监听地址和 NAT 观测只占用剩余空间。启动前将两条链放入 `Options.Auth.Certificates`，再用 `Options.ValidateDeployment` 检查[通告容量](pki.md#签发端预检与交付)。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址、有效的 NAT 映射。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -127,7 +127,7 @@ opts.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool
 }
 ```
 
-若还接受可信邻居报告的 NAT 映射，可额外允许 `c.Source == waysplice.EndpointFromObservation && c.Observer == trustedPeer`。所有收到签名介绍的成员都能读取其中的端点。`AllowAdvertiseEndpoint` 和 `AllowOutboundEndpoint` 都可能被并发调用，回调应及时返回。[端点过滤示例](../examples/discovery/main.go)
+接受指定邻居报告的 NAT 映射时，再允许 `c.Source == waysplice.EndpointFromObservation && c.Observer == trustedPeer`。签名介绍可以转发，所有收到它的成员都能读取其中的端点。两个端点过滤回调都须支持并发并及时返回。[示例](../examples/discovery/main.go)
 
 ## 热加载与宿主授权
 
@@ -203,9 +203,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 选择直连或中继
 
-用 `Options.PathPolicy` 配置默认连接方式和主地址例外，用 `ApplyPathPolicy` 在线替换整组规则。[双栈地址规则](serve-config.md#路径策略)作用于整个成员。
-
-`SetPeerPathPolicy(peerID, mode)` 按公钥附加限制，可在发现前预设。`DirectOnly` 只许直连，`RelayOnly` 只许中继，`Blocked` 阻止建链和接收该成员的签名介绍，`Auto` 清除附加限制。使用 `RelayOnly` 时，到中继本身的路径仍需允许直连。
+用 `Options.PathPolicy` 配置[默认方式和主地址例外](serve-config.md#路径策略)，用 `ApplyPathPolicy` 在线替换。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 清除附加限制。使用 `RelayOnly` 时须允许直连中继本身。
 
 用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。`PeerPathPolicyByIP` 返回零 ID 时，只能确定配置策略。实际路径看 `PreferredPath(peerID)`，其中 `Endpoint` 为直连地址，`Circuit` 为从本机到对端的中继路径。下游目的先用 `DownstreamGateway(dst)` 查看候选网关，单包结果见 `ObserveTransmit`。
 
@@ -249,11 +247,13 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
-| 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。`ClearPending(peerID)` 返回移除的等待包数，并尝试取消在途包。 |
-| 提交 | `ObserveTransmit` 报告发现失败和出队后的提交结果。未确定成员时 `Peer` 为零，超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。远端交付用业务回执确认。 |
+| 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。`ClearPending(peerID)` 只清空指定成员的队列并返回移除数，等待发现的包仍会继续解析。 |
+| 提交 | `ObserveTransmit` 报告发现失败和出队后的提交结果。未确定成员时 `Peer` 为零，超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
 | 过滤 | 出站防火墙拒绝通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 统计双向防火墙拒绝数。 |
 
-`PortStats.PeerQueueDrops` 和 `DiscoveryQueueDrops` 分别统计成员队列和地址发现队列的溢出。两者已计入 `RejectedOutbound`，组投递按被拒成员计数。排队期间丢弃的包以端口统计为准。
+`ClearPending` 也会尝试取消正在提交的包，已交给传输层的包无法撤回。远端交付用业务回执确认。
+
+队列中直接丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均已计入 `RejectedOutbound`，组投递按被拒成员计数。
 
 原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `CountRelayHops: true` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](serve.md#跟踪中继路径)
 

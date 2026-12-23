@@ -10,9 +10,9 @@ curl → Bob 的 127.0.0.1:28080 → mesh → Alice → 127.0.0.1:18080
 
 ## 1. 准备实验目录
 
-使用 [Linux 软件包](serve.md#安装-linux-服务)、[macOS 版 CLI](serve.md#macos-原生-tun) 或[从源码构建](develop/testing.md#cli-构建与打包)。确认各终端都能运行同一个 `waysplice`。准备 Bash、Python 3 和 curl 7.71 或更高版本。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
+准备 Bash、Python 3、curl 7.71 或更高版本，以及 [Linux](serve.md#安装-linux-服务)、[macOS](serve.md#macos-原生-tun) 或 [Windows](serve.md#windows-原生-tun) 版 CLI。确认本机端口 4242/UDP、18080/TCP、28080/TCP 空闲。
 
-实验会生成明文私钥。请在仓库外创建实验目录，方便第 4 步直接从同级的源码目录复制配置。
+从源码运行时，在仓库根目录执行 `make build`，并在每个终端用 `export PATH="$PWD/build:$PATH"` 加入 CLI 路径。再切换到仓库外创建实验目录，避免误提交明文私钥。
 
 ```sh
 waysplice version
@@ -67,8 +67,6 @@ for node in alice bob; do
 done
 ```
 
-两个 `pki/` 目录现在都包含 `root.pem`、`node.key`、`node.pem`、`grant.pem`。授权链止于集群 CA，节点从普通根验证它。
-
 ## 4. 保存节点配置
 
 将两份示例分别保存到下表中的位置。[防火墙](serve-config.md#防火墙)按证书分组放行新连接，自动允许回包。
@@ -95,7 +93,7 @@ printf 'hello\n' > www/index.html
 
 ## 5. 启动服务
 
-在三个终端中依次运行以下命令，保持进程在前台。每个终端都切换到实验目录。
+在三个终端中依次运行以下命令，保持进程在前台。
 
 **终端一** 启动 HTTP 服务。
 

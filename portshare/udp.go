@@ -22,16 +22,15 @@ import (
 const (
 	meshCIDLen           = 20
 	nonceLen             = 12
-	branchQueueSize      = 256 // Datagrams per logical socket.
 	maxPendingDatagrams  = 48
 	maxPendingBytes      = 96 << 10
 	maxInitialRoutes     = 4096
 	initialRouteLifetime = 5 * time.Second
 )
 
-// UDP owns a physical packet socket. Its two branches share the local address
-// and preserve each datagram's payload, boundary and source. A terminal read
-// error on the physical socket is reported on both open branches.
+// UDP owns a physical packet socket. Its branches share the local address
+// and preserve datagram boundaries and sources. A full branch drops incoming
+// datagrams independently. A terminal socket read error reaches both open branches.
 type UDP struct {
 	alpn      string
 	raw       net.PacketConn
@@ -51,7 +50,6 @@ type UDP struct {
 	routes    map[initialFlow]initialRoute
 }
 type (
-	meshSocket   struct{ *packetConn }
 	initialFlow  struct{ address, cid string }
 	initialRoute struct {
 		branch *packetConn
@@ -90,13 +88,8 @@ func newUDP(socket net.PacketConn, alpn string) *UDP {
 	p.writeSlot <- struct{}{}
 	rand.Read(p.secret[:])
 	p.readMAC = hmac.New(sha256.New, p.secret[:])
-	branch := func() *packetConn {
-		return &packetConn{
-			parent: p, in: make(chan datagram, branchQueueSize), done: make(chan struct{}),
-			read: deadline{changed: make(chan struct{})}, write: deadline{changed: make(chan struct{})},
-		}
-	}
-	p.mesh, p.other = &meshSocket{branch()}, branch()
+	p.mesh = newMeshSocket(p)
+	p.other = newPacketConn(p)
 	go func() {
 		err := p.read()
 		p.mesh.shutdown(err)
@@ -113,7 +106,8 @@ func (p *UDP) Mesh() meshwire.SharedSocket { return p.mesh }
 // Other returns the host application's packet socket, suitable for http3.Server.Serve.
 func (p *UDP) Other() net.PacketConn { return p.other }
 
-// Close closes the physical socket and releases both branches.
+// Close releases both branches and the physical socket. Close the node and
+// other users first so they can send their final packets.
 func (p *UDP) Close() error {
 	p.once.Do(func() {
 		p.mesh.Close()
@@ -188,23 +182,22 @@ func (p *UDP) read() error {
 		if err != nil {
 			continue
 		}
-		p.route(datagram{bytes.Clone(buf[:n]), from}, now)
+		p.route(buf[:n], from, now)
 	}
 }
 
-func (p *UDP) route(pkt datagram, now time.Time) {
-	b := pkt.data
+func (p *UDP) route(b []byte, from net.Addr, now time.Time) {
 	// The mesh NAT punch has no reply.
 	if len(b) == 1 && b[0] == 0 {
 		return
 	}
-	switch {
-	case len(b) >= 1+meshCIDLen && b[0]&0xc0 == 0x40:
-		if p.ownsCID(b[1:1+meshCIDLen]) || p.resets.owns([16]byte(b[len(b)-16:])) {
-			p.mesh.deliver(pkt)
-			return
-		}
-	case len(b) >= 7 && b[0]&0x80 != 0 && int(b[5])+7 <= len(b):
+	if len(b) >= 1+meshCIDLen && b[0]&0xc0 == 0x40 &&
+		(p.ownsCID(b[1:1+meshCIDLen]) || p.resets.owns([16]byte(b[len(b)-16:]))) {
+		p.mesh.deliverShort(b, from)
+		return
+	}
+	pkt := datagram{data: bytes.Clone(b), from: from}
+	if len(b) >= 7 && b[0]&0x80 != 0 && int(b[5])+7 <= len(b) {
 		cid := b[6 : 6+int(b[5])]
 		if p.ownsCID(cid) {
 			p.mesh.deliver(pkt)

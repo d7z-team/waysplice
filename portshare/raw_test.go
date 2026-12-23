@@ -243,7 +243,7 @@ func TestUDPBranchCloseWithBacklog(t *testing.T) {
 	p := NewUDP(raw)
 	defer p.Close()
 	// Fill the logical queue independently of the kernel receive buffer.
-	for i := range 256 {
+	for i := range branchQueueSize {
 		p.other.deliver(datagram{data: []byte{'x', byte(i)}, from: src.LocalAddr()})
 	}
 	_, err := src.WriteTo([]byte("overflow"), raw.LocalAddr())
@@ -255,7 +255,7 @@ func TestUDPBranchCloseWithBacklog(t *testing.T) {
 	require.NoError(t, err)
 	got, from := readDatagram(t, p.Mesh())
 	require.Equal(t, b, got)
-	require.Len(t, p.other.in, 256)
+	require.Len(t, p.other.in, branchQueueSize)
 	first, _ := readDatagram(t, p.Other())
 	require.Equal(t, []byte{'x', 0}, first)
 	require.NoError(t, p.Other().Close())
@@ -264,6 +264,44 @@ func TestUDPBranchCloseWithBacklog(t *testing.T) {
 	require.NoError(t, err)
 	got, _ = readDatagram(t, src)
 	require.Equal(t, b, got)
+}
+
+func TestMeshDatagramOwnership(t *testing.T) {
+	mesh := newMeshSocket(&UDP{})
+	src := &net.UDPAddr{Port: 1234}
+	buf := bytes.Repeat([]byte{0x41}, meshBufferSize+1)
+	mesh.deliverShort(buf[:32], src)
+	var header [4]byte
+	require.NoError(t, mesh.SetReadDeadline(time.Now().Add(time.Second)))
+	n, from, err := mesh.ReadFrom(header[:])
+	require.NoError(t, err)
+	require.Equal(t, src, from)
+	require.Equal(t, len(header), n)
+	require.Equal(t, buf[:n], header[:])
+	require.Len(t, mesh.buffers, 1)
+
+	// The physical reader reuses its buffer before either datagram is read.
+	mesh.deliverShort(buf[:meshBufferSize], src)
+	buf[0]++
+	mesh.deliverShort(buf, src)
+	clear(buf)
+	small, _ := readDatagram(t, mesh)
+	large, _ := readDatagram(t, mesh)
+	require.Equal(t, bytes.Repeat([]byte{0x41}, meshBufferSize), small)
+	require.Equal(t, append([]byte{0x42}, small...), large)
+	require.Len(t, mesh.buffers, 1)
+
+	for range branchQueueSize {
+		mesh.deliverShort(buf[:32], src)
+	}
+	require.Empty(t, mesh.buffers)
+	mesh.deliverShort(buf[:32], src)
+	require.Len(t, mesh.buffers, 1)
+	require.NoError(t, mesh.Close())
+	require.Empty(t, mesh.in)
+	require.Len(t, mesh.buffers, cap(mesh.buffers))
+	mesh.deliverShort(buf[:32], src)
+	require.Len(t, mesh.buffers, cap(mesh.buffers))
 }
 
 func captureInitialFlight(t *testing.T, protos []string) [][]byte {

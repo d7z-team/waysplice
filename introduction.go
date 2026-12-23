@@ -100,13 +100,14 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 			add(EndpointCandidate{Endpoint: Endpoint{"tcp", addrPort(l.Addr())}, Source: EndpointFromListener})
 		}
 	}
+	if len(endpoints) == maxIntroductionEndpoints {
+		return endpoints, fixed, nil
+	}
 	var observed []EndpointCandidate
-	now := time.Now()
 	n.mu.Lock()
+	now := time.Now()
 	for source, entry := range n.observations {
-		if !now.Before(entry.expires) {
-			delete(n.observations, source)
-		} else if len(endpoints) < maxIntroductionEndpoints {
+		if now.Before(entry.expires) {
 			observed = append(observed, EndpointCandidate{Endpoint{"udp", entry.endpoint}, EndpointFromObservation, source.peer})
 		}
 	}

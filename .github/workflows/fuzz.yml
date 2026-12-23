@@ -1,0 +1,17 @@
+name: Fuzz shared UDP
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - run: go test -tags fuzz -run '^$' -fuzz '^FuzzMeshDatagramQueue$' -fuzztime 15m -timeout 20m ./portshare

@@ -23,6 +23,7 @@ const (
 )
 
 // ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
+// Use ForwardMeshToHost or ForwardHostToMesh for Direction in Go.
 type ForwardRule struct{ Direction, Protocol, Listen, Target string }
 
 // UnmarshalYAML normalizes direction aliases at the configuration boundary.

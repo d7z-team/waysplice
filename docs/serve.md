@@ -80,7 +80,7 @@ sudo ./waysplice run -c node.yml
 
 Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
 
-从启动日志的 `management socket` 行确认路径。多实例部署时，每个实例使用独立路径，启动和查询时指定相同的 [`--socket`](cli.md#status)。
+从启动日志的 `management socket` 行确认路径。多实例部署时，每个实例使用独立路径，[启动](cli.md#run)和[查询](cli.md#status)时指定相同的 `--socket`。
 
 - Linux 安装包默认使用 `/run/waysplice/waysplice.sock`。用 `sudo waysplice status` 查询。
 - 其他构建默认使用 `$XDG_RUNTIME_DIR/waysplice.sock`。若运行目录未设或非绝对路径，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。
@@ -99,7 +99,7 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
-| 流量与队列 | `traffic.PeerQueueDrops` 和 `traffic.DiscoveryQueueDrops` 分别统计成员发送队列和地址发现队列溢出，均已计入 `traffic.RejectedOutbound`。任一非零时，文本输出显示 `Queue drops`。 |
+| 流量与队列 | 文本出现 `Queue drops` 时，`traffic.PeerQueueDrops` 增长可检查目标路径和限速，`traffic.DiscoveryQueueDrops` 增长可检查入口与地址通告。两项均已计入 `traffic.RejectedOutbound`。 |
 | 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和 `gateway`。自动选路时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
@@ -157,8 +157,10 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 在 H 上用 [`status --ip 成员主地址 --json`](#查询正在运行的节点) 分别检查 A 和 B。对照 `destination.observations` 中同一 `Peer`、同一 `Instance` 的两类记录。
 
-- 在 `Source=session`、`Decision=accepted`、`Transport=udp` 的记录中，`Endpoint` 是 H 看到的 UDP 源地址和端口。
-- `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员签名通告的候选。新建连接时通告可能稍晚到达。持续缺少公网映射时，检查 UDP 监听和[端点通告设置](serve-config.md#外层传输与探活)。
+- `Source=session`、`Decision=accepted`、`Transport=udp` 的 `Endpoint` 是 H 看到的 UDP 源地址和端口。
+- `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员最近签名通告的候选端点。通告可能晚于建链到达。
+
+成员按报告邻居和地址族保留最近的有效映射。一分钟未收到更新，生成新介绍时就会跳过该映射。若持续缺少公网映射，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。
 
 在 A 上向 B 发起业务请求，再在 A 上查询 B 的主地址。查看 `destination.preferred_path`，`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
 
@@ -178,7 +180,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 在集群网段 `10.13.0.0/24` 中预留任播池 `10.13.0.192/27`。由站点签发时先委派相应范围。两台 DNS 节点使用不同的主地址，分别取得 VIP `10.13.0.200` 的授权。
 
-每台宿主机在 `127.0.0.1:5353` 提供 UDP 和 TCP DNS 服务。两台节点都用 `anycast_ips` 启用 VIP，并将其 53 端口转发给本机服务。
+每台宿主机在 `127.0.0.1:5353` 提供 UDP 和 TCP DNS 服务。两台节点都启用 VIP 并转发 53 端口。启用[防火墙](serve-config.md#防火墙)时，入站规则的 `local_cidr` 须覆盖 `10.13.0.200/32`。
 
 ```yaml
 anycast_ips:
@@ -194,26 +196,10 @@ forwards:
     target: "127.0.0.1:5353"
 ```
 
-部署后，已入网的 TUN 客户端可以用 `dig @10.13.0.200 example.org` 查询。netstack 客户端可将本机回环端口 1053 转发到该 VIP。
+客户端按[有效通告](addressing.md#任播服务)选择实例，`anycast_ips` 和 `routes.accept` 均可留空。实例离线后需新建 TCP 连接。
 
-```yaml
-forwards:
-  - direction: out
-    protocol: udp
-    listen: "127.0.0.1:1053"
-    target: "10.13.0.200:53"
-  - direction: out
-    protocol: tcp
-    listen: "127.0.0.1:1053"
-    target: "10.13.0.200:53"
-```
-
-```sh
-dig @127.0.0.1 -p 1053 example.org
-dig +tcp @127.0.0.1 -p 1053 example.org
-```
-
-客户端的 `anycast_ips` 和 `routes.accept` 均可留空。节点按[有效通告](addressing.md#任播服务)选择实例。用实际查询确认 DNS 服务可用，实例离线后需重新建立 TCP 连接。
+- TUN 客户端用 `dig @10.13.0.200 example.org` 查询。
+- netstack 客户端为 UDP 和 TCP 各配一条 [`out` 规则](serve-config.md#端口转发)，从 `127.0.0.1:1053` 转到 `10.13.0.200:53`。用 `dig @127.0.0.1 -p 1053 example.org` 查询，加 `+tcp` 验证 TCP。
 
 ## Linux 主机与站点网关
 

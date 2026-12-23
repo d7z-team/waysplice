@@ -68,9 +68,9 @@ type IPPortOptions struct {
 	// for the duration of the call. Return ErrNextHopRequired to use automatic
 	// discovery when enabled. Any other error is returned to the writer.
 	ResolveNextHop func(destination netip.Addr, packet []byte) (PeerID, error)
-	// ObserveTransmit reports dequeued attempts and discovery failures.
-	// Check Stats for queue overflow and policy drops while waiting.
-	// Return promptly so the peer's queue can advance.
+	// ObserveTransmit reports each dequeued attempt and any discovery failure.
+	// Packets discarded from a backlog have no individual callback. Check Stats
+	// for queue overflows and policy drops. Return promptly to unblock the queue.
 	ObserveTransmit func(TransmitResult)
 }
 
@@ -117,8 +117,8 @@ func (q *ipQueue) bindInstance(instance InstanceID) bool {
 
 type ipSubmission struct {
 	*outboundPacket
-	stop context.CancelCauseFunc
-	path *session // Selected under Node.mu, including while waiting for bandwidth.
+	cancel context.CancelCauseFunc
+	path   *session // Selected under Node.mu, including while waiting for bandwidth.
 }
 
 // IPPort delivers complete IPv4 and IPv6 packets for one attachment.
@@ -177,8 +177,9 @@ func (p *IPPort) Close() {
 	n.mu.Unlock()
 }
 
-// ClearPending discards the member's backlog and cancels its in-flight packet.
-// The returned count excludes the in-flight packet.
+// ClearPending returns the number of packets discarded from the peer's queue.
+// It requests cancellation of the current submission but cannot recall a packet
+// already handed to the transport. Packets awaiting address discovery are unaffected.
 func (p *IPPort) ClearPending(peer PeerID) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -190,8 +191,8 @@ func (p *IPPort) discardQueueLocked(peer PeerID, cause error) int {
 	if q == nil {
 		return 0
 	}
-	if q.current.stop != nil {
-		q.current.stop(cause)
+	if q.current.cancel != nil {
+		q.current.cancel(cause)
 	}
 	delete(p.queues, peer)
 	count := p.discardPacketsLocked(q.packets)
@@ -412,7 +413,7 @@ func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outbo
 	if q == nil {
 		q = &ipQueue{instance: instance}
 		p.queues[peer] = q
-		n.wg.Go(func() { p.drain(peer, q) })
+		n.wg.Go(func() { p.drainPeerQueue(peer, q) })
 	}
 	q.packets = append(q.packets, packet)
 	p.stats.Queued++

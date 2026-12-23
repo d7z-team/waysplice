@@ -5,37 +5,49 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func startUDPForwarder(t *testing.T, dial Dial, opts UDPOptions) (string, func()) {
+	t.Helper()
+	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- ServeUDP(ctx, listener, dial, opts) }()
+	return listener.LocalAddr().String(), func() {
+		t.Helper()
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("UDP forwarder did not stop after cancellation")
+		}
+	}
+}
 
 func TestUDPClientAssociations(t *testing.T) {
 	target, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer target.Close()
-	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	done := make(chan error, 1)
-	go func() {
-		done <- ServeUDP(ctx, listener, func(ctx context.Context) (net.Conn, error) {
-			deadline, _ := ctx.Deadline()
-			if remaining := time.Until(deadline); remaining <= 0 || remaining > 15*time.Second {
-				t.Errorf("unexpected UDP dial deadline %v", deadline)
-			}
-			return (&net.Dialer{}).DialContext(ctx, "udp4", target.LocalAddr().String())
-		}, UDPOptions{MaxSessions: 2, IdleTimeout: time.Second})
-	}()
-	defer func() {
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-	}()
+	addr, stop := startUDPForwarder(t, func(ctx context.Context) (net.Conn, error) {
+		deadline, _ := ctx.Deadline()
+		if remaining := time.Until(deadline); remaining <= 0 || remaining > 15*time.Second {
+			t.Errorf("unexpected UDP dial deadline %v", deadline)
+		}
+		return (&net.Dialer{}).DialContext(ctx, "udp4", target.LocalAddr().String())
+	}, UDPOptions{MaxSessions: 2, IdleTimeout: time.Second})
+	defer stop()
 	clients := make([]net.Conn, 3)
 	for i := range clients {
-		clients[i], err = net.Dial("udp4", listener.LocalAddr().String())
+		clients[i], err = net.Dial("udp4", addr)
 		require.NoError(t, err)
 		defer clients[i].Close()
 	}
@@ -64,49 +76,68 @@ func TestUDPClientAssociations(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, target.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
 	_, _, err = target.ReadFrom(packet[:])
-	var timeout net.Error
-	require.True(t, errors.As(err, &timeout) && timeout.Timeout())
-	require.Eventually(t, func() bool {
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		_, err := clients[2].Write([]byte("retry"))
-		if err != nil {
-			return false
-		}
-		require.NoError(t, target.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+		require.NoError(c, err)
+		require.NoError(c, target.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
 		n, _, err := target.ReadFrom(packet[:])
-		return err == nil && string(packet[:n]) == "retry"
+		require.NoError(c, err)
+		require.Equal(c, "retry", string(packet[:n]))
 	}, 4*time.Second, 20*time.Millisecond)
 }
 
-func TestUDPCancelDuringTargetWrite(t *testing.T) {
-	listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	client, err := net.Dial("udp4", listener.LocalAddr().String())
-	require.NoError(t, err)
-	defer client.Close()
+func TestUDPIdleSessionReclamation(t *testing.T) {
+	const sessions = 32
+	targets := make(chan net.Conn, sessions)
+	addr, stop := startUDPForwarder(t, func(context.Context) (net.Conn, error) {
+		conn, target := net.Pipe()
+		targets <- target
+		return conn, nil
+	}, UDPOptions{MaxSessions: sessions, IdleTimeout: 500 * time.Millisecond})
+	defer stop()
 
+	peers := make([]net.Conn, sessions)
+	var packet [1]byte
+	for i := range peers {
+		client, err := net.Dial("udp4", addr)
+		require.NoError(t, err)
+		defer client.Close()
+		_, err = client.Write([]byte{byte(i)})
+		require.NoError(t, err)
+		select {
+		case peers[i] = <-targets:
+		case <-time.After(2 * time.Second):
+			t.Fatal("missing UDP association")
+		}
+		defer peers[i].Close()
+		require.NoError(t, peers[i].SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, err = io.ReadFull(peers[i], packet[:])
+		require.NoError(t, err)
+		require.Equal(t, byte(i), packet[0])
+	}
+	for _, peer := range peers {
+		_, err := peer.Read(packet[:])
+		require.ErrorIs(t, err, io.EOF)
+	}
+}
+
+func TestUDPCancelDuringTargetWrite(t *testing.T) {
 	target, reader := net.Pipe()
 	defer reader.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- ServeUDP(ctx, listener, func(context.Context) (net.Conn, error) {
-			return target, nil
-		}, UDPOptions{})
-	}()
+	addr, stop := startUDPForwarder(t, func(context.Context) (net.Conn, error) {
+		return target, nil
+	}, UDPOptions{})
+	defer stop()
+	client, err := net.Dial("udp4", addr)
+	require.NoError(t, err)
+	defer client.Close()
 	_, err = client.Write([]byte("request"))
 	require.NoError(t, err)
 	// Reading one byte leaves the forwarding goroutine blocked in Write.
 	require.NoError(t, reader.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, err = reader.Read(make([]byte, 1))
 	require.NoError(t, err)
-	cancel()
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(2 * time.Second):
-		t.Fatal("forwarder did not interrupt the target write")
-	}
 }
 
 type interruptedListener struct {

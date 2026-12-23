@@ -8,7 +8,7 @@
 
 ### 凭据与服务
 
-`pki` 每项均可填文件路径或用 `|` 写入多行 PEM，两种方式可混用。多张证书在同一个文本块内按[证书链顺序](pki.md#签发证书)排列。[单文件配置](#单文件配置) · [密钥和大小限制](pki.md#部署检查)
+`pki` 支持混用文件路径和 `|` 多行 PEM。下表的凭据缺省路径仅在从文件加载节点配置时生效。客户端和内存部署使用[内联 PEM](#单文件配置)。[证书链顺序](pki.md#签发证书) · [大小限制](pki.md#部署检查)
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 和 macOS 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
 | `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
-| `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向业务流量。 |
+| `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向新流量并清空连接跟踪状态。 |
 | `forwards` | 空列表 | netstack 端口转发列表，见[端口转发](#端口转发)。 |
 
 ### 外层传输与探活
@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | `transport.listen.automatic` | `false` | `true` 时在可用地址族的通配地址自动分配 UDP 端口，与指定的 UDP、TCP 地址互斥。 |
 | `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
-| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 补充可达的物理 IP 和非零端口，须位于成员网段及 VIP 池之外。显式通告去重后最多 16 项。具体监听地址和 NAT 观测按剩余容量补充。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址和 [NAT 映射](serve.md#排查-nat-直连)。 |
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | 仅 Linux 可指定物理网卡，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[物理出口与断线恢复](serve.md#物理出口与断线恢复) |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
@@ -95,7 +95,7 @@ pki:
 
 通过 YAML 换证须同时提供两条链。只更换其中一条时，在客户端选择[分别导入证书](client.md#导入与换证)。
 
-客户端和内存部署将 `interface.mode: netstack` 映射为端口转发，将 `vpn`、`tun` 和 `external` 映射为 VPN。`none` 仅用于独立节点。省略模式和监听配置时，默认使用端口转发并监听 UDP 4242。要使用客户端新建集群的默认设置，显式填写以下两项。
+客户端和内存部署将 `netstack` 映射为端口转发，将 `vpn`、`tun` 和 `external` 映射为 VPN，不接受 `none`。省略模式和监听配置时默认使用端口转发并监听 UDP 4242。要沿用客户端新建集群的默认设置，显式填写以下两项。
 
 ```yaml
 interface: {mode: vpn}
@@ -111,7 +111,7 @@ transport: {listen: {automatic: true}}
 | 字段 | 含义 |
 | --- | --- |
 | `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符且不含控制字符。 |
-| `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域列表。设置搜索域时至少需要一个服务器，服务器 IP 须由 VPN 路由覆盖。[VPN DNS](client.md#vpn-dns) |
+| `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域。服务器须用 VPN 路由覆盖的单播地址，可用私网地址，排除回环和链路本地地址。设置搜索域时至少需要一个服务器。[VPN DNS](client.md#vpn-dns) |
 | `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
 | `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |

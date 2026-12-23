@@ -69,14 +69,15 @@ Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。[物理�
 
 ## config export
 
-读取 `--config`（`-c`，默认 `node.yml`），将凭据和证书拒绝名单中的文件引用展开为 PEM，写入 `--out` 指定的新文件。默认只交付配置、根 CA 和两条证书链，[签发者](pki.md#交付客户端配置)无需取得节点私钥。
+读取 `--config`（`-c`，默认 `node.yml`），将凭据和证书拒绝名单中的文件引用展开为 PEM，写入 `--out` 指定的新文件。导出保留宿主设置，交给客户端前须核对[宿主专用字段和大小限制](serve-config.md#单文件配置)。
 
 ```sh
 waysplice config export -c node.yml --out signed.yml
 waysplice config export -c node.yml --include-key --out portable.yml
 ```
 
-`--include-key` 保留私钥原有的加密状态，导出加密私钥时只检查格式。迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
+- [交付签发结果](pki.md#交付客户端配置)用 `signed.yml`。默认跳过节点私钥文件，由申请设备补齐私钥。
+- 迁移节点用 `--include-key`，保留私钥原有的加密状态。导出加密私钥时只检查格式，迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。
 
 ## status
 

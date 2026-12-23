@@ -356,6 +356,35 @@ func TestShareCloseOther(t *testing.T) {
 	}
 }
 
+func TestSharedUDPConcurrentShutdown(t *testing.T) {
+	f := newFixture(t, "udp", "udp")
+	share := portshare.NewUDP(f.opts[1].Transport.UDP4)
+	t.Cleanup(func() { share.Close() })
+	f.opts[1].Transport.UDP4 = share.Mesh()
+	f.start()
+	client, server := f.nodes[0], f.nodes[1]
+	require.NoError(t, client.ConnectPeerID(t.Context(), server.id))
+	require.Eventually(t, func() bool { return server.preferredSession(client.id, true) != nil }, time.Second, time.Millisecond)
+	local := server.preferredSession(client.id, true)
+	remote := client.preferredSession(server.id, true)
+	require.NotNil(t, remote)
+
+	// Reproduce a session that has stopped accepting work but hasn't sent
+	// CONNECTION_CLOSE yet. Node.Close races the session reader's cleanup.
+	local.closed.Store(true)
+	local.cancel()
+	require.NoError(t, server.Close())
+	select {
+	case <-remote.q.Context().Done():
+		var appErr *quic.ApplicationError
+		require.ErrorAs(t, context.Cause(remote.q.Context()), &appErr)
+		require.True(t, appErr.Remote)
+		require.Zero(t, appErr.ErrorCode)
+	case <-time.After(time.Second):
+		t.Fatal("peer did not receive the QUIC close notification")
+	}
+}
+
 type stalledSiteSocket struct {
 	net.PacketConn
 	started chan struct{}

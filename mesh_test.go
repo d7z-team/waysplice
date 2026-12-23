@@ -521,11 +521,20 @@ func TestParallelCircuitFailover(t *testing.T) {
 }
 
 func BenchmarkMeshIP(b *testing.B) {
-	for _, network := range []string{"udp", "udp-shared", "tcp", "tcp-borrowed"} {
-		b.Run(network, func(b *testing.B) {
-			transport, mode, _ := strings.Cut(network, "-")
-			f := newFixture(b, transport, transport)
-			if mode == "shared" {
+	for _, tc := range []struct {
+		name, transport string
+		count, size     int
+		shared, borrow  bool
+	}{
+		{name: "udp", transport: "udp", count: 1, size: 1024},
+		{name: "udp-shared", transport: "udp", count: 1, size: 1024, shared: true},
+		{name: "tcp", transport: "tcp", count: 1, size: 1024},
+		{name: "tcp-borrowed", transport: "tcp", count: 1, size: 1024, borrow: true},
+		{name: "tcp-burst32", transport: "tcp", count: 32, size: 1300, borrow: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			f := newFixture(b, tc.transport, tc.transport)
+			if tc.shared {
 				for i := range f.opts {
 					mux := portshare.NewUDP(f.opts[i].Transport.UDP4)
 					b.Cleanup(func() { mux.Close() })
@@ -535,32 +544,40 @@ func BenchmarkMeshIP(b *testing.B) {
 			f.start()
 			client, server := f.nodes[0], f.nodes[1]
 			require.NoError(b, client.ConnectPeer(b.Context(), server.Addresses().IPv4))
-			recv := make(chan struct{}, 1)
+			recv := make(chan struct{}, tc.count)
 			port, err := client.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
 			require.NoError(b, err)
 			_, err = server.OpenIPPort(IPPortOptions{
-				BorrowReceiveBuffer: mode == "borrowed",
+				BorrowReceiveBuffer: tc.borrow,
 				Deliver:             func(PeerID, []byte) { recv <- struct{}{} },
 			})
 			require.NoError(b, err)
-			pkt := testIPv4(client.Addresses().IPv4, server.Addresses().IPv4, string(make([]byte, 1004)))
-			var durations []time.Duration
+			pkt := testIPv4(client.Addresses().IPv4, server.Addresses().IPv4, string(make([]byte, tc.size-20)))
+			// Keep percentile sampling out of the measured allocations.
+			durations := make([]time.Duration, 1<<16)
+			var samples int
 			timeout := time.NewTimer(2 * time.Second)
 			defer timeout.Stop()
-			b.SetBytes(int64(len(pkt)))
+			b.SetBytes(int64(tc.count * len(pkt)))
 			for b.Loop() {
 				timeout.Reset(2 * time.Second)
 				start := time.Now()
-				if err := port.WriteIP(server.id, pkt); err != nil {
-					b.Fatal(err)
+				for range tc.count {
+					if err := port.WriteIP(server.id, pkt); err != nil {
+						b.Fatal(err)
+					}
 				}
-				select {
-				case <-recv:
-				case <-timeout.C:
-					b.Fatal("delivery timeout")
+				for range tc.count {
+					select {
+					case <-recv:
+					case <-timeout.C:
+						b.Fatal("delivery timeout")
+					}
 				}
-				durations = append(durations, time.Since(start))
+				durations[samples%len(durations)] = time.Since(start)
+				samples++
 			}
+			durations = durations[:min(samples, len(durations))]
 			slices.Sort(durations)
 			b.ReportMetric(float64(durations[(len(durations)-1)*95/100].Nanoseconds()), "p95-ns")
 			b.ReportMetric(float64(durations[(len(durations)-1)*99/100].Nanoseconds()), "p99-ns")

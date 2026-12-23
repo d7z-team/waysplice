@@ -7,9 +7,22 @@ import (
 	"time"
 )
 
+const (
+	branchQueueSize = 256
+	meshBufferSize  = 1536
+)
+
 type datagram struct {
-	data []byte
-	from net.Addr
+	data    []byte
+	from    net.Addr
+	recycle chan<- []byte
+}
+
+func (pkt datagram) release() {
+	select {
+	case pkt.recycle <- pkt.data:
+	default:
+	}
 }
 
 type packetConn struct {
@@ -20,6 +33,39 @@ type packetConn struct {
 	once        sync.Once
 	err         error // Published by closing done.
 	read, write deadline
+}
+
+func newPacketConn(p *UDP) *packetConn {
+	return &packetConn{
+		parent: p,
+		in:     make(chan datagram, branchQueueSize),
+		done:   make(chan struct{}),
+		read:   deadline{changed: make(chan struct{})},
+		write:  deadline{changed: make(chan struct{})},
+	}
+}
+
+type meshSocket struct {
+	*packetConn
+	buffers chan []byte
+}
+
+func newMeshSocket(p *UDP) *meshSocket {
+	return &meshSocket{packetConn: newPacketConn(p), buffers: make(chan []byte, 16)}
+}
+
+func (c *meshSocket) deliverShort(b []byte, from net.Addr) {
+	pkt := datagram{from: from}
+	if len(b) <= meshBufferSize {
+		pkt.recycle = c.buffers
+		select {
+		case pkt.data = <-c.buffers:
+		default:
+			pkt.data = make([]byte, 0, meshBufferSize)
+		}
+	}
+	pkt.data = append(pkt.data[:0], b...)
+	c.deliver(pkt)
 }
 
 type deadline struct {
@@ -92,9 +138,13 @@ func (c *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	return copy(b, pkt.data), pkt.from, nil
+	n := copy(b, pkt.data)
+	pkt.release()
+	return n, pkt.from, nil
 }
+
 func (c *packetConn) LocalAddr() net.Addr { return c.parent.raw.LocalAddr() }
+
 func (c *packetConn) Close() error {
 	c.shutdown(net.ErrClosed)
 	return nil
@@ -107,7 +157,8 @@ func (c *packetConn) shutdown(err error) {
 		close(c.done)
 		close(c.in)
 		c.inMu.Unlock()
-		for range c.in {
+		for pkt := range c.in {
+			pkt.release()
 		}
 		p := c.parent
 		p.writeMu.Lock()
@@ -188,12 +239,13 @@ func (c *packetConn) WriteTo(b []byte, to net.Addr) (int, error) {
 func (c *packetConn) deliver(pkt datagram) {
 	c.inMu.Lock()
 	defer c.inMu.Unlock()
-	if c.err != nil {
-		return
+	if c.err == nil {
+		// Queue pressure on one branch must not stall the physical reader.
+		select {
+		case c.in <- pkt:
+			return
+		default:
+		}
 	}
-	// Queue pressure on one branch must not stall the physical reader.
-	select {
-	case c.in <- pkt:
-	default:
-	}
+	pkt.release()
 }

@@ -85,16 +85,24 @@ func TestChaosFirewallWhileShaping(t *testing.T) {
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
 	out, results, in := queueShapedPackets(t, a, b, b.Addresses().IPv4, "in flight", "queued")
-	require.NoError(t, a.ApplyFirewall(firewall.Config{}))
+	// Only the third packet in the same queue survives the policy change.
+	dns := testUDP4(f.ips[0], f.ips[1], 8192, 53)
+	require.NoError(t, out.WriteIP(b.id, dns))
+	require.NoError(t, a.ApplyFirewall(firewall.Config{
+		Outbound: []firewall.Rule{{Proto: "udp", Port: "53", Peer: "any"}},
+	}))
 	require.Eventually(t, func() bool { return len(results) == 2 }, time.Second, time.Millisecond)
 	for range 2 {
 		require.ErrorIs(t, (<-results).Err, ErrFirewallDenied)
 	}
 	require.EqualValues(t, 2, out.Stats().FirewallOutbound)
 	require.Empty(t, in)
-	require.NoError(t, a.ApplyFirewall(allow))
 	f.cfg.Members[0].BytesPerSecond = 0
 	require.NoError(t, a.ApplyTopology(t.Context(), f.cfg))
+	require.Eventually(t, func() bool { return len(results) == 1 && len(in) == 1 }, time.Second, time.Millisecond)
+	require.NoError(t, (<-results).Err)
+	require.Equal(t, string(dns[20:]), <-in)
+	require.NoError(t, a.ApplyFirewall(allow))
 	require.NoError(t, out.WriteIP(b.id, testIPv4(f.ips[0], f.ips[1], "fresh")))
 	require.Eventually(t, func() bool { return len(in) == 1 }, time.Second, time.Millisecond)
 	require.Equal(t, "fresh", <-in)

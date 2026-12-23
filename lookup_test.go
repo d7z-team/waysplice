@@ -280,6 +280,39 @@ func TestHiddenIntroduction(t *testing.T) {
 	}
 }
 
+func TestNATObservationExpiry(t *testing.T) {
+	f := newFixture(t, "", "")
+	opts := f.opts[0]
+	opts.Topology = f.cfg
+	for i := range maxIntroductionEndpoints {
+		opts.Transport.AdvertiseEndpoints = append(opts.Transport.AdvertiseEndpoints,
+			Endpoint{"udp", netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), uint16(i+1))})
+	}
+	n, err := New(t.Context(), opts)
+	require.NoError(t, err)
+	defer n.Close()
+
+	reporter := f.cfg.Members[1].ID
+	live := observer{reporter, true}
+	mapping := netip.MustParseAddrPort("[2001:db8::1]:45001")
+	n.observations[live] = observation{mapping, time.Now().Add(time.Minute)}
+	stale := observer{reporter, false}
+	expired := observation{netip.MustParseAddrPort("192.0.2.2:45002"), time.Now().Add(-time.Second)}
+	n.observations[stale] = expired
+
+	endpoints, _, err := n.introductionEndpoints(n.policy.Load(), true)
+	require.NoError(t, err)
+	require.Equal(t, opts.Transport.AdvertiseEndpoints, endpoints)
+	n.prunePaths()
+	require.Len(t, n.observations, 1)
+
+	n.o.Transport.AdvertiseEndpoints = nil
+	n.observations[stale] = expired
+	endpoints, _, err = n.introductionEndpoints(n.policy.Load(), true)
+	require.NoError(t, err)
+	require.Equal(t, []Endpoint{{"udp", mapping}}, endpoints)
+}
+
 func TestAdvertRetainsUsableNATMapping(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
 	mapping := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:45001")}

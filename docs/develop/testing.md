@@ -1,15 +1,18 @@
 # 构建、测试与故障重放
 
-在仓库根目录按[验证约定](../../AGENTS.md#验证)运行 [Makefile](../../Makefile) 目标。用 `go test -list '^Test' ./e2e` 查看场景。共享端口测试追加 `-args -portshare`。
+在仓库根目录按[验证约定](../../AGENTS.md#验证)运行 [Makefile](../../Makefile) 目标。单独复现网络问题时可选以下命令。
 
 ```sh
 go test -race -count=1 -run '^TestNAT' ./e2e
+go test -race -count=1 ./e2e -args -portshare
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 go test -count=1 -run '^TestRelay(Capacity|Scale)$' . -args -full-relay-capacity -relay-scale
 go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 ```
 
-`BenchmarkMeshIP` 测量逐包交付延迟与分配量。比较 `tcp` 和 `tcp-borrowed` 可评估[接收缓冲区复用](../integration.md#ip-收发与网关)。
+[`BenchmarkMeshIP`](../../mesh_test.go) 的 `tcp-burst32` 按每批 32 个 1300 字节包统计，其余场景按单个 1 KiB 包统计。P95 和 P99 取最近至多 65,536 个样本。
+
+[共享 UDP 队列模糊测试](../../.github/workflows/fuzz.yml)仅在 GitHub Actions 手动触发，作业上限为一小时。
 
 ## 联调与发布 yamux
 
@@ -26,28 +29,26 @@ GOWORK="$work/go.work" make race
 
 ## CLI 构建与打包
 
-- `make build` 生成 `build/waysplice`。运行[双节点示例](../quickstart.md)前执行 `export PATH="$PWD/build:$PATH"`。
+- `make build` 生成 `build/waysplice`。
 - `make package` 输出 Linux 包和校验和到 `build/packages/`。`make cli-assets` 单独生成补全与手册。
 - 解压[发布源码包](../../.github/workflows/packages.yml)后用 `go build -mod=vendor ./cmd/waysplice` 离线构建。
 
 ## 网络客户端
 
-桌面包输出到 `build/client/`。macOS 为 arm64 和 amd64 分别生成[安装用 DMG](../client.md#macos-安装) 和[含 CLI 的 ZIP](../serve.md#macos-原生-tun)，可用 `VERSION=X.Y.Z` 指定版本。
+桌面包输出到 `build/client/`。macOS 的 [DMG](../client.md#macos-安装) 和[含 CLI 的 ZIP](../serve.md#macos-原生-tun) 可用 `VERSION=X.Y.Z` 指定版本。
 
 | 构建目标 | 环境 |
 | --- | --- |
 | `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`。 |
-| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 安装 Xcode 命令行工具。Linux 安装 Zig、`zig-macos-cross-toolchain`、Python 3 和 `rsvg-convert`。 |
-| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。脚本下载并校验 Wintun。 |
+| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 需 Xcode 命令行工具。Linux 需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 提供的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。 |
+| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 21、Gradle 9.2.1、[SDK 36](../../client/android/build.gradle.kts) 和 NDK 29。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
 
 Android 调试包位于 `client/android/build/outputs/apk/debug/`。用 `bash client/android/build.sh lintDebug lintRelease` 检查 Android Lint。更新 [SVG](../../logos/waysplice.svg) 后安装 `rsvg-convert`，运行 `make logos`。
 
-用 [VPN 示例](../../examples/vpn)生成配置，实机检查授权、切网、休眠恢复和断开后的路由与 DNS。
-
 ## Linux 原生 TUN
 
-需要 sudo、`/dev/net/tun`、网络与挂载命名空间权限、iproute2 和 util-linux。[网关测试](../../e2e/linux/tun.sh)还需 ping、traceroute（支持 `-U`、`-I`、`-T`）、OpenSSL 和 Python 3。[DNS 测试](../../client/test-linux.sh)需 systemd-resolved、resolvectl 和 dbus-daemon。
+需要 sudo、`/dev/net/tun`、网络与挂载命名空间权限、iproute2 和 util-linux。[网关测试](../../e2e/linux/tun.sh)还需 ping、traceroute（支持 `-U`、`-I`、`-T`）、OpenSSL 和 Python 3。[客户端测试](../../client/test-linux.sh)在 systemd-resolved、resolvectl 和 dbus-daemon 齐备时另测 DNS。
 
 ```sh
 make build

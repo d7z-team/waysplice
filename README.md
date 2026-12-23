@@ -5,15 +5,15 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 | Goal | Start here |
 | --- | --- |
 | Use VPN or port forwarding on Linux, macOS, Windows or Android | [Network client](docs/client.md) |
-| Create a cluster and enroll members | [Network client](docs/client.md#创建集群与添加成员) · [Separate signers](docs/client.md#分别签发) · [CLI](docs/pki.md#交付客户端配置) |
+| Create a cluster and enroll members | [Network client](docs/client.md#创建集群与添加成员) · [Offline issuance](docs/pki.md) |
 | Run a node or gateway | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
 | Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 
 ## Installation
 
-See the [client installation guide](docs/client.md#安装与权限) or the standalone node instructions for [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) and [Windows](docs/serve.md#windows-原生-tun). For source builds, see [CLI](docs/develop/testing.md#cli-构建与打包) and [client](docs/develop/testing.md#网络客户端).
-
-For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with the published commit matching your checkout.
+- [Network client](docs/client.md#安装与权限) · [Build from source](docs/develop/testing.md#网络客户端)
+- Standalone node on [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) or [Windows](docs/serve.md#windows-原生-tun) · [Build the CLI](docs/develop/testing.md#cli-构建与打包)
+- For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application module. Replace `<commit>` with a published revision.
 
 ## Quick start
 

@@ -14,8 +14,10 @@ import (
 // still discards the backlog for that peer.
 var errNoOutboundPath = fmt.Errorf("%w: no usable outbound path", ErrPeerUnavailable)
 
-func (p *IPPort) drain(peer PeerID, q *ipQueue) {
+func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 	n := p.node
+	ctx, cancel := context.WithCancelCause(n.ctx)
+	defer func() { cancel(nil) }()
 	for {
 		p.mu.Lock()
 		if p.queues[peer] != q || n.ctx.Err() != nil {
@@ -27,17 +29,18 @@ func (p *IPPort) drain(peer PeerID, q *ipQueue) {
 			p.mu.Unlock()
 			return
 		}
+		// Revocation can cancel one submission while the next packet is still allowed.
+		if ctx.Err() != nil {
+			ctx, cancel = context.WithCancelCause(n.ctx)
+		}
 		packet := q.packets[0]
-		packetCtx, stop := context.WithCancelCause(n.ctx)
-		q.current = ipSubmission{outboundPacket: packet, stop: stop}
+		q.current = ipSubmission{outboundPacket: packet, cancel: cancel}
 		q.packets[0] = nil
 		q.packets = q.packets[1:]
 		p.stats.Queued--
 		p.mu.Unlock()
-		session, err := p.transmitIP(packetCtx, peer, q)
+		s, err := p.transmitIP(ctx, peer, q)
 		p.mu.Lock()
-		cause := context.Cause(packetCtx)
-		stop(nil)
 		q.current = ipSubmission{}
 		if err == nil {
 			p.stats.SentPackets++
@@ -46,27 +49,29 @@ func (p *IPPort) drain(peer PeerID, q *ipQueue) {
 				p.rememberFlowLocked(packetFlow(packet.innerPacket, packet.payload()), peer, time.Now())
 			}
 		} else {
+			cause := context.Cause(ctx)
 			if cause != nil {
 				err = cause
 			}
 			p.rejectOutboundLocked(err, 1)
-			if errors.Is(err, ErrFirewallDenied) {
+			switch {
+			case errors.Is(err, ErrFirewallDenied):
 				p.deniedOutbound.Add(1)
-			}
-			keepQueued := errors.Is(err, ErrFirewallDenied) || errors.Is(err, ErrHopLimitExceeded) || errors.Is(err, errNoOutboundPath) ||
-				errors.Is(err, ErrAddressUnauthorized) || errors.Is(err, ErrPacketTooLarge) ||
-				session != nil && errors.Is(err, ErrPathPolicy)
-			if !keepQueued && cause == nil && p.queues[peer] == q {
+			case errors.Is(err, ErrHopLimitExceeded), errors.Is(err, errNoOutboundPath),
+				errors.Is(err, ErrAddressUnauthorized), errors.Is(err, ErrPacketTooLarge),
+				s != nil && errors.Is(err, ErrPathPolicy):
+				// The next packet may use a different address or path.
+			case cause == nil && p.queues[peer] == q:
 				p.discardQueueLocked(peer, err)
 			}
 		}
 		p.mu.Unlock()
 		if observe := p.opts.ObserveTransmit; observe != nil {
 			result := TransmitResult{Peer: peer, Source: packet.source, Destination: packet.destination, Err: err}
-			if session != nil {
-				result.Transport = session.kind
-				result.Endpoint = session.remoteEndpoint()
-				result.Circuit = slices.Clone(session.path)
+			if s != nil {
+				result.Transport = s.kind
+				result.Endpoint = s.remoteEndpoint()
+				result.Circuit = slices.Clone(s.path)
 			}
 			observe(result)
 		}
@@ -254,14 +259,14 @@ func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
 			p.discardQueueLocked(peer, ErrPathPolicy)
 			continue
 		}
-		if current := &q.current; current.stop != nil {
+		if current := &q.current; current.cancel != nil {
 			switch {
 			case !current.authorizedBy(n, n.id, peer):
-				current.stop(ErrAddressUnauthorized)
+				current.cancel(ErrAddressUnauthorized)
 			case current.path != nil && !n.sessionAllowedLocked(current.path):
-				current.stop(ErrPathPolicy)
+				current.cancel(ErrPathPolicy)
 			case current.path != nil && !current.path.firewallAllowsLocked(current.innerPacket, current.payload(), false, false):
-				current.stop(ErrFirewallDenied)
+				current.cancel(ErrFirewallDenied)
 			}
 		}
 		before := len(q.packets)

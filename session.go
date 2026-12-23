@@ -146,9 +146,9 @@ func (s *session) open(ctx context.Context) (net.Conn, error) {
 }
 
 func (s *session) close() {
-	if s.closed.Swap(true) {
-		return
-	}
+	// Both transports synchronize concurrent closes. An early return here
+	// lets Node.Close tear down QUIC before CONNECTION_CLOSE is sent.
+	s.closed.Store(true)
 	if s.cancel != nil {
 		s.cancel()
 	}

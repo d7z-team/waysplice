@@ -262,6 +262,9 @@ type deniedEndpoint struct {
 func (n *Node) prunePaths() {
 	n.mu.Lock()
 	now := time.Now()
+	maps.DeleteFunc(n.observations, func(_ observer, entry observation) bool {
+		return !now.Before(entry.expires)
+	})
 	for peer, intro := range n.introductions.byPeer {
 		if !now.Before(intro.authorizedUntil) {
 			n.introductions.remove(peer, intro)
