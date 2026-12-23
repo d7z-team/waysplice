@@ -76,7 +76,7 @@ waysplice config export -c node.yml --out signed.yml
 waysplice config export -c node.yml --include-key --out portable.yml
 ```
 
-`--include-key` 保留私钥原有的加密状态。导出时只检查加密私钥的格式。迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
+`--include-key` 保留私钥原有的加密状态，导出加密私钥时只检查格式。迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。交给客户端前先检查[宿主专用字段和大小限制](serve-config.md#单文件配置)。
 
 ## status
 
@@ -201,4 +201,4 @@ waysplice pki verify --role grant --root root.pem --cluster-ca cluster.pem \
 
 `--in` 接受 PEM 证书链，`--root` 必须提供一张普通根。默认 `--role node` 同时检查客户端和服务端用途。`--role grant` 取 `--cluster-ca` 文件中的首张证书作为固定集群 CA，授权链以该证书结尾且仅包含它一次。
 
-`--peer` 可选。上例用已验证的身份公钥核对授权，省略时只校验各自的链。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。
+`--peer` 指定预期公钥指纹。上例用已验证的身份公钥核对授权，省略时只校验各自的链。成功时输出证书主体、PeerID 和角色，可用 `--out` 保存。离线验证检查有效期、证书规范和信任链，运行时的吊销检查与宿主策略见[信任与授权](pki.md#信任与授权)。

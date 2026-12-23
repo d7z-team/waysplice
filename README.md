@@ -11,9 +11,7 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 ## Installation
 
-Use the [client installation guide](docs/client.md#安装与权限) for desktop and Android. On macOS, run `Waysplice.pkg` from the [DMG](docs/client.md#macos-安装) to install the app and its VPN helper.
-
-For a standalone node, see [Linux packages](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) or [Windows](docs/serve.md#windows-原生-tun). Build from source using the [CLI](docs/develop/testing.md#cli-构建与打包) or [client](docs/develop/testing.md#网络客户端) instructions.
+See the [client installation guide](docs/client.md#安装与权限) or the standalone node instructions for [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) and [Windows](docs/serve.md#windows-原生-tun). For source builds, see [CLI](docs/develop/testing.md#cli-构建与打包) and [client](docs/develop/testing.md#网络客户端).
 
 For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application's module. Replace `<commit>` with the published commit matching your checkout.
 
@@ -33,7 +31,7 @@ The guides are in Chinese. Run `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 - [CLI](docs/cli.md) · [YAML configuration](docs/serve-config.md) · [Local HTTP API](docs/serve.md#unix-http-api)
 - [Addressing and routing](docs/addressing.md) · [Firewall](docs/serve-config.md#防火墙) · [Shared TCP and UDP listeners](docs/portshare.md)
-- [Single-file YAML](docs/serve-config.md#单文件配置) · [Client exports and backups](docs/client.md#导出配置). Full configurations and workspace backups can contain plaintext node keys.
+- [Single-file YAML](docs/serve-config.md#单文件配置) · [Client exports and backups](docs/client.md#导出配置) · [Node credentials](docs/pki.md). Full configurations and workspace backups can contain plaintext node keys.
 
 ## Examples
 

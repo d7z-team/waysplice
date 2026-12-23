@@ -13,7 +13,7 @@
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
-| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#run)。 |
+| `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#密钥口令)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 和 macOS 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
@@ -95,14 +95,14 @@ pki:
 
 通过 YAML 换证须同时提供两条链。只更换其中一条时，在客户端选择[分别导入证书](client.md#导入与换证)。
 
-客户端和内存部署支持 `vpn` 和 `netstack`。导入 `tun`、`external` 时按 `vpn` 处理，`none` 仅用于独立节点配置。省略 `interface.mode` 默认为 `netstack`，省略 `transport.listen` 默认监听 UDP 4242。要沿用客户端新建集群的默认值，显式设置以下两项。
+客户端和内存部署将 `interface.mode: netstack` 映射为端口转发，将 `vpn`、`tun` 和 `external` 映射为 VPN。`none` 仅用于独立节点。省略模式和监听配置时，默认使用端口转发并监听 UDP 4242。要使用客户端新建集群的默认设置，显式填写以下两项。
 
 ```yaml
 interface: {mode: vpn}
 transport: {listen: {automatic: true}}
 ```
 
-可移植配置应省略宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。[VPN DNS](client.md#vpn-dns) 留在本机。
+交给客户端或内存部署的配置应省略宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。[VPN DNS](client.md#vpn-dns) 留在本机。
 
 ## 客户端本机设置
 
@@ -112,7 +112,7 @@ transport: {listen: {automatic: true}}
 | --- | --- |
 | `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符且不含控制字符。 |
 | `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域列表。设置搜索域时至少需要一个服务器，服务器 IP 须由 VPN 路由覆盖。[VPN DNS](client.md#vpn-dns) |
-| `overrides.mode` | `vpn` 或 `forward`。切换模式时保留另一模式的设置。 |
+| `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
 | `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
 | `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。此处 `groups` 用非空列表，如 `[Ops, Web]`。设 `disable_firewall: true` 停用过滤并保留规则。 |
@@ -150,7 +150,7 @@ forwards:
     target: '[fd13::2]:53'
 ```
 
-每条规则须填齐四个字段，按声明顺序启动。方向可用短名或长名，配置导出和状态查询统一使用长名。
+每条规则须填齐四个字段，按声明顺序启动。方向以本机为参照。YAML 接受长名和短名，导出与状态查询统一使用长名。
 
 | 字段 | 约束 |
 | --- | --- |

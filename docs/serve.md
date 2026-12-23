@@ -99,7 +99,8 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
 | 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
-| 流量与默认出口 | `traffic` 为当前 IP 端口计数。`exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
+| 流量与队列 | `traffic.PeerQueueDrops` 和 `traffic.DiscoveryQueueDrops` 分别统计成员发送队列和地址发现队列溢出，均已计入 `traffic.RejectedOutbound`。任一非零时，文本输出显示 `Queue drops`。 |
+| 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和 `gateway`。自动选路时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
@@ -286,7 +287,7 @@ ip -6 route get 2001:db8:99::2
 
 修改 YAML 中的内联 PEM、凭据路径或相应文件。若同时更换私钥口令，先核对[口令来源与重启要求](cli.md#密钥口令)。所有文件就位后再重载。
 
-凭据、防火墙、路径策略和本地拒绝名单[分别生效](serve-config.md#配置生效范围)。某项失败时，其他已应用的更改仍然有效。通过本机管理接口提交时，即使 HTTP 状态为 200，也要检查 `failed` 和 `restart_required`。空列表会省略。下例沿用[本机管理接口](#unix-http-api)的 `sock`。
+各项[独立重载](serve-config.md#配置生效范围)，部分失败时已应用的更改仍然有效。下例沿用[本机管理接口](#unix-http-api)的 `sock`。即使返回 HTTP 200 也要检查 `failed` 和 `restart_required`，空列表会省略。
 
 ```sh
 sudo curl --unix-socket "$sock" -X POST http://localhost/reload

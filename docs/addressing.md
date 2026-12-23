@@ -64,18 +64,18 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 ## 下一跳与回程
 
-| 目的地址 | 宿主如何写入原始 IP 端口 |
+用 `port.WriteIP(via, packet)` 发送。下表中的零值指 `waysplice.PeerID{}`。
+
+| 目的地址 | 如何选择 `via` |
 | --- | --- |
-| 成员主地址 | `port.WriteIP(waysplice.PeerID{}, packet)` 根据本机拓扑、有效签名介绍或认证会话确定地址归属。`node.LookupPeer(primary)` 可从这些本地信息中取得完整 ID。 |
-| 广播、组播 | 传入零 ID，由端口按上表确定远端接收者。 |
-| 服务 VIP | `node.AnycastMembers(vip)` 列出拓扑许可的成员和自动模式下有效的签名通告，其中可以包含本机。选定远端后调用 `port.WriteIP(peerID, packet)`。本机服务由宿主栈交付。 |
-| 下游地址 | 传入有相应路由授权的网关 ID。两个网关承载同一前缀时，原始端口的 `Deliver(from, packet)` 提供入站网关的认证 ID，宿主可按该 ID 回包，出站仍须满足命中的固定网关规则。 |
+| 成员主地址 | 传零值。可用 `node.LookupPeer(primary)` 查本机已知的归属。未知的可分配主地址会触发[地址发现](integration.md#按地址发现成员和下游网关)，首包暂存。 |
+| 广播、组播 | 传零值，按[订阅与投递范围](#广播与组播)分发。 |
+| 服务 VIP | 可从 `node.AnycastMembers(vip)` 选择远端成员。列表可能包含本机，本机服务由宿主栈交付。 |
+| 下游地址 | 可指定获准的网关。多网关共用前缀时，用 `Deliver(from, packet)` 中的认证 ID 选择回程，仍须遵守固定网关规则。 |
 
-对 VIP 或下游地址传入零 ID 时，端口优先调用宿主的 `ResolveNextHop(dst, packet)`，每个包独立决策。端口按当前授权复核回调给出的成员 ID。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给自动选路。回调给出其他错误时，写入方直接收到该错误。返回零 ID 且无错误时，写入方收到 `ErrNextHopRequired`。显式拓扑模式需要宿主指定下一跳。
+VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 并复核所选成员的授权。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给[自动选路](#自动选路)。其他错误直接返回。回调返回零 ID 且无错误时，写入失败并返回 `ErrNextHopRequired`。
 
-向未知的可分配主地址写包时，端口暂存报文并查询邻居。查找失败通过 `ObserveTransmit` 报告，尚未确定成员时 `Peer` 为零。预连接用 `ConnectPeer(ctx, dst)`。[地址查询](integration.md#按地址发现成员和下游网关) · [发送结果](integration.md#ip-收发与网关)
-
-网关的 `RoutedPrefixes` 同时批准目的和源地址。若两个网关分别获准 `0.0.0.0/0` 和站点 /24，二者都可能代表该站点发包。用 `DownstreamGateway(dst)` 查看本机规则和候选，用 `RefreshIP(ctx, dst)` 查询新网关。[双出口示例](../examples/gateway/main.go)
+网关的 `RoutedPrefixes` 同时批准目的和源地址。例如获准 `0.0.0.0/0` 的网关也能代表某个站点 /24 发包。用 `DownstreamGateway(dst)` 查看规则与候选，用 `RefreshIP(ctx, dst)` 查询新网关。[双出口示例](../examples/gateway/main.go) · [发送结果](integration.md#ip-收发与网关)
 
 ## 任播服务
 

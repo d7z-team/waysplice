@@ -1,18 +1,19 @@
 # 构建、测试与故障重放
 
-从仓库根目录执行 [Makefile](../../Makefile) 目标。[Go 版本](../../go.mod) · [验证约定](../../AGENTS.md#验证)
-
-用 `go test -list '^Test' ./e2e` 列出场景。共享端口测试在 `-args` 后加 `-portshare`。
+在仓库根目录按[验证约定](../../AGENTS.md#验证)运行 [Makefile](../../Makefile) 目标。用 `go test -list '^Test' ./e2e` 查看场景。共享端口测试追加 `-args -portshare`。
 
 ```sh
 go test -race -count=1 -run '^TestNAT' ./e2e
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 go test -count=1 -run '^TestRelay(Capacity|Scale)$' . -args -full-relay-capacity -relay-scale
+go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 ```
+
+`BenchmarkMeshIP` 测量逐包交付延迟与分配量。比较 `tcp` 和 `tcp-borrowed` 可评估[接收缓冲区复用](../integration.md#ip-收发与网关)。
 
 ## 联调与发布 yamux
 
-用临时工作区让根模块和客户端使用本地 `yamux/`。
+用临时工作区联调本地 `yamux/` 和两个调用模块。
 
 ```sh
 root=$PWD
@@ -21,7 +22,7 @@ work=$(mktemp -d)
 GOWORK="$work/go.work" make race
 ```
 
-发布 `yamux/vX.Y.Z` 后，在根目录执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，核对依赖并重新验证。
+发布 `yamux/vX.Y.Z` 后，在根目录执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`。核对根模块与客户端的依赖变更，用发布版重新验证。
 
 ## CLI 构建与打包
 
@@ -36,13 +37,13 @@ GOWORK="$work/go.work" make race
 | 构建目标 | 环境 |
 | --- | --- |
 | `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`。 |
-| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上。macOS 安装 Xcode 命令行工具。Linux 安装 Zig、`zig-macos-cross-toolchain`（`zcc-darwin-arm64` 和 `zcc-darwin-amd64`）、Python 3、`rsvg-convert` 和 `zip`。 |
-| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`。脚本自动下载并校验 Wintun。 |
+| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 安装 Xcode 命令行工具。Linux 安装 Zig、`zig-macos-cross-toolchain`、Python 3 和 `rsvg-convert`。 |
+| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。脚本下载并校验 Wintun。 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 21、Gradle 9.2.1、[SDK 36](../../client/android/build.gradle.kts) 和 NDK 29。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
 
-Android 调试包位于 `client/android/build/outputs/apk/debug/`。运行 `bash client/android/build.sh lintDebug lintRelease` 检查 Android Lint。更新 [SVG](../../logos/waysplice.svg) 后用 `make logos` 生成 PNG，需安装 `rsvg-convert`。
+Android 调试包位于 `client/android/build/outputs/apk/debug/`。用 `bash client/android/build.sh lintDebug lintRelease` 检查 Android Lint。更新 [SVG](../../logos/waysplice.svg) 后安装 `rsvg-convert`，运行 `make logos`。
 
-用 [VPN 示例](../../examples/vpn)生成配置，实机检查授权、切网、休眠恢复和断开后的路由与 DNS。macOS 可用 `route -n get <IP>` 和 `scutil --dns` 核对。[原生安装与网络测试](../../.github/workflows/test.yml)
+用 [VPN 示例](../../examples/vpn)生成配置，实机检查授权、切网、休眠恢复和断开后的路由与 DNS。
 
 ## Linux 原生 TUN
 
@@ -56,7 +57,7 @@ bash client/test-linux.sh
 
 ## gVisor 网关
 
-[IPv4 网关](../addressing.md#网关转发检查)需应用 [TTL 修复](../../patches/gvisor-ipv4-ttl.patch)。在宿主模块根目录执行，按需替换补丁路径。`go mod vendor` 会重建 `vendor/`。
+[IPv4 网关](../addressing.md#网关转发检查)需应用 [TTL 补丁](../../patches/gvisor-ipv4-ttl.patch)。在宿主模块根目录执行，按需替换补丁路径。首条命令会重建 `vendor/`。
 
 ```sh
 go mod vendor
