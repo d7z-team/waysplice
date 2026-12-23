@@ -370,15 +370,14 @@ func (s *Session) sendLoop() error {
 	for {
 		select {
 		case frame := <-s.sendCh:
-			_, err := s.conn.Write(frame.hdr)
-			if err == nil {
-				frame.mu.Lock()
-				buf = append(buf[:0], frame.body...)
-				frame.body = nil
-				frame.mu.Unlock()
-				if len(buf) != 0 {
-					_, err = s.conn.Write(buf)
-				}
+			buf = append(buf[:0], frame.hdr...)
+			frame.mu.Lock()
+			buf = append(buf, frame.body...)
+			frame.body = nil
+			frame.mu.Unlock()
+			n, err := s.conn.Write(buf)
+			if err == nil && n != len(buf) {
+				err = io.ErrShortWrite
 			}
 			if frame.done != nil {
 				frame.done <- err

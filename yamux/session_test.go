@@ -143,13 +143,36 @@ func TestStreamWriteCompletion(t *testing.T) {
 			t.Fatalf("write completed before its frame was read: %v", err)
 		default:
 		}
-		_, err = io.ReadFull(remote, frame[:headerSize+4])
+		// net.Pipe returns at most one Write per Read.
+		n, err := remote.Read(frame)
 		require.NoError(t, err)
-		require.Equal(t, "next", string(frame[headerSize:headerSize+4]))
+		require.Equal(t, headerSize+4, n)
+		require.EqualValues(t, 4, header(frame).Length())
+		require.Equal(t, "next", string(frame[headerSize:n]))
 		require.NoError(t, <-done)
 		synctest.Wait()
 		require.Equal(t, initialStreamWindow-9, stream.sendWindow)
 	})
+}
+
+type shortWriteConn struct{ net.Conn }
+
+func (c shortWriteConn) Write(b []byte) (int, error) {
+	return len(b) - 1, nil
+}
+
+func TestShortFrameWrite(t *testing.T) {
+	local, remote := net.Pipe()
+	defer remote.Close()
+	config := DefaultConfig()
+	config.LogOutput = io.Discard
+	client, err := Client(shortWriteConn{local}, config)
+	require.NoError(t, err)
+	defer client.Close()
+	_, err = client.OpenStream()
+	require.Error(t, err)
+	<-client.CloseChan()
+	require.ErrorIs(t, client.shutdownErr, io.ErrShortWrite)
 }
 
 func TestFinalDataFrame(t *testing.T) {
