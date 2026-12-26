@@ -38,8 +38,14 @@ func run() error {
 	options[1].InboundCircuitLimits.Default = 8
 	// The relay probes every five seconds and retries offline neighbors every two.
 	options[1].Probe.Interval = 5 * time.Second
-	options[0].PathPolicy = waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{b.IPv4: waysplice.RelayOnly}}
-	options[2].PathPolicy = waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{a.IPv4: waysplice.RelayOnly}}
+	options[0].PathPolicy = waysplice.PathPolicy{
+		Default: waysplice.PreferDirect,
+		Peers:   map[netip.Addr]waysplice.PathMode{b.IPv4: waysplice.RelayOnly},
+	}
+	options[2].PathPolicy = waysplice.PathPolicy{
+		Default: waysplice.PreferDirect,
+		Peers:   map[netip.Addr]waysplice.PathMode{a.IPv4: waysplice.RelayOnly},
+	}
 	nodes, err := demo.Listen(context.Background(), "udp", options)
 	if err != nil {
 		return err
@@ -89,7 +95,8 @@ func run() error {
 	if len(matches) != 1 || matches[0].Peer != next || len(matches[0].Endpoints) != 0 {
 		return fmt.Errorf("unexpected introduction for R: %v", matches)
 	}
-	fmt.Printf("active circuit: A -> R -> B, next hop %s advertises no endpoints\n", next)
+	mode := options[0].PathPolicy.ModeFor(b.IPv4, b.IPv6)
+	fmt.Printf("active circuit (%s): A -> R -> B, next hop %s advertises no endpoints\n", mode, next)
 
 	if err := nodes[1].SetTransitDraining(true); err != nil {
 		return err

@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -69,6 +70,88 @@ func (c *client) validateDisplayName(name *formEntry, submit *widget.Button, pre
 		}
 	}
 	name.OnChanged(name.Text)
+}
+
+type numericUnit struct {
+	name   string
+	factor int64
+}
+
+var durationUnits = []numericUnit{{"s", int64(time.Second)}, {"ms", int64(time.Millisecond)}, {"µs", int64(time.Microsecond)}, {"ns", 1}}
+
+type numericField struct {
+	key    string
+	value  *formEntry
+	unit   *widget.Select
+	units  []numericUnit
+	limit  int64
+	parsed int64
+}
+
+func (f *numericField) set(n int64) {
+	for i, u := range f.units {
+		if n%u.factor == 0 {
+			f.unit.SetSelectedIndex(i)
+			n /= u.factor
+			break
+		}
+	}
+	if n == 0 {
+		f.value.SetText("")
+	} else {
+		f.value.SetText(strconv.FormatInt(n, 10))
+	}
+}
+
+func (c *client) readNumbers(fields ...*numericField) string {
+	for _, f := range fields {
+		value := strings.TrimSpace(f.value.Text)
+		if value == "" {
+			f.parsed = 0
+			continue
+		}
+		factor := int64(1)
+		if f.unit != nil {
+			factor = f.units[f.unit.SelectedIndex()].factor
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 || n > f.limit/factor {
+			return c.T("advanced.invalid", c.T(f.key))
+		}
+		f.parsed = n * factor
+	}
+	return ""
+}
+
+func (c *client) number(section *fyne.Container, key, placeholder string, units []numericUnit) *numericField {
+	f := &numericField{key: key, value: newFormEntry(), units: units, limit: math.MaxInt}
+	f.value.SetPlaceHolder(placeholder)
+	section.Add(bodyText(c.T(key)))
+	if len(units) > 0 {
+		names := make([]string, len(units))
+		for i, u := range units {
+			names[i] = u.name
+		}
+		f.unit = widget.NewSelect(names, nil)
+		section.Add(container.NewBorder(nil, nil, nil, f.unit, f.value))
+	} else {
+		section.Add(f.value)
+	}
+	return f
+}
+
+func (f *numericField) bindDuration(fallback time.Duration, change func(string)) {
+	f.limit = math.MaxInt64
+	refresh := func() {
+		divisor := f.units[f.unit.SelectedIndex()].factor
+		f.value.SetPlaceHolder(strconv.FormatInt(int64(fallback)/divisor, 10))
+	}
+	refresh()
+	f.value.OnChanged = change
+	f.unit.OnChanged = func(value string) {
+		refresh()
+		change(value)
+	}
 }
 
 type valueList struct {

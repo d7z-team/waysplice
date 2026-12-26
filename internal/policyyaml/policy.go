@@ -12,6 +12,15 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+func parsePathMode(value string) (waysplice.PathMode, bool) {
+	for mode := waysplice.Auto; mode <= waysplice.RelayOnly; mode++ {
+		if mode.String() == value {
+			return mode, true
+		}
+	}
+	return 0, false
+}
+
 func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 	var policy waysplice.PathPolicy
 	if node.IsZero() {
@@ -33,19 +42,19 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 			return policy, fmt.Errorf("invalid or duplicate field %q", key)
 		}
 	}
-	switch defaultMode {
-	case "", waysplice.Auto.String():
-	case waysplice.DirectOnly.String():
-		policy.Default = waysplice.DirectOnly
-	default:
-		return policy, errors.New("default must be auto or direct-only")
+	if defaultMode != "" {
+		mode, ok := parsePathMode(defaultMode)
+		if !ok || mode == waysplice.RelayOnly {
+			return policy, errors.New("default must be auto, prefer-direct or direct-only")
+		}
+		policy.Default = mode
 	}
 	if peers == nil {
 		return policy, nil
 	}
 	policy.Peers = make(map[netip.Addr]waysplice.PathMode, len(peers.Content)/2)
 	for i := 0; i < len(peers.Content); i += 2 {
-		raw, mode := peers.Content[i].Value, peers.Content[i+1]
+		raw, value := peers.Content[i].Value, peers.Content[i+1]
 		ip, err := netip.ParseAddr(raw)
 		if err != nil || !scalar(peers.Content[i]) {
 			return policy, fmt.Errorf("peers: invalid address %q", raw)
@@ -53,19 +62,11 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 		if _, exists := policy.Peers[ip]; exists {
 			return policy, fmt.Errorf("peers: duplicate address %s", ip)
 		}
-		if !scalar(mode) {
-			return policy, fmt.Errorf("peers: invalid mode for %s", ip)
+		mode, ok := parsePathMode(value.Value)
+		if !ok || !scalar(value) {
+			return policy, fmt.Errorf("peers: %s must use auto, prefer-direct, direct-only or relay-only", ip)
 		}
-		switch mode.Value {
-		case waysplice.Auto.String():
-			policy.Peers[ip] = waysplice.Auto
-		case waysplice.DirectOnly.String():
-			policy.Peers[ip] = waysplice.DirectOnly
-		case waysplice.RelayOnly.String():
-			policy.Peers[ip] = waysplice.RelayOnly
-		default:
-			return policy, fmt.Errorf("peers: %s must use auto, direct-only or relay-only", ip)
-		}
+		policy.Peers[ip] = mode
 	}
 	return policy, nil
 }
@@ -73,8 +74,8 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 type PathPolicy waysplice.PathPolicy
 
 func (p PathPolicy) MarshalYAML() (any, error) {
-	if p.Default != waysplice.Auto && p.Default != waysplice.DirectOnly {
-		return nil, errors.New("path_policy: default must be auto or direct-only")
+	if p.Default >= waysplice.RelayOnly {
+		return nil, errors.New("path_policy: default must be auto, prefer-direct or direct-only")
 	}
 	out := struct {
 		Default string

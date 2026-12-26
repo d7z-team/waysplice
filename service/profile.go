@@ -28,7 +28,7 @@ const (
 type Profile struct {
 	Config, Root, Node, Grant, Key []byte
 	// To inherit the YAML mode and rules, leave Mode empty and Forwards nil.
-	// ModeForward replaces the rules, even with an empty list. ModeVPN requires empty Forwards.
+	// ModeForward replaces the rules. ModeVPN requires empty Forwards and omits idle timeouts.
 	Mode     string
 	Forwards []ForwardRule
 	// Nil inherits the deployment. A non-nil empty list clears that category.
@@ -63,8 +63,7 @@ func (c *settings) configureProfile(p *Profile) error {
 		name string
 		set  bool
 	}{
-		{"management", c.Management},
-		{"trust.deny_certificates", len(c.Trust.DenyCertificates) > 0},
+		{"management", c.Management != nil && *c.Management},
 		{"interface.name", c.Interface.Name != ""},
 		{"interface.route_table", c.Interface.RouteTable != 0},
 		{"transport.interface", c.Transport.Interface != ""},
@@ -77,7 +76,13 @@ func (c *settings) configureProfile(p *Profile) error {
 	if err := p.Overrides.Listen.validate(); err != nil {
 		return err
 	}
+	if err := p.Overrides.Forwarding.Validate(); err != nil {
+		return err
+	}
 	c.applyOverrides(p.Overrides)
+	if err := c.inlineDeniedCertificates(); err != nil {
+		return err
+	}
 	if p.Overrides.Delivery != nil && !c.Multicast.Enabled {
 		c.Multicast.Groups = nil
 	}
@@ -108,7 +113,7 @@ func (c *settings) configureProfile(p *Profile) error {
 		if len(p.Forwards) > 0 {
 			return errors.New("VPN cannot run forwards")
 		}
-		c.Interface.Mode, c.Forwards = ModeVPN, nil
+		c.Interface.Mode, c.Forwards, c.Forwarding = ModeVPN, nil, Forwarding{}
 	default:
 		return fmt.Errorf("invalid profile mode %q", p.Mode)
 	}

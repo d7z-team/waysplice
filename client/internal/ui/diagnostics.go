@@ -237,6 +237,7 @@ func (h *sessionHistory) exportLog() string {
 		fmt.Fprintf(&log, "sent_bytes=%d received_bytes=%d\ndirect_paths=%d relay_paths=%d\n", t.SentBytes, t.ReceivedBytes, snapshot.DirectPaths, snapshot.RelayPaths)
 		fmt.Fprintf(&log, "peer_queue_drops=%d discovery_queue_drops=%d\n", t.PeerQueueDrops, t.DiscoveryQueueDrops)
 		fmt.Fprintf(&log, "dial_failures=%d rejected_handshakes=%d\n", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes)
+		fmt.Fprintf(&log, "rejected_capacity=%d rejected_peer_limit=%d\n", snapshot.Relay.RejectedCapacity, snapshot.Relay.RejectedPeerLimit)
 		fmt.Fprintf(&log, "firewall_in=%d firewall_out=%d firewall_forward=%d\n", t.FirewallInbound, t.FirewallOutbound, t.FirewallForward)
 	}
 	for _, e := range h.events {
@@ -286,10 +287,11 @@ func (c *client) diagnostics(rec profile.Record) {
 	identity := action(c.T("network.identity"), theme.AccountIcon(), func() { c.identityDetails(rec) })
 	statusCard := card(panel, container.NewVBox(session, problem, retry, paths, identity, details))
 	traffic := dynamicKVRow(c.T("diagnostics.traffic"))
-	pathCounts := dynamicKVRow(c.T("network.paths"))
+	pathCounts := dynamicKVRow(c.T("diagnostics.paths"))
+	capacity := dynamicKVRow(c.T("diagnostics.capacity"))
 	failures := dynamicKVRow(c.T("diagnostics.failures"))
 	denied := dynamicKVRow(c.T("diagnostics.dropped"))
-	counters := card(panel, container.NewVBox(traffic.row, pathCounts.row, failures.row, denied.row))
+	counters := card(panel, container.NewVBox(traffic.row, pathCounts.row, failures.row, capacity.row, denied.row))
 	evidence, events := bodyText(""), bodyText("")
 	checks := card(panel, container.NewVBox(widget.NewLabelWithStyle(c.T("diagnostics.revocation"), fyne.TextAlignLeading, fyne.TextStyle{Bold: true}), evidence))
 	logs := widget.NewAccordion(widget.NewAccordionItem(c.T("diagnostics.events"), events))
@@ -333,6 +335,7 @@ func (c *client) diagnostics(rec profile.Record) {
 			traffic.setText("↑ " + formatBytes(t.SentBytes) + "  ·  ↓ " + formatBytes(t.ReceivedBytes))
 			pathCounts.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
 			failures.setText(c.T("diagnostics.attempts", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes))
+			capacity.setText(c.T("diagnostics.capacityCounts", snapshot.Relay.RejectedCapacity, snapshot.Relay.RejectedPeerLimit))
 			denied.setText(c.T("firewall.summary", t.FirewallInbound, fmt.Sprint(t.FirewallOutbound), t.FirewallForward))
 			counters.Show()
 		} else {

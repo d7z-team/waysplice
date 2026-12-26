@@ -13,19 +13,20 @@ import (
 )
 
 // PathMode limits which paths the local node may use for a peer.
-// Auto allows direct and relayed paths and can switch between them
-// based on end-to-end probes. Member.Transit controls relaying for others.
+// Auto compares end-to-end probes. PreferDirect uses relays for recovery.
+// Member.Transit controls relaying for others.
 type PathMode uint8
 
 const (
 	Auto PathMode = iota
 	DirectOnly
+	PreferDirect
 	RelayOnly
 	Blocked
 )
 
-func (m PathMode) allowsDirect() bool { return m == Auto || m == DirectOnly }
-func (m PathMode) allowsRelay() bool  { return m == Auto || m == RelayOnly }
+func (m PathMode) allowsDirect() bool { return m == Auto || m == PreferDirect || m == DirectOnly }
+func (m PathMode) allowsRelay() bool  { return m == Auto || m == PreferDirect || m == RelayOnly }
 
 func (m PathMode) String() string {
 	switch m {
@@ -33,6 +34,8 @@ func (m PathMode) String() string {
 		return "auto"
 	case DirectOnly:
 		return "direct-only"
+	case PreferDirect:
+		return "prefer-direct"
 	case RelayOnly:
 		return "relay-only"
 	case Blocked:
@@ -47,6 +50,10 @@ func (m PathMode) intersect(other PathMode) PathMode {
 	case m == Auto:
 		return other
 	case other == Auto || m == other:
+		return m
+	case m == PreferDirect:
+		return other
+	case other == PreferDirect:
 		return m
 	default:
 		return Blocked
@@ -68,21 +75,23 @@ func (p PathPolicy) Equal(other PathPolicy) bool {
 
 // Validate checks the policy against the cluster's primary address plan.
 func (p PathPolicy) Validate(cluster pki.Cluster, local pki.Addresses) error {
-	if p.Default != Auto && p.Default != DirectOnly {
-		return errors.New("default must be auto or direct-only")
+	if !p.Default.allowsDirect() {
+		return errors.New("default must be auto, prefer-direct or direct-only")
 	}
 	for ip, mode := range p.Peers {
 		if !cluster.ValidPrimary(ip) || ip == local.IPv4 || ip == local.IPv6 {
 			return fmt.Errorf("peers: %s must be another member's cluster primary address", ip)
 		}
 		if mode > RelayOnly {
-			return fmt.Errorf("peers: %s must use auto, direct-only or relay-only", ip)
+			return fmt.Errorf("peers: %s must use auto, prefer-direct, direct-only or relay-only", ip)
 		}
 	}
 	return nil
 }
 
-func (p PathPolicy) modeFor(first, second netip.Addr) PathMode {
+// ModeFor combines a member's primary address rules before topology restrictions.
+// Either address may be zero if only one is known.
+func (p PathPolicy) ModeFor(first, second netip.Addr) PathMode {
 	if len(p.Peers) == 0 {
 		return p.Default
 	}
@@ -162,7 +171,7 @@ func (n *Node) peerPathModesLocked(peer PeerID, addresses pki.Addresses) (config
 			}
 		}
 	}
-	configured = n.pathPolicy.modeFor(addresses.IPv4, addresses.IPv6).intersect(override)
+	configured = n.pathPolicy.ModeFor(addresses.IPv4, addresses.IPv6).intersect(override)
 	if configured == Blocked || peer == (PeerID{}) || !n.memberOf(p) {
 		return configured, Blocked
 	}
@@ -233,7 +242,7 @@ func (n *Node) PeerPathPolicyByIP(primary netip.Addr) (peer PeerID, configured, 
 	}
 	peer = n.ownerLocked(primary)
 	if peer == (PeerID{}) {
-		return peer, n.pathPolicy.modeFor(primary, netip.Addr{}), Blocked
+		return peer, n.pathPolicy.ModeFor(primary, netip.Addr{}), Blocked
 	}
 	configured, effective = n.peerPathPolicyLocked(peer)
 	return peer, configured, effective

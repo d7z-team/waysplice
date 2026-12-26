@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"net/netip"
 	"slices"
 	"time"
@@ -9,7 +10,7 @@ import (
 )
 
 // NodeOverrides replaces whole settings groups. Nil inherits the deployment.
-// DenyPeers adds local entries to the deployment's deny list.
+// Local denials are added to the deployment's deny list.
 type NodeOverrides struct {
 	Listen        *ListenerConfig     `yaml:",omitempty"`
 	Publication   *EndpointPolicy     `yaml:",omitempty"`
@@ -20,13 +21,15 @@ type NodeOverrides struct {
 	Timing        *Timing             `yaml:",omitempty"`
 	Limits        *Capacity           `yaml:",omitempty"`
 	TLS           *TLSOptions         `yaml:",omitempty"`
-	DenyPeers     []waysplice.PeerID  `yaml:"deny_peers,omitempty"`
+	Forwarding    *Forwarding         `yaml:",omitempty"`
+	DenyList      `yaml:",inline"`
 }
 
 func (o NodeOverrides) Active() bool {
 	return o.Listen != nil || o.Publication != nil || o.Relay != nil ||
 		o.Announcements != nil || o.Delivery != nil || o.MTU != nil ||
-		o.Timing != nil || o.Limits != nil || o.TLS != nil || len(o.DenyPeers) > 0
+		o.Timing != nil || o.Limits != nil || o.TLS != nil || o.Forwarding != nil ||
+		len(o.DenyPeers) > 0 || len(o.DenyCertificates) > 0
 }
 
 type EndpointPolicy struct {
@@ -58,6 +61,12 @@ type Capacity struct {
 	BytesPerSecond      int `yaml:"bytes_per_second,omitempty"`
 }
 
+// DefaultPerNeighbor returns half the circuit capacity, rounded up.
+func (c Capacity) DefaultPerNeighbor() int {
+	total := cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
+	return total/2 + total%2
+}
+
 type TLSOptions struct {
 	ALPN             string   `yaml:",omitempty"`
 	CurvePreferences []string `yaml:"curve_preferences,omitempty"`
@@ -75,7 +84,8 @@ type NodeSettings struct {
 	Timing        Timing
 	Limits        Capacity
 	TLS           TLSOptions
-	DenyPeers     []waysplice.PeerID
+	Forwarding    Forwarding
+	DenyList
 }
 
 func (c *nodeFields) applyOverrides(o NodeOverrides) {
@@ -106,15 +116,24 @@ func (c *nodeFields) applyOverrides(o NodeOverrides) {
 	if v := o.TLS; v != nil {
 		c.Transport.TLSOptions = *v
 	}
-	if len(o.DenyPeers) > 0 {
-		combined := slices.Concat(c.Trust.DenyPeers, o.DenyPeers)
-		seen := make(map[waysplice.PeerID]bool, len(combined))
-		c.Trust.DenyPeers = slices.DeleteFunc(combined, func(id waysplice.PeerID) bool {
-			duplicate := seen[id]
-			seen[id] = true
-			return duplicate
-		})
+	if o.Forwarding != nil {
+		c.Forwarding = *o.Forwarding
 	}
+	c.Trust.DenyPeers = mergeDenied(c.Trust.DenyPeers, o.DenyPeers)
+	c.Trust.DenyCertificates = mergeDenied(c.Trust.DenyCertificates, o.DenyCertificates)
+}
+
+func mergeDenied[T comparable](base, local []T) []T {
+	if len(local) == 0 {
+		return base
+	}
+	combined := slices.Concat(base, local)
+	seen := make(map[T]bool, len(combined))
+	return slices.DeleteFunc(combined, func(v T) bool {
+		duplicate := seen[v]
+		seen[v] = true
+		return duplicate
+	})
 }
 
 // Settings applies edits to the inspected values without validating them.
@@ -135,6 +154,7 @@ func (info ProfileInfo) Settings(o NodeOverrides) NodeSettings {
 		Timing:        Timing{c.DialTimeout, c.Probe.Interval, c.Probe.FailureThreshold},
 		Limits:        c.Capacity,
 		TLS:           c.Transport.TLSOptions,
-		DenyPeers:     c.Trust.DenyPeers,
+		Forwarding:    c.Forwarding,
+		DenyList:      c.Trust,
 	}
 }

@@ -15,7 +15,9 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type trustSettings struct {
+// DenyList blocks public key identities and individual certificates.
+// In-memory deployments require one PEM certificate per entry.
+type DenyList struct {
 	DenyPeers        []waysplice.PeerID `yaml:"deny_peers,omitempty"`
 	DenyCertificates []string           `yaml:"deny_certificates,omitempty"`
 }
@@ -27,15 +29,16 @@ type settings struct {
 	PathPolicy      yaml.Node `yaml:"path_policy"`
 	Firewall        yaml.Node
 	path            string
+	socketPath      string
 	vpn             bool
 	policyMark      uint32
 }
 
 // Raw policy fields stay separate so reload can validate each one independently.
 type nodeFields struct {
-	Trust       trustSettings `yaml:",omitempty"`
+	Trust       DenyList `yaml:",omitempty"`
 	Capacity    `yaml:",inline"`
-	Management  bool         `yaml:"management,omitempty"`
+	Management  *bool        `yaml:"management,omitempty"`
 	StaticPeers []string     `yaml:"static_peers,omitempty"`
 	Relay       bool         `yaml:"relay,omitempty"`
 	AnycastIPs  []netip.Addr `yaml:"anycast_ips,omitempty"`
@@ -50,8 +53,9 @@ type nodeFields struct {
 		MTU        uint32 `yaml:"mtu,omitempty"`
 		RouteTable uint32 `yaml:"route_table,omitempty"`
 	} `yaml:",omitempty"`
-	Forwards []ForwardRule `yaml:"forwards,omitempty"`
-	Routes   struct {
+	Forwards   []ForwardRule `yaml:"forwards,omitempty"`
+	Forwarding Forwarding    `yaml:"forwarding,omitempty"`
+	Routes     struct {
 		Advertise []netip.Prefix           `yaml:",omitempty"`
 		Accept    waysplice.ImportedRoutes `yaml:",omitempty"`
 	} `yaml:"routes,omitempty"`

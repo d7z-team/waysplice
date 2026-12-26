@@ -3,9 +3,11 @@ package ui
 import (
 	"net/netip"
 	"slices"
+	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/portmap"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
@@ -73,6 +75,32 @@ func (c *client) connectionSettings(rec profile.Record) {
 		changed()
 	})
 	forward := container.NewVBox(add, mappings, reset)
+	timeouts := container.NewVBox()
+	units := append([]numericUnit{{"min", int64(time.Minute)}}, durationUnits...)
+	tcp := c.number(timeouts, "forward.tcpIdle", "", units)
+	udp := c.number(timeouts, "forward.udpIdle", "", units)
+	setTimeouts := func() {
+		values := draft.Settings().Forwarding
+		tcp.set(int64(values.TCPIdleTimeout))
+		udp.set(int64(values.UDPIdleTimeout))
+	}
+	setTimeouts()
+	timeouts.Add(e.restoreButton(&draft, profile.Forwarding, setTimeouts))
+	advanced := widget.NewAccordion(widget.NewAccordionItem(c.T("forward.timeouts"), timeouts))
+	forward.Add(advanced)
+	var timeoutError string
+	e.dirty = func() bool { return timeoutError != "" || rec.Edited(draft) }
+	updateTimeouts := func(string) {
+		timeoutError = c.readNumbers(tcp, udp)
+		if timeoutError == "" {
+			draft.Profile.Overrides.Forwarding = &service.Forwarding{
+				TCPIdleTimeout: time.Duration(tcp.parsed), UDPIdleTimeout: time.Duration(udp.parsed),
+			}
+		}
+		changed()
+	}
+	tcp.bindDuration(portmap.DefaultTCPIdleTimeout, updateTimeouts)
+	udp.bindDuration(portmap.DefaultUDPIdleTimeout, updateTimeouts)
 	renderForwards = func() {
 		rules := draft.Profile.Forwards
 		mappings.RemoveAll()
@@ -122,6 +150,12 @@ func (c *client) connectionSettings(rec profile.Record) {
 	}
 	selectMode(rec.Profile.Mode)
 	e.submit.OnTapped = func() {
+		if timeoutError != "" {
+			selectMode(service.ModeForward)
+			advanced.Open(0)
+			e.fail(timeoutError)
+			return
+		}
 		if err := validate(); err != nil {
 			if draft.Profile.Mode == service.ModeForward {
 				c.confirm(c.Explain(err)+"\n"+c.T("dns.discard"), c.T("action.discard"), func() { next := draft; next.DNS = rec.DNS; e.saveDraft(next) })
@@ -130,6 +164,6 @@ func (c *client) connectionSettings(rec profile.Record) {
 			e.fail(c.Explain(err))
 			return
 		}
-		e.checkWarnings(c.defaultWarnings(rec, draft), func() { e.saveDraft(draft) })
+		e.checkWarnings(c.defaultRouteWarnings(rec, draft), func() { e.saveDraft(draft) })
 	}
 }

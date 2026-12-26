@@ -116,7 +116,7 @@ func (s *session) healthCost() time.Duration {
 	return s.rtt + 2*s.jitter + time.Duration(float64(500*time.Millisecond)*s.loss)
 }
 
-// The TCP preference applies only when comparing direct transports.
+// The TCP penalty ranks direct paths only. Relay comparisons use healthCost.
 func (s *session) transportCost() time.Duration {
 	cost := s.healthCost()
 	if s.kind == "tcp" {
@@ -125,12 +125,22 @@ func (s *session) transportCost() time.Duration {
 	return cost
 }
 
+// Only paths with the same grants and remote instance share firewall return traffic.
+func (s *session) sharesBinding(other *session) bool {
+	return s.firewallPeer.Binding == other.firewallPeer.Binding
+}
+
 func (s *session) outranks(other, active *session) bool {
 	if other == nil {
 		return true
 	}
 	if s.failures != other.failures {
 		return s.failures < other.failures
+	}
+	if active != nil && active.failures == 0 {
+		if matches := s.sharesBinding(active); matches != other.sharesBinding(active) {
+			return matches
+		}
 	}
 	if (s.rtt == 0) != (other.rtt == 0) {
 		return s.rtt != 0
@@ -161,6 +171,7 @@ func (n *Node) preferredSessionLocked(paths *peerPaths, directOnly bool, packet 
 
 type pathPair struct {
 	direct, relay *session
+	preferDirect  bool
 }
 
 func (pair pathPair) preferred(active *session) *session {
@@ -169,10 +180,12 @@ func (pair pathPair) preferred(active *session) *session {
 		return pair.relay
 	case pair.relay == nil || pair.direct.failures < pair.relay.failures:
 		return pair.direct
-	case pair.relay.failures < pair.direct.failures || active != nil && active.kind == "relay":
+	case pair.relay.failures < pair.direct.failures:
 		return pair.relay
-	default:
+	case active == nil || active.kind != "relay" || pair.preferDirect && pair.direct.sharesBinding(pair.relay):
 		return pair.direct
+	default:
+		return pair.relay
 	}
 }
 
@@ -198,15 +211,22 @@ func (n *Node) pathCandidatesLocked(paths *peerPaths, directOnly bool, packet *i
 			*best = s
 		}
 	}
+	if pair.direct != nil && pair.relay != nil {
+		_, mode := n.peerPathModesLocked(pair.direct.peer, pair.direct.remoteIdentity.Addresses)
+		pair.preferDirect = mode == PreferDirect
+	}
 	return pair
 }
 
-const pathHoldDown = 30 * time.Second
+const (
+	pathHoldDown       = 30 * time.Second
+	pathDecisionRounds = 3
+)
 
 type pathComparison struct {
 	pathPair
-	directRTT, relayRTT time.Duration
-	wins                int
+	directRTT, relayRTT                         time.Duration
+	switchRounds, slowRelayRounds, stableRounds int
 }
 
 func relayMargin(direct time.Duration) time.Duration {
@@ -218,7 +238,8 @@ func relayMargin(direct time.Duration) time.Duration {
 func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.Duration) {
 	c := &paths.comparison
 	direct, relay := pair.direct, pair.relay
-	if direct == nil || relay == nil || direct.failures != 0 || relay.failures != 0 {
+	if direct == nil || relay == nil || direct.failures != 0 || relay.failures != 0 ||
+		pair.preferDirect || !direct.sharesBinding(relay) {
 		*c = pathComparison{}
 		paths.active = pair.preferred(paths.active)
 		return
@@ -248,15 +269,25 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 		switchPath = rttGain <= rttMargin/2 && costGain <= costMargin/2
 	}
 	if !switchPath {
-		c.wins = 0
+		c.switchRounds, c.slowRelayRounds = 0, 0
+		c.stableRounds++
 		return
 	}
-	c.wins++
-	if c.wins >= 3 && measured.lastAlive.Sub(paths.switchedAt) >= pathHoldDown {
-		paths.active = winner
-		paths.switchedAt = measured.lastAlive
-		c.wins = 0
+	c.stableRounds = 0
+	c.switchRounds++
+	// Only a consistently slower relay can interrupt the hold-down.
+	if winner == direct && rttGain <= -rttMargin && costGain <= -costMargin {
+		c.slowRelayRounds++
+	} else {
+		c.slowRelayRounds = 0
 	}
+	holding := measured.lastAlive.Sub(paths.switchedAt) < pathHoldDown
+	if c.switchRounds < pathDecisionRounds || holding && c.slowRelayRounds < pathDecisionRounds {
+		return
+	}
+	paths.active = winner
+	paths.switchedAt = measured.lastAlive
+	*c = pathComparison{}
 }
 
 // EndpointDialNeeded reports whether to redial a configured physical contact.

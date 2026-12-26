@@ -1,3 +1,2 @@
-management: true
 interface:
   mode: netstack

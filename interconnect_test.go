@@ -268,6 +268,18 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
 	require.Equal(t, ep.Address, send(vip))
 
+	// Only the new grant covers the VIP. Its lower RTT must not move
+	// other traffic to a different firewall binding.
+	setRTTs(100, 10)
+	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
+	primary.close()
+	require.Equal(t, ep.Address, send(b.Addresses().IPv4))
+	primary, err = a.dialEndpoint(t.Context(), b.id, f.cfg.Members[1].Endpoints[0], true)
+	require.NoError(t, err)
+	sessions[0] = primary
+	setRTTs(10, 100)
+	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
+
 	// The backup temporarily scores best while the application checks connectivity.
 	setRTTs(100, 10)
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))

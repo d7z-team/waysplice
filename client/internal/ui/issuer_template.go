@@ -41,7 +41,7 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 		return nil
 	}
 	e.saveTemplate = func(next profile.Record) error {
-		data, err := next.Deployment().ExportTemplate(next.Profile.Overrides.DenyPeers)
+		data, err := next.Deployment().ExportTemplate(&next.Profile.Overrides.DenyList)
 		if err != nil {
 			return err
 		}
@@ -59,24 +59,19 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 			body.Add(newRowButton(s.T("settings.title"), theme.SettingsIcon(), func() { s.connectionSettings(draft) }).withLabel(bodyText(mode)))
 			body.Add(s.pathActions(draft))
 			body.Add(action(s.T("deny.title"), theme.AccountIcon(), func() { s.denyPeers(draft, waysplice.PeerID{}) }))
+			body.Add(action(s.T("deny.certificates"), theme.CancelIcon(), func() { s.denyCertificates(draft) }))
 			body.Add(action(s.T("advanced.title"), theme.SettingsIcon(), func() { s.advanced(draft) }))
 			body.Add(action(s.T("network.routes"), theme.ListIcon(), func() { s.routes(draft, s.T("network.routes")) }))
 			body.Add(action(s.T("network.firewall"), theme.SettingsIcon(), func() { s.firewall(draft) }))
 		}
 		body.Add(action(s.T("ca.yml"), theme.DocumentCreateIcon(), func() {
-			input := newFormEntry()
-			input.MultiLine = true
-			input.SetMinRowsVisible(12)
-			input.SetText(string(draft.Profile.Config))
-			form := s.edit("node.yml", input)
-			form.watch(input)
-			form.submit.OnTapped = func() {
-				if err := load([]byte(input.Text)); err != nil {
-					form.fail(s.Explain(err))
-					return
+			s.editNodeYAML(draft.Profile.Config, func(raw []byte) error {
+				if err := load(raw); err != nil {
+					return err
 				}
 				s.popPages(e)
-			}
+				return nil
+			})
 		}))
 		body.Add(action(s.T("ca.importYAML"), theme.FolderOpenIcon(), func() { s.readFile(limits.Profile, load) }))
 		body.Add(s.copyAndExport(s.T("export.copy"), s.T("export.title"), "node.yml", func() string { return string(draft.Profile.Config) }))

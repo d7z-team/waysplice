@@ -33,6 +33,8 @@ type Options struct {
 	DialTCP func(context.Context, *net.Dialer, string, string) (net.Conn, error)
 	// ConfigureLink applies host settings to a native TUN device.
 	ConfigureLink waysplicetun.ConfigureLink
+	// DefaultManagement enables the local socket when file YAML omits management.
+	DefaultManagement bool
 	// SocketPath enables local management at this absolute Unix socket path,
 	// overriding the YAML management setting on Linux and macOS.
 	SocketPath  string
@@ -144,13 +146,6 @@ func (s *Service) Close() error {
 	return s.Wait()
 }
 
-func (c *config) managementSocket() string {
-	if c.Management && c.host.SocketPath == "" {
-		return localapi.DefaultSocket()
-	}
-	return c.host.SocketPath
-}
-
 func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *trustPolicy, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, nil, err
@@ -163,8 +158,8 @@ func (c *config) prepare(ctx context.Context, check bool) (*waysplice.Node, *tru
 			return nil, nil, err
 		}
 	}
-	if path := c.managementSocket(); path != "" {
-		if err := localsocket.CheckPath(path); err != nil {
+	if c.socketPath != "" {
+		if err := localsocket.CheckPath(c.socketPath); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -264,7 +259,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		}
 	}()
 	for _, b := range c.bindings {
-		forward, err := openForward(ctx, b, network)
+		forward, err := c.Forwarding.open(ctx, b, network)
 		if err != nil {
 			return fmt.Errorf("bind %s %s: %w", b.Protocol, b.Listen, err)
 		}
@@ -273,7 +268,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		s.forwards = append(s.forwards, forward.status)
 		logger.Printf("forward %s %s -> %s", b.Protocol, forward.status.Listen, b.Target)
 	}
-	if path := c.managementSocket(); path != "" {
+	if path := c.socketPath; path != "" {
 		l, err := localsocket.Listen(path)
 		if err != nil {
 			return fmt.Errorf("management %s: %w", path, err)

@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"cmp"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -86,6 +85,9 @@ func decodeSettings(path string, file io.Reader) (*settings, error) {
 	if err := c.Transport.Listen.validate(); err != nil {
 		return nil, err
 	}
+	if err := c.Forwarding.Validate(); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -143,12 +145,8 @@ func ExportConfig(path string, includeKey bool) ([]byte, error) {
 			return nil, err
 		}
 	}
-	for i, value := range c.Trust.DenyCertificates {
-		cert, err := c.deniedCertificate(i, value)
-		if err != nil {
-			return nil, err
-		}
-		c.Trust.DenyCertificates[i] = string(pki.EncodeCertificatesPEM([]*x509.Certificate{cert}))
+	if err := c.inlineDeniedCertificates(); err != nil {
+		return nil, err
 	}
 	return c.marshalConfig(nil, p.inlinePEM())
 }
@@ -257,18 +255,23 @@ func (p *Profile) marshalDeployment() ([]byte, error) {
 	return c.marshalConfig(p, p.inlinePEM())
 }
 
-// ExportTemplate returns effective settings without credentials. A non-nil
-// denyPeers replaces the combined deny list, including when empty.
-func (p Profile) ExportTemplate(denyPeers []waysplice.PeerID) ([]byte, error) {
-	if denyPeers != nil {
-		p.Overrides.DenyPeers = nil
-	}
+// ExportTemplate returns effective settings without credentials.
+// A non-nil slice overrides the corresponding deny list, even when empty.
+func (p Profile) ExportTemplate(replace *DenyList) ([]byte, error) {
 	c, err := p.effectiveSettings()
 	if err != nil {
 		return nil, err
 	}
-	if denyPeers != nil {
-		c.Trust.DenyPeers = denyPeers
+	if replace != nil {
+		if replace.DenyPeers != nil {
+			c.Trust.DenyPeers = replace.DenyPeers
+		}
+		if replace.DenyCertificates != nil {
+			c.Trust.DenyCertificates = replace.DenyCertificates
+			if err := c.inlineDeniedCertificates(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return c.marshalConfig(&p, credentialSources{})
 }

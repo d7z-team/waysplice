@@ -19,6 +19,14 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
+// Defaults for node maintenance, probing and connection setup.
+const (
+	DefaultMaintenanceInterval = 2 * time.Second
+	DefaultFailureThreshold    = 3
+	DefaultDialTimeout         = 4 * time.Second
+	DefaultMaxSessions         = 2048
+)
+
 // Options configures one node. Durations and limits use defaults when zero
 // and reject negative values.
 type Options struct {
@@ -153,7 +161,7 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.MaintenanceInterval < 0 {
 		return errors.New("negative MaintenanceInterval")
 	}
-	o.MaintenanceInterval = cmp.Or(o.MaintenanceInterval, 2*time.Second)
+	o.MaintenanceInterval = cmp.Or(o.MaintenanceInterval, DefaultMaintenanceInterval)
 	if o.Probe.Interval < 0 {
 		return errors.New("negative Probe.Interval")
 	}
@@ -161,11 +169,11 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.Probe.FailureThreshold < 0 {
 		return errors.New("negative Probe.FailureThreshold")
 	}
-	o.Probe.FailureThreshold = cmp.Or(o.Probe.FailureThreshold, 3)
+	o.Probe.FailureThreshold = cmp.Or(o.Probe.FailureThreshold, DefaultFailureThreshold)
 	if o.DialTimeout < 0 {
 		return errors.New("negative DialTimeout")
 	}
-	o.DialTimeout = cmp.Or(o.DialTimeout, 4*time.Second)
+	o.DialTimeout = cmp.Or(o.DialTimeout, DefaultDialTimeout)
 	if o.MaxInboundHandshakes < 0 {
 		return errors.New("negative MaxInboundHandshakes")
 	}
@@ -173,7 +181,7 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.MaxSessions < 0 {
 		return errors.New("negative MaxSessions")
 	}
-	o.MaxSessions = cmp.Or(o.MaxSessions, 2048)
+	o.MaxSessions = cmp.Or(o.MaxSessions, DefaultMaxSessions)
 	if o.MaxCircuits < 0 {
 		return errors.New("negative MaxCircuits")
 	}

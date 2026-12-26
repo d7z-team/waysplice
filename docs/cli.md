@@ -63,7 +63,7 @@ waysplice run -c node.yml
 | --- | --- | --- |
 | `--config FILE`、`-c FILE` | `node.yml` | [节点 YAML](serve-config.md#节点配置)，支持凭据路径与内联 PEM。 |
 | `--check` | `false` | 离线校验凭据结构、配置和路由。启动时才打开设备、绑定监听并查询吊销状态。实际准入以 [`node.Ready`](serve.md#读取状态) 为准。 |
-| `--socket PATH` | 空 | 在 Linux 和 macOS 显式开启本机管理接口，路径须为绝对路径。省略时由 YAML 的 `management` 决定。 |
+| `--socket PATH` | 由 [`management`](serve-config.md#凭据与服务) 决定 | 在 Linux 和 macOS 上用指定的[绝对路径](serve.md#查询正在运行的节点)开启管理接口，优先于 `management: false`。 |
 
 Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。[物理出口与断线恢复](serve.md#物理出口与断线恢复)
 

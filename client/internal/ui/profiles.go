@@ -33,6 +33,7 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 	}
 	if len(rec.CSR) == 0 {
 		items = append(items,
+			fyne.NewMenuItemWithIcon(c.T("config.title"), theme.SettingsIcon(), func() { c.nodeConfig(rec) }),
 			fyne.NewMenuItemWithIcon(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, true) }),
 			fyne.NewMenuItemWithIcon(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, false) }),
 			fyne.NewMenuItemWithIcon(c.T("export.copy"), theme.ContentCopyIcon(), func() { c.exportProfile(rec, true) }),

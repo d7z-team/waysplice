@@ -121,7 +121,7 @@ func (c *client) routes(rec profile.Record, title string) {
 			e.fail(c.Explain(err))
 			return
 		}
-		e.checkWarnings(c.defaultWarnings(rec, draft), func() { e.saveDraft(draft) })
+		e.checkWarnings(c.defaultRouteWarnings(rec, draft), func() { e.saveDraft(draft) })
 	}
 }
 
@@ -164,7 +164,7 @@ func (c *client) editRoute(draft profile.Record, route waysplice.ImportedRoute, 
 	}
 }
 
-func (c *client) defaultWarnings(old, next profile.Record) []string {
+func (c *client) defaultRouteWarnings(old, next profile.Record) []string {
 	var warnings []string
 	if next.Profile.Mode == service.ModeVPN {
 		for _, route := range next.Imports() {
@@ -194,12 +194,36 @@ func (c *client) pathRuleRow(rule pathRule) fyne.CanvasObject {
 	return kvRow(c.translateLabel(rule.mode.String()), monoText(rule.ip.String()))
 }
 
+func (c *client) pathWarnings(rec profile.Record, next waysplice.PathPolicy) []string {
+	old := rec.Paths()
+	if old.Equal(next) {
+		return nil
+	}
+	var warnings []string
+	for _, peer := range c.knownPeers(rec.ID) {
+		v4, v6 := peer.Addresses.IPv4, peer.Addresses.IPv6
+		if next.ModeFor(v4, v6) == waysplice.Blocked && old.ModeFor(v4, v6) != waysplice.Blocked {
+			warnings = append(warnings, c.T("paths.conflict", v4.String(), v6.String()))
+		}
+	}
+	for ip, mode := range next.Peers {
+		if mode == waysplice.RelayOnly && old.Peers[ip] != mode {
+			warnings = append(warnings, c.T("paths.lost"))
+			break
+		}
+	}
+	return warnings
+}
+
 func (c *client) pathPolicy(rec profile.Record) {
 	draft := rec
 	body := container.NewVBox()
 	e := c.edit(c.T("lookup.pathPolicy"), body)
 	changed := e.bindDraft(rec, &draft)
-	modes := []string{c.T("label.auto"), c.T("label.direct-only"), c.T("label.relay-only")}
+	modes := make([]string, waysplice.RelayOnly+1)
+	for mode := waysplice.Auto; mode <= waysplice.RelayOnly; mode++ {
+		modes[mode] = c.translateLabel(mode.String())
+	}
 	edit := func(rule pathRule, apply func(pathRule)) {
 		ip := newFormEntry()
 		ip.SetPlaceHolder(c.T("lookup.placeholder"))
@@ -228,7 +252,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 	render = func() {
 		policy := draft.Paths()
 		body.RemoveAll()
-		defaults := widget.NewSelect(modes[:2], nil)
+		defaults := widget.NewSelect(modes[:waysplice.RelayOnly], nil)
 		defaults.SetSelectedIndex(int(policy.Default))
 		set := func(p waysplice.PathPolicy) {
 			draft.Profile.PathPolicy = &p
@@ -260,21 +284,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 	}
 	render()
 	e.submit.OnTapped = func() {
-		policy := draft.Paths()
-		var warnings []string
-		for _, peer := range c.knownPeers(rec.ID) {
-			a, b := policy.Peers[peer.Addresses.IPv4], policy.Peers[peer.Addresses.IPv6]
-			if a != waysplice.Auto && b != waysplice.Auto && a != b {
-				warnings = append(warnings, c.T("paths.conflict", peer.Addresses.IPv4.String(), peer.Addresses.IPv6.String()))
-			}
-		}
-		for ip, mode := range policy.Peers {
-			if mode == waysplice.RelayOnly && rec.Paths().Peers[ip] != mode {
-				warnings = append(warnings, c.T("paths.lost"))
-				break
-			}
-		}
-		e.checkWarnings(warnings, func() { e.saveDraft(draft) })
+		e.checkWarnings(c.pathWarnings(rec, draft.Paths()), func() { e.saveDraft(draft) })
 	}
 }
 

@@ -138,7 +138,7 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	status = exchange(Request{Firewall: filter})
 	require.Nil(t, status.Error)
 	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
-	paths := &waysplice.PathPolicy{Default: waysplice.DirectOnly}
+	paths := &waysplice.PathPolicy{Default: waysplice.PreferDirect}
 	require.Nil(t, exchange(Request{Paths: paths}).Error)
 	require.NotNil(t, exchange(Request{Firewall: filter, Paths: paths}).Error)
 	mixed := exchange(Request{Node: original.Node, Grant: original.Grant, Firewall: &firewall.Config{}})
@@ -164,7 +164,7 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.Equal(t, "primary", status.Snapshot.Destination.Kind)
 	require.True(t, status.Snapshot.Relay.Enabled)
 	require.Len(t, status.Snapshot.Listeners, 1)
-	require.Equal(t, "direct-only", status.Snapshot.Destination.PathPolicy.Configured)
+	require.Equal(t, "prefer-direct", status.Snapshot.Destination.PathPolicy.Configured)
 	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
 	status = exchange(Request{Firewall: &firewall.Config{Outbound: []firewall.Rule{}}})
 	require.Nil(t, status.Error)

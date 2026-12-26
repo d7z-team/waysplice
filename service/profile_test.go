@@ -52,6 +52,9 @@ func TestProfileDeployment(t *testing.T) {
 		"interface: {route_table: 254}",
 		"management: true",
 		"trust: {deny_certificates: [file.pem]}",
+		"trust: {deny_certificates: ['-----BEGIN CERTIFICATE-----']}",
+		"interface: {mode: vpn}\nforwarding: {tcp_idle_timeout: -1s}",
+		"forwarding: {udp_idle_timeout: -1s}",
 		"interface: {mode: tun}\nforwards: [{direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]",
 	} {
 		p.Config = []byte(bad)
@@ -287,20 +290,26 @@ func TestDeploymentInspection(t *testing.T) {
 
 func TestTemplateDenyList(t *testing.T) {
 	inherited, local := waysplice.PeerID{1}, waysplice.PeerID{2}
-	p := Profile{
-		Config:    []byte("trust: {deny_peers: ['" + inherited.String() + "']}\n"),
-		Overrides: NodeOverrides{DenyPeers: []waysplice.PeerID{inherited, local}},
-	}
-	for _, test := range []struct{ replace, want []waysplice.PeerID }{
-		{nil, []waysplice.PeerID{inherited, local}},
-		{[]waysplice.PeerID{local}, []waysplice.PeerID{local}},
-		{[]waysplice.PeerID{}, nil},
+	p := testProfile(t, "trust: {deny_peers: ['"+inherited.String()+"']}\n")
+	p.Overrides.DenyPeers = []waysplice.PeerID{inherited, local}
+	p.Overrides.DenyCertificates = []string{string(p.Node), strings.ReplaceAll(string(p.Node), "\n", "\r\n")}
+	peers := []waysplice.PeerID{inherited, local}
+	certs := []string{string(p.Node)}
+	for _, tc := range []struct {
+		replace *DenyList
+		want    DenyList
+	}{
+		{nil, DenyList{DenyPeers: peers, DenyCertificates: certs}},
+		{&DenyList{DenyPeers: []waysplice.PeerID{local}}, DenyList{DenyPeers: []waysplice.PeerID{local}, DenyCertificates: certs}},
+		{&DenyList{DenyPeers: []waysplice.PeerID{}}, DenyList{DenyCertificates: certs}},
+		{&DenyList{DenyCertificates: []string{}}, DenyList{DenyPeers: peers}},
+		{&DenyList{DenyCertificates: []string{string(p.Root)}}, DenyList{DenyPeers: peers, DenyCertificates: []string{string(p.Root)}}},
 	} {
-		data, err := p.ExportTemplate(test.replace)
+		data, err := p.ExportTemplate(tc.replace)
 		require.NoError(t, err)
 		config, err := decodeSettings("", bytes.NewReader(data))
 		require.NoError(t, err)
-		require.Equal(t, test.want, config.Trust.DenyPeers)
+		require.Equal(t, tc.want, config.Trust)
 	}
 }
 
@@ -543,6 +552,16 @@ func TestExportInlineDenyList(t *testing.T) {
 	after, err := svc.Status(ctx, netip.Addr{})
 	require.NoError(t, err)
 	require.True(t, after.Node.Ready)
-	_, err = ReadProfile(bytes.NewReader(data))
-	require.ErrorContains(t, err, "trust.deny_certificates")
+	p, err := ReadProfile(bytes.NewReader(data))
+	require.NoError(t, err)
+	info, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, []string{string(p.Node)}, info.Settings(NodeOverrides{}).DenyCertificates)
+	client, err := Start(ctx, "", Options{Profile: func() *Profile { return p }})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+	blocked, err := client.Status(ctx, netip.Addr{})
+	require.NoError(t, err)
+	require.False(t, blocked.Node.Ready)
+	require.Equal(t, 1, blocked.DeniedCertificates)
 }

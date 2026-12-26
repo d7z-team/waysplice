@@ -162,7 +162,8 @@ const relayTrialInterval = time.Minute
 // Keep outage recovery independent of the rate limit on speculative circuits.
 func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerID, fallback bool) {
 	paths := n.peers[target]
-	if paths == nil || !n.peerPathModeLocked(target).allowsRelay() {
+	mode := n.peerPathModeLocked(target)
+	if paths == nil || !mode.allowsRelay() {
 		return nil, false
 	}
 	pair := n.pathCandidatesLocked(paths, false, nil)
@@ -182,7 +183,7 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 	// Both endpoints observe IP traffic. Elect one initiator for the
 	// bidirectional circuit, then rotate first hops after failed trials.
 	margin := relayMargin(direct.rtt)
-	if relay != nil || comparePeer(n.id, target) >= 0 || direct.rtt <= margin ||
+	if mode != Auto || relay != nil || comparePeer(n.id, target) >= 0 || direct.rtt <= margin ||
 		now.Before(paths.nextRelayTrial) || n.sessionCount >= n.o.MaxSessions {
 		return nil, false
 	}
@@ -193,6 +194,7 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 	}
 
 	// Resume after the last peer in the current RTT order, wrapping to the fastest.
+	paths.nextRelayTrial = now.Add(relayTrialInterval)
 	previous := n.preferredSessionLocked(n.peers[paths.lastTrialHop], true, nil)
 	compare := func(a, b *session) int {
 		return cmp.Or(cmp.Compare(a.rtt, b.rtt), comparePeer(a.peer, b.peer))
@@ -221,7 +223,6 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 		return nil, false
 	}
 	paths.lastTrialHop = next.peer
-	paths.nextRelayTrial = now.Add(relayTrialInterval)
 	return []PeerID{n.id, next.peer, target}, false
 }
 
@@ -232,12 +233,21 @@ func (n *Node) retireTrialLocked(paths *peerPaths, s *session, now time.Time) bo
 		return false
 	}
 	idle := now.Sub(s.lastTraffic)
-	if idle < pathHoldDown || idle/5 < n.o.Probe.Interval || paths.active == s && idle < time.Minute {
+	if idle/5 < n.o.Probe.Interval || paths.active == s && idle < time.Minute {
 		return false
 	}
-	direct := n.preferredSessionLocked(paths, true, nil)
+	direct := n.pathCandidatesLocked(paths, false, nil).direct
 	if direct == nil || direct.rtt == 0 || direct.failures > 0 {
 		return false
+	}
+	if paths.active == s && !s.sharesBinding(direct) {
+		return false
+	}
+	if idle < pathHoldDown {
+		c := &paths.comparison
+		if !s.lastTraffic.Equal(s.registeredAt) || c.direct != direct || c.relay != s || c.stableRounds < pathDecisionRounds {
+			return false
+		}
 	}
 	paths.nextRelayTrial = now.Add(relayTrialInterval)
 	return true

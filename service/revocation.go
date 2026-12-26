@@ -11,15 +11,16 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/limits"
+	"gopkg.d7z.net/waysplice/pki"
 )
 
-type denyList struct {
+type compiledDenyList struct {
 	peers        map[waysplice.PeerID]bool
 	certificates map[string]bool
 }
 
 type trustPolicy struct {
-	active atomic.Pointer[denyList]
+	active atomic.Pointer[compiledDenyList]
 }
 
 func (r *trustPolicy) check(ctx context.Context, check waysplice.ChainCheck) (time.Time, error) {
@@ -35,7 +36,7 @@ func (r *trustPolicy) check(ctx context.Context, check waysplice.ChainCheck) (ti
 	return time.Time{}, ctx.Err()
 }
 
-func (t trustSettings) deniedPeers() (map[waysplice.PeerID]bool, error) {
+func (t DenyList) deniedPeers() (map[waysplice.PeerID]bool, error) {
 	peers := make(map[waysplice.PeerID]bool, len(t.DenyPeers))
 	for _, peer := range t.DenyPeers {
 		if peer == (waysplice.PeerID{}) {
@@ -51,7 +52,7 @@ func (r *trustPolicy) load(c *settings) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	list := denyList{peers: peers, certificates: make(map[string]bool)}
+	list := compiledDenyList{peers: peers, certificates: make(map[string]bool)}
 	for i, value := range c.Trust.DenyCertificates {
 		cert, err := c.deniedCertificate(i, value)
 		if err != nil {
@@ -74,4 +75,22 @@ func (c *settings) deniedCertificate(i int, value string) (*x509.Certificate, er
 		return nil, fmt.Errorf("%s: %w", name, err)
 	}
 	return parseCertificate(name, data)
+}
+
+func (c *settings) inlineDeniedCertificates() error {
+	seen := make(map[string]bool)
+	var blocks []string
+	for i, value := range c.Trust.DenyCertificates {
+		cert, err := c.deniedCertificate(i, value)
+		if err != nil {
+			return err
+		}
+		key := string(cert.Raw)
+		if !seen[key] {
+			seen[key] = true
+			blocks = append(blocks, string(pki.EncodeCertificatesPEM([]*x509.Certificate{cert})))
+		}
+	}
+	c.Trust.DenyCertificates = blocks
+	return nil
 }

@@ -202,15 +202,19 @@ func TestLocalNetworkSettings(t *testing.T) {
 	require.Equal(t, SaveOnly, r.ChangeTo(imported))
 }
 
-func TestVPNRetainsForwardRules(t *testing.T) {
+func TestVPNRetainsForwardSettings(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("interface: {mode: tun}")
+	files["node.yml"] = []byte("interface: {mode: tun}\nforwarding: {tcp_idle_timeout: 30m}")
 	r, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
+	require.Equal(t, 30*time.Minute, r.Settings().Forwarding.TCPIdleTimeout)
+	original := r
+	r.Profile.Overrides.Forwarding = &service.Forwarding{TCPIdleTimeout: time.Hour}
 	r.Profile.Forwards = []service.ForwardRule{{
 		Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:9000", Target: "[fd13::3]:80",
 	}}
 	require.NoError(t, r.Inspect(t.Context()))
+	require.Equal(t, SaveOnly, original.ChangeTo(r))
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&r))
 	records, err := store.Load(t.Context())
@@ -219,9 +223,20 @@ func TestVPNRetainsForwardRules(t *testing.T) {
 	got := records[0]
 	require.Equal(t, service.ModeVPN, got.Info.Mode)
 	require.Empty(t, got.Deployment().Forwards)
+	require.Nil(t, got.Deployment().Overrides.Forwarding)
+	require.Zero(t, got.Info.Settings(service.NodeOverrides{}).Forwarding)
+	require.Equal(t, time.Hour, got.Settings().Forwarding.TCPIdleTimeout)
+	invalid := got
+	invalid.Profile.Overrides.Forwarding = &service.Forwarding{UDPIdleTimeout: -time.Second}
+	require.ErrorContains(t, invalid.Inspect(t.Context()), "forwarding.udp_idle_timeout")
 	got.Profile.Mode = service.ModeForward
 	require.NoError(t, got.Inspect(t.Context()))
 	require.Equal(t, r.Profile.Forwards, got.Info.Forwards)
+	require.Equal(t, time.Hour, got.Info.Settings(service.NodeOverrides{}).Forwarding.TCPIdleTimeout)
+	next := got
+	next.Restore(Forwarding)
+	require.Equal(t, Reconnect, got.ChangeTo(next))
+	require.Equal(t, 30*time.Minute, next.Settings().Forwarding.TCPIdleTimeout)
 }
 
 func TestExplicitListenersSurviveDeploymentUpdate(t *testing.T) {
@@ -693,23 +708,30 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	files, err := demo.CredentialFiles(opts[0].Auth)
 	require.NoError(t, err)
 	imported, local := waysplice.PeerID{1}, waysplice.PeerID{2}
-	files["node.yml"] = []byte("relay: true\ntrust: {deny_peers: ['" + imported.String() + "']}\n")
+	inheritedCert, localCert := string(files["pki/root.pem"]), string(files["pki/node.pem"])
+	files["node.yml"], err = yaml.Marshal(map[string]any{"relay": true, "trust": service.DenyList{
+		DenyPeers: []waysplice.PeerID{imported}, DenyCertificates: []string{inheritedCert},
+	}})
+	require.NoError(t, err)
 	rec, err := Import(ctx, deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	listen := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[::]:4242")}}
 	published := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.5:4242")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443")}}
 	rec.Profile.Overrides = service.NodeOverrides{
 		Listen: &service.ListenerConfig{Endpoints: listen}, Publication: &service.EndpointPolicy{Hide: true, Endpoints: published},
-		Relay: new(false), MTU: new(uint32(1350)), DenyPeers: []waysplice.PeerID{local},
+		Relay: new(false), MTU: new(uint32(1350)),
+		DenyList:      service.DenyList{DenyPeers: []waysplice.PeerID{local}, DenyCertificates: []string{inheritedCert, localCert}},
 		Announcements: &service.RouteAnnouncements{Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, AnycastIPs: host.AnycastIPs},
 		Delivery:      &service.GroupDelivery{Broadcast: true, Multicast: true, Groups: []netip.Addr{netip.MustParseAddr("239.1.1.1"), netip.MustParseAddr("ff05::1")}},
 		Timing:        &service.Timing{DialTimeout: time.Second * 5, Interval: 1500 * time.Millisecond, FailureThreshold: 5},
+		Forwarding:    &service.Forwarding{TCPIdleTimeout: time.Hour, UDPIdleTimeout: 45 * time.Second},
 		Limits:        &service.Capacity{MaxSessions: 128, MaxCircuits: 64, CircuitsPerNeighbor: 8, BytesPerSecond: 4 << 20},
 		TLS:           &service.TLSOptions{ALPN: "lab/1", CurvePreferences: []string{"X25519MLKEM768", "X25519"}},
 	}
 	require.NoError(t, rec.Inspect(ctx))
 	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
 	require.Equal(t, []waysplice.PeerID{imported, local}, rec.Settings().DenyPeers)
+	require.Equal(t, []string{inheritedCert, localCert}, rec.Settings().DenyCertificates)
 	require.ElementsMatch(t, nodeCategories, rec.Differences(rec.Imported()))
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&rec))
@@ -737,6 +759,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	updated, err = updated.UpdateProfile(ctx, service.Profile{Config: []byte("{}")})
 	require.NoError(t, err)
 	require.Equal(t, []waysplice.PeerID{local}, updated.Settings().DenyPeers)
+	require.Equal(t, []string{inheritedCert, localCert}, updated.Settings().DenyCertificates)
 }
 
 func TestDormantSubscriptionsAndClearedSettings(t *testing.T) {

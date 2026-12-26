@@ -1,12 +1,12 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)，按需复现下列场景。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。下表用于单独复现场景。
 
 | 场景 | 命令 |
 | --- | --- |
 | 重放故障，将 7 换为日志中的种子 | `go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7` |
 | NAT 穿透 | `go test -race -count=1 -run '^TestNAT' ./e2e` |
-| 中继切换与撤权回退 | `go test -race -count=1 -run '^TestChaosFasterRelayAndWithdrawal$' ./e2e` |
+| 中继切换、撤权与换证 | `go test -race -count=1 -run '^TestChaos.*Relay' ./e2e -args -extended` |
 | 共享端口 | `go test -race -count=1 ./e2e -args -extended -portshare` |
 | 中继电路容量 | `go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity` |
 | 多节点中继 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |
@@ -27,19 +27,18 @@ GOWORK="$work/go.work" make race
 
 ## CLI 构建与打包
 
-- `make build` 生成 `build/waysplice`。离线构建在[含依赖的源码包](../../.github/workflows/packages.yml)内执行 `go build -mod=vendor ./cmd/waysplice`。
-- `make package` 将 Linux 包和校验和写入 `build/packages/`。单独生成补全与手册用 `make cli-assets`。
+`make build` 生成 `build/waysplice`，`make package` 将 Linux 包和校验和写入 `build/packages/`。单独生成补全与手册用 `make cli-assets`。离线构建在[含依赖的源码包](../../.github/workflows/packages.yml)内执行 `go build -mod=vendor ./cmd/waysplice`。
 
 ## 网络客户端
 
-[桌面包](../../Makefile)输出到 `build/client/`，Android 调试包输出到 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
+[桌面包](../../Makefile)在 `build/client/`，Android 调试包在 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
 
 | 目标 | 构建环境 |
 | --- | --- |
 | `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`。 |
-| [`make client-macos`](../../client/macos.sh) | 打包工具需 Go 1.27.5 及以上和 `zip`。macOS 需 Xcode 命令行工具。Linux 交叉编译需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。 |
+| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 需 Xcode 命令行工具。Linux 需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。 |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
-| [`make client-android`](../../client/android/build.sh) | Linux x86_64，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。参考环境为 JDK 21、Gradle 9.2.1、[SDK 36](../../client/android/build.gradle.kts) 和 NDK 29。 |
+| [`make client-android`](../../client/android/build.sh) | Linux x86_64，按 [Gradle 配置](../../client/android/build.gradle.kts)安装 SDK，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。参考环境为 JDK 21、Gradle 9.2.1 和 NDK 29。 |
 
 用 `bash client/android/build.sh lintDebug lintRelease` 检查 Android Lint。修改 [SVG](../../logos/waysplice.svg) 后用 `make logos` 更新 PNG，需 `rsvg-convert`。
 

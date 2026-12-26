@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/firewall"
 
 	"github.com/stretchr/testify/require"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -142,14 +143,17 @@ func TestHealthSwitchesTransportAndRecovers(t *testing.T) {
 	}), "TCP fallback should still be healthy after UDP becomes preferred")
 }
 
-func TestChaosFasterRelayAndWithdrawal(t *testing.T) {
+func relayTriangle(t *testing.T, mode waysplice.PathMode) (*lab, *host, *host, *host) {
+	t.Helper()
 	l := newLab(t)
 	a := l.host("wan", "192.0.2.1", "", "udp", true)
+	a.options.Firewall = firewall.Config{}
 	b := l.host("wan", "192.0.2.2", "", "udp", true)
 	c := l.host("wan", "192.0.2.3", "", "udp", true)
 	l.top.Automatic = true
 	for _, h := range l.hosts {
 		l.top.Members[h.index].Transit = true
+		h.options.PathPolicy.Default = mode
 		h.options.DialTimeout = 3 * time.Second
 		h.options.Probe.Interval = 250 * time.Millisecond
 	}
@@ -169,6 +173,11 @@ func TestChaosFasterRelayAndWithdrawal(t *testing.T) {
 	l.connect(a, b, "udp")
 	l.connect(c, b, "udp")
 	l.connect(a, c, "udp")
+	return l, a, b, c
+}
+
+func TestChaosFasterRelayAndWithdrawal(t *testing.T) {
+	l, a, b, c := relayTriangle(t, waysplice.Auto)
 	client, server := tcpPair(t, l.business(a), l.business(c), c.ip.String(), ipv4.ProtocolNumber)
 	receipt(t, client, server, 0)
 	require.Equal(t, []waysplice.PeerID{a.node.ID(), b.node.ID(), c.node.ID()}, waitPath(t, a, c, "relay").Circuit)
@@ -182,6 +191,31 @@ func TestChaosFasterRelayAndWithdrawal(t *testing.T) {
 	waitPath(t, c, a, "udp")
 	receipt(t, client, server, 2)
 	require.Zero(t, b.node.RelayStatus().TransitCircuits)
+}
+
+func TestChaosRelayAfterGrantRotation(t *testing.T) {
+	// Enable trials only after rotation so the first circuit uses the new grant.
+	l, a, _, c := relayTriangle(t, waysplice.PreferDirect)
+	client, server := tcpPair(t, l.business(a), l.business(c), c.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+	fresh := l.issueCredentials(c, l.issuer)
+	require.NoError(t, c.node.ReloadCertificates(t.Context(), fresh))
+	for _, h := range []*host{a, c} {
+		require.NoError(t, h.node.ApplyPathPolicy(waysplice.PathPolicy{}))
+	}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Peer == c.node.ID() && p.Transport == "relay" && p.RTT > 0 && p.NodeSerial == fresh.Node.Leaf.SerialNumber.String()
+		})
+	}, 12*time.Second, 25*time.Millisecond)
+	// Give the faster trial time to complete several paired probes before
+	// the server pushes data on the client's tracked connection.
+	require.Never(t, func() bool {
+		p, ok := c.node.PreferredPath(a.node.ID())
+		return !ok || p.Transport != "udp"
+	}, 6*c.options.Probe.Interval, 50*time.Millisecond)
+	receipt(t, server, client, 1)
+	require.Zero(t, a.node.ControlStatus().Firewall.DroppedInbound)
 }
 
 func TestChaosFailoverAndReload(t *testing.T) {
@@ -212,8 +246,14 @@ func TestChaosFailoverAndReload(t *testing.T) {
 	require.Equal(t, fresh.Node.Leaf.SerialNumber.String(), path.NodeSerial)
 	require.Positive(t, lost.Load())
 	receipt(t, c, d, 2)
+	// A fresh UDP handshake can compete with TCP on the same grant.
+	require.Eventually(t, func() bool {
+		return !slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Transport == "udp" && p.GrantSerial == old.GrantSerial
+		})
+	}, 8*time.Second, 25*time.Millisecond)
 	l.net.disturb(slowerTCP)
-	waitPath(t, a, b, "udp")
+	require.Equal(t, path.GrantSerial, waitPath(t, a, b, "udp").GrantSerial)
 	receipt(t, c, d, 3)
 }
 
@@ -768,7 +808,13 @@ func TestSeededChaos(t *testing.T) {
 		if action == 0 || action == 4 {
 			require.Positive(t, affected.Load())
 		}
-		l.net.disturb(slowerTCP)
+		if action == 1 {
+			// A healthy TCP path can retain a different grant after reload.
+			// Fail the fallback to exercise recovery across grants.
+			l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.protocol == 6} })
+		} else {
+			l.net.disturb(slowerTCP)
+		}
 		waitPath(t, a, b, "udp")
 	}
 }

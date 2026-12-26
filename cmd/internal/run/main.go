@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"os/signal"
+	"runtime"
 	"time"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
@@ -21,12 +22,17 @@ func NewCommand() *cobra.Command {
 	cmd.Long = "Load YAML with inline PEM or local credential paths and run until SIGINT or SIGTERM. On Unix, SIGHUP reloads credentials, firewall rules, path policy and local trust settings. --check validates offline without writing state."
 	cmd.Example = "  waysplice run --check --config node.yml\n  waysplice run --config node.yml"
 	cmd.Flags().StringVarP(&path, "config", "c", "node.yml", "node YAML file")
-	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path (Linux and macOS)")
+	cmd.Flags().StringVar(&socket, "socket", "", "enable management at an absolute Unix socket path, overriding YAML (Linux and macOS)")
 	cmd.Flags().BoolVar(&check, "check", false, "validate credential structure and configuration offline")
 	command.Files(cmd, "config", "socket")
 	password.Bind(cmd)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
-		opts := service.Options{SocketPath: socket, Diagnostics: cmd.ErrOrStderr(), KeyPassword: password.NodeKeyPassword(cmd)}
+		opts := service.Options{
+			DefaultManagement: runtime.GOOS == "linux" || runtime.GOOS == "darwin",
+			SocketPath:        socket,
+			Diagnostics:       cmd.ErrOrStderr(),
+			KeyPassword:       password.NodeKeyPassword(cmd),
+		}
 		if check {
 			return service.Check(cmd.Context(), path, opts)
 		}

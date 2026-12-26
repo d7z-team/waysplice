@@ -24,7 +24,7 @@ func TestPrimaryPathPolicy(t *testing.T) {
 		f.opts[i].MaintenanceInterval = time.Hour
 	}
 	aMember, hub, bMember := f.cfg.Members[0], f.cfg.Members[1], f.cfg.Members[2]
-	f.opts[0].PathPolicy = PathPolicy{Default: DirectOnly, Peers: map[netip.Addr]PathMode{bMember.IPv4: RelayOnly}}
+	f.opts[0].PathPolicy = PathPolicy{Default: DirectOnly, Peers: map[netip.Addr]PathMode{bMember.IPv4: RelayOnly, bMember.IPv6: PreferDirect}}
 	f.opts[0].Auth.TrustedEndpoints = []Endpoint{hub.Endpoints[0], bMember.Endpoints[0]}
 	f.opts[2].Auth.TrustedEndpoints = []Endpoint{hub.Endpoints[0], aMember.Endpoints[0]}
 	f.opts[2].Transport.HideEndpoints = true

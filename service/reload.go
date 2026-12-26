@@ -18,7 +18,7 @@ func (c *config) restartFields(next *settings) []string {
 			fields = append(fields, name)
 		}
 	}
-	changed("management", c.host.SocketPath == "" && c.Management != next.Management)
+	changed("management", c.socketPath != next.socketPath)
 	changed("max_sessions", c.MaxSessions != next.MaxSessions)
 	changed("max_circuits", c.MaxCircuits != next.MaxCircuits)
 	changed("circuits_per_neighbor", c.CircuitsPerNeighbor != next.CircuitsPerNeighbor)
@@ -41,6 +41,7 @@ func (c *config) restartFields(next *settings) []string {
 	changed("interface.route_table", c.Interface.RouteTable != next.Interface.RouteTable)
 	changed("routes", !slices.Equal(c.Routes.Advertise, next.Routes.Advertise) || len(c.Routes.Accept) != len(next.Routes.Accept) || !sets.Equal(c.Routes.Accept, next.Routes.Accept))
 	changed("forwards", !slices.Equal(c.Forwards, next.Forwards))
+	changed("forwarding", c.Forwarding != next.Forwarding)
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
 	changed("probe.failure_threshold", c.Probe.FailureThreshold != next.Probe.FailureThreshold)
 	changed("dial_timeout", c.DialTimeout != next.DialTimeout)

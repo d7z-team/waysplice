@@ -28,7 +28,7 @@ return svc.Wait()
 - 退出错误可能包含多个原因。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败。仅遇到 `service.ErrInterfaceUnavailable` 时，待物理网络可用后重新启动服务。
 - `Reload(ctx)` 的 `ctx` 只限制排队时间。重载开始后调用方等待完成，即使没有返回错误也要检查 `Failed` 和 `Restart`。[生效范围](serve-config.md#配置生效范围) · [重载结果](serve.md#在线重载)
 
-Linux 和 macOS 可设置 `service.Options.SocketPath` 开启[本机管理接口](serve.md#unix-http-api)。同一用户的其他进程用 [`localapi.Client`](../service/localapi) 访问，双方指定[同一绝对路径](serve.md#查询正在运行的节点)。
+Linux 和 macOS 上，嵌入式服务默认关闭[本机管理接口](serve.md#unix-http-api)。`Options.DefaultManagement` 仅在文件部署省略 `management` 时生效。指定 `Options.SocketPath` 可直接开启接口，同一用户的 [`localapi.Client`](../service/localapi) 使用[同一绝对路径](serve.md#查询正在运行的节点)。
 
 ### 内存部署
 
@@ -55,14 +55,15 @@ return service.Check(ctx, "", opts)
 `info, err := service.InspectProfile(ctx, profile)` 离线检查证书链和部署设置，并核对明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。签发端用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
 
 - [`Profile`](../service/profile.go) 直接指定入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
-- [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承，`DenyPeers` 追加。`info.Settings(overrides)` 用于编辑，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
-- `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求列表为空，`service.ModeForward` 替换[端口映射](../service/forward.go)。方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`，用 `info.ValidateForwards(rules)` 校验。
+- [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`DenyList` 按公钥和证书分别与部署名单合并，证书逐张提供 PEM。`info.Settings(overrides)` 返回可编辑设置，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
+- `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求映射列表为空，忽略转发超时。`service.ModeForward` 替换[端口映射](../service/forward.go)，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。
+- 用 `info.ValidateForwards(rules)` 检查映射，用 `profile.Overrides.Forwarding.Validate()` 检查[空闲超时](serve-config.md#端口转发)。显式填零采用默认超时。
 
 | 导出方法 | 内容 |
 | --- | --- |
 | `profile.ExportYAML()` | 生效设置、证书和原始私钥。 |
 | `profile.ExportSigned()` | 公开凭据和可选的部署设置。 |
-| `profile.ExportTemplate(nil)` | 仅设置，包含合并后的拒绝名单。传入非 nil 的 PeerID 列表可整体替换名单，空列表清空名单。 |
+| `profile.ExportTemplate(nil)` | 仅设置，包含合并后的拒绝名单。传入 `*service.DenyList` 时，非 nil 切片替换对应名单，空切片清空该名单。 |
 | `service.ExportConfig(path, includeKey)` | 展开本地文件中的凭据和拒绝名单路径。仅用于可信配置。 |
 
 内存部署的设置与 PEM 合计、格式化后的 YAML 各限 2 MiB。超限用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
@@ -197,12 +198,12 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 选择直连或中继
 
-`Options.PathPolicy` 控制到目标成员的[连接方式](serve-config.md#路径策略)。`Auto` 允许按端到端探测结果切换，`DirectOnly` 限定直连，`RelayOnly` 限定中继。使用中继时仍须允许直连相邻的中继节点。
+`Options.PathPolicy` 控制到目标成员的[连接方式](serve-config.md#路径策略)。`Auto` 按端到端探测结果切换，`PreferDirect` 在直连故障时允许中继，`DirectOnly` 限定直连，`RelayOnly` 限定中继。使用中继时仍须允许直连相邻的中继节点。
 
 中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
-- `PeerPathPolicy` 返回配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
+- `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
 - `PreferredPath(peerID)` 与 `Paths()` 中的 `Active` 标记都表示当前首选路径。发送时逐包核对地址授权，实际提交路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数

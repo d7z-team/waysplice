@@ -142,6 +142,7 @@ for ns in "${nodes[@]}"; do
   mode=tun
   if [[ $ns == relay ]]; then mode=none; fi
   cat > "$ns/node.yml" <<YAML
+management: false
 interface: {mode: $mode}
 transport:
   listen: {udp: ["192.0.2.$i:4242"], tcp: ["192.0.2.$i:4242"]}
@@ -185,7 +186,6 @@ cat > a/node.yml <<YAML
 firewall:
   inbound:
     - {proto: icmp, peer: any}
-management: true
 path_policy: {peers: {"10.13.0.6": relay-only}}
 interface: {mode: tun, route_table: 200}
 transport:

@@ -43,8 +43,11 @@ func (r Record) ChangeTo(next Record) Change {
 	if a.Publication.Hide && b.Publication.Hide {
 		a.Publication.Endpoints, b.Publication.Endpoints = service.Endpoints{}, service.Endpoints{}
 	}
-	if !sets.Equal(a.DenyPeers, b.DenyPeers) {
+	if !sets.Equal(a.DenyPeers, b.DenyPeers) || !sets.Equal(a.DenyCertificates, b.DenyCertificates) {
 		return Reconnect
+	}
+	if next.Profile.Mode == service.ModeVPN {
+		a.Forwarding, b.Forwarding = service.Forwarding{}, service.Forwarding{}
 	}
 	for _, category := range nodeCategories {
 		if nodeDiffers(category, &a, &b) {
@@ -115,6 +118,7 @@ func (r Record) Edited(next Record) bool {
 	return r.Name != next.Name || !r.DNS.equal(next.DNS) ||
 		!bytes.Equal(a.Config, b.Config) || !SameChains(a, b) ||
 		!sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) ||
+		!sets.Equal(a.Overrides.DenyCertificates, b.Overrides.DenyCertificates) ||
 		(a.Firewall == nil) != (b.Firewall == nil) ||
 		(a.Entrypoints == nil) != (b.Entrypoints == nil) || (a.Imports == nil) != (b.Imports == nil) ||
 		(a.PathPolicy == nil) != (b.PathPolicy == nil) || len(r.Differences(next)) > 0
@@ -125,6 +129,7 @@ type Category string
 const (
 	Mode          Category = "settings.mode"
 	Forwards      Category = "network.forward"
+	Forwarding    Category = "forward.timeouts"
 	Entrypoints   Category = "identity.peers"
 	Routes        Category = "network.routes"
 	Paths         Category = "lookup.pathPolicy"
@@ -141,7 +146,7 @@ const (
 )
 
 var (
-	nodeCategories = []Category{Listen, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS}
+	nodeCategories = []Category{Listen, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS, Forwarding}
 	categories     = slices.Concat([]Category{Mode, Forwards, Entrypoints, Routes, Paths, Firewall}, nodeCategories)
 )
 
@@ -152,7 +157,7 @@ func (r Record) Settings() service.NodeSettings {
 // The local deny list is independent of the inherited list and has no restore category.
 func (r Record) categorySettings() service.NodeSettings {
 	o := r.Profile.Overrides
-	o.DenyPeers = nil
+	o.DenyList = service.DenyList{}
 	return r.Base.Settings(o)
 }
 
@@ -176,6 +181,8 @@ func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 		return a.Limits != b.Limits
 	case TLS:
 		return a.TLS.ALPN != b.TLS.ALPN || !slices.Equal(a.TLS.CurvePreferences, b.TLS.CurvePreferences)
+	case Forwarding:
+		return a.Forwarding != b.Forwarding
 	}
 	return false
 }
@@ -205,7 +212,7 @@ func (r Record) Imported() Record {
 	for _, k := range categories {
 		r.Restore(k)
 	}
-	r.Profile.Overrides.DenyPeers = nil
+	r.Profile.Overrides.DenyList = service.DenyList{}
 	r.Info = r.Base
 	return r
 }
@@ -242,6 +249,8 @@ func (r *Record) Restore(category Category) {
 		r.Profile.Overrides.Limits = nil
 	case TLS:
 		r.Profile.Overrides.TLS = nil
+	case Forwarding:
+		r.Profile.Overrides.Forwarding = nil
 	}
 }
 
@@ -257,6 +266,7 @@ func (r Record) Deployment() *service.Profile {
 	}
 	if p.Mode == service.ModeVPN {
 		p.Forwards = nil
+		p.Overrides.Forwarding = nil
 	}
 	if d := p.Overrides.Delivery; d != nil && !d.Multicast && len(d.Groups) > 0 {
 		active := *d
@@ -286,6 +296,11 @@ func (r *Record) checkedDeployment() (*service.Profile, error) {
 	}
 	if d := r.Profile.Overrides.Delivery; d != nil && !d.Multicast {
 		if err := ValidateSubscriptions(d.Groups); err != nil {
+			return nil, err
+		}
+	}
+	if r.Profile.Mode == service.ModeVPN {
+		if err := r.Profile.Overrides.Forwarding.Validate(); err != nil {
 			return nil, err
 		}
 	}

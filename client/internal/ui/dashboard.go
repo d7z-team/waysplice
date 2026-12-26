@@ -98,7 +98,8 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		}
 		if snapshot.Node.Started && c.update.State != platform.Stopping {
 			lookup.Enable()
-			paths.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
+			direct, relay := c.update.Result.PreferredPathCounts()
+			paths.setText(c.T("paths.summary", direct, relay))
 		} else {
 			lookup.Disable()
 			paths.setText(c.T("paths.none"))

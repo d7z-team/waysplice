@@ -16,7 +16,7 @@
 
 软件包安装 `/usr/bin/waysplice` 和 `/etc/waysplice/node.yml`，服务以 root 运行。将节点配置和引用的文件放入 `/etc/waysplice/`，保留相对路径，含私钥的文件设为仅 root 可读。
 
-包内配置使用 netstack、UDP 4242 和本机管理接口。替换配置后如需查询状态，在新配置中保留 [`management: true`](serve-config.md#凭据与服务)。
+包内配置使用 netstack、UDP 4242 和[本机管理接口](#查询正在运行的节点)。
 
 ```sh
 sudo waysplice run --check -c /etc/waysplice/node.yml
@@ -80,11 +80,11 @@ sudo ./waysplice run -c node.yml
 
 ## 查询正在运行的节点
 
-Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [`waysplice status`](cli.md#status)。查询只读取本机快照。
+Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。以启动节点的用户运行 [`waysplice status`](cli.md#status) 读取本机快照。无需管理接口时设置 [`management: false`](serve-config.md#凭据与服务)。
 
-从启动日志的 `management socket` 行确认路径。多实例部署时，每个实例使用独立路径，[启动](cli.md#run)和[查询](cli.md#status)时指定相同的 `--socket`。
+从启动日志的 `management socket` 行确认路径。启用管理接口的每个实例须独占一个路径。自定义路径时，[启动](cli.md#run)和[查询](cli.md#status)使用相同的 `--socket`。
 
-- Linux 安装包默认使用 `/run/waysplice/waysplice.sock`。用 `sudo waysplice status` 查询。
+- Linux 安装包默认使用 `/run/waysplice/waysplice.sock`，用 `sudo waysplice status` 查询。普通用户手动启动时，指定自己私有目录下的套接字或关闭管理接口。
 - 其他构建默认使用 `$XDG_RUNTIME_DIR/waysplice.sock`。若运行目录未设或非绝对路径，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。
 
 套接字的绝对路径在 Linux 上最长 107 字节，在 macOS 上最长 103 字节。套接字权限为 0600，父目录须由服务用户拥有且权限为 0700。
@@ -107,6 +107,7 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和候选 `gateway`。[自动选路](addressing.md#自动选路)时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 包括在建和已建的中转电路。 |
+| 电路容量 | `relay.RejectedCapacity` 和 `relay.RejectedPeerLimit` 分别统计本机因总量和单邻居额度拒绝的电路数。 |
 
 已有路径时，分别查看两端在一次业务请求前后的计数变化。
 
@@ -156,6 +157,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 要让 H 提供中继，在 H 上设置 `relay: true`，已运行的节点须[重启](serve-config.md#配置生效范围)。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
 
 - A 和 B 保持默认的 `auto`，直连失败时可经 H 中转。有业务流量时，即使直连可用，也可能切换到持续更快的中继。[切换条件](serve-config.md#路径策略)
+- 若只在直连故障时借用中继，在两端设置 `path_policy: {default: prefer-direct}`。
 - 若 A 和 B 必须经中继，在两端的 `path_policy.peers` 中对彼此设为 `relay-only`，保留各自到 H 的直连。对静态入口禁用直连会切断经该入口建立的路径。
 
 两端独立选路。验证时保持 A、B 间有业务流量，在 A 上用 B 的主地址执行 `waysplice status --ip 10.13.0.8 --json`。查询只读取快照。`destination.preferred_path.Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看本机、中继和对端的成员 ID。
@@ -177,7 +179,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 ## 用户态端口映射
 
-`netstack` 模式可在普通用户权限下提供 TCP 和 UDP 转发。所有映射共用一个用户态栈。目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
+`netstack` 模式可用普通用户运行，需有权使用监听端口和[管理套接字](#查询正在运行的节点)。所有映射共用一个用户态栈，目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
 
 按[端口转发配置](serve-config.md#端口转发)设置监听和目标。从启动日志的 `forward` 行或 [JSON 状态](#读取状态)的 `forwards[].listen` 查看实际绑定地址。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
 
@@ -301,7 +303,7 @@ sudo curl --unix-socket "$sock" -X POST http://localhost/reload
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志中的 `failed`、`restart` 和 `ready`。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。
 
-同钥换证并保留双栈主地址和信任锚时，新握手和签名使用新凭据。已有会话仍按握手时的证书复核，超出新授权范围的会话关闭。新增分组在重新握手后生效。要立即拒绝仍在有效期内的旧授权，需[吊销或在验证方禁用旧证书](#证书吊销)。
+同钥换证后，新握手和签名使用新凭据。已有会话仍按握手时的证书复核，超出新授权范围的会话关闭。新增分组在重新握手后生效。切换到不同授权时，[防火墙连接状态](serve-config.md#连接跟踪)无法沿用，长连接可能需要重建。要立即拒绝仍在有效期内的旧授权，需[吊销或在验证方禁用旧证书](#证书吊销)。
 
 ## 证书吊销
 

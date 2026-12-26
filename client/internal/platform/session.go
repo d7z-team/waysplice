@@ -36,27 +36,42 @@ type Command struct {
 	Reply func(Result, error)
 }
 
+// PreferredPathCounts counts members with a current path, excluding standby sessions.
+func (r *Result) PreferredPathCounts() (direct, relay int) {
+	if !r.Snapshot.Node.Ready {
+		return 0, 0
+	}
+	now := time.Now()
+	for i := range r.Paths {
+		p := &r.Paths[i]
+		if !p.Active || !now.Before(p.AuthorizedUntil) {
+			continue
+		}
+		if p.Transport == "relay" {
+			relay++
+		} else {
+			direct++
+		}
+	}
+	return direct, relay
+}
+
 func (u Update) next(r Result) Update {
+	direct, relay := r.PreferredPathCounts()
 	switch {
 	case r.Recovering:
 		u.State = Recovering
 	case !r.Snapshot.Node.Ready:
 		u.State = Unauthorized
-	default:
+	case direct+relay > 0:
+		u.State = Online
+		if u.Started.IsZero() {
+			u.Started = time.Now()
+		}
+	case u.Started.IsZero():
 		u.State = Waiting
-		if !u.Started.IsZero() {
-			u.State = Recovering
-		}
-		now := time.Now()
-		for _, path := range r.Paths {
-			if path.Active && now.Before(path.AuthorizedUntil) {
-				if u.Started.IsZero() {
-					u.Started = now
-				}
-				u.State = Online
-				break
-			}
-		}
+	default:
+		u.State = Recovering
 	}
 	u.Result = r
 	return u

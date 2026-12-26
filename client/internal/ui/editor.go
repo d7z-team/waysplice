@@ -293,14 +293,17 @@ func editList[T any](e *page, add string, items []T, label func(T) fyne.CanvasOb
 func editableRows[T any](e *page, items []T, label func(T) fyne.CanvasObject, open func(int), set func([]T)) *fyne.Container {
 	rows := make([]fyne.CanvasObject, 0, len(items))
 	for i, item := range items {
-		remove := func() {
+		remove := action(e.c.T("action.delete"), theme.DeleteIcon(), func() {
 			set(slices.Delete(slices.Clone(items), i, i+1))
 			e.undo.OnTapped = func() { e.undo.Hide(); set(items) }
 			e.undo.Show()
+		})
+		if open == nil {
+			rows = append(rows, container.NewBorder(nil, nil, nil, remove, label(item)))
+			continue
 		}
-		actions := container.New(&actionLayout{equal: true},
-			action(e.c.T("action.edit"), theme.DocumentCreateIcon(), func() { open(i) }),
-			action(e.c.T("action.delete"), theme.DeleteIcon(), remove))
+		edit := action(e.c.T("action.edit"), theme.DocumentCreateIcon(), func() { open(i) })
+		actions := container.New(&actionLayout{equal: true}, edit, remove)
 		rows = append(rows, card(panel, container.NewVBox(label(item), actions)))
 	}
 	return container.NewVBox(rows...)

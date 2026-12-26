@@ -105,6 +105,35 @@ func TestRelaySelectionFreshnessAndRecovery(t *testing.T) {
 	require.Same(t, d, pair.preferred(p.active))
 }
 
+func TestRelayCongestionAndCooldown(t *testing.T) {
+	d := &session{kind: "udp", rtt: 100 * time.Millisecond}
+	r := &session{kind: "relay", rtt: 150 * time.Millisecond}
+	pair := pathPair{direct: d, relay: r}
+	now := time.Now()
+	paths := peerPaths{active: r, switchedAt: now}
+	round := func(relayRTT time.Duration) {
+		now = now.Add(time.Second)
+		d.lastAlive, r.lastAlive = now, now
+		paths.recordProbe(pair, d, d.rtt)
+		paths.recordProbe(pair, r, relayRTT)
+	}
+	round(r.rtt)
+	round(90 * time.Millisecond)
+	round(r.rtt)
+	round(r.rtt)
+	require.Same(t, r, paths.active)
+	round(r.rtt)
+	require.Same(t, d, paths.active)
+
+	r.rtt = 13 * time.Millisecond
+	for range 29 {
+		round(r.rtt)
+	}
+	require.Same(t, d, paths.active)
+	round(r.rtt)
+	require.Same(t, r, paths.active)
+}
+
 func TestRelayTrialLifecycle(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
 	for _, via := range []int{1, 2} {
@@ -137,7 +166,19 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	require.NoError(t, fast.SetTransitDraining(true))
 	a.mu.Lock()
 	direct.lastTraffic = time.Now()
+	direct.rtt = 6 * time.Millisecond
+	trial, fallback := a.alternateRelayLocked(c.id, direct.lastTraffic)
+	backoff := paths.nextRelayTrial
+	direct.rtt = 100 * time.Millisecond
+	paths.nextRelayTrial = time.Time{}
 	a.mu.Unlock()
+	require.Empty(t, trial)
+	require.False(t, fallback)
+	require.True(t, backoff.After(time.Now()))
+	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: PreferDirect}))
+	a.probeAlternatePaths(c.id)
+	require.Zero(t, fast.RelayStatus().RejectedDraining)
+	require.NoError(t, a.ApplyPathPolicy(PathPolicy{}))
 	a.probeAlternatePaths(c.id)
 	require.EqualValues(t, 1, fast.RelayStatus().RejectedDraining)
 	a.probeAlternatePaths(c.id)
@@ -174,6 +215,40 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	require.Eventually(t, func() bool { return slow.RelayStatus().TransitCircuits == 0 }, 3*time.Second, time.Millisecond)
 }
 
+func TestRelayTrialRetirement(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	paths := a.peers[b.id]
+	direct := a.preferredSessionLocked(paths, true, nil)
+	direct.rtt = 100 * time.Millisecond
+	start := time.Now()
+	relay := &session{
+		kind: "relay", rtt: 95 * time.Millisecond, registeredAt: start, lastTraffic: start,
+		firewallPeer: direct.firewallPeer, lease: &circuitLease{trial: true},
+	}
+	pair := pathPair{direct: direct, relay: relay}
+	at := start.Add(5 * a.o.Probe.Interval)
+	for range 3 {
+		require.False(t, a.retireTrialLocked(paths, relay, at))
+		paths.recordProbe(pair, direct, direct.rtt)
+		paths.recordProbe(pair, relay, relay.rtt)
+	}
+	require.True(t, a.retireTrialLocked(paths, relay, at))
+	relay.lastTraffic = start.Add(time.Second)
+	require.False(t, a.retireTrialLocked(paths, relay, at.Add(time.Second)))
+
+	paths.active = relay
+	idle := relay.lastTraffic.Add(time.Minute)
+	relay.firewallPeer.Binding[0] ^= 1
+	require.False(t, a.retireTrialLocked(paths, relay, idle))
+	relay.firewallPeer = direct.firewallPeer
+	require.True(t, a.retireTrialLocked(paths, relay, idle))
+}
+
 func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp")
 	f.cfg.Automatic = true
@@ -186,6 +261,7 @@ func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {
 	require.NoError(t, a.ConnectPeerID(t.Context(), c.id))
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
 	require.NoError(t, b.ConnectPeerID(t.Context(), c.id))
+	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: PreferDirect}))
 	direct := a.preferredSession(c.id, true)
 	require.NotNil(t, direct)
 	a.mu.Lock()
@@ -196,4 +272,10 @@ func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, []PeerID{a.id, b.id, c.id}, path.Circuit)
 	require.Same(t, direct, a.preferredSession(c.id, true))
+	a.mu.Lock()
+	paths := a.peers[c.id]
+	paths.active = a.pathCandidatesLocked(paths, false, nil).relay
+	direct.failures = 0
+	a.mu.Unlock()
+	require.Same(t, direct, a.preferredSession(c.id, false))
 }

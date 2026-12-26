@@ -13,6 +13,12 @@ import (
 	"gopkg.d7z.net/waysplice/internal/netlisten"
 )
 
+// Idle timeouts apply to both directions of a mapping.
+const (
+	DefaultTCPIdleTimeout = 5 * time.Minute
+	DefaultUDPIdleTimeout = 2 * time.Minute
+)
+
 // Dial opens a new connection to a fixed target. It must honor ctx while dialing.
 // ServeTCP and ServeUDP allow up to 15 seconds per attempt.
 type Dial func(ctx context.Context) (net.Conn, error)
@@ -27,7 +33,7 @@ func (dial Dial) connect(ctx context.Context) (net.Conn, error) {
 type TCPOptions struct {
 	// MaxConnections includes pending target dials. Zero selects 128.
 	MaxConnections int
-	// IdleTimeout is refreshed by forwarded bytes in either direction. Zero selects five minutes.
+	// IdleTimeout is refreshed by forwarded bytes in either direction. Zero uses DefaultTCPIdleTimeout.
 	IdleTimeout time.Duration
 }
 
@@ -42,7 +48,7 @@ func ServeTCP(ctx context.Context, listener net.Listener, dial Dial, opts TCPOpt
 		opts.MaxConnections = 128
 	}
 	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = 5 * time.Minute
+		opts.IdleTimeout = DefaultTCPIdleTimeout
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { listener.Close() })
@@ -124,7 +130,7 @@ func forwardTCP(ctx context.Context, client, target net.Conn, idle time.Duration
 type UDPOptions struct {
 	// MaxSessions defaults to 1024.
 	MaxSessions int
-	// IdleTimeout defaults to two minutes and is refreshed by traffic in either direction.
+	// IdleTimeout is refreshed by traffic in either direction. Zero uses DefaultUDPIdleTimeout.
 	IdleTimeout time.Duration
 }
 
@@ -139,7 +145,7 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 		opts.MaxSessions = 1024
 	}
 	if opts.IdleTimeout == 0 {
-		opts.IdleTimeout = 2 * time.Minute
+		opts.IdleTimeout = DefaultUDPIdleTimeout
 	}
 	var mu sync.Mutex
 	clients := make(map[netip.AddrPort]net.Conn)

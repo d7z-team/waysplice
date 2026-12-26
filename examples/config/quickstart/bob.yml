@@ -1,3 +1,4 @@
+management: false
 static_peers: [udp://127.0.0.1:4242]
 transport:
   listen: {udp: ['127.0.0.1:0']}

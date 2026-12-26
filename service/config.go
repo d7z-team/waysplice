@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -42,6 +43,16 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	}
 	if err != nil {
 		return nil, profile, err
+	}
+	c.socketPath = opts.SocketPath
+	if c.socketPath == "" && profile == nil {
+		enabled := opts.DefaultManagement
+		if c.Management != nil {
+			enabled = *c.Management
+		}
+		if enabled {
+			c.socketPath = localapi.DefaultSocket()
+		}
 	}
 	return c, profile, c.resolveVPN(opts)
 }
@@ -113,7 +124,7 @@ func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 	c.opts.Auth.Certificates = set.LocalCertificates
 	c.opts.MaxSessions = c.MaxSessions
 	c.opts.MaxCircuits = cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
-	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.opts.MaxCircuits/2+c.opts.MaxCircuits%2)
+	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.DefaultPerNeighbor())
 	c.opts.Topology, err = c.topology(c.identity)
 	if err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
@@ -384,15 +385,21 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	c.activeID, c.history.networkID, c.cancel = r.ID, r.ID, func() {}
 	u := platform.Update{State: platform.Online}
 	defer c.syncTicker(false)
-	u.Result.Snapshot.Node.Started = true
+	u.Result.Snapshot.Node.Started, u.Result.Snapshot.Node.Ready = true, true
 	u.Result.Snapshot.DirectPaths, u.Result.Snapshot.RelayPaths = 12, 3
+	u.Result.Paths = []waysplice.PathStatus{
+		{Transport: "udp", Active: true, AuthorizedUntil: time.Now().Add(time.Hour)},
+		{Transport: "relay", AuthorizedUntil: time.Now().Add(time.Hour)},
+		{Transport: "relay", Active: true, AuthorizedUntil: time.Now().Add(-time.Minute)},
+	}
+	u.Result.Snapshot.Relay.RejectedCapacity, u.Result.Snapshot.Relay.RejectedPeerLimit = 5, 2
 	u.Result.Snapshot.Traffic.ReceivedBytes = 12345
 	u.Result.Snapshot.Traffic.FirewallForward = 9
 	u.Result.Snapshot.Traffic.PeerQueueDrops, u.Result.Snapshot.Traffic.DiscoveryQueueDrops = 7, 2
 	u.Result.Snapshot.Node.LastError = "dial tcp 192.0.2.3:8443: timeout"
 	u.Result.Snapshot.Node.ListenerErrors = map[string]string{"udp4": "bind 192.0.2.3:4242: address in use"}
 	c.showState(u)
-	require.Contains(t, labelText(c.window.Content()), c.T("paths.summary", 12, 3))
+	require.Contains(t, labelText(c.window.Content()), c.T("paths.summary", 1, 0))
 	u.Result.Snapshot.DirectPaths = 1
 	c.showState(u)
 	c.showState(platform.Update{State: platform.Recovering})
@@ -408,6 +415,7 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	require.Contains(t, log, "firewall_forward=9")
 	require.Contains(t, log, "peer_queue_drops=7 discovery_queue_drops=2")
 	require.Contains(t, log, "direct_paths=1 relay_paths=3")
+	require.Contains(t, log, "rejected_capacity=5 rejected_peer_limit=2")
 	require.Contains(t, log, "snapshot=")
 	require.Contains(t, log, "last_dial_failed=true")
 	require.Contains(t, log, "listener_errors=1")
@@ -521,10 +529,125 @@ func TestReimportRestoresLocalChanges(t *testing.T) {
 	require.False(t, e.dirty())
 }
 
+func editingStoredNetwork(t *testing.T, rec *profile.Record) *client {
+	t.Helper()
+	c := editingClient(t)
+	c.store.Dir = t.TempDir()
+	require.NoError(t, c.store.Save(rec))
+	c.records = []profile.Record{*rec}
+	c.selectNetwork(rec.ID)
+	return c
+}
+
+func TestEditNodeYAMLKeepsLocalChoices(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts, err := demo.NodeOptions(demo.NewHost(2))
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, opts[0].Auth, "{}"), nil)
+		require.NoError(t, err)
+		rec.DNS.Servers = []string{"10.13.0.3"}
+		rec.Profile.Overrides.Relay = new(true)
+		c := editingStoredNetwork(t, &rec)
+		c.nodeConfig(rec)
+		test.Tap(button(t, c.page.content, c.T("action.copy")))
+		effective := c.app.Clipboard().Content()
+		require.Contains(t, effective, "relay: true")
+		require.NotContains(t, effective, "pki:")
+		require.NotContains(t, effective, "PRIVATE KEY")
+		test.Tap(button(t, c.page.content, c.T("ca.yml")))
+		edit := c.page
+		input := controls[*formEntry](edit.content)[0]
+		require.Equal(t, "{}", input.Text)
+		input.SetText("pki: {key: key.pem}")
+		test.Tap(edit.submit)
+		require.Contains(t, edit.message.Text, "pki")
+		peer := demo.NewHost(3)
+		c.activeID = rec.ID
+		c.update.Result.Paths = []waysplice.PathStatus{{
+			Peer: peer.ID, AuthorizedUntil: time.Now().Add(time.Hour),
+			Addresses: pki.Addresses{IPv4: peer.IPv4, IPv6: peer.IPv6},
+		}}
+		const config = `path_policy:
+  default: prefer-direct
+  peers: {10.13.0.3: direct-only, 'fd13::3': relay-only}
+forwarding: {tcp_idle_timeout: 20m}
+`
+		input.SetText(config)
+		submitPage(t, c)
+		submitPage(t, c)
+		dialog := c.window.Canvas().Overlays().Top().(*modal)
+		require.Contains(t, labelText(dialog.scroll.Content), c.T("paths.conflict", "10.13.0.3", "fd13::3"))
+		require.Equal(t, rec.Profile.Config, c.records[0].Profile.Config)
+		test.Tap(dialog.submit)
+		synctest.Wait()
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		next := saved[0]
+		require.Equal(t, config, string(next.Profile.Config))
+		require.Equal(t, waysplice.PreferDirect, next.Paths().Default)
+		require.Equal(t, 20*time.Minute, next.Settings().Forwarding.TCPIdleTimeout)
+		require.Equal(t, rec.Profile.Key, next.Profile.Key)
+		require.Equal(t, rec.DNS, next.DNS)
+		require.True(t, next.Settings().Relay)
+	})
+}
+
+func TestLocalDenyListEdits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := demo.NewHost(3)
+		opts, err := demo.NodeOptions(demo.NewHost(2), peer)
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, opts[0].Auth, "{}"), nil)
+		require.NoError(t, err)
+		c := editingStoredNetwork(t, &rec)
+		c.denyPeers(rec, peer.ID)
+		submitPage(t, c)
+		c.denyCertificates(c.records[0])
+		cert := string(editorDeployment(t, opts[1].Auth, "{}").Node)
+		c.app.Clipboard().SetContent(cert)
+		test.Tap(button(t, c.page.content, c.T("action.add")))
+		test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("import.paste")))
+		synctest.Wait()
+		test.Tap(button(t, c.page.content, c.T("action.delete")))
+		require.False(t, c.page.dirty())
+		test.Tap(c.page.undo)
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, []waysplice.PeerID{peer.ID}, saved[0].Settings().DenyPeers)
+		require.Equal(t, []string{cert}, saved[0].Settings().DenyCertificates)
+	})
+}
+
+func TestForwardTimeoutEdits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts, err := demo.NodeOptions(demo.NewHost(2))
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, opts[0].Auth, "{}"), nil)
+		require.NoError(t, err)
+		c := editingStoredNetwork(t, &rec)
+		c.connectionSettings(rec)
+		idle := controls[*widget.Accordion](c.page.content)[0]
+		idle.Open(0)
+		times := controls[*formEntry](idle.Items[0].Detail)
+		times[0].SetText("9999999999")
+		test.Tap(c.page.submit)
+		require.Contains(t, c.page.message.Text, c.T("forward.tcpIdle"))
+		times[0].SetText("30")
+		controls[*widget.Select](idle.Items[0].Detail)[1].SetSelected("s")
+		times[1].SetText("45")
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, service.Forwarding{TCPIdleTimeout: 30 * time.Minute, UDPIdleTimeout: 45 * time.Second}, saved[0].Settings().Forwarding)
+	})
+}
+
 func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := editingClient(t)
-		c.store.Dir = t.TempDir()
 		host := demo.NewHost(2)
 		host.CertificateRoutes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
@@ -532,9 +655,7 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		require.NoError(t, err)
 		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "static_peers: ['udp://192.0.2.5:4242']"), nil)
 		require.NoError(t, err)
-		require.NoError(t, c.store.Save(&rec))
-		c.records = []profile.Record{rec}
-		c.selectNetwork(rec.ID)
+		c := editingStoredNetwork(t, &rec)
 		tap := func(key string) { test.Tap(button(t, c.page.content, c.T(key))) }
 		c.paths(rec.ID)
 		tapRow(t, c.page.content, c.T("paths.listen"))
@@ -580,8 +701,6 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		subscriptions.SetText("239.1.1.1, ff05::1 239.1.1.1")
 		submitPage(t, c)
 		submitPage(t, c)
-		c.denyPeers(c.records[0], waysplice.PeerID{4})
-		submitPage(t, c)
 		c.advanced(c.records[0])
 		controls[*formEntry](c.page.content)[0].SetText("1200")
 		test.Tap(c.page.submit)
@@ -609,7 +728,6 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, s.Announcements.Prefixes)
 		require.Equal(t, host.AnycastIPs, s.Announcements.AnycastIPs)
 		require.Len(t, s.Delivery.Groups, 2)
-		require.Equal(t, []waysplice.PeerID{{4}}, s.DenyPeers)
 		require.Equal(t, uint32(1400), s.MTU)
 		require.Equal(t, 1500*time.Millisecond, s.Timing.DialTimeout)
 		require.Equal(t, 3072, s.Limits.BytesPerSecond)
@@ -619,8 +737,6 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 
 func TestUpdateResolvesListenerAndGrantConflicts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := editingClient(t)
-		c.store.Dir = t.TempDir()
 		root, ca, err := demo.NewIssuers()
 		require.NoError(t, err)
 		host := demo.NewHost(2)
@@ -637,9 +753,7 @@ func TestUpdateResolvesListenerAndGrantConflicts(t *testing.T) {
 		previous.Profile.Overrides.Announcements = &service.RouteAnnouncements{AnycastIPs: host.AnycastIPs}
 		previous.Profile.Forwards = []service.ForwardRule{{Direction: service.ForwardMeshToHost, Protocol: "tcp", Listen: "10.13.0.200:80", Target: "127.0.0.1:8080"}}
 		require.NoError(t, previous.Inspect(t.Context()))
-		require.NoError(t, c.store.Save(&previous))
-		c.records = []profile.Record{previous}
-		c.selectNetwork(previous.ID)
+		c := editingStoredNetwork(t, &previous)
 		host.AnycastIPs = nil
 		deployment := issue("transport: {listen: {automatic: true}}\nstatic_peers: ['udp://192.0.2.3:4242']")
 		deployment.Key = nil

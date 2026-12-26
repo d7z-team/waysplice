@@ -237,11 +237,22 @@ func TestChaosForwardReload(t *testing.T) {
 		<-done
 	})
 	const allow = "firewall: {outbound: [{proto: tcp, port: 80, groups: [Echo]}]}\n"
-	original := allow + fmt.Sprintf("transport: {listen: {}}\nstatic_peers: ['tcp://%s']\nforwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::2]:80'}]\n", physical.Addr())
+	original := fmt.Sprintf(`management: false
+transport: {listen: {}}
+static_peers: ['tcp://%s']
+forwards:
+  - direction: host_to_mesh
+    protocol: tcp
+    listen: '127.0.0.1:0'
+    target: '[fd13::2]:80'
+`, physical.Addr()) + allow
 	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
-	svc, err := Start(t.Context(), path, Options{})
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "run"))
+	svc, err := Start(t.Context(), path, Options{DefaultManagement: true})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, svc.Close()) }()
+	_, err = os.Lstat(localapi.DefaultSocket())
+	require.ErrorIs(t, err, os.ErrNotExist)
 	before, err := svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
 	require.Len(t, before.Forwards, 1)
@@ -257,24 +268,29 @@ func TestChaosForwardReload(t *testing.T) {
 		require.NoError(t, err)
 		return report
 	}
-	short := strings.Replace(original, "direction: host_to_mesh", "direction: out", 1)
-	for _, content := range []string{
-		"forwards: [",
-		strings.Replace(original, "target: '[fd13::2]:80'", "target: '[fd13::2]:81'", 1),
-		short,
-		original,
+	for _, tc := range []struct {
+		content string
+		restart []string
+		applied []string
+		failed  bool
+	}{
+		{content: "forwards: [", failed: true},
+		{content: strings.Replace(original, "[fd13::2]:80", "[fd13::2]:81", 1), restart: []string{"forwards"}},
+		{content: strings.Replace(original, "direction: host_to_mesh", "direction: out", 1)},
+		{
+			content: original + "path_policy: {default: prefer-direct}\nforwarding: {tcp_idle_timeout: 45m, udp_idle_timeout: 30s}\n",
+			restart: []string{"forwarding"}, applied: []string{"path_policy"},
+		},
+		{
+			content: strings.TrimPrefix(original, "management: false\n"),
+			restart: []string{"management"}, applied: []string{"path_policy"},
+		},
+		{content: original},
 	} {
-		report := reload(content)
-		switch content {
-		case "forwards: [":
-			require.NotEmpty(t, report.Failed)
-		case short, original:
-			require.Empty(t, report.Restart)
-			require.Empty(t, report.Failed)
-		default:
-			require.Equal(t, []string{"forwards"}, report.Restart)
-			require.Empty(t, report.Failed)
-		}
+		report := reload(tc.content)
+		require.Equal(t, tc.failed, len(report.Failed) > 0, "reload: %+v", report)
+		require.Equal(t, tc.restart, report.Restart)
+		require.Equal(t, tc.applied, report.Applied)
 		after, err := svc.Status(t.Context(), netip.Addr{})
 		require.NoError(t, err)
 		require.True(t, after.Node.Ready)

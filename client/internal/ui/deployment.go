@@ -2,6 +2,7 @@ package ui
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,8 +15,46 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
+
+func (c *client) nodeConfig(rec profile.Record) {
+	data, err := rec.Deployment().ExportTemplate(nil)
+	if err != nil {
+		c.details(c.T("config.title"), bodyText(c.Explain(err)))
+		return
+	}
+	effective := string(data)
+	copyButton := c.newCopyButton(c.T("action.copy"), func() string { return effective })
+	edit := action(c.T("ca.yml"), theme.DocumentCreateIcon(), func() {
+		c.editNodeYAML(rec.Profile.Config, func(raw []byte) error {
+			next, err := rec.UpdateProfile(context.Background(), service.Profile{Config: raw})
+			if err != nil {
+				return err
+			}
+			c.reviewUpdate(rec, next, true)
+			return nil
+		})
+	})
+	body := container.NewVBox(edit, container.NewBorder(nil, nil, nil, copyButton, centerY(heading(c.T("config.effective")))), monoText(effective))
+	c.openPage(c.T("config.title"), body, false)
+}
+
+func (c *client) editNodeYAML(config []byte, apply func([]byte) error) {
+	input := newFormEntry()
+	input.MultiLine = true
+	input.TextStyle.Monospace = true
+	input.SetMinRowsVisible(12)
+	input.SetText(string(config))
+	e := c.edit("node.yml", input)
+	e.watch(input)
+	e.submit.OnTapped = func() {
+		if err := apply([]byte(input.Text)); err != nil {
+			e.fail(c.Explain(err))
+		}
+	}
+}
 
 func (c *client) deploymentChanges(old, next profile.Record, warnings []string) *fyne.Container {
 	box := container.NewVBox()
@@ -34,6 +73,11 @@ func (c *client) deploymentChanges(old, next profile.Record, warnings []string) 
 		fields = append(fields, c.T("deny.title"))
 	} else {
 		after.DenyPeers = before.DenyPeers
+	}
+	if !sets.Equal(before.DenyCertificates, after.DenyCertificates) {
+		fields = append(fields, c.T("deny.certificates"))
+	} else {
+		after.DenyCertificates = before.DenyCertificates
 	}
 	if len(fields) > 0 {
 		box.Add(bodyText(c.T("import.changed", strings.Join(fields, " · "))))
@@ -168,6 +212,10 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 	if rate != "" {
 		rate += " B/s"
 	}
+	var certs []string
+	for _, pem := range s.DenyCertificates {
+		certs = append(certs, c.deniedCertificateText(pem))
+	}
 	return []settingDetail{
 		{"paths.listen", c.listenerText(s.Listen), "label.auto"},
 		{"publish.title", publication, "label.auto"},
@@ -176,6 +224,9 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 		{"identity.anycast", addressLines(s.Announcements.AnycastIPs), "label.none"},
 		{"delivery.title", c.deliveryText(s.Delivery), "label.off"},
 		{"deny.title", addressLines(s.DenyPeers), "label.none"},
+		{"deny.certificates", strings.Join(certs, "\n"), "label.none"},
+		{"forward.tcpIdle", duration(s.Forwarding.TCPIdleTimeout), "label.auto"},
+		{"forward.udpIdle", duration(s.Forwarding.UDPIdleTimeout), "label.auto"},
 		{"advanced.mtu", number(int(s.MTU)), "label.auto"},
 		{"advanced.timeout", duration(s.Timing.DialTimeout), "label.auto"},
 		{"advanced.interval", duration(s.Timing.Interval), "label.auto"},

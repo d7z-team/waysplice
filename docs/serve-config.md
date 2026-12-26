@@ -16,7 +16,7 @@
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#密钥口令)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
-| `management` | `false` | 在 Linux 和 macOS 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
+| `management` | Linux、macOS 的 CLI 为 `true`，[Go 宿主](integration.md#通过-service-运行节点)默认 `false` | 仅 Linux 和 macOS 支持[同用户 Unix 管理接口](serve.md#查询正在运行的节点)。显式 [`--socket`](cli.md#run) 优先。 |
 | `relay` | `false` | 允许本机为已认证的邻居[中转加密电路](serve.md#自动发现与中继)。本机访问其他成员时使用的路径由 [`path_policy`](#路径策略) 控制。 |
 | `firewall` | `{}` | [IP 防火墙](#防火墙)始终生效。默认允许本机出站，拒绝新入站和下游转发。 |
 | `forwards` | 空列表 | 在宿主和 Mesh 之间建立 [TCP、UDP 端口映射](#端口转发)，仅限 `netstack`。 |
@@ -109,7 +109,7 @@ interface: {mode: vpn}
 transport: {listen: {automatic: true}}
 ```
 
-交给客户端或内存部署的配置应省略宿主管理的 `management`、`trust.deny_certificates`、`interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。[VPN DNS](client.md#vpn-dns) 留在本机。
+客户端和内存部署由宿主管理接口和物理出口，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。`management` 可省略或设为 `false`。[证书拒绝名单](#吊销)须内联 PEM。[VPN DNS](client.md#vpn-dns) 留在本机。
 
 ## 客户端本机设置
 
@@ -121,16 +121,17 @@ transport: {listen: {automatic: true}}
 | `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域。服务器须用 VPN 路由覆盖的单播地址，可用私网地址，排除回环和链路本地地址。设置搜索域时至少需要一个服务器。[VPN DNS](client.md#vpn-dns) |
 | `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
-| `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
-| `overrides.firewall` | 整体替换[防火墙策略](#防火墙)。省略时继承部署，`{}` 使用节点默认策略。 |
-| `overrides.listen` | 整体替换 [`transport.listen`](#外层传输与探活)。省略时继承部署设置，`{}` 仅主动连接 TCP。 |
+| `overrides.forwarding` | 覆盖[端口转发](#端口转发)的 TCP 和 UDP 空闲超时。 |
+| `overrides.path_policy` | [路径策略](#路径策略)，`{}` 恢复自动选路。 |
+| `overrides.firewall` | [防火墙策略](#防火墙)，`{}` 使用节点默认策略。 |
+| `overrides.listen` | [`transport.listen`](#外层传输与探活)，`{}` 仅主动连接 TCP。 |
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
 | `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
 | `overrides.delivery` | `broadcast`、`multicast` 为开关。`groups` 保存[组播订阅](#ip-接口与路由)，关闭组播时仍校验地址。 |
 | `overrides.mtu`、`overrides.timing` | 接口 MTU。计时设置包含 `dial_timeout`、`interval`、`failure_threshold`。 |
 | `overrides.limits` | `max_sessions`、`max_circuits`、`circuits_per_neighbor` 和 `bytes_per_second`。 |
 | `overrides.tls` | `alpn` 和 `curve_preferences`。 |
-| `overrides.deny_peers` | 本机额外拒绝的 PeerID 列表，与部署名单取并集。 |
+| `overrides.deny_peers`、`overrides.deny_certificates` | 本机额外拒绝的 PeerID 和单张 PEM 证书，分别与部署名单取并集。 |
 
 ## 配置生效范围
 
@@ -172,11 +173,18 @@ forwards:
 
 固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。冲突时按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
 
-TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 条连接，含正在拨号的连接，双向空闲 5 分钟释放。每个 UDP 监听器最多 1024 个客户端会话，双向空闲 2 分钟释放。
+所有映射共用以下空闲超时。任一方向有数据转发就重新计时，填零使用默认值。拨号超时为 15 秒。
+
+| 字段 | 默认值 | 作用范围 |
+| --- | --- | --- |
+| `forwarding.tcp_idle_timeout` | `5m` | 每条 TCP 连接。每个监听器最多 128 条，含正在拨号的连接。 |
+| `forwarding.udp_idle_timeout` | `2m` | 每个 UDP 客户端会话。每个监听器最多 1024 个会话。 |
+
+需要长时间等待服务端推送时，应用心跳间隔应短于转发和[防火墙连接跟踪](#连接跟踪)的空闲期限。
 
 ## 防火墙
 
-防火墙在收发端按内层 IP 包和端到端认证成员过滤。每个方向只放行规则匹配的新流量及有效回包，省略的方向使用下表默认值。
+防火墙在收发端按内层 IP 包和端到端认证成员过滤，放行匹配的新流量和有效回包，拒绝时静默丢包。省略的方向使用下表默认值。
 
 | 规则 | 本机侧地址 | 省略时对新流量的处理 |
 | --- | --- | --- |
@@ -216,7 +224,11 @@ firewall:
 
 握手、发现、打洞和探活在外层进行。纯中继按 `relay` 和成员策略转发密文，两端分别过滤内层 IP。
 
-- 拒绝时静默丢包。每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。ICMP 错误须引用同一成员的有效流才能作为回包放行。
+### 连接跟踪
+
+连接状态绑定对端公钥、对端运行实例和双方授权叶证书。仅改变传输路径时保留回包权限。换证或故障切换改变上述任一项时，流量须重新匹配规则。
+
+- 每个节点最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。ICMP 错误须引用同一成员的有效流才能作为回包放行。
 - 广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，显式规则要放行 TCP 或 UDP 非首片须用 `port: any` 或 `proto: any`。
 - 防火墙重载失败保留原规则。成功后已有流在下一包按原发起方向复核，拒绝全部新流量时立即清空跟踪状态。[检查生效策略与丢包](serve.md#读取状态)
 
@@ -226,29 +238,38 @@ firewall:
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`direct-only`。 |
-| `path_policy.peers` | 空映射 | 按其他成员的集群主地址配置例外，可选 `auto`、`direct-only`、`relay-only`。同一 IP 只能配置一次。 |
+| `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`prefer-direct` 或 `direct-only`。 |
+| `path_policy.peers` | 空映射 | 按其他成员的集群主地址配置例外，另可选 `relay-only`。同一 IP 只能配置一次。 |
 
 ```yaml
 path_policy:
   default: auto
   peers:
+    10.13.0.7: prefer-direct
     10.13.0.8: relay-only
     fd13::9: direct-only
 ```
 
-任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈地址都有规则时取交集。仅直连和仅中继冲突时，该成员不可达，[查询结果](serve.md#读取状态)显示 `blocked`。
+任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。两者冲突时该成员不可达，[查询结果](serve.md#读取状态)显示 `blocked`。
 
-`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。`auto` 先尝试直连，失败时可经一个或多个中继建链。直连健康时，节点也会为近期有 IP 流量的成员尝试经一个低延迟邻居中转，闲置的试用电路会自动回收。
+`auto` 和 `prefer-direct` 均允许直连失败后经中继建链。直连健康时，`prefer-direct` 优先走直连，`auto` 可为近期有 IP 流量的成员试用中继。试用电路占用[电路额度](#连接与带宽上限)，无优势且无业务时会提前回收。
 
-自动切换比较端到端往返时间和计入抖动、丢包的平滑代价。两项均比直连低至少 5 毫秒且降幅至少 20% 时切到中继，优势均降至各自门槛的一半或以下时切回直连。两条路径都取得新样本才算一轮，连续 3 轮满足条件才切换。正常切换至少间隔 30 秒，故障和撤权不受此限制。[验证选路](serve.md#自动发现与中继)
+自动选路比较端到端往返时间和计入抖动、丢包的平滑代价。两条路径都取得新样本算一轮。每项门槛取 5 毫秒与直连对应值的 20% 中较大者。正常切换至少间隔 30 秒。
+
+| 连续 3 轮的比较结果 | 动作 |
+| --- | --- |
+| 中继两项优势均达到门槛 | 切到中继 |
+| 中继两项优势均不超过门槛的一半 | 切回直连 |
+| 中继两项均比直连差，差值都达到门槛 | 可提前切回直连 |
+
+主动切换仅限能沿用[防火墙连接状态](#连接跟踪)的健康路径。故障和撤权独立处理。[验证选路](serve.md#自动发现与中继)
 
 ## 吊销
 
 | 字段 | 默认值 | 行为 |
 | --- | --- | --- |
 | `trust.deny_peers` | 空列表 | 按 [PeerID](pki.md#身份标识) 拒绝使用该公钥的所有证书。 |
-| `trust.deny_certificates` | 空列表 | 每项为单张证书的路径或多行 PEM，按 DER 匹配身份链或授权链上的证书。仅限宿主本地配置。 |
+| `trust.deny_certificates` | 空列表 | 每项为一张多行 PEM 证书，文件部署也可填写证书路径。按 DER 去重，匹配身份链或授权链上的证书。拒绝 CA 会影响经它验证的成员。 |
 
 证书中声明的 OCSP 和 CRL 地址由宿主网络访问，受 `transport.interface`、`transport.socket_mark` 和对应的 DNS 设置约束。每轮策略复核共用 15 秒的网络查询时限。
 

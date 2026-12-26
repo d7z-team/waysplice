@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/portmap"
@@ -25,6 +27,27 @@ const (
 // ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
 // Use ForwardMeshToHost or ForwardHostToMesh for Direction in Go.
 type ForwardRule struct{ Direction, Protocol, Listen, Target string }
+
+// Forwarding sets the idle timeouts shared by all port mappings.
+// Zero selects the corresponding portmap default.
+type Forwarding struct {
+	TCPIdleTimeout time.Duration `yaml:"tcp_idle_timeout,omitempty"`
+	UDPIdleTimeout time.Duration `yaml:"udp_idle_timeout,omitempty"`
+}
+
+// Validate checks the timeouts, including inactive client settings.
+func (o *Forwarding) Validate() error {
+	if o == nil {
+		return nil
+	}
+	if o.TCPIdleTimeout < 0 {
+		return errors.New("forwarding.tcp_idle_timeout must be non-negative")
+	}
+	if o.UDPIdleTimeout < 0 {
+		return errors.New("forwarding.udp_idle_timeout must be non-negative")
+	}
+	return nil
+}
 
 // UnmarshalYAML normalizes direction aliases at the configuration boundary.
 func (r *ForwardRule) UnmarshalYAML(decode func(any) error) error {
@@ -145,7 +168,7 @@ type boundForward struct {
 	run      func() error
 }
 
-func openForward(ctx context.Context, b forwardBinding, n *waysplicegvisor.Network) (boundForward, error) {
+func (o Forwarding) open(ctx context.Context, b forwardBinding, n *waysplicegvisor.Network) (boundForward, error) {
 	dialContext := n.DialContext
 	direction := ForwardHostToMesh
 	if b.ListenOnMesh {
@@ -172,7 +195,7 @@ func openForward(ctx context.Context, b forwardBinding, n *waysplicegvisor.Netwo
 			return f, err
 		}
 		f.listener = l
-		f.run = func() error { return portmap.ServeTCP(ctx, l, dial, portmap.TCPOptions{}) }
+		f.run = func() error { return portmap.ServeTCP(ctx, l, dial, portmap.TCPOptions{IdleTimeout: o.TCPIdleTimeout}) }
 		addr = l.Addr().(*net.TCPAddr).AddrPort()
 	} else {
 		var pc net.PacketConn
@@ -185,7 +208,9 @@ func openForward(ctx context.Context, b forwardBinding, n *waysplicegvisor.Netwo
 			return f, err
 		}
 		f.listener = pc
-		f.run = func() error { return portmap.ServeUDP(ctx, pc, dial, portmap.UDPOptions{}) }
+		f.run = func() error {
+			return portmap.ServeUDP(ctx, pc, dial, portmap.UDPOptions{IdleTimeout: o.UDPIdleTimeout})
+		}
 		addr = pc.LocalAddr().(*net.UDPAddr).AddrPort()
 	}
 	f.status = localapi.ForwardStatus{

@@ -76,6 +76,7 @@ func (c *client) identityDetails(rec profile.Record) {
 	)
 	view.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("identity.fingerprints"), ids)))
 	view.Add(action(c.T("deny.title"), theme.AccountIcon(), func() { c.denyPeers(rec, waysplice.PeerID{}) }))
+	view.Add(action(c.T("deny.certificates"), theme.CancelIcon(), func() { c.denyCertificates(rec) }))
 	view.Add(action(c.T("action.update"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, true) }))
 	view.Add(action(c.T("action.replace"), theme.FolderOpenIcon(), func() { c.importConfig(&rec, false) }))
 	view.Add(c.publicYAML(c.T("identity.certificates"), workspace.PortableName(rec.Name)+"-certs", func() ([]byte, error) {
@@ -107,11 +108,11 @@ func (c *client) pathSummary(p *waysplice.PathStatus) string {
 }
 
 type pathRow struct {
-	path           waysplice.PathStatus
-	card           *themedCard
-	title, details *widget.Label
-	ids            *fyne.Container
-	route          string
+	path                   waysplice.PathStatus
+	card                   *themedCard
+	title, details, health *widget.Label
+	ids                    *fyne.Container
+	route                  string
 }
 
 func (r *pathRow) matches(p *waysplice.PathStatus) bool {
@@ -120,14 +121,14 @@ func (r *pathRow) matches(p *waysplice.PathStatus) bool {
 }
 
 func (c *client) newPathRow(id string) *pathRow {
-	r := &pathRow{title: bodyText(""), details: bodyText(""), ids: container.NewVBox()}
+	r := &pathRow{title: bodyText(""), details: bodyText(""), health: bodyText(""), ids: container.NewVBox()}
 	r.title.TextStyle.Bold = true
 	queries := container.NewHBox(
 		action("IPv4", theme.SearchIcon(), func() { c.lookup(id, r.path.Addresses.IPv4) }),
 		action("IPv6", theme.SearchIcon(), func() { c.lookup(id, r.path.Addresses.IPv6) }),
 	)
 	more := widget.NewAccordion(
-		widget.NewAccordionItem(c.T("action.details"), r.details),
+		widget.NewAccordionItem(c.T("action.details"), container.NewVBox(r.health, r.details)),
 		widget.NewAccordionItem(c.T("paths.ids"), container.NewVBox(r.ids, action(c.T("deny.add"), theme.CancelIcon(), func() {
 			if rec, _, ok := c.recordByID(id); ok {
 				c.denyPeers(rec, r.path.Peer)
@@ -305,15 +306,21 @@ func (c *client) paths(id string) {
 		}
 		for i, row := range rows {
 			p := &paths[i]
-			if sameDetails && row.path.RTT == p.RTT && row.path.Active == p.Active {
+			if sameDetails && row.path.RTT == p.RTT && row.path.Active == p.Active && row.path.Jitter == p.Jitter && row.path.Failures == p.Failures {
 				continue
 			}
 			row.path = *p
 			title := p.Addresses.IPv4.String() + "  ·  " + c.pathSummary(p)
+			role := "paths.standby"
 			if p.Active {
-				title = c.T("paths.preferred", title)
+				role = "paths.preferred"
 			}
-			setLabelText(row.title, title)
+			setLabelText(row.title, c.T(role, title))
+			jitter := "-"
+			if p.RTT > 0 {
+				jitter = p.Jitter.Round(time.Microsecond).String()
+			}
+			setLabelText(row.health, c.T("paths.health", jitter, p.Failures))
 		}
 	})
 }

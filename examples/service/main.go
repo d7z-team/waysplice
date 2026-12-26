@@ -41,6 +41,8 @@ func run(ctx context.Context, path string) (result error) {
 		const deployment = `max_sessions: 512
 max_circuits: 1024
 circuits_per_neighbor: 256
+path_policy: {default: prefer-direct}
+forwarding: {tcp_idle_timeout: 10m}
 transport:
   listen:
     udp:
