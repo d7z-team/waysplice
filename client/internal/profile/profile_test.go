@@ -196,6 +196,10 @@ func TestLocalNetworkSettings(t *testing.T) {
 	r.Profile.Forwards = nil
 	require.NoError(t, r.Inspect(t.Context()))
 	require.Empty(t, r.Info.Forwards)
+	imported, err := ImportProfile(t.Context(), *r.Deployment(), nil)
+	require.NoError(t, err)
+	require.Empty(t, imported.Base.Forwards)
+	require.Equal(t, SaveOnly, r.ChangeTo(imported))
 }
 
 func TestVPNRetainsForwardRules(t *testing.T) {
@@ -218,6 +222,38 @@ func TestVPNRetainsForwardRules(t *testing.T) {
 	got.Profile.Mode = service.ModeForward
 	require.NoError(t, got.Inspect(t.Context()))
 	require.Equal(t, r.Profile.Forwards, got.Info.Forwards)
+}
+
+func TestExplicitListenersSurviveDeploymentUpdate(t *testing.T) {
+	ctx := t.Context()
+	files := deploymentFiles(t)
+	files["node.yml"] = []byte("static_peers: [udp://192.0.2.1:4242]")
+	base, err := Import(ctx, deploymentYAML(t, files), nil)
+	require.NoError(t, err)
+	require.Nil(t, base.Settings().Listen)
+	require.NoError(t, base.ValidateListeners())
+
+	explicit := base
+	explicit.Profile.Overrides.Listen = &service.ListenerConfig{Endpoints: service.Endpoints{UDP: []netip.AddrPort{
+		netip.MustParseAddrPort("0.0.0.0:4242"), netip.MustParseAddrPort("[::]:4242"),
+	}}}
+	require.NoError(t, explicit.Inspect(ctx))
+	require.True(t, base.Edited(explicit))
+	require.Equal(t, Reconnect, base.ChangeTo(explicit))
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, store.Save(&explicit))
+	saved, err := store.Load(ctx)
+	require.NoError(t, err)
+	require.Len(t, saved, 1)
+	require.Equal(t, explicit.Settings().Listen, saved[0].Profile.Overrides.Listen)
+
+	updated, err := saved[0].UpdateProfile(ctx, *explicit.Deployment())
+	require.NoError(t, err)
+	require.NoError(t, updated.Inspect(ctx))
+	require.Nil(t, updated.Profile.Overrides.Listen)
+	require.Equal(t, explicit.Settings().Listen, updated.Info.Settings(service.NodeOverrides{}).Listen)
+	require.Equal(t, SaveOnly, saved[0].ChangeTo(updated))
+	require.Equal(t, Reconnect, base.ChangeTo(updated))
 }
 
 func TestLocalOverrideOrder(t *testing.T) {
@@ -277,7 +313,7 @@ func TestDNSRouteCoverage(t *testing.T) {
 func TestDeploymentMergeAndRestore(t *testing.T) {
 	ctx := t.Context()
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nfirewall: {inbound: [{proto: tcp, port: 443, groups: Ops}]}\n")
+	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nfirewall: {inbound: [{proto: tcp, port: 443, groups: [Ops]}]}\n")
 	original, err := Import(ctx, deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	local := original
@@ -433,11 +469,9 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		require.Equal(t, p.Forwards, restored.Info.Forwards)
 		require.Equal(t, rec.Paths(), restored.Paths())
 		require.Equal(t, rec.Filter(), restored.Filter())
-		require.True(t, restored.Info.Relay)
+		require.Equal(t, rec.Settings(), restored.Settings())
 		require.Equal(t, rec.Info.MTU, restored.Info.MTU)
 		require.Empty(t, restored.DNS)
-		require.Nil(t, restored.Info.Listen)
-		require.Empty(t, rec.Info.StartupChanges(restored.Info))
 		require.Empty(t, restored.Entrypoints())
 		require.Empty(t, restored.Imports())
 		config, err := p.ExportTemplate(nil)
@@ -612,12 +646,8 @@ func TestLocalOverrideValidation(t *testing.T) {
 		"path_policy: {default: null}",
 		"path_policy: {peers: {'fd13::3': direct-only, 'fd13:0::3': relay-only}}",
 		"firewall: null",
-		"firewall: {inbound: [{proto: any, peer: any, groups: null}]}",
-		"firewall: {inbound: [{proto: any, peer: any, groups: []}]}",
 		"firewall: {inbound: [{proto: any, peer: any, groups: [null]}]}",
-		"firewall: {inbound: [{proto: any, peer: any, groups: [Ops], groups: [Dev]}]}",
 		"firewall: {inbound: [{proto: any, peer: any, cidr: ''}]}",
-		"firewall: {inbound: [{proto: any, peer: any, group: Ops}]}",
 		"disable_firewall: true\n  firewall: {inbound: [{proto: any, groups: ['bad group']}]}",
 	} {
 		files["client.yml"] = []byte("name: Lab\noverrides:\n  " + override + "\n")

@@ -391,7 +391,7 @@ func (n *Node) LinkMTU(mtu uint32) (uint32, error) {
 		mtu = min(DefaultMTU, uint32(n.MaxIPSize()))
 	}
 	if mtu < MinMTU || mtu > uint32(n.MaxIPSize()) {
-		return 0, fmt.Errorf("MTU must be between 1280 and %d", n.MaxIPSize())
+		return 0, fmt.Errorf("MTU must be between %d and %d", MinMTU, n.MaxIPSize())
 	}
 	return mtu, nil
 }

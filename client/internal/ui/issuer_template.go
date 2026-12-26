@@ -41,12 +41,7 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 		return nil
 	}
 	e.saveTemplate = func(next profile.Record) error {
-		var options *service.TemplateOptions
-		if ids := next.Profile.Overrides.DenyPeers; ids != nil {
-			announced := next.Settings().Announcements
-			options = &service.TemplateOptions{Advertise: announced.Prefixes, AnycastIPs: announced.AnycastIPs, DenyPeers: &ids}
-		}
-		data, err := next.Deployment().ExportTemplate(options)
+		data, err := next.Deployment().ExportTemplate(next.Profile.Overrides.DenyPeers)
 		if err != nil {
 			return err
 		}

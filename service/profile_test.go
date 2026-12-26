@@ -68,25 +68,31 @@ func TestProfileInterfaceSelection(t *testing.T) {
 		{"interface: {mode: tun}", ModeVPN},
 		{"interface: {mode: external}", ModeVPN},
 		{"interface: {mode: netstack}", ModeForward},
-		{"forwards: [{direction: mesh_to_host, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]", ModeForward},
 	} {
 		p.Config = []byte(tt.config)
 		info, err := InspectProfile(t.Context(), p)
 		require.NoError(t, err)
 		require.Equal(t, tt.mode, info.Mode)
 	}
-	p.Config = []byte("{}")
-	p.Forwards = []ForwardRule{{Direction: ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0", Target: "10.13.0.1:80"}}
+	p.Config = []byte("forwards: [{direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}]")
 	info, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
-	require.Equal(t, ModeForward, info.Mode)
+	require.Len(t, info.Forwards, 1)
+	require.Equal(t, ":53", info.Forwards[0].Listen)
+	p.Mode = ModeForward
+	p.Forwards = []ForwardRule{{Direction: ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0", Target: "10.13.0.1:80"}}
+	info, err = InspectProfile(t.Context(), p)
+	require.NoError(t, err)
 	require.Equal(t, p.Forwards, info.Forwards)
-	require.Len(t, info.Listen, 2)
-	require.Equal(t, uint16(4242), info.Listen[0].Address.Port())
-	p.Mode, p.Forwards = ModeVPN, nil
+	p.Forwards = nil
+	info, err = InspectProfile(t.Context(), p)
+	require.NoError(t, err)
+	require.Empty(t, info.Forwards)
+	p.Mode = ModeVPN
 	vpn, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
-	require.Empty(t, info.StartupChanges(vpn))
+	require.Equal(t, ModeVPN, vpn.Mode)
+	require.Empty(t, vpn.Forwards)
 }
 
 func TestForwardDirectionAliases(t *testing.T) {
@@ -178,8 +184,7 @@ func TestProfileOverrides(t *testing.T) {
 	p := testProfile(t, "transport: {listen: {}}\nstatic_peers: ['tcp://192.0.2.1:443']\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}\n")
 	base, err := InspectProfile(ctx, p)
 	require.NoError(t, err)
-	require.NotNil(t, base.Listen)
-	require.Empty(t, base.Listen)
+	require.True(t, base.Settings(NodeOverrides{}).Listen.DialOnly())
 	p.Entrypoints = &[]string{}
 	p.Imports = &waysplice.ImportedRoutes{}
 	p.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
@@ -190,17 +195,17 @@ func TestProfileOverrides(t *testing.T) {
 	require.Empty(t, local.Imports)
 	require.Nil(t, local.Firewall)
 	require.Equal(t, waysplice.DirectOnly, local.PathPolicy.Default)
-	require.Empty(t, base.StartupChanges(local))
-	p.Config = append(p.Config, []byte("relay: true\n")...)
+	require.Equal(t, base.Settings(NodeOverrides{}), local.Settings(NodeOverrides{}))
+	p.Overrides.Relay = new(true)
 	updated, err := InspectProfile(ctx, p)
 	require.NoError(t, err)
-	require.Equal(t, []string{"relay"}, base.StartupChanges(updated))
+	require.True(t, updated.Settings(NodeOverrides{}).Relay)
 	p.Entrypoints = &[]string{"udp://192.0.2.1:53"}
 	_, err = InspectProfile(ctx, p)
 	require.ErrorContains(t, err, "missing UDP listener")
 	p.Entrypoints = nil
 	p.DisableFirewall = false
-	p.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "any", Groups: []string{"Ops,Dev"}}}}
+	p.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "any", Groups: []string{"bad group"}}}}
 	_, err = p.ExportYAML()
 	require.ErrorContains(t, err, "firewall.inbound[0]")
 	p.Firewall = nil
@@ -225,8 +230,7 @@ func TestInlineReload(t *testing.T) {
 	svc, err := Start(ctx, path, Options{})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, svc.Close()) }()
-	require.NotNil(t, svc.config.Transport.Listen)
-	require.Empty(t, svc.config.Transport.Listen.List())
+	require.True(t, svc.config.Transport.Listen.DialOnly())
 	originalRoot := p.Root
 	p.Root = testProfile(t, "{}").Root
 	write()
@@ -251,21 +255,54 @@ func TestInlineReload(t *testing.T) {
 	require.NotNil(t, status.Node.Firewall)
 }
 
-func TestProfileDenyPeersOrder(t *testing.T) {
+func TestDeploymentInspection(t *testing.T) {
+	host := demo.NewHost(2)
+	host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200"), netip.MustParseAddr("10.13.0.201")}
+	opts, err := demo.NodeOptions(host)
+	require.NoError(t, err)
+	auth := opts[0].Auth
+	cluster, err := pki.ReadClusterCA(auth.ClusterCA)
+	require.NoError(t, err)
+	p := profileWithCredentials(t, auth, "anycast_ips: [10.13.0.201, 10.13.0.200, 10.13.0.201]\n")
 	ctx := t.Context()
-	p := testProfile(t, "{}")
-	first := strings.Repeat("a", 64)
-	second := strings.Repeat("b", 64)
-	read := func(ids ...string) ProfileInfo {
-		t.Helper()
-		p.Config = []byte("trust: {deny_peers: [" + strings.Join(ids, ", ") + "]}")
-		info, err := InspectProfile(ctx, p)
-		require.NoError(t, err)
-		return info
+	plain, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, host.AnycastIPs, plain.AnycastIPs)
+	require.Len(t, plain.Settings(NodeOverrides{}).Announcements.AnycastIPs, 3)
+	key, err := pki.ParseKeyPEM(p.Key, "")
+	require.NoError(t, err)
+	p.Key, err = pki.EncodeKeyPEM(key, "secret")
+	require.NoError(t, err)
+	locked, err := InspectProfile(ctx, p)
+	require.NoError(t, err)
+	require.Equal(t, plain, locked)
+	require.Error(t, Check(ctx, "", Options{Profile: func() *Profile { return p }}))
+	p.Key = nil
+	public, err := InspectTemplate(p, cluster, plain.Member)
+	require.NoError(t, err)
+	require.Equal(t, plain, public)
+	p.Key = []byte("-----BEGIN ENCRYPTED PRIVATE KEY-----\nbroken")
+	_, err = InspectProfile(ctx, p)
+	require.ErrorContains(t, err, "pki.key")
+}
+
+func TestTemplateDenyList(t *testing.T) {
+	inherited, local := waysplice.PeerID{1}, waysplice.PeerID{2}
+	p := Profile{
+		Config:    []byte("trust: {deny_peers: ['" + inherited.String() + "']}\n"),
+		Overrides: NodeOverrides{DenyPeers: []waysplice.PeerID{inherited, local}},
 	}
-	base := read(first, second)
-	require.Empty(t, base.StartupChanges(read(second, first, second)))
-	require.Equal(t, []string{"trust.deny_peers"}, base.StartupChanges(read(second)))
+	for _, test := range []struct{ replace, want []waysplice.PeerID }{
+		{nil, []waysplice.PeerID{inherited, local}},
+		{[]waysplice.PeerID{local}, []waysplice.PeerID{local}},
+		{[]waysplice.PeerID{}, nil},
+	} {
+		data, err := p.ExportTemplate(test.replace)
+		require.NoError(t, err)
+		config, err := decodeSettings("", bytes.NewReader(data))
+		require.NoError(t, err)
+		require.Equal(t, test.want, config.Trust.DenyPeers)
+	}
 }
 
 func TestPhysicalListenerModes(t *testing.T) {
@@ -306,7 +343,7 @@ func TestPhysicalListenerModes(t *testing.T) {
 			exported.Config, exported.Overrides = data, NodeOverrides{}
 			info, err := InspectProfile(t.Context(), &exported)
 			require.NoError(t, err)
-			require.Equal(t, test.listen, info.Settings(NodeOverrides{}).Listen)
+			require.Equal(t, &test.listen, info.Settings(NodeOverrides{}).Listen)
 		})
 	}
 	p.Entrypoints = &[]string{"udp://[2001:db8::1]:4242"}
@@ -341,11 +378,12 @@ forwards:
 	require.Equal(t, []string{"192.0.2.128/25", "10.13.0.201", "udp://10.13.0.201:53 → 127.0.0.1:5353"}, removed)
 	info, err := InspectTemplate(&Profile{Config: next}, cluster, member)
 	require.NoError(t, err)
-	require.Equal(t, member.RoutedPrefixes, info.Advertise)
+	settings := info.Settings(NodeOverrides{})
+	require.Equal(t, member.RoutedPrefixes, settings.Announcements.Prefixes)
 	require.Equal(t, member.AnycastIPs, info.AnycastIPs)
 	require.Len(t, info.Forwards, 1)
 	require.Equal(t, "10.13.0.200:80", info.Forwards[0].Listen)
-	require.Len(t, info.Listen, 1)
+	require.Len(t, settings.Listen.TCP, 1)
 }
 
 func TestYAMLDelivery(t *testing.T) {
@@ -389,11 +427,18 @@ func TestYAMLDelivery(t *testing.T) {
 
 func TestYAMLSizeIncludesFormatting(t *testing.T) {
 	p := testProfile(t, "")
+	var set deploymentCredentials
+	require.NoError(t, set.readMember(p))
+	cluster, err := pki.ReadClusterCA(set.clusterCA)
+	require.NoError(t, err)
 	const peer = "'udp://[2001:0db8:0000:0000:0000:0000:0000:0001]:4242',"
 	n := (limits.Profile.Max - p.size() - 32) / len(peer)
 	p.Config = []byte("static_peers: [" + strings.Repeat(peer, n) + "]")
 	require.Less(t, p.size(), limits.Profile.Max)
-	_, err := p.ExportYAML()
+	_, err = p.ExportYAML()
+	require.ErrorIs(t, err, ErrProfileTooLarge)
+	p.Key = nil
+	_, err = InspectTemplate(p, cluster, set.identity)
 	require.ErrorIs(t, err, ErrProfileTooLarge)
 	_, err = ReadProfile(strings.NewReader(strings.Repeat(" ", limits.Profile.Max+1)))
 	require.ErrorIs(t, err, ErrProfileTooLarge)

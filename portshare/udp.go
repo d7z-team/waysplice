@@ -65,22 +65,13 @@ type flight struct {
 	until                   time.Time
 }
 
-// NewUDP takes ownership of socket and classifies new QUIC clients using meshwire.ALPN.
-func NewUDP(socket net.PacketConn) *UDP {
-	return newUDP(socket, meshwire.ALPN)
-}
-
-// NewUDPWithALPN takes ownership of socket on success. New QUIC v1 clients
+// NewUDP takes ownership of socket on success. New QUIC v1 clients
 // offering only alpn go to Mesh. An empty alpn selects meshwire.ALPN.
-func NewUDPWithALPN(socket net.PacketConn, alpn string) (*UDP, error) {
+func NewUDP(socket net.PacketConn, alpn string) (*UDP, error) {
 	alpn, err := meshwire.ResolveALPN(alpn)
 	if err != nil {
 		return nil, err
 	}
-	return newUDP(socket, alpn), nil
-}
-
-func newUDP(socket net.PacketConn, alpn string) *UDP {
 	p := &UDP{
 		alpn: alpn, raw: socket, writeSlot: make(chan struct{}, 1), stopped: make(chan struct{}),
 		pending: make(map[initialFlow]*flight), routes: make(map[initialFlow]initialRoute),
@@ -96,7 +87,7 @@ func newUDP(socket net.PacketConn, alpn string) *UDP {
 		p.other.shutdown(err)
 		close(p.stopped)
 	}()
-	return p
+	return p, nil
 }
 
 // Mesh returns the shared socket for the node's UDP4 or UDP6 option.

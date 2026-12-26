@@ -12,23 +12,16 @@ go run ./examples/portshare -port 8443 -alpn acme-mesh
 
 ## 接入与关闭
 
-在同一地址和端口分别绑定 TCP 和 UDP。创建节点前将 `Mesh()` 分支交给节点，网站使用 `Other()` 分支。完整的启动、错误处理和关闭顺序见[共享端口示例](../examples/portshare/main.go)。
+在同一地址和端口分别绑定 TCP 和 UDP，调用 `portshare.NewTCP(listener, opts.Transport.ALPN)` 和 `portshare.NewUDP(socket, opts.Transport.ALPN)`。两者均返回分流器和错误。空字符串使用 [Mesh v1](develop/mesh.md) 的 `meshwire.ALPN`。双方节点和分流器使用相同的 mesh ALPN，网站使用其他 ALPN。
 
 ```go
-tcp := portshare.NewTCP(listener)
-udp := portshare.NewUDP(socket)
-defer tcp.Close()
-defer udp.Close()
-
 opts.Transport.TCP4, opts.Transport.UDP4 = tcp.Mesh(), udp.Mesh()
 httpsListener, http3Socket := tcp.Other(), udp.Other()
 ```
 
-默认使用 [Mesh v1](develop/mesh.md) 的 `meshwire.ALPN`。自定义 ALPN 时，将双方节点的 `opts.Transport.ALPN` 同时传给 `NewTCPWithALPN` 和 `NewUDPWithALPN`。网站和 mesh 使用不同的 ALPN。
-
 - TCP 和 UDP 可独立启用。双栈按地址族分别创建分流器，IPv6 分支传给 `TCP6`、`UDP6`。
-- 分流器接管物理套接字，节点和网站各自管理所用分支。关闭一个分支不影响另一分支。已接收的 TCP 连接由接收方关闭。
-- 退出时等待 `node.Close()` 和网站服务关闭后，再关闭分流器，给 QUIC 留出发送关闭通知的机会。
+- 构造成功后分流器接管物理套接字，失败时由调用方关闭。节点和网站各自管理所用分支。关闭一个分支不影响另一分支。已接收的 TCP 连接由接收方关闭。
+- 退出时等待 `node.Close()` 和网站服务关闭后，再关闭分流器，给 QUIC 留出发送关闭通知的机会。[完整示例](../examples/portshare/main.go)
 
 统计整个端口的流量时，在 `NewUDP` 前包装物理套接字。只统计 mesh 时，包装 `udp.Mesh()`，嵌入 [meshwire.SharedSocket](../meshwire/transport.go) 后覆盖 `ReadFrom` 或 `WriteTo`，保留节点调用的 `ConfigureMeshQUIC`。
 

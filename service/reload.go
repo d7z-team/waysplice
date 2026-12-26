@@ -115,9 +115,9 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	switch {
 	case err != nil:
 		record("credentials", false, err)
-	case !set.root.Equal(auth.RootCA):
+	case !set.rootCA.Equal(auth.RootCA):
 		report.Restart = append(report.Restart, "pki.root_ca")
-	case !set.cluster.Equal(auth.ClusterCA):
+	case !set.clusterCA.Equal(auth.ClusterCA):
 		report.Restart = append(report.Restart, "pki.cluster_ca")
 	case set.identity.ID != node.ID() || set.identity.Addresses != node.Addresses():
 		report.Restart = append(report.Restart, "pki.identity")

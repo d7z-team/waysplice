@@ -23,10 +23,17 @@
 
 ### 外层传输与探活
 
+| `transport.listen` 的写法 | 监听行为 |
+| --- | --- |
+| 省略 | 在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242。 |
+| `{automatic: true}` | 在可用地址族上自动分配 UDP 端口。不能同时指定地址。 |
+| `{udp: ['0.0.0.0:4242'], tcp: ['[::]:8443']}` | 按 `udp`、`tcp` 列表逐项绑定。端口 0 由系统分配。每种协议在每个地址族最多绑定一次，所列地址族均须可用。 |
+| `{}` | 仅主动连接 TCP。 |
+
+静态 UDP 入口要求同地址族的 UDP 监听。启动后可查询[实际绑定端口](serve.md#读取状态)。
+
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `transport.listen.automatic` | `false` | `true` 时在可用地址族的通配地址自动分配 UDP 端口，与指定的 UDP、TCP 地址互斥。 |
-| `transport.listen.udp`、`transport.listen.tcp` | 省略 `listen` 时在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242 | 各为 IP:端口列表，端口 0 自动分配。每种协议和地址族最多一个。显式配置时只监听列出的地址。`listen: {}` 仅向外拨 TCP。静态 UDP 入口要求同族 UDP 监听。 |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址和 [NAT 映射](serve.md#排查-nat-直连)。 |
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | 仅 Linux 可指定物理网卡，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[物理出口与断线恢复](serve.md#物理出口与断线恢复) |
@@ -60,7 +67,7 @@
 | --- | --- | --- |
 | `max_sessions` | `2048` | 直连和中继会话总上限，零使用默认值。达到上限后可回收超过一分钟没有 IP 业务的普通直连。探活和邻居通告不计入业务。 |
 | `max_circuits` | `512` | 本机始发、终止和中继的在建与已建电路总数，零使用默认值。 |
-| `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。变更电路上限需重启。 |
+| `circuits_per_neighbor` | 总量的一半，向上取整 | 每个认证邻居的入站电路上限，零使用默认值。单骨干需要集中承载时可设为总量。 |
 | `bytes_per_second` | `0` | 本机发送的 IP 包与中继流量共享的字节速率上限。零表示不限速。持续超出时可查看[队列溢出计数](serve.md#读取状态)。 |
 
 ## 单文件配置
@@ -115,8 +122,8 @@ transport: {listen: {automatic: true}}
 | `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
 | `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
-| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。此处 `groups` 用非空列表，如 `[Ops, Web]`。设 `disable_firewall: true` 停用过滤并保留规则。 |
-| `overrides.listen` | 用 `{automatic: true}` 自动分配 UDP 端口、`{}` 仅主动连接 TCP，或用 `udp`、`tcp` 列表显式绑定。三种写法互斥。 |
+| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。设 `disable_firewall: true` 停用过滤并保留规则。 |
+| `overrides.listen` | 整体替换 [`transport.listen`](#外层传输与探活)。省略时继承部署设置，`{}` 仅主动连接 TCP。 |
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
 | `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
 | `overrides.delivery` | `broadcast`、`multicast` 为开关。`groups` 保存[组播订阅](#ip-接口与路由)，关闭组播时仍校验地址。 |
@@ -159,7 +166,7 @@ forwards:
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
 | `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |
 
-转发仅限 `interface.mode: netstack`，修改需重启。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
+转发仅限 `interface.mode: netstack`。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
 
 端口冲突按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
 
@@ -172,8 +179,8 @@ TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 
 ```yaml
 firewall:
   inbound:
-    - {proto: tcp, port: 443, groups: "Ops,Web"}
-    - {proto: udp, port: 53, groups: Clients, local_cidr: 10.13.0.200/32}
+    - {proto: tcp, port: 443, groups: [Ops, Web]}
+    - {proto: udp, port: 53, groups: [Clients], local_cidr: 10.13.0.200/32}
   outbound:
     - {proto: icmp, peer: any}
 ```
@@ -184,7 +191,7 @@ firewall:
 | --- | --- |
 | `proto` | 必填，`tcp`、`udp`、`icmp`（含 ICMPv6）或 `any`。 |
 | `port` | 仅 TCP、UDP 必填。目的端口 `1` 至 `65535`、闭区间如 `8000-8099` 或 `any`。 |
-| `groups` | 单个字符串，要求对端具备全部列出的[证书分组](pki.md#证书分组)。在行内映射中给多组值加引号，如 `"Ops,Web"`。 |
+| `groups` | 非空列表，要求对端具备全部列出的[证书分组](pki.md#证书分组)。单组也写成列表，如 `[Clients]`。 |
 | `peer` | 对端完整的 PeerID（64 个十六进制字符）或 `any`。 |
 | `cidr` | 对端网络前缀或 `any`。入站看源地址，出站看目的地址。 |
 | `local_cidr` | 本地地址前缀或 `any`。入站看目的地址，出站看源地址。默认仅匹配本机双栈主地址，VIP、下游地址和入站广播、组播需显式放行。 |

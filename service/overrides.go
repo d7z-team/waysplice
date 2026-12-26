@@ -1,7 +1,6 @@
 package service
 
 import (
-	"errors"
 	"net/netip"
 	"slices"
 	"time"
@@ -28,32 +27,6 @@ func (o NodeOverrides) Active() bool {
 	return o.Listen != nil || o.Publication != nil || o.Relay != nil ||
 		o.Announcements != nil || o.Delivery != nil || o.MTU != nil ||
 		o.Timing != nil || o.Limits != nil || o.TLS != nil || len(o.DenyPeers) > 0
-}
-
-// ListenerConfig selects automatic UDP, explicit bindings or, if empty, outbound TCP only.
-type ListenerConfig struct {
-	Automatic bool `yaml:",omitempty"`
-	Endpoints `yaml:",inline"`
-}
-
-func (l *ListenerConfig) validate() error {
-	if l != nil && l.Automatic && len(l.UDP)+len(l.TCP) > 0 {
-		return errors.New("transport.listen: automatic listeners cannot contain addresses")
-	}
-	return nil
-}
-
-// Equal distinguishes default UDP, automatic UDP and dial-only settings.
-func (l *ListenerConfig) Equal(other *ListenerConfig) bool {
-	if l == nil || other == nil {
-		return l == other
-	}
-	return l.Automatic == other.Automatic && l.SameAddresses(&other.Endpoints)
-}
-
-// DialOnly reports whether the node can only initiate outbound TCP connections.
-func (l ListenerConfig) DialOnly() bool {
-	return !l.Automatic && len(l.UDP)+len(l.TCP) == 0
 }
 
 type EndpointPolicy struct {
@@ -92,7 +65,8 @@ type TLSOptions struct {
 
 // NodeSettings preserves automatic values (including zero) for editing and export.
 type NodeSettings struct {
-	Listen        ListenerConfig
+	// Nil selects DefaultUDPPort on each available address family.
+	Listen        *ListenerConfig
 	Publication   EndpointPolicy
 	Relay         bool
 	Announcements RouteAnnouncements
@@ -132,9 +106,7 @@ func (c *nodeFields) applyOverrides(o NodeOverrides) {
 	if v := o.TLS; v != nil {
 		c.Transport.TLSOptions = *v
 	}
-	if len(c.Trust.DenyPeers) == 0 {
-		c.Trust.DenyPeers = o.DenyPeers
-	} else if len(o.DenyPeers) > 0 {
+	if len(o.DenyPeers) > 0 {
 		combined := slices.Concat(c.Trust.DenyPeers, o.DenyPeers)
 		seen := make(map[waysplice.PeerID]bool, len(combined))
 		c.Trust.DenyPeers = slices.DeleteFunc(combined, func(id waysplice.PeerID) bool {
@@ -145,14 +117,16 @@ func (c *nodeFields) applyOverrides(o NodeOverrides) {
 	}
 }
 
-// Settings previews edits on a validated baseline without binding sockets or loading keys.
+// Settings applies edits to the inspected values without validating them.
+// Treat shared pointers and slices as read-only.
 func (info ProfileInfo) Settings(o NodeOverrides) NodeSettings {
 	var c nodeFields
-	if info.startup != nil {
-		c = info.startup.nodeFields
+	if info.fields != nil {
+		c = *info.fields
 	}
 	c.applyOverrides(o)
-	s := NodeSettings{
+	return NodeSettings{
+		Listen:        c.Transport.Listen,
 		Publication:   EndpointPolicy{c.Transport.HideEndpoints, c.Transport.Advertise},
 		Relay:         c.Relay,
 		Announcements: RouteAnnouncements{c.Routes.Advertise, c.AnycastIPs},
@@ -163,10 +137,4 @@ func (info ProfileInfo) Settings(o NodeOverrides) NodeSettings {
 		TLS:           c.Transport.TLSOptions,
 		DenyPeers:     c.Trust.DenyPeers,
 	}
-	if c.Transport.Listen == nil {
-		s.Listen = *udpListeners(defaultUDPPort)
-	} else {
-		s.Listen = *c.Transport.Listen
-	}
-	return s
 }

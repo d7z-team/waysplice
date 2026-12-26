@@ -433,6 +433,7 @@
   "limit.probe": "Signierte Pfadantwort überschreitet das Limit (%s Byte)",
   "limit.vpn": "VPN-Steuernachricht überschreitet das Limit (%s Byte)",
   "listen.bound": "Aktive Bindungen",
+  "listen.default": "Standard-UDP-Port %d",
   "listen.explicit": "Eigene Bindungen",
   "listen.family": "Nur eine Bindung pro Protokoll und Adressfamilie.",
   "listen.outbound": "Nur ausgehendes TCP",

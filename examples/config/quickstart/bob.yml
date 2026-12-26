@@ -3,7 +3,7 @@ transport:
   listen: {udp: ['127.0.0.1:0']}
 firewall:
   outbound:
-    - {proto: tcp, port: 8080, groups: alice}
+    - {proto: tcp, port: 8080, groups: [alice]}
 forwards:
   - direction: out
     protocol: tcp

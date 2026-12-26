@@ -11,7 +11,6 @@ import (
 	"runtime"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"go.yaml.in/yaml/v3"
@@ -37,12 +36,6 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	var err error
 	if opts.Profile != nil {
 		profile = opts.Profile()
-		if profile == nil {
-			return nil, nil, errors.New("missing profile")
-		}
-		if err := limits.Profile.Check(profile.size()); err != nil {
-			return nil, nil, err
-		}
 		c, err = profile.effectiveSettings()
 	} else {
 		c, err = readSettingsFile(path)
@@ -50,25 +43,31 @@ func (opts Options) readSettings(path string) (*settings, *Profile, error) {
 	if err != nil {
 		return nil, profile, err
 	}
-	if c.Interface.Mode == ModeVPN {
-		if c.Interface.Name != "" || c.Interface.RouteTable != 0 || c.Transport.SocketMark != 0 || c.Transport.Interface != "" {
-			return nil, profile, errors.New("vpn manages the interface, route table and socket policy")
-		}
-		c.vpn = true
-		c.Interface.Mode = "external"
-		if opts.OpenInterface == nil {
-			switch runtime.GOOS {
-			case "darwin", "windows":
-				c.Interface.Mode = "tun"
-			case "linux":
-				c.Interface.Mode = "tun"
-				c.Interface.RouteTable = 31842
-				c.policyMark = 0x5753
-				c.Transport.SocketMark = c.policyMark
-			}
-		}
+	return c, profile, c.resolveVPN(opts)
+}
+
+func (c *settings) resolveVPN(opts Options) error {
+	if c.Interface.Mode != ModeVPN {
+		return nil
 	}
-	return c, profile, nil
+	if c.Interface.Name != "" || c.Interface.RouteTable != 0 || c.Transport.SocketMark != 0 || c.Transport.Interface != "" {
+		return errors.New("vpn manages the interface, route table and socket policy")
+	}
+	c.vpn = true
+	c.Interface.Mode = "external"
+	if opts.OpenInterface != nil {
+		return nil
+	}
+	switch runtime.GOOS {
+	case "darwin", "windows":
+		c.Interface.Mode = "tun"
+	case "linux":
+		c.Interface.Mode = "tun"
+		c.Interface.RouteTable = 31842
+		c.policyMark = 0x5753
+		c.Transport.SocketMark = c.policyMark
+	}
+	return nil
 }
 
 func readSettingsFile(path string) (*settings, error) {
@@ -97,22 +96,21 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err := set.checkClusterCA(); err != nil {
 		return nil, err
 	}
-	auth := &c.opts.Auth
-	auth.RootCA, auth.ClusterCA = set.root, set.cluster
 	c.identity = set.identity
-	auth.Certificates = set.LocalCertificates
-	c.cluster, err = pki.ReadClusterCA(auth.ClusterCA)
+	c.cluster, err = pki.ReadClusterCA(set.clusterCA)
 	if err != nil {
 		return nil, err
 	}
-	if err := c.configure(profile); err != nil {
+	if err := c.configure(profile, &set); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-func (c *config) configure(profile *Profile) error {
+func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 	var err error
+	c.opts.Auth.RootCA, c.opts.Auth.ClusterCA = set.rootCA, set.clusterCA
+	c.opts.Auth.Certificates = set.LocalCertificates
 	c.opts.MaxSessions = c.MaxSessions
 	c.opts.MaxCircuits = cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
 	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.opts.MaxCircuits/2+c.opts.MaxCircuits%2)

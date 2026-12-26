@@ -433,6 +433,7 @@
   "limit.probe": "Signed circuit probe exceeds the limit (%s bytes)",
   "limit.vpn": "VPN control message exceeds the limit (%s bytes)",
   "listen.bound": "Bound listeners",
+  "listen.default": "Default UDP port %d",
   "listen.explicit": "Custom listeners",
   "listen.family": "Use one listener per protocol and address family.",
   "listen.outbound": "Outbound TCP only",

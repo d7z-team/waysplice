@@ -160,7 +160,7 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 		}
 		r.Profile.PathPolicy = &policy
 	}
-	filter, err := policyyaml.DecodeFirewall(o.Firewall, policyyaml.GroupList)
+	filter, err := policyyaml.DecodeFirewall(o.Firewall)
 	if err != nil {
 		return r, err
 	}

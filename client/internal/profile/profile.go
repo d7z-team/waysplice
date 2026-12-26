@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -79,20 +78,31 @@ func SameChains(a, b service.Profile) bool {
 	return SamePEM(a.Node, b.Node) && SamePEM(a.Grant, b.Grant)
 }
 
-func (r Record) useLocalCredentials(p *service.Profile) error {
-	if p.Key != nil {
-		if name := p.MissingFile(); name != "" {
-			return i18n.Problem{Code: "error.missing", Value: name}
+func incomingProfile(p service.Profile, previous *Record) (service.Profile, error) {
+	if previous != nil {
+		if p.Key != nil {
+			if name := p.MissingFile(); name != "" {
+				return service.Profile{}, i18n.Problem{Code: "error.missing", Value: name}
+			}
+			if !SamePEM(p.Key, previous.Profile.Key) {
+				return service.Profile{}, i18n.Problem{Code: "error.keyChanged"}
+			}
 		}
-		if !SamePEM(p.Key, r.Profile.Key) {
-			return i18n.Problem{Code: "error.keyChanged"}
+		p.Key = previous.Profile.Key
+		if p.Root == nil {
+			p.Root = previous.Profile.Root
 		}
 	}
-	p.Key = r.Profile.Key
-	if p.Root == nil {
-		p.Root = r.Profile.Root
+	if !hasOverrides(&p) {
+		return p, nil
 	}
-	return nil
+	// Only node.yml persists as the imported baseline. Fold the sender's
+	// choices into it before comparing them with local edits.
+	config, err := p.ExportTemplate(nil)
+	if err != nil {
+		return service.Profile{}, err
+	}
+	return service.Profile{Config: config, Root: p.Root, Node: p.Node, Grant: p.Grant, Key: p.Key}, nil
 }
 
 // Import validates a new network, a signed request or a replacement for a known member.
@@ -106,16 +116,15 @@ func Import(ctx context.Context, in io.Reader, previous *Record) (Record, error)
 
 // ImportProfile applies the same checks to local issuance and portable files.
 func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Record, error) {
-	var rec Record
+	p, err := incomingProfile(p, previous)
+	if err != nil {
+		return Record{}, err
+	}
+	rec := Record{Profile: p}
 	if previous != nil {
-		if err := previous.useLocalCredentials(&p); err != nil {
-			return Record{}, err
-		}
 		rec.ID, rec.Name, rec.revision = previous.ID, previous.Name, previous.revision
 	}
-	rec.Profile = p
-	replacing := previous != nil && len(previous.CSR) == 0
-	if replacing {
+	if previous != nil && len(previous.CSR) == 0 {
 		if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {
 			baseline, err := (service.Profile{Config: previous.Profile.Config}).ExportTemplate(nil)
 			if err != nil {
@@ -165,7 +174,8 @@ func (r Record) Update(ctx context.Context, in io.Reader) (Record, error) {
 
 // UpdateProfile merges an independently verified deployment with local choices.
 func (r Record) UpdateProfile(ctx context.Context, p service.Profile) (Record, error) {
-	if err := r.useLocalCredentials(&p); err != nil {
+	p, err := incomingProfile(p, &r)
+	if err != nil {
 		return Record{}, err
 	}
 	if len(p.Config) == 0 {
@@ -176,7 +186,7 @@ func (r Record) UpdateProfile(ctx context.Context, p service.Profile) (Record, e
 	} else if p.Node == nil || p.Grant == nil {
 		return Record{}, i18n.Problem{Code: "error.pair"}
 	}
-	base, err := inspectProfile(ctx, &p)
+	base, err := service.InspectProfile(ctx, &p)
 	if err != nil {
 		return Record{}, err
 	}
@@ -225,33 +235,4 @@ func (r Record) Unlock(ctx context.Context, password string) ([]byte, error) {
 		return nil, err
 	}
 	return p.Key, nil
-}
-
-// Locked profiles still need authenticated public metadata, including when
-// expired certificates are being replaced. The session checks the key at unlock.
-func inspectProfile(ctx context.Context, p *service.Profile) (service.ProfileInfo, error) {
-	var info service.ProfileInfo
-	if !keyfile.Encrypted(p.Key) {
-		return service.InspectProfile(ctx, p)
-	}
-	if err := pki.ValidateEncryptedKeyPEM(p.Key); err != nil {
-		return info, err
-	}
-	grants, err := pki.ParseCertificatesPEM(p.Grant)
-	if err != nil || len(grants) < 2 {
-		return info, errors.New("grant requires a cluster CA")
-	}
-	ca := grants[len(grants)-1]
-	cluster, err := pki.ReadClusterCA(ca)
-	if err != nil {
-		return info, err
-	}
-	member, err := pki.ReadIdentity(grants[0])
-	if err != nil {
-		return info, err
-	}
-	if err = ctx.Err(); err != nil {
-		return info, err
-	}
-	return service.InspectTemplate(p, cluster, member)
 }

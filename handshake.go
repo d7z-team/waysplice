@@ -201,7 +201,7 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 	}
 	s.remoteIPLimit = int(binary.BigEndian.Uint16(body))
 	copy(s.instance[:], body[2:grantHeaderBytes])
-	if s.remoteIPLimit < 1280 || s.instance == (InstanceID{}) {
+	if s.remoteIPLimit < MinMTU || s.instance == (InstanceID{}) {
 		return errors.New("invalid session parameters")
 	}
 	s.remoteGrant, err = x509.ParseCertificates(body[grantHeaderBytes:])

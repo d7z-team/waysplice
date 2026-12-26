@@ -39,7 +39,7 @@ func run(port uint, maxHandshakes int, alpn string) error {
 	if err != nil {
 		return err
 	}
-	tcp, err := portshare.NewTCPWithALPN(listener, alpn)
+	tcp, err := portshare.NewTCP(listener, alpn)
 	if err != nil {
 		listener.Close()
 		return err
@@ -50,7 +50,7 @@ func run(port uint, maxHandshakes int, alpn string) error {
 	if err != nil {
 		return err
 	}
-	udp, err := portshare.NewUDPWithALPN(socket, alpn)
+	udp, err := portshare.NewUDP(socket, alpn)
 	if err != nil {
 		socket.Close()
 		return err

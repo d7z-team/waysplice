@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,14 @@ func listenUDP(t *testing.T) net.PacketConn {
 	require.NoError(t, e)
 	t.Cleanup(func() { p.Close() })
 	return p
+}
+
+func shareUDP(t *testing.T, socket net.PacketConn) *UDP {
+	t.Helper()
+	shared, err := NewUDP(socket, "")
+	require.NoError(t, err)
+	t.Cleanup(func() { shared.Close() })
+	return shared
 }
 
 func readDatagram(t *testing.T, c net.PacketConn) ([]byte, net.Addr) {
@@ -59,11 +68,26 @@ func fragmentedClientHello(t *testing.T, protos []string) []byte {
 	return out
 }
 
+func TestInvalidALPNLeavesSocketsWithCaller(t *testing.T) {
+	invalid := strings.Repeat("x", 256)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, err = NewTCP(listener, invalid)
+	require.Error(t, err)
+	require.NoError(t, listener.Close())
+
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	_, err = NewUDP(socket, invalid)
+	require.Error(t, err)
+	require.NoError(t, socket.Close())
+}
+
 func TestTCPByteReplay(t *testing.T) {
 	const alpn = "lab-mesh"
 	raw, e := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, e)
-	p, e := NewTCPWithALPN(raw, alpn)
+	p, e := NewTCP(raw, alpn)
 	require.NoError(t, e)
 	defer p.Close()
 	for _, protos := range [][]string{nil, {meshwire.ALPN}, {"h2", alpn}, {alpn}} {
@@ -136,8 +160,7 @@ func TestInitialCryptoRanges(t *testing.T) {
 func TestUDPInitialExpiryAndRetransmission(t *testing.T) {
 	packets := captureInitialFlight(t, []string{meshwire.ALPN})
 	raw, src := listenUDP(t), listenUDP(t)
-	p := NewUDP(raw)
-	defer p.Close()
+	p := shareUDP(t, raw)
 	send := func(b []byte) { _, err := src.WriteTo(b, raw.LocalAddr()); require.NoError(t, err) }
 	send(packets[0])
 	// Wait until the incomplete flight expires at the classifier.
@@ -178,8 +201,7 @@ func TestUDPBranchDeadlines(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	s := &blockingSocket{PacketConn: listenUDP(t), write: w, started: make(chan struct{}, 1)}
-	p := NewUDP(s)
-	defer p.Close()
+	p := shareUDP(t, s)
 	write := func(pc net.PacketConn) <-chan error {
 		done := make(chan error, 1)
 		go func() { _, err := pc.WriteTo([]byte{42}, s.LocalAddr()); done <- err }()
@@ -221,8 +243,7 @@ func TestUDPBranchDeadlines(t *testing.T) {
 
 func TestUDPByteReplay(t *testing.T) {
 	raw, src := listenUDP(t), listenUDP(t)
-	p := NewUDP(raw)
-	defer p.Close()
+	p := shareUDP(t, raw)
 	for _, b := range [][]byte{nil, {0, 1}, {1}, {0xff, 2}, {0x40, 2, 3}, bytes.Repeat([]byte{0x88}, 1300)} {
 		_, e := src.WriteTo(b, raw.LocalAddr())
 		require.NoError(t, e)
@@ -240,8 +261,7 @@ func TestUDPByteReplay(t *testing.T) {
 
 func TestUDPBranchCloseWithBacklog(t *testing.T) {
 	raw, src := listenUDP(t), listenUDP(t)
-	p := NewUDP(raw)
-	defer p.Close()
+	p := shareUDP(t, raw)
 	// Fill the logical queue independently of the kernel receive buffer.
 	for i := range branchQueueSize {
 		p.other.deliver(datagram{data: []byte{'x', byte(i)}, from: src.LocalAddr()})
@@ -353,8 +373,7 @@ func TestUDPReorderedInitialReplay(t *testing.T) {
 			flight := captureInitialFlight(t, tt.p)
 			slices.Reverse(flight)
 			raw, source := listenUDP(t), listenUDP(t)
-			u := NewUDP(raw)
-			defer u.Close()
+			u := shareUDP(t, raw)
 			target := u.Other()
 			if tt.name == "mesh" {
 				target = u.Mesh()

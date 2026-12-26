@@ -32,22 +32,13 @@ type listener struct {
 	once sync.Once
 }
 
-// NewTCP takes ownership of l and classifies incoming connections using meshwire.ALPN.
-func NewTCP(l net.Listener) *TCP {
-	return newTCP(l, meshwire.ALPN)
-}
-
-// NewTCPWithALPN takes ownership of l on success. Clients offering only alpn
+// NewTCP takes ownership of l on success. Clients offering only alpn
 // go to Mesh. An empty alpn selects meshwire.ALPN.
-func NewTCPWithALPN(l net.Listener, alpn string) (*TCP, error) {
+func NewTCP(l net.Listener, alpn string) (*TCP, error) {
 	alpn, err := meshwire.ResolveALPN(alpn)
 	if err != nil {
 		return nil, err
 	}
-	return newTCP(l, alpn), nil
-}
-
-func newTCP(l net.Listener, alpn string) *TCP {
 	branch := func() *listener { return &listener{addr: l.Addr(), in: make(chan net.Conn), done: make(chan struct{})} }
 	t := &TCP{alpn: alpn, done: make(chan struct{}), raw: l, mesh: branch(), other: branch()}
 	t.workers.Go(func() {
@@ -70,7 +61,7 @@ func newTCP(l net.Listener, alpn string) *TCP {
 			}
 		}
 	})
-	return t
+	return t, nil
 }
 
 // Mesh returns the listener for clients offering only the mesh ALPN.

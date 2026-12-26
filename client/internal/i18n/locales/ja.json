@@ -427,6 +427,7 @@
   "limit.probe": "経路のプローブ応答が上限を超えています（%s バイト）",
   "limit.vpn": "VPN 制御メッセージが上限を超えています（%s バイト）",
   "listen.bound": "待ち受け中",
+  "listen.default": "既定の UDP ポート %d",
   "listen.explicit": "待ち受け先を指定",
   "listen.family": "同じプロトコルとアドレスファミリーには 1 件だけ指定できます。",
   "listen.outbound": "発信 TCP のみ",

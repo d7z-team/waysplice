@@ -71,8 +71,7 @@ func TestRetryCIDMigration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 7*time.Second)
 	defer cancel()
 	raw := &observedSocket{PacketConn: listenUDP(t), used: map[string]map[string]bool{}}
-	u := NewUDP(raw)
-	defer u.Close()
+	u := shareUDP(t, raw)
 	st := &quic.Transport{Conn: u.Mesh(), VerifySourceAddress: func(net.Addr) bool { return true }}
 	cfg := testQUICConfig()
 	u.Mesh().ConfigureMeshQUIC(st, cfg)
@@ -141,8 +140,7 @@ func TestResetAfterPeerRestart(t *testing.T) {
 	defer old.Close()
 	l, e := old.Listen(s, testQUICConfig())
 	require.NoError(t, e)
-	u := NewUDP(listenUDP(t))
-	defer u.Close()
+	u := shareUDP(t, listenUDP(t))
 	ct := &quic.Transport{Conn: u.Mesh()}
 	cfg := testQUICConfig()
 	u.Mesh().ConfigureMeshQUIC(ct, cfg)
@@ -211,8 +209,7 @@ func TestCIDRotationOnStableEndpoint(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	raw := &observedSocket{PacketConn: listenUDP(t), used: map[string]map[string]bool{}}
-	u := NewUDP(raw)
-	defer u.Close()
+	u := shareUDP(t, raw)
 	st := &quic.Transport{Conn: u.Mesh()}
 	cfg := testQUICConfig()
 	u.Mesh().ConfigureMeshQUIC(st, cfg)

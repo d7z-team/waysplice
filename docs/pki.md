@@ -63,7 +63,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ## 证书分组
 
-签发者在[集群授权](cli.md#角色参数组合)中指定成员分组。组名由 1 至 32 个 ASCII 字母或数字组成，区分大小写，最多 16 组。用半角逗号分隔，禁止空格、空项和重复。无组时省略参数。分组会随授权链和签名介绍提供给对端，适合用作[防火墙条件](serve-config.md#防火墙)。
+成员分组由签发者写入[集群授权](cli.md#角色参数组合)。组名由 1 至 32 个 ASCII 字母或数字组成，区分大小写，每张证书最多 16 组，不能重复。分组随授权链和签名介绍提供给对端，可用作[防火墙条件](serve-config.md#防火墙)。
 
 集群 CA 可以签发任意合法分组。站点 CA 的委派范围由签发者指定，下级 CA 和成员只能取得其子集。未列出分组或没有 mesh 扩展的站点 CA 只能签发无组授权。普通根、身份链和集群 CA 证书不填分组。[Go 签发示例](../examples/pki/main.go)
 
@@ -83,7 +83,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ### 签发端预检与交付
 
-用 `service.InspectTemplate` 预检成员部署，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。提供双链后会核对固定集群 CA、成员公钥、授权范围和控制帧容量。另提供普通根时，验证两条链到根的签名和用途。调用者须独立确认根的可信性。
+用 `service.InspectTemplate(profile, cluster, member)` 预检成员部署，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。签发前可用仅含设置的模板。签发后提供双链，核对固定集群 CA、成员公钥、授权范围和控制帧容量。另提供普通根时，验证两条链到根的签名和用途。调用者须独立确认根的可信性。
 
 - [分别签发](client.md#分别签发)时用 `waysplice.CheckCredentialSize` 检查单链容量，另一条传 `nil`。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
 - 授权收窄时，`service.RestrictTemplate` 返回调整后的 YAML 和待撤回的通告、关联转发。确认后用 `InspectTemplate` 校验。

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/portshare"
 
 	"github.com/stretchr/testify/require"
 )
@@ -502,11 +501,9 @@ func TestTCPListenerRecoveryAndFailure(t *testing.T) {
 			stop := sync.OnceFunc(func() { close(l.stop) })
 			defer stop()
 			f.opts[1].Transport.TCP4 = l
-			var shared *portshare.TCP
+			var other net.Listener
 			if kind == "shared" {
-				shared = portshare.NewTCP(l)
-				t.Cleanup(func() { shared.Close() })
-				f.opts[1].Transport.TCP4 = shared.Mesh()
+				other = f.shareTCP(1).Other()
 			}
 			f.start()
 			a, b := f.nodes[0], f.nodes[1]
@@ -514,8 +511,8 @@ func TestTCPListenerRecoveryAndFailure(t *testing.T) {
 			stop()
 			require.Eventually(t, func() bool { return b.ControlStatus().ListenerErrors["tcp4"] == l.fatal.Error() }, time.Second, time.Millisecond)
 			require.True(t, b.ControlStatus().Ready)
-			if shared != nil {
-				_, err := shared.Other().Accept()
+			if other != nil {
+				_, err := other.Accept()
 				require.ErrorIs(t, err, l.fatal)
 			}
 		})
@@ -619,10 +616,7 @@ func TestUDPListenerFailure(t *testing.T) {
 			f.opts[0].Transport.UDP4 = socket
 			var other net.PacketConn
 			if kind == "shared" {
-				shared := portshare.NewUDP(socket)
-				t.Cleanup(func() { shared.Close() })
-				f.opts[0].Transport.UDP4 = shared.Mesh()
-				other = shared.Other()
+				other = f.shareUDP(0).Other()
 			}
 			f.start()
 			n := f.nodes[0]

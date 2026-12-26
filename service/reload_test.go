@@ -46,7 +46,7 @@ func TestFirewallReload(t *testing.T) {
 	require.NoError(t, err)
 	defer node.Close()
 	require.Nil(t, node.ControlStatus().Firewall)
-	write("firewall: {inbound: [{proto: tcp, port: 80, groups: 007}], outbound: [{proto: any, groups: 'Ops,007'}]}")
+	write("firewall: {inbound: [{proto: tcp, port: 80, groups: [007]}], outbound: [{proto: any, groups: [Ops, 007]}]}")
 	report := c.reload(t.Context(), node, trust)
 	require.Contains(t, report.Applied, "firewall")
 	require.Equal(t, []string{"007"}, c.opts.Firewall.Inbound[0].Groups)
@@ -61,9 +61,9 @@ func TestFirewallReload(t *testing.T) {
 		"{inbound: null}",
 		"{inbound: [], inbound: []}",
 		"{outbound: [{proto: tcp, port: 0, peer: any}]}",
-		"{inbound: [{proto: any, peer: any, groups: ''}]}",
+		"{inbound: [{proto: any, peer: any, groups: []}]}",
 		"{inbound: [{proto: any, peer: any, cidr: null}]}",
-		"{inbound: [{proto: any, groups: A, groups: B}]}",
+		"{inbound: [{proto: any, groups: [A], groups: [B]}]}",
 		"{inbound: [{proto: any, peer: any, group: Ops}]}",
 	} {
 		write("firewall: " + bad)
@@ -159,6 +159,8 @@ func TestReloadAppliesRevocationWhileCredentialsIncomplete(t *testing.T) {
 	same := c.reload(t.Context(), node, r)
 	require.Empty(t, same.Restart)
 	require.Empty(t, same.Failed)
+	write("node.yml", original+"transport: {listen: {udp: ['0.0.0.0:4242', '[::]:4242']}}\n")
+	require.Equal(t, []string{"transport.listen"}, c.reload(t.Context(), node, r).Restart)
 	write("node.yml", strings.Replace(original, "fd13::2", "fd13::3", 1))
 	require.Equal(t, []string{"routes"}, c.reload(t.Context(), node, r).Restart)
 	write("node.yml", original+"max_circuits: 1024\ncircuits_per_neighbor: 256\n")
@@ -222,7 +224,7 @@ func TestChaosForwardReload(t *testing.T) {
 		_ = listener.Close()
 		<-done
 	})
-	const allow = "firewall: {outbound: [{proto: tcp, port: 80, groups: Echo}]}\n"
+	const allow = "firewall: {outbound: [{proto: tcp, port: 80, groups: [Echo]}]}\n"
 	original := allow + fmt.Sprintf("transport: {listen: {}}\nstatic_peers: ['tcp://%s']\nforwards: [{direction: host_to_mesh, protocol: tcp, listen: '127.0.0.1:0', target: '[fd13::2]:80'}]\n", physical.Addr())
 	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
 	svc, err := Start(t.Context(), path, Options{})
@@ -236,6 +238,13 @@ func TestChaosForwardReload(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+	reload := func(content string) localapi.Report {
+		t.Helper()
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
+		report, err := svc.Reload(t.Context())
+		require.NoError(t, err)
+		return report
+	}
 	short := strings.Replace(original, "direction: host_to_mesh", "direction: out", 1)
 	for _, content := range []string{
 		"forwards: [",
@@ -243,9 +252,7 @@ func TestChaosForwardReload(t *testing.T) {
 		short,
 		original,
 	} {
-		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
-		report, err := svc.Reload(t.Context())
-		require.NoError(t, err)
+		report := reload(content)
 		switch content {
 		case "forwards: [":
 			require.NotEmpty(t, report.Failed)
@@ -269,9 +276,7 @@ func TestChaosForwardReload(t *testing.T) {
 	}
 	// Withdraw the rule while the forwarded connection has unacknowledged
 	// data, then let TCP retransmit over the same sockets after restoration.
-	require.NoError(t, os.WriteFile(path, []byte(strings.Replace(original, allow, "firewall: {}\n", 1)), 0o600))
-	report, err := svc.Reload(t.Context())
-	require.NoError(t, err)
+	report := reload(strings.Replace(original, allow, "firewall: {}\n", 1))
 	require.Contains(t, report.Applied, "firewall")
 	blocked, err := svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
@@ -282,9 +287,17 @@ func TestChaosForwardReload(t *testing.T) {
 		status, err := svc.Status(t.Context(), netip.Addr{})
 		return err == nil && status.Node.Firewall.DroppedOutbound > 0
 	}, 3*time.Second, 10*time.Millisecond)
-	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
-	report, err = svc.Reload(t.Context())
+	partial := strings.Replace(original, "groups: [Echo]", "groups: [null]", 1)
+	partial = strings.Replace(partial, "listen: {}", "listen: {automatic: true}", 1)
+	report = reload(partial)
+	require.Equal(t, []string{"transport.listen"}, report.Restart)
+	require.Contains(t, strings.Join(report.Failed, " "), "firewall.outbound[0]")
+	blocked, err = svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
+	require.Zero(t, blocked.Node.Firewall.OutboundRules)
+	require.Equal(t, before.Forwards, blocked.Forwards)
+
+	report = reload(original)
 	require.Contains(t, report.Applied, "firewall")
 	var resumed [6]byte
 	_, err = io.ReadFull(conn, resumed[:])

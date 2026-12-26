@@ -55,7 +55,7 @@ sudo ./waysplice run -c node.yml
 
 ## Windows 原生 TUN
 
-解压[对应架构的 Windows 客户端包](develop/testing.md#网络客户端)，将 `waysplice.exe` 和官方 [Wintun](https://www.wintun.net/) 的 `wintun.dll` 放在同一个由管理员维护的目录。在 `node.yml` 设置 `interface: {mode: tun}`，从管理员终端启动。
+按架构将 [`windows-amd64.zip` 或 `windows-arm64.zip`](develop/testing.md#网络客户端) 解压到管理员维护的目录。包内的 `waysplice.exe` 和 `wintun.dll` 须放在同一目录。将 `interface.mode` 设为 `vpn` 或 `tun`，从管理员终端启动。
 
 ```powershell
 .\waysplice.exe run --check -c node.yml
@@ -286,7 +286,7 @@ sudo curl --unix-socket "$sock" -X POST http://localhost/reload
 | 响应字段 | 处理方式 |
 | --- | --- |
 | `applied`、`unchanged` | 分别列出已应用和未变化的项目。 |
-| `failed` | 按错误修正后再次重载。YAML 解析失败时，服务仍按上次有效配置读取凭据并按现行名单复核。 |
+| `failed` | 按错误修正后再次重载。配置文件读取或解析失败时，服务仍按上次有效配置读取凭据并按现行名单复核。 |
 | `restart_required` | 安排重启。`pki.identity` 表示公钥或主地址变化，`pki.root_ca` 和 `pki.cluster_ca` 分别对应普通根和集群 CA。 |
 
 也可用 `sudo systemctl reload waysplice`、`sudo rc-service waysplice reload` 或 `kill -HUP PID` 发送信号。信号命令返回后查看服务日志中的 `failed`、`restart` 和 `ready`。重载串行执行，开始处理后即使 HTTP 客户端超时也会继续。

@@ -2,10 +2,6 @@
 
 集群 CA 声明成员网段、下游路由范围和任播地址池。成员授权指定一对主地址。宿主可显式指定网关和任播成员，也可按本机策略采用签名通告。[三节点示例](../examples/addressing/main.go)演示广播、组播和任播交付。
 
-```sh
-go run ./examples/addressing
-```
-
 ## 签发和分配
 
 | 配置位置 | 分配内容 |
@@ -87,13 +83,11 @@ VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 
 
 需要主动排空有状态服务时，宿主可为每条 TCP 连接指定服务成员的 `PeerID`。新连接改选其他成员，旧连接保留绑定和 VIP 授权直至结束。紧急撤权时从显式拓扑撤回该成员的 VIP，端口会清理失权的等待包。[TCP 排空示例](../examples/anycast/main.go)
 
-```sh
-go run ./examples/anycast
-```
-
 示例的宿主只发起一种 IPv4 TCP 服务，拨号前已知源端口。做透明转发时，宿主需要让同一 IP 数据报的分片获得一致的下一跳，或拒绝无法归属的分片。处理内层 QUIC 时，连接迁移可改变五元组，终止 QUIC 的应用可按真实连接生命周期绑定实例。[QUIC 连接迁移](https://www.rfc-editor.org/rfc/rfc9000#section-9)
 
 ## gVisor 接入
+
+使用 `waysplicegvisor.NewNetwork` 时，可用 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建静态网关表。先调用自定义 `ResolveNextHop`，返回 `ErrNextHopRequired` 时按静态表最长前缀匹配，再回退到[自动选路](#自动选路)。其他错误直接返回。
 
 自建栈通过 `waysplicegvisor.NewEndpoint` 占用节点 IP 端口，再调用 `CreateNIC`。注册失败时调用 `Endpoint.Close`，成功后用 `RemoveNIC` 拆卸。
 
@@ -101,7 +95,7 @@ go run ./examples/anycast
 - 将广播、组播及服务地址的路由指向 mesh NIC。独立 VIP 池可单独配置直连路由。广播发送端设置 `SO_BROADCAST`。组播接收端在业务栈加入相应组，并在拓扑声明接收成员。应用选择与该成员匹配的源地址。
 - 在每个服务实例的 NIC 上另行配置 VIP，通常使用 /32 或 /128，并将服务 socket 绑定到 VIP。gVisor 可用 `stack.NeverPrimaryEndpoint` 保留主地址作为普通出站源。已有的本机 VIP 或接口作用域组流量按宿主栈的本地交付规则处理。[网关示例](../examples/gateway/main.go)
 
-`waysplicegvisor.NewNetwork` 先调用自定义 `ResolveNextHop`。返回 `ErrNextHopRequired` 时按静态路由表最长前缀选择，再回退到自动发现。其他错误直接返回。自建栈在 NIC 路由中填写网关 IP 时，以该地址查找成员。用 `node.RecommendedMTU(peerID, dst.Is6(), int(ep.MTU()))` 估算路径 MTU。
+在 NIC 路由中填写网关 IP 时，以该地址查找成员。用 `node.RecommendedMTU(peerID, dst.Is6(), int(ep.MTU()))` 估算路径 MTU。
 
 ### 网关转发检查
 

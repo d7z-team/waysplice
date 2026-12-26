@@ -15,13 +15,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-const (
-	// DefaultMTU is the default link MTU, capped by the node's MaxIPSize.
-	DefaultMTU = waysplice.DefaultMTU
-	// MinMTU is the minimum MTU for a dual-stack endpoint.
-	MinMTU = waysplice.MinMTU
-)
-
 // Options configures the link and its host-managed next hops.
 type Options struct {
 	// A zero MTU selects the default.
@@ -121,9 +114,9 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	return pkts.Len(), nil
 }
 
-// SetMTU clamps the dual-stack link MTU to [MinMTU, MaxIPSize].
+// SetMTU clamps the dual-stack link MTU between waysplice.MinMTU and the node's receive limit.
 func (e *Endpoint) SetMTU(mtu uint32) {
-	e.networkLink.SetMTU(min(max(mtu, MinMTU), e.maxMTU))
+	e.networkLink.SetMTU(min(max(mtu, waysplice.MinMTU), e.maxMTU))
 }
 
 // ClearPending discards queued packets for peer and returns their count.

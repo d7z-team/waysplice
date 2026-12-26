@@ -467,7 +467,7 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 		options, err := demo.NodeOptions(host)
 		require.NoError(t, err)
-		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "transport: {listen: {automatic: true}}\nstatic_peers: ['udp://192.0.2.5:4242']"), nil)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "static_peers: ['udp://192.0.2.5:4242']"), nil)
 		require.NoError(t, err)
 		require.NoError(t, c.store.Save(&rec))
 		c.records = []profile.Record{rec}
@@ -476,6 +476,10 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		c.paths(rec.ID)
 		tapRow(t, c.page.content, c.T("paths.listen"))
 		mode := controls[*widget.RadioGroup](c.page.content)[0]
+		mode.SetSelected(c.T("paths.automatic"))
+		require.True(t, c.page.dirty())
+		mode.SetSelected(c.T("listen.default", service.DefaultUDPPort))
+		require.False(t, c.page.dirty())
 		mode.SetSelected(c.T("listen.outbound"))
 		test.Tap(c.page.submit)
 		require.Equal(t, c.T("paths.udp"), c.page.message.Text)

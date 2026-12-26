@@ -12,7 +12,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/internal/keyfile"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/policyyaml"
 	"gopkg.d7z.net/waysplice/pki"
@@ -132,21 +132,14 @@ func ExportConfig(path string, includeKey bool) ([]byte, error) {
 	}
 	defer clear(p.Key)
 	var set deploymentCredentials
-	if err := set.readChains(p); err != nil {
+	if err := set.readMember(p); err != nil {
 		return nil, err
-	}
-	if set.root == nil {
-		return nil, errors.New("missing pki.root_ca")
 	}
 	if err := set.checkClusterCA(); err != nil {
 		return nil, err
 	}
 	if includeKey {
-		if keyfile.Encrypted(p.Key) {
-			if err := pki.ValidateEncryptedKeyPEM(p.Key); err != nil {
-				return nil, fmt.Errorf("pki.key: %w", err)
-			}
-		} else if err := set.loadKey(p.Key, nil); err != nil {
+		if err := set.inspectKey(p.Key); err != nil {
 			return nil, err
 		}
 	}
@@ -171,6 +164,12 @@ func (p *Profile) inlinePEM() credentialSources {
 }
 
 func (p *Profile) effectiveSettings() (*settings, error) {
+	if p == nil {
+		return nil, errors.New("missing profile")
+	}
+	if err := limits.Profile.Check(p.size()); err != nil {
+		return nil, err
+	}
 	c, err := decodeSettings("", bytes.NewReader(p.Config))
 	if err != nil {
 		return nil, err
@@ -193,16 +192,23 @@ func (c *settings) marshalConfig(p *Profile, credentials credentialSources) ([]b
 	if err != nil {
 		return nil, err
 	}
+	if _, err := firewall.Compile(filter); err != nil {
+		return nil, err
+	}
+	return c.marshal(credentials, paths, filter)
+}
+
+func (fields *nodeFields) marshal(credentials credentialSources, paths waysplice.PathPolicy, filter *firewall.Config) ([]byte, error) {
 	data, err := yaml.Marshal(struct {
 		PKI        credentialSources `yaml:",omitempty"`
 		nodeFields `yaml:",inline"`
-		PathPolicy policyyaml.PathPolicy    `yaml:"path_policy,omitempty"`
-		Firewall   *policyyaml.NodeFirewall `yaml:",omitempty"`
+		PathPolicy policyyaml.PathPolicy `yaml:"path_policy,omitempty"`
+		Firewall   *firewall.Config      `yaml:",omitempty"`
 	}{
 		PKI:        credentials,
-		nodeFields: c.nodeFields,
+		nodeFields: *fields,
 		PathPolicy: policyyaml.PathPolicy(paths),
-		Firewall:   (*policyyaml.NodeFirewall)(filter),
+		Firewall:   filter,
 	})
 	if err != nil {
 		return nil, err
@@ -231,7 +237,7 @@ func (p Profile) ExportSigned() ([]byte, error) {
 		return nil, err
 	}
 	if len(p.Config) == 0 {
-		return (&settings{}).marshalConfig(nil, p.inlinePEM())
+		return (&nodeFields{}).marshal(p.inlinePEM(), waysplice.PathPolicy{}, nil)
 	}
 	if len(p.Root) == 0 {
 		return nil, errors.New("missing pki.root_ca")
@@ -247,35 +253,18 @@ func (p *Profile) marshalDeployment() ([]byte, error) {
 	return c.marshalConfig(p, p.inlinePEM())
 }
 
-// TemplateOptions replaces the advertised prefixes and anycast addresses,
-// including when either slice is empty. A nil UDPPort preserves the listeners,
-// zero selects automatic UDP, and a positive port selects UDP on both families.
-// A non-nil DenyPeers replaces the combined deny list.
-type TemplateOptions struct {
-	UDPPort    *uint16
-	Advertise  []netip.Prefix
-	AnycastIPs []netip.Addr
-	DenyPeers  *[]waysplice.PeerID
-}
-
-// ExportTemplate returns effective settings without credentials. Pass nil
-// to preserve the profile's announcements, listeners and deny list.
-func (p Profile) ExportTemplate(options *TemplateOptions) ([]byte, error) {
+// ExportTemplate returns effective settings without credentials. A non-nil
+// denyPeers replaces the combined deny list, including when empty.
+func (p Profile) ExportTemplate(denyPeers []waysplice.PeerID) ([]byte, error) {
+	if denyPeers != nil {
+		p.Overrides.DenyPeers = nil
+	}
 	c, err := p.effectiveSettings()
 	if err != nil {
 		return nil, err
 	}
-	if options != nil {
-		c.Routes.Advertise, c.AnycastIPs = options.Advertise, options.AnycastIPs
-		if options.DenyPeers != nil {
-			c.Trust.DenyPeers = *options.DenyPeers
-		}
-		if port := options.UDPPort; port != nil {
-			c.Transport.Listen = &ListenerConfig{Automatic: true}
-			if *port != 0 {
-				c.Transport.Listen = udpListeners(*port)
-			}
-		}
+	if denyPeers != nil {
+		c.Trust.DenyPeers = denyPeers
 	}
 	return c.marshalConfig(&p, credentialSources{})
 }

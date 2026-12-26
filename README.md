@@ -13,7 +13,7 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 - [Network client](docs/client.md#安装与权限) · [Build from source](docs/develop/testing.md#网络客户端)
 - Standalone node on [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) or [Windows](docs/serve.md#windows-原生-tun) · [Build the CLI](docs/develop/testing.md#cli-构建与打包)
-- For the Go library, run `go get gopkg.d7z.net/waysplice@<commit>` in your application module. Replace `<commit>` with a published revision.
+- For the development API, run `go get gopkg.d7z.net/waysplice@master` in your application module. Replace `master` with a commit hash to match a specific revision.
 
 ## Quick start
 
@@ -35,7 +35,7 @@ The guides are in Chinese. Run `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 ## Examples
 
-Run `go run ./examples/<name>` from the repository root. The `tun` example requires [native TUN privileges](docs/integration.md#选择接入方式). The `vpn` example writes a YAML file containing a private key. See `go run ./examples/vpn -h` for options and delete the profile after use.
+Run `go run ./examples/<name>` from the repository root. The `tun` example requires [native TUN privileges](docs/integration.md#选择接入方式). The `vpn` example writes a temporary YAML file containing a private key. Delete the file after use.
 
 | Scenario | Examples |
 | --- | --- |

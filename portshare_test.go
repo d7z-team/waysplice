@@ -28,6 +28,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func (f *fixture) shareUDP(i int) *portshare.UDP {
+	f.t.Helper()
+	transport := &f.opts[i].Transport
+	shared, err := portshare.NewUDP(transport.UDP4, transport.ALPN)
+	require.NoError(f.t, err)
+	f.t.Cleanup(func() { shared.Close() })
+	transport.UDP4 = shared.Mesh()
+	return shared
+}
+
+func (f *fixture) shareTCP(i int) *portshare.TCP {
+	f.t.Helper()
+	transport := &f.opts[i].Transport
+	shared, err := portshare.NewTCP(transport.TCP4, transport.ALPN)
+	require.NoError(f.t, err)
+	f.t.Cleanup(func() { shared.Close() })
+	transport.TCP4 = shared.Mesh()
+	return shared
+}
+
 type countingMeshSocket struct {
 	meshwire.SharedSocket
 	writes atomic.Uint64
@@ -44,13 +64,8 @@ func TestSharedListenersInboundHandshakes(t *testing.T) {
 			f := newFixture(t, "both", "both", "both")
 			opts := &f.opts[0]
 			opts.MaxInboundHandshakes = 1
-			udp := portshare.NewUDP(opts.Transport.UDP4)
-			tcp := portshare.NewTCP(opts.Transport.TCP4)
-			t.Cleanup(func() {
-				udp.Close()
-				tcp.Close()
-			})
-			opts.Transport.UDP4, opts.Transport.TCP4 = udp.Mesh(), tcp.Mesh()
+			f.shareUDP(0)
+			f.shareTCP(0)
 			for i := range f.opts {
 				f.opts[i].DialTimeout = 5 * time.Second
 				f.opts[i].MaintenanceInterval = time.Hour
@@ -103,17 +118,9 @@ func TestShareSitesAndPolicy(t *testing.T) {
 	socks := make([]*portshare.UDP, 2)
 	tcp := make([]*portshare.TCP, 2)
 	for i := range f.opts {
-		opts := &f.opts[i].Transport
-		opts.ALPN = alpn
+		f.opts[i].Transport.ALPN = alpn
 		f.sockets[i].limit = 0
-		var err error
-		socks[i], err = portshare.NewUDPWithALPN(opts.UDP4, alpn)
-		require.NoError(t, err)
-		t.Cleanup(func() { socks[i].Close() })
-		tcp[i], err = portshare.NewTCPWithALPN(opts.TCP4, alpn)
-		require.NoError(t, err)
-		t.Cleanup(func() { tcp[i].Close() })
-		opts.UDP4, opts.TCP4 = socks[i].Mesh(), tcp[i].Mesh()
+		socks[i], tcp[i] = f.shareUDP(i), f.shareTCP(i)
 	}
 	meter := &countingMeshSocket{SharedSocket: socks[1].Mesh()}
 	f.opts[1].Transport.UDP4 = meter
@@ -326,15 +333,9 @@ func TestShareCloseOther(t *testing.T) {
 			f := newFixture(t, network, network)
 			var closeOther func() error
 			if network == "udp" {
-				u := portshare.NewUDP(f.opts[1].Transport.UDP4)
-				t.Cleanup(func() { u.Close() })
-				f.opts[1].Transport.UDP4 = u.Mesh()
-				closeOther = u.Other().Close
+				closeOther = f.shareUDP(1).Other().Close
 			} else {
-				u := portshare.NewTCP(f.opts[1].Transport.TCP4)
-				t.Cleanup(func() { u.Close() })
-				f.opts[1].Transport.TCP4 = u.Mesh()
-				closeOther = u.Other().Close
+				closeOther = f.shareTCP(1).Other().Close
 			}
 			f.start()
 			require.NoError(t, closeOther())
@@ -358,9 +359,7 @@ func TestShareCloseOther(t *testing.T) {
 
 func TestSharedUDPConcurrentShutdown(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
-	share := portshare.NewUDP(f.opts[1].Transport.UDP4)
-	t.Cleanup(func() { share.Close() })
-	f.opts[1].Transport.UDP4 = share.Mesh()
+	f.shareUDP(1)
 	f.start()
 	client, server := f.nodes[0], f.nodes[1]
 	require.NoError(t, client.ConnectPeerID(t.Context(), server.id))
@@ -402,9 +401,8 @@ func (c *stalledSiteSocket) WriteTo(b []byte, to net.Addr) (int, error) {
 func TestShareShutdownDuringWebsiteWrite(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
 	raw := &stalledSiteSocket{f.opts[1].Transport.UDP4, make(chan struct{}), make(chan struct{})}
-	share := portshare.NewUDP(raw)
-	t.Cleanup(func() { share.Close() })
-	f.opts[1].Transport.UDP4 = share.Mesh()
+	f.opts[1].Transport.UDP4 = raw
+	share := f.shareUDP(1)
 	f.start()
 	resume := sync.OnceFunc(func() { close(raw.resume) })
 	t.Cleanup(resume)

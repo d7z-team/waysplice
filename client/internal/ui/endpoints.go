@@ -26,7 +26,10 @@ func endpointLines(items []waysplice.Endpoint) string {
 	return strings.Join(lines, "\n")
 }
 
-func (c *client) listenerText(l service.ListenerConfig) string {
+func (c *client) listenerText(l *service.ListenerConfig) string {
+	if l == nil {
+		return c.T("listen.default", service.DefaultUDPPort)
+	}
 	if l.Automatic {
 		return c.T("paths.automatic")
 	}
@@ -112,18 +115,7 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 	body := container.NewVBox()
 	e := c.edit(c.T(string(category)), body)
 	changed := e.bindDraft(rec, &draft)
-	mode := widget.NewRadioGroup([]string{c.T("paths.automatic"), c.T("listen.explicit"), c.T("listen.outbound")}, nil)
-	mode.Required = true
-	hide := widget.NewCheck(c.T("publish.hide"), nil)
 	listing := container.NewVBox()
-	binding := category == profile.Listen
-	if binding {
-		body.Add(mode)
-	} else {
-		body.Add(hide)
-		body.Add(bodyText(c.T("publish.hint")))
-	}
-	body.Add(listing)
 	var items []waysplice.Endpoint
 	edit := func(ep waysplice.Endpoint, apply func(waysplice.Endpoint)) {
 		var value string
@@ -132,12 +124,14 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 		}
 		c.editEndpoint(draft, category, value, apply)
 	}
+	var mode *widget.RadioGroup
+	var hide *widget.Check
+	var defaultUDP, automatic, explicit string
 	var refresh func()
 	refresh = func() {
 		listing.RemoveAll()
 		var addresses service.Endpoints
-		explicit := mode.Selected == mode.Options[1]
-		if !binding || explicit {
+		if hide != nil || mode.Selected == explicit {
 			listing.Add(editList(e, "action.add", items, func(ep waysplice.Endpoint) fyne.CanvasObject {
 				return monoText(endpointText(ep))
 			}, edit, func(next []waysplice.Endpoint) {
@@ -152,38 +146,43 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 				}
 			}
 		}
-		if binding {
-			draft.Profile.Overrides.Listen = &service.ListenerConfig{Automatic: mode.Selected == mode.Options[0], Endpoints: addresses}
-		} else {
+		switch {
+		case hide != nil:
 			draft.Profile.Overrides.Publication = &service.EndpointPolicy{Hide: hide.Checked, Endpoints: addresses}
+		case mode.Selected == defaultUDP:
+			draft.Restore(profile.Listen)
+		default:
+			draft.Profile.Overrides.Listen = &service.ListenerConfig{Automatic: mode.Selected == automatic, Endpoints: addresses}
 		}
 		changed()
 	}
-	reset := func() {
-		s := draft.Settings()
-		if binding {
-			items = s.Listen.List()
-			switch {
-			case s.Listen.Automatic:
-				mode.SetSelected(mode.Options[0])
-			case s.Listen.DialOnly():
-				mode.SetSelected(mode.Options[2])
-			default:
-				mode.SetSelected(mode.Options[1])
-			}
-		} else {
-			items = s.Publication.List()
-			hide.SetChecked(s.Publication.Hide)
+	var reset func()
+	if category == profile.Listen {
+		defaultUDP, automatic, explicit = c.listenerText(nil), c.T("paths.automatic"), c.T("listen.explicit")
+		modes := []string{automatic, explicit, c.T("listen.outbound")}
+		if rec.Base.Settings(service.NodeOverrides{}).Listen == nil {
+			modes = append([]string{defaultUDP}, modes...)
 		}
-		refresh()
-	}
-	reset()
-	mode.OnChanged = func(string) { e.undo.Hide(); refresh() }
-	hide.OnChanged = func(bool) { refresh() }
-	body.Add(e.restoreButton(&draft, category, reset))
-	e.submit.OnTapped = func() {
-		if binding {
-			if mode.Selected == mode.Options[1] && len(items) == 0 {
+		mode = widget.NewRadioGroup(modes, nil)
+		mode.Required = true
+		body.Add(mode)
+		reset = func() {
+			listen := draft.Settings().Listen
+			items = nil
+			if listen != nil {
+				items = listen.List()
+			}
+			mode.OnChanged = nil
+			if len(items) == 0 {
+				mode.SetSelected(c.listenerText(listen))
+			} else {
+				mode.SetSelected(explicit)
+			}
+			mode.OnChanged = func(string) { e.undo.Hide(); refresh() }
+			refresh()
+		}
+		e.submit.OnTapped = func() {
+			if mode.Selected == explicit && len(items) == 0 {
 				e.fail(c.T("listen.required"))
 				return
 			}
@@ -191,27 +190,43 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 				e.fail(c.Explain(err))
 				return
 			}
+			e.saveDraft(draft)
 		}
-		e.saveDraft(draft)
+	} else {
+		hide = widget.NewCheck(c.T("publish.hide"), nil)
+		body.Add(hide)
+		body.Add(bodyText(c.T("publish.hint")))
+		reset = func() {
+			s := draft.Settings().Publication
+			items = s.List()
+			hide.OnChanged = nil
+			hide.SetChecked(s.Hide)
+			hide.OnChanged = func(bool) { refresh() }
+			refresh()
+		}
 	}
+	body.Add(listing)
+	body.Add(e.restoreButton(&draft, category, reset))
+	reset()
 }
 
 func (c *client) editEndpoint(rec profile.Record, category profile.Category, value string, apply func(waysplice.Endpoint)) {
 	binding := category == profile.Listen
 	protocol := widget.NewRadioGroup([]string{"TCP", "UDP"}, nil)
 	protocol.Required, protocol.Horizontal = true, true
-	protocol.SetSelected("TCP")
 	endpoint := newAddressInput()
 	body := container.NewVBox(protocol)
-	scope := widget.NewSelect([]string{"0.0.0.0", "::", c.T("listen.specific")}, nil)
-	random := widget.NewCheck(c.T("listen.random"), func(on bool) {
-		if on {
-			endpoint.port.Hide()
-		} else {
-			endpoint.port.Show()
-		}
-	})
+	var scope *widget.Select
+	var random *widget.Check
 	if binding {
+		scope = widget.NewSelect([]string{"0.0.0.0", "::", c.T("listen.specific")}, nil)
+		random = widget.NewCheck(c.T("listen.random"), func(on bool) {
+			if on {
+				endpoint.port.Hide()
+			} else {
+				endpoint.port.Show()
+			}
+		})
 		scope.OnChanged = func(string) {
 			if scope.SelectedIndex() == 2 {
 				endpoint.ip.Show()
@@ -223,10 +238,11 @@ func (c *client) editEndpoint(rec profile.Record, category profile.Category, val
 		protocol.SetSelected("UDP")
 		random.SetChecked(true)
 		body.Add(scope)
-	}
-	body.Add(endpoint.ip)
-	if binding {
+		body.Add(endpoint.ip)
 		body.Add(random)
+	} else {
+		protocol.SetSelected("TCP")
+		body.Add(endpoint.ip)
 	}
 	body.Add(endpoint.port)
 	if category == profile.Entrypoints {
@@ -251,7 +267,7 @@ func (c *client) editEndpoint(rec profile.Record, category profile.Category, val
 	}
 	endpoint.ip.SetText(value)
 	e := c.edit(c.T(string(category)), body)
-	e.watch(protocol, scope, endpoint.ip, endpoint.port, random)
+	e.watch(body.Objects...)
 	e.submit.OnTapped = func() {
 		address := strings.TrimSpace(endpoint.ip.Text)
 		if binding && scope.SelectedIndex() != 2 {
@@ -275,7 +291,7 @@ func (c *client) editEndpoint(rec profile.Record, category profile.Category, val
 				e.fail(c.T("error.duplicate"))
 				return
 			}
-			if ep.Network == "udp" && !settings.Listen.Automatic && !settings.Listen.SupportsUDP(ip) {
+			if ep.Network == "udp" && !settings.Listen.SupportsUDP(ip) {
 				e.fail(c.T("paths.udp"))
 				return
 			}

@@ -159,7 +159,7 @@ func TestCopyAndPasteConfiguration(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, saved, 1)
 		require.Equal(t, rec.Profile.Key, saved[0].Profile.Key)
-		require.True(t, saved[0].Info.Relay)
+		require.True(t, saved[0].Settings().Relay)
 		c.identityDetails(saved[0])
 		test.Tap(button(t, c.page.content, c.T("action.copy")))
 		synctest.Wait()

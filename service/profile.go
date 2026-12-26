@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"slices"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/policyyaml"
-	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -27,8 +27,8 @@ const (
 // Node, Grant and Key. Config must omit pki and host-managed settings.
 type Profile struct {
 	Config, Root, Node, Grant, Key []byte
-	// With no Mode, nonempty Forwards replace the YAML rules before mode selection.
-	// An explicit Mode replaces both YAML settings. ModeVPN requires empty Forwards.
+	// To inherit the YAML mode and rules, leave Mode empty and Forwards nil.
+	// ModeForward replaces the rules, even with an empty list. ModeVPN requires empty Forwards.
 	Mode     string
 	Forwards []ForwardRule
 	// Nil inherits the deployment. A non-nil empty list clears that category.
@@ -41,7 +41,8 @@ type Profile struct {
 	Overrides       NodeOverrides
 }
 
-// ProfileInfo describes the validated deployment without the private key.
+// ProfileInfo describes a deployment without its private key. MTU and AnycastIPs
+// are effective values. Use [ProfileInfo.Settings] for the editable values.
 type ProfileInfo struct {
 	Mode                      string
 	Forwards                  []ForwardRule
@@ -49,17 +50,13 @@ type ProfileInfo struct {
 	Root, Cluster             string
 	NodeExpires, GrantExpires time.Time
 	Entrypoints               []string
-	// Listen is nil for automatic UDP listeners and empty for dial-only profiles.
-	Listen     []waysplice.Endpoint
-	PathPolicy waysplice.PathPolicy
-	startup    *settings
-	AnycastIPs []netip.Addr
-	Advertise  []netip.Prefix
-	Relay      bool
-	Routes     []netip.Prefix
-	Imports    waysplice.ImportedRoutes
-	MTU        uint32
-	Firewall   *firewall.Config
+	PathPolicy                waysplice.PathPolicy
+	AnycastIPs                []netip.Addr
+	Routes                    []netip.Prefix
+	Imports                   waysplice.ImportedRoutes
+	MTU                       uint32
+	Firewall                  *firewall.Config
+	fields                    *nodeFields
 }
 
 func (c *settings) configureProfile(p *Profile) error {
@@ -91,154 +88,134 @@ func (c *settings) configureProfile(p *Profile) error {
 	if p.Imports != nil {
 		c.Routes.Accept = *p.Imports
 	}
-	if p.Mode == "" && len(p.Forwards) > 0 {
-		c.Forwards = p.Forwards
-	}
-	mode := ModeVPN
 	switch c.Interface.Mode {
 	case "netstack":
-		mode = ModeForward
 	case ModeVPN, "tun", "external":
 		if len(c.Forwards) > 0 {
 			return errors.New("forwards require netstack")
 		}
+		c.Interface.Mode = ModeVPN
 	default:
 		return fmt.Errorf("unsupported profile interface %q", c.Interface.Mode)
 	}
-	if p.Mode != "" {
-		mode, c.Forwards = p.Mode, p.Forwards
-	}
-	switch mode {
+	switch p.Mode {
+	case "":
+		if p.Forwards != nil {
+			return errors.New("overriding forwards requires forward mode")
+		}
 	case ModeForward:
-		c.Interface.Mode = "netstack"
-		return nil
+		c.Interface.Mode, c.Forwards = "netstack", p.Forwards
 	case ModeVPN:
-		if len(c.Forwards) > 0 {
+		if len(p.Forwards) > 0 {
 			return errors.New("VPN cannot run forwards")
 		}
+		c.Interface.Mode, c.Forwards = ModeVPN, nil
 	default:
-		return fmt.Errorf("invalid profile mode %q", mode)
+		return fmt.Errorf("invalid profile mode %q", p.Mode)
 	}
-	c.Interface.Mode = ModeVPN
 	return nil
 }
 
-// InspectProfile returns offline deployment details for an unencrypted node key.
-// For encrypted keys, use Check with Options.KeyPassword.
-func InspectProfile(ctx context.Context, profile *Profile) (ProfileInfo, error) {
-	var info ProfileInfo
-	c, err := loadConfig("", Options{Profile: func() *Profile { return profile }})
-	if err != nil {
-		return info, err
+// InspectProfile checks the deployment and credential structure offline.
+// An encrypted key is checked for format only. Use Check with Options.KeyPassword
+// to verify that it matches the node certificate.
+func InspectProfile(ctx context.Context, p *Profile) (ProfileInfo, error) {
+	if err := context.Cause(ctx); err != nil {
+		return ProfileInfo{}, err
 	}
-	node, _, err := c.prepare(ctx, true)
+	settings, err := p.effectiveSettings()
 	if err != nil {
-		return info, err
+		return ProfileInfo{}, err
 	}
-	defer node.Close()
-	mtu, err := node.LinkMTU(c.Interface.MTU)
+	var set deploymentCredentials
+	if err := set.readMember(p); err != nil {
+		return ProfileInfo{}, err
+	}
+	if err := set.inspectKey(p.Key); err != nil {
+		return ProfileInfo{}, err
+	}
+	cluster, err := pki.ReadClusterCA(set.clusterCA)
 	if err != nil {
-		return info, err
+		return ProfileInfo{}, err
 	}
-	status := node.ControlStatus()
-	info = c.profileInfo()
-	info.Root = fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.RootCA.Raw))
-	info.Cluster = fmt.Sprintf("%x", sha256.Sum256(c.opts.Auth.ClusterCA.Raw))
-	info.NodeExpires, info.GrantExpires = status.NodeExpires, status.GrantExpires
-	info.Routes, info.MTU = node.InterfacePrefixes(waysplice.RouteTable{}), mtu
-	info.AnycastIPs = node.LocalAnycastIPs()
+	c := config{settings: settings, cluster: cluster, identity: set.identity}
+	info, err := c.inspectDeployment(p, &set)
+	if err != nil {
+		return ProfileInfo{}, err
+	}
 	return info, context.Cause(ctx)
 }
 
-// InspectTemplate validates a portable deployment against a proposed member
-// without the applicant's private key or a network device. With both chains
-// and Root, it also validates their structure against that root. The caller
-// decides whether to trust the root.
+// InspectTemplate validates a proposed member without a private key. With both
+// chains and Root, it also verifies the chains against the supplied root.
+// The caller decides whether to trust the root.
 func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (ProfileInfo, error) {
-	var info ProfileInfo
-	opts := Options{Profile: func() *Profile { return p }}
-	settings, _, err := opts.readSettings("")
+	settings, err := p.effectiveSettings()
 	if err != nil {
-		return info, err
-	}
-	c := config{settings: settings, identity: member, cluster: cluster}
-	if err = c.configure(p); err != nil {
-		return info, err
-	}
-	if _, err := settings.Trust.deniedPeers(); err != nil {
-		return info, err
+		return ProfileInfo{}, err
 	}
 	var set deploymentCredentials
 	if len(p.Node)+len(p.Grant) > 0 {
 		if err := set.readChains(p); err != nil {
-			return info, err
+			return ProfileInfo{}, err
 		}
-		if set.root != nil {
-			c.opts.Auth.RootCA = set.root
-			public := *p
-			public.Key = nil
-			if _, err := public.marshalDeployment(); err != nil {
-				return info, err
-			}
-		}
-		c.opts.Auth.Certificates = set.LocalCertificates
 	}
-	routes, err := c.opts.ValidateDeployment(cluster, member)
-	if err != nil {
+	c := config{settings: settings, cluster: cluster, identity: member}
+	info, err := c.inspectDeployment(p, &set)
+	if err != nil || set.rootCA == nil {
 		return info, err
 	}
-	info = c.profileInfo()
-	if set.root != nil {
-		info.Root = fmt.Sprintf("%x", sha256.Sum256(set.root.Raw))
-		info.Cluster = fmt.Sprintf("%x", sha256.Sum256(set.cluster.Raw))
-		info.NodeExpires, info.GrantExpires = set.Node.Leaf.NotAfter, set.grant.NotAfter
+	// The size limit includes YAML indentation and the public PEM blocks.
+	public := *p
+	public.Key = nil
+	if _, err := info.fields.marshal(public.inlinePEM(), info.PathPolicy, info.Firewall); err != nil {
+		return ProfileInfo{}, err
 	}
-	info.MTU = cmp.Or(c.Interface.MTU, waysplice.DefaultMTU)
-	info.Routes = routes
 	return info, nil
 }
 
-func (c *config) profileInfo() ProfileInfo {
-	mode := ModeVPN
-	if c.Interface.Mode == "netstack" {
-		mode = ModeForward
+func (c *config) inspectDeployment(p *Profile, set *deploymentCredentials) (ProfileInfo, error) {
+	fields := c.nodeFields
+	if err := c.resolveVPN(c.host); err != nil {
+		return ProfileInfo{}, err
 	}
+	if err := c.configure(p, set); err != nil {
+		return ProfileInfo{}, err
+	}
+	if _, err := c.Trust.deniedPeers(); err != nil {
+		return ProfileInfo{}, err
+	}
+	routes, err := c.opts.ValidateDeployment(c.cluster, c.identity)
+	if err != nil {
+		return ProfileInfo{}, err
+	}
+
+	vips := slices.Clone(c.AnycastIPs)
+	slices.SortFunc(vips, netip.Addr.Compare)
 	info := ProfileInfo{
-		Mode: mode, Forwards: c.Forwards, Member: c.identity, PathPolicy: c.opts.PathPolicy,
-		AnycastIPs: c.AnycastIPs, Advertise: c.Routes.Advertise, Relay: c.Relay,
-		Imports: c.Routes.Accept, Firewall: c.opts.Firewall,
+		Mode:       ModeVPN,
+		Forwards:   c.Forwards,
+		Member:     c.identity,
+		PathPolicy: c.opts.PathPolicy,
+		AnycastIPs: slices.Compact(vips),
+		MTU:        cmp.Or(c.Interface.MTU, waysplice.DefaultMTU),
+		Routes:     routes,
+		Imports:    c.Routes.Accept,
+		Firewall:   c.opts.Firewall,
+		fields:     &fields,
+	}
+	if c.Interface.Mode == "netstack" {
+		info.Mode = ModeForward
+	}
+	if set.rootCA != nil {
+		info.Root = fmt.Sprintf("%x", sha256.Sum256(set.rootCA.Raw))
+		info.Cluster = fmt.Sprintf("%x", sha256.Sum256(set.clusterCA.Raw))
+		info.NodeExpires, info.GrantExpires = set.Node.Leaf.NotAfter, set.grantLeaf.NotAfter
 	}
 	for _, ep := range c.opts.Auth.TrustedEndpoints {
 		info.Entrypoints = append(info.Entrypoints, ep.Network+"://"+ep.Address.String())
 	}
-	if c.Transport.Listen == nil {
-		info.Listen = udpListeners(defaultUDPPort).List()
-	} else if !c.Transport.Listen.Automatic {
-		info.Listen = c.Transport.Listen.List()
-	}
-	info.startup = c.settings
-	return info
-}
-
-// StartupChanges reports changed node settings and trust policy, excluding mode,
-// forwards, entrypoints, accepted routes, path policy and firewall.
-func (info ProfileInfo) StartupChanges(next ProfileInfo) []string {
-	if info.startup == next.startup || info.startup == nil || next.startup == nil {
-		return nil
-	}
-	a, b := *info.startup, *next.startup
-	// On Linux the VPN mode also sets the host-managed route table and socket mark.
-	a.Interface.Mode, a.vpn = b.Interface.Mode, b.vpn
-	a.Interface.RouteTable = b.Interface.RouteTable
-	a.Transport.SocketMark = b.Transport.SocketMark
-	a.Forwards = b.Forwards
-	a.Routes.Accept = b.Routes.Accept
-	c := config{settings: &a}
-	changes := c.restartFields(&b)
-	if !sets.Equal(a.Trust.DenyPeers, b.Trust.DenyPeers) {
-		changes = append(changes, "trust.deny_peers")
-	}
-	return changes
+	return info, nil
 }
 
 func (p *Profile) pathPolicy(c *settings) (waysplice.PathPolicy, error) {
@@ -252,7 +229,7 @@ func (p *Profile) pathPolicy(c *settings) (waysplice.PathPolicy, error) {
 
 func (p *Profile) firewall(c *settings) (*firewall.Config, error) {
 	if p == nil || (!p.DisableFirewall && p.Firewall == nil) {
-		return policyyaml.DecodeFirewall(c.Firewall, policyyaml.GroupCSV)
+		return policyyaml.DecodeFirewall(c.Firewall)
 	}
 	if p.DisableFirewall {
 		return nil, nil //nolint:nilnil // An absent filter allows all authenticated IP traffic.

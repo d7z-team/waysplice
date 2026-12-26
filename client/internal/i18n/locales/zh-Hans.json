@@ -427,6 +427,7 @@
   "limit.probe": "电路探测应答超出上限（%s 字节）",
   "limit.vpn": "VPN 控制消息超出上限（%s 字节）",
   "listen.bound": "实际监听",
+  "listen.default": "默认 UDP 端口 %d",
   "listen.explicit": "指定监听地址",
   "listen.family": "同一协议和地址族只能监听一个地址。",
   "listen.outbound": "仅主动连接 TCP",

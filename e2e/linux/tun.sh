@@ -158,17 +158,17 @@ echo "static_peers: [tcp://192.0.2.5:4242]" >> target/node.yml
 cat >> target/node.yml <<YAML
 firewall:
   inbound:
-    - {proto: any, groups: a}
+    - {proto: any, groups: [a]}
 YAML
 cat >> site/node.yml <<YAML
 firewall:
   inbound:
     - {proto: icmp, peer: any}
-    - {proto: icmp, groups: a, local_cidr: 10.13.0.200/32}
-    - {proto: icmp, groups: a, local_cidr: 172.30.0.0/24}
-    - {proto: icmp, groups: a, local_cidr: '2001:db8:42::/64'}
+    - {proto: icmp, groups: [a], local_cidr: 10.13.0.200/32}
+    - {proto: icmp, groups: [a], local_cidr: 172.30.0.0/24}
+    - {proto: icmp, groups: [a], local_cidr: '2001:db8:42::/64'}
   outbound:
-    - {proto: icmp, groups: a, local_cidr: any}
+    - {proto: icmp, groups: [a], local_cidr: any}
 YAML
 cat > a/node.yml <<YAML
 firewall:

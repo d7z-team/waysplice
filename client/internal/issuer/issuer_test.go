@@ -491,19 +491,24 @@ func TestTemplateAndDelegation(t *testing.T) {
 	req, _ := request(t, v, second, node, "ed25519")
 	req.Member.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.10")}
 	req.Member.RoutedPrefixes = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/26")}
-	port := uint16(4242)
-	req.Config, err = (service.Profile{Config: req.Config}).ExportTemplate(&service.TemplateOptions{UDPPort: &port, AnycastIPs: req.Member.AnycastIPs, Advertise: req.Member.RoutedPrefixes})
+	listen := &service.ListenerConfig{Endpoints: service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:4242")}}}
+	deployment := service.Profile{Config: req.Config, Overrides: service.NodeOverrides{
+		Listen:        listen,
+		Announcements: &service.RouteAnnouncements{AnycastIPs: req.Member.AnycastIPs, Prefixes: req.Member.RoutedPrefixes},
+	}}
+	req.Config, err = deployment.ExportTemplate(nil)
 	require.NoError(t, err)
 	signed, err := v.Issue(req, "secret", "new")
 	require.NoError(t, err)
 	info, err := service.InspectTemplate(&service.Profile{Config: signed.Config}, second.Plan(), signed.Member)
 	require.NoError(t, err)
 	require.Equal(t, req.Member.AnycastIPs, info.AnycastIPs)
-	require.Equal(t, req.Member.RoutedPrefixes, info.Advertise)
+	settings := info.Settings(service.NodeOverrides{})
+	require.Equal(t, req.Member.RoutedPrefixes, settings.Announcements.Prefixes)
 	clear(req.Member.AnycastIPs)
 	clear(req.Member.RoutedPrefixes)
 	require.NoError(t, v.History[len(v.History)-1].verify(v))
-	require.Equal(t, port, info.Listen[0].Address.Port())
+	require.Equal(t, listen, settings.Listen)
 	require.Len(t, info.Entrypoints, 1)
 	_, err = v.ReviewRemoval(node.ID())
 	require.ErrorIs(t, err, i18n.Problem{Code: "ca.inUse"})

@@ -2,13 +2,13 @@
 
 | 宿主已有的输入 | 接入方式 |
 | --- | --- |
-| 节点 YAML 文件 | `service.Start` 负责加载凭据、静态入口、网络接口与吊销检查。 |
+| 节点 YAML 文件 | [`service.Start`](#通过-service-运行节点) 管理部署、接口和转发。 |
 | 单文件 YAML 或分开的设置与 PEM | 通过 `service.Options.Profile` 提供[内存快照](#内存部署)。 |
 | 自行管理的凭据、套接字与拓扑 | `waysplice.New` 创建节点，通过 API 更新本机视图和信任策略。[节点 API](#从节点-api-接入) |
 
 ## 通过 service 运行节点
 
-`service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 加载[节点 YAML](serve-config.md#节点配置)，绑定监听后在后台连接静态入口。取消父 context 可停止服务。[完整示例](../examples/service/main.go)
+先用 `service.Check(ctx, path, opts)` 离线预检凭据结构、配置和授权范围。`service.Start` 加载[节点 YAML](serve-config.md#节点配置)，绑定监听后在后台连接静态入口。实际准入看 `status.Node.Ready`，取消父 context 可停止服务。[完整示例](../examples/service/main.go)
 
 ```go
 svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
@@ -23,13 +23,12 @@ log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
-用 `status.Node.Ready` 检查本机授权，`status.Listeners` 和 `status.Forwards` 查实际绑定端口，`svc.Paths(ctx)` 查已建路径。[状态解读](serve.md#读取状态)
-
+- `status.Listeners` 和 `status.Forwards` 给出实际绑定端口，`svc.Paths(ctx)` 列出已建路径。[状态解读](serve.md#读取状态)
 - `Close` 主动停止服务，`Wait` 等待退出。两者在清理完成后返回相同结果。需要异步等待时监听 `svc.Done()`。
 - 退出错误可能包含多个原因。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败。仅遇到 `service.ErrInterfaceUnavailable` 时，待物理网络可用后重新启动服务。
-- `Reload(ctx)` 的 `ctx` 只限制排队时间。重载开始后调用方等待完成，成功返回时也要检查 `Failed` 和 `Restart`。[在线重载](serve.md#在线重载)
+- `Reload(ctx)` 的 `ctx` 只限制排队时间。重载开始后调用方等待完成，即使没有返回错误也要检查 `Failed` 和 `Restart`。[生效范围](serve-config.md#配置生效范围) · [重载结果](serve.md#在线重载)
 
-Linux 和 macOS 可用 `service.Options.SocketPath` 指定绝对路径，开启[本机管理接口](serve.md#unix-http-api)。同一用户的其他进程用 [`localapi.Client`](../service/localapi) 访问。自定义路径时给 `Client.SocketPath` 传入[相同路径](serve.md#查询正在运行的节点)。
+Linux 和 macOS 可设置 `service.Options.SocketPath` 开启[本机管理接口](serve.md#unix-http-api)。同一用户的其他进程用 [`localapi.Client`](../service/localapi) 访问，双方指定[同一绝对路径](serve.md#查询正在运行的节点)。
 
 ### 内存部署
 
@@ -47,33 +46,35 @@ opts := service.Options{
 return service.Check(ctx, "", opts)
 ```
 
-用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。直接构造 `Profile` 时，`Config` 仅放[网络设置](serve-config.md#单文件配置)，PEM 分别放入 `Root`、`Node`、`Grant` 和 `Key`。
+用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。若快照读取或配置解析失败，本次重载直接结束。
 
-读取只含公开凭据的换证 YAML 时，`profile.Config` 为空。补齐原设置、私钥和缺省的根证书后，用 `profile.MissingFile()` 检查缺项。
+直接构造 `Profile` 时，`Config` 仅放[网络设置](serve-config.md#单文件配置)，PEM 分别放入 `Root`、`Node`、`Grant` 和 `Key`。读取仅含公开凭据的换证 YAML 时，`Config` 为空。补齐原设置、私钥和缺省的根证书后，用 `profile.MissingFile()` 检查缺项。
 
 ### 预览和导出部署
 
-明文私钥用 `service.InspectProfile(ctx, profile)` 读取部署详情，加密私钥用 `service.Check` 和 `Options.KeyPassword` 解锁校验。仅持有公开材料时用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
+`info, err := service.InspectProfile(ctx, profile)` 离线检查证书链和部署设置，并核对明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。签发端用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
 
-| 需求 | 做法 |
+- [`Profile.Overrides`](../service/overrides.go) 按组替换设置，`nil` 继承原值，`DenyPeers` 追加到部署名单。入口、接收路由、路径策略和防火墙直接在 [`Profile`](../service/profile.go) 上指定。
+- `info.Settings(overrides)` 预览编辑值，保留自动 MTU 的零值和 VIP 顺序。共享切片和指针只读。实际 MTU 和去重后的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
+- 预览结果中，`Listen == nil` 使用[默认 UDP 端口](serve-config.md#外层传输与探活)，`&service.ListenerConfig{Automatic: true}` 自动分配 UDP 端口，`&service.ListenerConfig{}` 仅主动连接 TCP。
+- `Profile.Mode` 留空且 `Profile.Forwards == nil` 时沿用 YAML。`service.ModeForward` 用 `Forwards` 替换规则，空列表清空规则。`service.ModeVPN` 要求转发列表为空。用 `info.ValidateForwards(rules)` 校验转发规则。
+
+| 导出方法 | 内容 |
 | --- | --- |
-| 覆盖设置 | [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承原值，`DenyPeers` 追加到导入名单。入口、接收路由、路径策略和防火墙在 [`Profile`](../service/profile.go) 上指定。 |
-| 切换模式 | 将 `Profile.Mode` 设为 `service.ModeForward` 或 `service.ModeVPN` 时，`Profile.Forwards` 替换 YAML 规则。VPN 模式须清空转发列表。 |
-| 编辑和预检 | `info.Settings(overrides)` 返回合并值。`info.ValidateForwards(rules)` 校验转发，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。 |
-| 导出 YAML | `profile.ExportYAML()` 含原始私钥，`profile.ExportSigned()` 仅交付公开凭据和可选设置，`profile.ExportTemplate(nil)` 仅导出设置。 |
+| `profile.ExportYAML()` | 生效设置、证书和原始私钥。 |
+| `profile.ExportSigned()` | 公开凭据和可选的部署设置。 |
+| `profile.ExportTemplate(nil)` | 仅设置，包含合并后的拒绝名单。传入非 nil 的 PeerID 列表可整体替换名单，空列表清空名单。 |
+| `service.ExportConfig(path, includeKey)` | 展开本地文件中的凭据和拒绝名单路径。仅用于可信配置。 |
 
-仅对可信的本地文件用 `service.ExportConfig(path, includeKey)` 展开路径。内存部署的设置和凭据合计限 2 MiB，超限可用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
+内存部署的设置与 PEM 合计、格式化后的 YAML 各限 2 MiB。超限用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
 
 ### 接入宿主 VPN 接口
 
-| `service.Options` 回调 | 宿主职责 |
-| --- | --- |
-| `OpenInterface` | `external` 模式必须提供此回调。`vpn` 模式可用它替代原生 TUN。按 `InterfaceConfig` 的双栈主地址（保留主机位）、任播地址、路由和 MTU 创建系统设备，返回 `io.ReadWriteCloser`。 |
-| `ConfigureLink` | Linux、macOS 或 Windows 原生 TUN 完成地址和路由配置后，按接口索引和路由追加宿主设置。若返回清理函数，服务在释放设备前调用一次，即使回调同时返回错误。 |
-| `SocketControl` | 在绑定或连接前配置外层 TCP、UDP 和吊销请求所用套接字，含 DNS。与 Linux 的 `transport.interface`、`transport.socket_mark` 及原生 `vpn` 自动设置的 mark 互斥。在 macOS 和 Windows 上使用原生 TUN 时，传入此回调即由宿主接管物理出口选择和变化检测。 |
-| `DialTCP` | 覆盖外层 TCP 拨号。使用传入的拨号器保留套接字策略，域名解析也应走物理网络。 |
+用 [`service.Options.OpenInterface`](../service/service.go) 接管 `vpn` 设备，或为文件配置的 `external` 模式提供设备。按 `InterfaceConfig` 设置双栈主地址、VIP、路由和 MTU。每次读写传递一个完整 IP 包。设备须支持并发写和关闭，`Close` 须唤醒阻塞的读写。创建失败由宿主清理，成功后由服务关闭。
 
-`OpenInterface` 的每次读写传递一个以 IP 头开头的完整包。设备须支持并发写和关闭，`Close` 必须能唤醒阻塞的读写。成功返回后由服务关闭设备，失败时由宿主清理资源。Android 宿主可包装 VPN 文件描述符，并用 `VpnService.protect` 排除外层连接。[接口定义](../service/service.go)
+使用原生 TUN 时，可在 `ConfigureLink` 里追加 DNS 等设置。服务在释放设备前调用返回的清理函数，即使回调同时返回错误。
+
+用 `SocketControl` 让外层连接和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 时使用传入的拨号器保留这些策略。
 
 ## 从节点 API 接入
 
@@ -105,14 +106,15 @@ return service.Check(ctx, "", opts)
 签发时填写 `pki.GrantProfile` 中的 `Scope.Groups`。在接收端导入 `gopkg.d7z.net/waysplice/firewall`，用以下配置只允许 `Clients` 访问本机 UDP 8053。回包自动放行。[可运行示例](../examples/netstack/main.go)
 
 ```go
-opts.Firewall = &firewall.Config{
+cfg := firewall.Config{
     Inbound: []firewall.Rule{
         {Proto: "udp", Port: "8053", Groups: []string{"Clients"}},
     },
 }
+opts.Firewall = &cfg
 ```
 
-`nil` 表示启动时关闭过滤，`&firewall.Config{}` 拒绝双向新流量。运行中用 `node.ApplyFirewall(cfg)` 替换[双向规则](serve-config.md#防火墙)。入站包还须通过 `Options.InboundPolicy`，包括已有流的回包。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
+`opts.Firewall == nil` 表示启动时关闭过滤，`&firewall.Config{}` 拒绝双向新流量。运行中用 `node.ApplyFirewall(cfg)` 替换[双向规则](serve-config.md#防火墙)。入站包和回包还须通过 `Options.InboundPolicy`。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
 
 ### 只通告指定物理端点
 
@@ -158,9 +160,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 `Transport.UDP4`、`UDP6` 用于 QUIC 监听、拨号和打洞，`TCP4`、`TCP6` 接收入站 TCP。只需出站 TCP 时可沿用默认 `net.Dialer`。自定义 `DialTCP` 返回的连接须支持设置和清除读写截止时间。[共享监听端口](portshare.md#接入与关闭)
 
-两端及分流器使用相同的 `Transport.ALPN`，留空采用 [`meshwire.ALPN`](../meshwire/transport.go)（`waysplice-mesh/1`）。通过 `PathStatus.ALPN` 核对协商结果。
-
-`CurvePreferences` 为空时采用 Go 默认组。要求混合密钥交换可设 `opts.Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}`。中继各跳与端到端分别协商，双方没有共同组时握手失败。用 `PathStatus.TLSGroup` 核对结果。
+两端及分流器使用相同的 `Transport.ALPN`，留空采用 [`meshwire.ALPN`](../meshwire/transport.go)。`CurvePreferences` 留空采用 Go 默认组。要求混合密钥交换可设 `opts.Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}`。中继各跳与端到端分别协商，用 `PathStatus.ALPN` 和 `TLSGroup` 核对结果。
 
 | 已知信息 | 连接方式 |
 | --- | --- |
@@ -187,19 +187,12 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 排查重复地址与实例
 
-`Topology.Validate` 和 `ApplyTopology` 报告重复主地址及双方 `PeerID`。运行中用 `InspectIP(ip)` 核对各观察节点的记录。不同 `PeerID` 声明相同主地址时查地址分配，同一 `PeerID` 出现多个 `InstanceID` 时查重复部署。用 `NodeSHA256` 和 `GrantSHA256` 对照实际证书。[标识与指纹](pki.md#身份标识)
+`Topology.Validate` 和 `ApplyTopology` 会报告重复主地址和双方 `PeerID`。运行中在观察节点调用 [`InspectIP(ip)`](../inspect.go)，按[公钥、实例和证书指纹](pki.md#身份标识)区分两种情况。
 
-| 来源 | 含义 |
-| --- | --- |
-| `topology` | 本机批准的主地址、任播实例或下游网关。 |
-| `introduction` | `discovered` 表示已缓存签名介绍。`Advertised` 列出候选端点，`LastSeen` 是接收时间，不能据此判断在线状态。 |
-| `session` | 已接纳的路径、冲突时的原路径或被拒的竞争实例。 |
-| `conflict` | 探活确认冲突后，列出保留、隔离或已选定的实例。 |
+- 不同 `PeerID` 声明同一主地址时，核对地址分配和实际证书。签名介绍的 `LastSeen` 仅表示收到介绍的时间。
+- 同一 `PeerID` 出现多个实例时，先停掉错误副本。核对正确设备的 `ControlStatus().Instance`，在观察节点调用 `ResolveInstanceConflict(peer, keep)`。选择只在本机内存中生效，恢复后用 `PreferredPath(peer)` 确认。
 
-`InstanceConflicts()` 包含已失去路径的冲突。`EvidenceTruncated` 表示证据超出容量，需人工复核。处置仅在当前节点内存中生效。
-
-- 重复部署时先停错误副本，核对正确设备的 `ControlStatus().Instance`，在观察节点调用 `ResolveInstanceConflict(peer, keep)`。`Selected` 表示等待接入，用 `PreferredPath(peer)` 核对恢复结果。
-- 撤权时覆盖实际握手中的客户端和服务端用途并调用 `Revalidate`。若仍有多个获准实例且未能选定，写入可能返回 `ErrInstanceConflict`。私钥泄露时按公钥撤权并换钥。
+写入返回 `ErrInstanceConflict` 时，查看 `InstanceConflicts()`，其中也包括已失去路径的冲突。`EvidenceTruncated` 表示证据不全，须人工复核。若私钥泄露，按公钥[撤权并复核](#热加载与宿主授权)，再换钥。
 
 ## 选择直连或中继
 
@@ -275,15 +268,12 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 - [macOS](serve.md#macos-原生-tun) 需要 root 权限，留空 `waysplicetun.Options.Name`。
 - [Windows](serve.md#windows-原生-tun) 需要管理员权限及与可执行文件同目录的 `wintun.dll`。
 
-`Options.MaxIPSize` 默认为 65535，范围 1280 至 65535 字节。用 `node.LinkMTU(0)` 取得默认接口 MTU，用 `RecommendedMTU` 估算指定路径的 MTU。静态网关表由 `waysplice.NewRouteTable(node.Cluster(), routes)` 创建。
+`Options.MaxIPSize` 默认为 65535，范围为 `waysplice.MinMTU` 至 65535 字节。`node.LinkMTU(0)` 返回 `waysplice.DefaultMTU` 和接收上限中的较小值。用 `RecommendedMTU` 估算指定路径的 MTU。
 
 将 `Network.DialContext` 赋给 `http.Transport.DialContext` 时，使用具体 IP 和端口。拨号 context 只约束建连，另设 `http.Client.Timeout` 限制整个请求。
 
 ## 运行状态
 
-| 排查的问题 | 查看位置 |
-| --- | --- |
-| 收发与本机资格 | `ControlStatus().Started` 表示收发已启动。`Ready` 表示凭据、成员视图和所需证据有效，启动前也可能为真。`AuthorizedUntil` 是综合授权期限，`NodeExpires` 和 `GrantExpires` 是两张叶证书的到期时刻。 |
-| 入口与容量 | `ListenerErrors` 按入口记录异常退出。`RejectedInboundHandshakes` 累计因节点建链名额耗尽而拒绝的连接。 |
-| 拨号失败 | 先看调用错误，再看 `LastError` 和累计端点拨号失败数 `DialFailures`。 |
-| 路径与流量 | `PathCounts()` 统计直连邻居与路径，`Paths()` 列出已建路径，`Active` 标记[首选路径](#选择直连或中继)。`DefaultRoutes()` 按默认路由统计候选网关数和其中已有可用路径的网关数。`PortStats()` 返回当前 [IP 端口统计](#ip-收发与网关)。 |
+1. 先查 [`ControlStatus()`](../status.go)。`Started` 表示收发已启动，`Ready` 表示本机授权有效，启动前也可能为真。实际授权期限看 `AuthorizedUntil`。
+2. 建链失败时，入站检查 `ListenerErrors` 和 `RejectedInboundHandshakes`，出站结合拨号错误、`LastError` 和 `DialFailures` 排查。
+3. 已建链时，用 `Paths()` 核对[首选路径](#选择直连或中继)，用 `DefaultRoutes()` 检查默认网关是否可用。对比两次 `PortStats()` 定位[排队与丢包](#ip-收发与网关)。

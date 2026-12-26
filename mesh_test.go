@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/portshare"
 
 	"github.com/stretchr/testify/require"
 )
@@ -536,9 +535,7 @@ func BenchmarkMeshIP(b *testing.B) {
 			f := newFixture(b, tc.transport, tc.transport)
 			if tc.shared {
 				for i := range f.opts {
-					mux := portshare.NewUDP(f.opts[i].Transport.UDP4)
-					b.Cleanup(func() { mux.Close() })
-					f.opts[i].Transport.UDP4 = mux.Mesh()
+					f.shareUDP(i)
 				}
 			}
 			f.start()

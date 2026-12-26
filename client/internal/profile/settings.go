@@ -115,21 +115,12 @@ func (r Record) Filter() *firewall.Config {
 // Edited compares persisted choices, including overrides that are currently inactive.
 func (r Record) Edited(next Record) bool {
 	a, b := r.Profile, next.Profile
-	if !sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) {
-		return true
-	}
-	before, after := r.categorySettings(), next.categorySettings()
-	for _, category := range nodeCategories {
-		if nodeDiffers(category, &before, &after) {
-			return true
-		}
-	}
-	return r.Name != next.Name || a.Mode != b.Mode || !r.DNS.equal(next.DNS) ||
+	return r.Name != next.Name || !r.DNS.equal(next.DNS) ||
 		!bytes.Equal(a.Config, b.Config) || !SameChains(a, b) ||
-		!slices.Equal(a.Forwards, b.Forwards) || !a.Firewall.Equal(b.Firewall) || a.DisableFirewall != b.DisableFirewall ||
-		(a.Entrypoints == nil) != (b.Entrypoints == nil) || !slices.Equal(r.Entrypoints(), next.Entrypoints()) ||
-		(a.Imports == nil) != (b.Imports == nil) || !slices.Equal(r.Imports(), next.Imports()) ||
-		(a.PathPolicy == nil) != (b.PathPolicy == nil) || !r.Paths().Equal(next.Paths())
+		!sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) ||
+		a.DisableFirewall != b.DisableFirewall || !a.Firewall.Equal(b.Firewall) ||
+		(a.Entrypoints == nil) != (b.Entrypoints == nil) || (a.Imports == nil) != (b.Imports == nil) ||
+		(a.PathPolicy == nil) != (b.PathPolicy == nil) || len(r.Differences(next)) > 0
 }
 
 type Category string
@@ -171,7 +162,7 @@ func (r Record) categorySettings() service.NodeSettings {
 func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 	switch category {
 	case Listen:
-		return !a.Listen.Equal(&b.Listen)
+		return !a.Listen.Equal(b.Listen)
 	case Publication:
 		return a.Publication.Hide != b.Publication.Hide || !a.Publication.SameAddresses(&b.Publication.Endpoints)
 	case Relay:
@@ -319,13 +310,20 @@ func (r *Record) checkedDeployment() (*service.Profile, error) {
 	return p, nil
 }
 
-func (r *Record) Inspect(ctx context.Context) error { return r.inspect(ctx, r.Profile.Mode == "") }
+func hasOverrides(p *service.Profile) bool {
+	return p.Mode != "" || p.Forwards != nil || p.Entrypoints != nil || p.Imports != nil ||
+		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall || p.Overrides.Active()
+}
+
+func (r *Record) Inspect(ctx context.Context) error {
+	return r.inspect(ctx, r.Profile.Mode == "" && r.Profile.Forwards == nil)
+}
 
 func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
-	fresh := r.Base.Mode == ""
-	if fresh {
+	checkOverrides := r.Base.Mode != "" || hasOverrides(&r.Profile)
+	if r.Base.Mode == "" {
 		p := r.Profile
-		base, err := inspectProfile(ctx, &service.Profile{Config: p.Config, Root: p.Root, Node: p.Node, Grant: p.Grant, Key: p.Key})
+		base, err := service.InspectProfile(ctx, &service.Profile{Config: p.Config, Root: p.Root, Node: p.Node, Grant: p.Grant, Key: p.Key})
 		if err != nil {
 			return err
 		}
@@ -341,15 +339,14 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 	if err != nil {
 		return err
 	}
-	p, info := r.Profile, r.Base
-	if !fresh || p.Mode != info.Mode || !slices.Equal(p.Forwards, info.Forwards) || p.Entrypoints != nil || p.Imports != nil ||
-		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall || p.Overrides.Active() {
-		info, err = inspectProfile(ctx, deployment)
+	info := r.Base
+	if checkOverrides {
+		info, err = service.InspectProfile(ctx, deployment)
 		if err != nil {
 			return err
 		}
 		if info.Mode == service.ModeVPN {
-			if err = info.ValidateForwards(p.Forwards); err != nil {
+			if err = info.ValidateForwards(r.Profile.Forwards); err != nil {
 				return err
 			}
 		}
@@ -358,7 +355,7 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 	if err != nil {
 		return err
 	}
-	if p.Entrypoints != nil {
+	if r.Profile.Entrypoints != nil {
 		if slices.Equal(info.Entrypoints, r.Base.Entrypoints) {
 			r.Profile.Entrypoints = nil
 		} else {
@@ -392,7 +389,7 @@ func (r Record) ValidateAnnouncements() error {
 
 func (r Record) ValidateListeners() error {
 	l := r.Settings().Listen
-	if l.Automatic {
+	if l == nil || l.Automatic {
 		return nil
 	}
 	if r.Profile.Mode == service.ModeVPN {

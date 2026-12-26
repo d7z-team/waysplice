@@ -51,10 +51,6 @@ forwards:
 		Config:    config, Root: files["pki/root.pem"], Key: files["pki/node.key"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 	}
-	info, err := service.InspectProfile(context.Background(), &p)
-	if err != nil {
-		return err
-	}
 	if *passwordFile != "" {
 		raw, err := os.ReadFile(*passwordFile)
 		if err != nil {
@@ -79,6 +75,10 @@ forwards:
 		}); err != nil {
 			return err
 		}
+	}
+	info, err := service.InspectProfile(context.Background(), &p)
+	if err != nil {
+		return err
 	}
 	data, err := p.ExportYAML()
 	if err != nil {

@@ -54,7 +54,7 @@ type Options struct {
 	// weight. Missing or zero values use weight one.
 	RelayWeights map[PeerID]uint16
 	// MaxIPSize bounds a complete inner packet in bytes and is advertised to authenticated peers.
-	// The range is 1280 through 65535. Zero selects 65535.
+	// The range is [MinMTU] through [MaxIPPacketSize]. Zero selects the upper bound.
 	MaxIPSize int
 	// InboundPolicy optionally filters authenticated, address-authorized IP packets.
 	// Calls run on receive tasks and may overlap.
@@ -192,7 +192,7 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	}
 	o.RelayWeights = maps.Clone(o.RelayWeights)
 	o.MaxIPSize = cmp.Or(o.MaxIPSize, MaxIPPacketSize)
-	if o.MaxIPSize < 1280 || o.MaxIPSize > MaxIPPacketSize {
+	if o.MaxIPSize < MinMTU || o.MaxIPSize > MaxIPPacketSize {
 		return errors.New("invalid IP size")
 	}
 	alpn, err := meshwire.ResolveALPN(o.Transport.ALPN)

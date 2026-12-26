@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/firewall"
@@ -90,16 +89,9 @@ func (p PathPolicy) MarshalYAML() (any, error) {
 	return out, nil
 }
 
-type GroupFormat uint8
-
-const (
-	GroupCSV GroupFormat = iota
-	GroupList
-)
-
-// Decode raw scalars so names like 007 survive YAML type inference. Explicit
-// empty or null selectors must not silently broaden a rule.
-func DecodeFirewall(node yaml.Node, format GroupFormat) (*firewall.Config, error) {
+// DecodeFirewall preserves names like 007 and rejects empty or null selectors
+// that would otherwise broaden a rule.
+func DecodeFirewall(node yaml.Node) (*firewall.Config, error) {
 	if node.IsZero() {
 		return nil, nil //nolint:nilnil // Only an omitted firewall disables filtering.
 	}
@@ -109,32 +101,33 @@ func DecodeFirewall(node yaml.Node, format GroupFormat) (*firewall.Config, error
 	var cfg firewall.Config
 	for i := 0; i < len(node.Content); i += 2 {
 		name, list := node.Content[i].Value, node.Content[i+1]
-		var rules *[]firewall.Rule
+		var dst *[]firewall.Rule
 		switch name {
 		case "inbound":
-			rules = &cfg.Inbound
+			dst = &cfg.Inbound
 		case "outbound":
-			rules = &cfg.Outbound
+			dst = &cfg.Outbound
 		default:
 			return nil, fmt.Errorf("unknown firewall field %q", name)
 		}
-		if *rules != nil || list.Kind != yaml.SequenceNode {
+		if *dst != nil || list.Kind != yaml.SequenceNode {
 			return nil, fmt.Errorf("firewall.%s must be a single list", name)
 		}
-		*rules = make([]firewall.Rule, len(list.Content))
+		rules := make([]firewall.Rule, len(list.Content))
 		for j, row := range list.Content {
-			if row.Kind != yaml.MappingNode {
-				return nil, fmt.Errorf("firewall.%s[%d]: expected a rule", name, j)
-			}
-			if err := decodeRule(row, &(*rules)[j], format); err != nil {
+			if err := decodeRule(row, &rules[j]); err != nil {
 				return nil, fmt.Errorf("firewall.%s[%d]: %w", name, j, err)
 			}
 		}
+		*dst = rules
 	}
 	return &cfg, nil
 }
 
-func decodeRule(row *yaml.Node, r *firewall.Rule, format GroupFormat) error {
+func decodeRule(row *yaml.Node, r *firewall.Rule) error {
+	if row.Kind != yaml.MappingNode {
+		return errors.New("expected a rule")
+	}
 	fields := map[string]*string{"proto": &r.Proto, "port": &r.Port, "peer": &r.Peer, "cidr": &r.CIDR, "local_cidr": &r.LocalCIDR}
 	for i := 0; i < len(row.Content); i += 2 {
 		key, value := row.Content[i].Value, row.Content[i+1]
@@ -149,19 +142,15 @@ func decodeRule(row *yaml.Node, r *firewall.Rule, format GroupFormat) error {
 		if r.Groups != nil {
 			return errors.New("duplicate groups")
 		}
-		switch {
-		case format == GroupCSV && scalar(value):
-			r.Groups = strings.Split(value.Value, ",")
-		case format == GroupList && value.Kind == yaml.SequenceNode && len(value.Content) > 0:
-			r.Groups = make([]string, len(value.Content))
-			for j, group := range value.Content {
-				if !scalar(group) {
-					return errors.New("invalid group")
-				}
-				r.Groups[j] = group.Value
+		if value.Kind != yaml.SequenceNode || len(value.Content) == 0 {
+			return errors.New("groups must be a non-empty list")
+		}
+		r.Groups = make([]string, len(value.Content))
+		for j, group := range value.Content {
+			if !scalar(group) {
+				return errors.New("invalid group")
 			}
-		default:
-			return errors.New("invalid groups")
+			r.Groups[j] = group.Value
 		}
 	}
 	return nil
@@ -169,31 +158,4 @@ func decodeRule(row *yaml.Node, r *firewall.Rule, format GroupFormat) error {
 
 func scalar(n *yaml.Node) bool {
 	return n.Kind == yaml.ScalarNode && n.ShortTag() != "!!null" && n.Value != ""
-}
-
-// NodeFirewall writes node.yml groups as a single comma-separated selector.
-type NodeFirewall firewall.Config
-
-func (f *NodeFirewall) MarshalYAML() (any, error) {
-	// Validate first so a comma inside one name cannot turn into two groups.
-	if _, err := firewall.Compile((*firewall.Config)(f)); err != nil {
-		return nil, err
-	}
-	type rule struct {
-		Proto, Port, Peer, Groups, CIDR string `yaml:",omitempty"`
-		LocalCIDR                       string `yaml:"local_cidr,omitempty"`
-	}
-	encode := func(src []firewall.Rule) []rule {
-		dst := make([]rule, len(src))
-		for i, r := range src {
-			dst[i] = rule{
-				Proto: r.Proto, Port: r.Port, Peer: r.Peer, Groups: strings.Join(r.Groups, ","),
-				CIDR: r.CIDR, LocalCIDR: r.LocalCIDR,
-			}
-		}
-		return dst
-	}
-	return struct {
-		Inbound, Outbound []rule `yaml:",omitempty"`
-	}{Inbound: encode(f.Inbound), Outbound: encode(f.Outbound)}, nil
 }

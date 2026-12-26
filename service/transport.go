@@ -29,15 +29,6 @@ type Endpoints struct {
 	UDP, TCP []netip.AddrPort `yaml:",omitempty"`
 }
 
-const defaultUDPPort = 4242
-
-func udpListeners(port uint16) *ListenerConfig {
-	return &ListenerConfig{Endpoints: Endpoints{UDP: []netip.AddrPort{
-		netip.AddrPortFrom(netip.IPv4Unspecified(), port),
-		netip.AddrPortFrom(netip.IPv6Unspecified(), port),
-	}}}
-}
-
 // SameAddresses compares bindings in protocol order.
 func (e *Endpoints) SameAddresses(other *Endpoints) bool {
 	if e == nil || other == nil {
@@ -58,6 +49,56 @@ func (e Endpoints) List() []waysplice.Endpoint {
 	return all
 }
 
+// DefaultUDPPort is used on available address families when transport.listen is omitted.
+const DefaultUDPPort = 4242
+
+// ListenerConfig selects automatic UDP or explicit bindings. A nil listener
+// uses [DefaultUDPPort]. An empty ListenerConfig permits outbound TCP only.
+type ListenerConfig struct {
+	Automatic bool `yaml:",omitempty"`
+	Endpoints `yaml:",inline"`
+}
+
+func (l *ListenerConfig) validate() error {
+	if l != nil && l.Automatic && len(l.UDP)+len(l.TCP) > 0 {
+		return errors.New("transport.listen: automatic listeners cannot contain addresses")
+	}
+	return nil
+}
+
+// Equal compares the listener mode and explicit bindings.
+func (l *ListenerConfig) Equal(other *ListenerConfig) bool {
+	if l == nil || other == nil {
+		return l == other
+	}
+	return l.Automatic == other.Automatic && l.SameAddresses(&other.Endpoints)
+}
+
+// DialOnly reports whether the node can only initiate outbound TCP connections.
+func (l *ListenerConfig) DialOnly() bool {
+	return l != nil && !l.Automatic && len(l.UDP)+len(l.TCP) == 0
+}
+
+// SupportsUDP reports whether an entrypoint has a matching listener family.
+func (l *ListenerConfig) SupportsUDP(ip netip.Addr) bool {
+	return l == nil || l.Automatic || slices.ContainsFunc(l.UDP, func(ap netip.AddrPort) bool { return ap.Addr().Is4() == ip.Is4() })
+}
+
+// Only implicit bindings may skip an unavailable address family.
+func (l *ListenerConfig) bindings() (endpoints []waysplice.Endpoint, implicit bool) {
+	if l != nil && !l.Automatic {
+		return l.List(), false
+	}
+	var port uint16
+	if l == nil {
+		port = DefaultUDPPort
+	}
+	return []waysplice.Endpoint{
+		{Network: "udp", Address: netip.AddrPortFrom(netip.IPv4Unspecified(), port)},
+		{Network: "udp", Address: netip.AddrPortFrom(netip.IPv6Unspecified(), port)},
+	}, true
+}
+
 var tlsGroups = []tls.CurveID{
 	tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519,
 	tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.MLKEM1024,
@@ -70,11 +111,6 @@ func TLSGroups() []string {
 		names[i] = group.String()
 	}
 	return names
-}
-
-// SupportsUDP reports whether an entrypoint has a matching listener family.
-func (e Endpoints) SupportsUDP(ip netip.Addr) bool {
-	return slices.ContainsFunc(e.UDP, func(ap netip.AddrPort) bool { return ap.Addr().Is4() == ip.Is4() })
 }
 
 func (c *config) prepareTransport() error {
@@ -123,7 +159,7 @@ func (c *config) prepareTransport() error {
 		return err
 	}
 	for _, ep := range peers {
-		if ep.Network == "udp" && c.Transport.Listen != nil && !c.Transport.Listen.Automatic && !c.Transport.Listen.SupportsUDP(ep.Address.Addr()) {
+		if ep.Network == "udp" && !c.Transport.Listen.SupportsUDP(ep.Address.Addr()) {
 			return fmt.Errorf("static_peers: missing UDP listener for udp://%s", ep.Address)
 		}
 	}
@@ -170,14 +206,8 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 	} else if dialer.Control != nil {
 		opts.Transport.DialTCP = dialer.DialContext
 	}
-	listen := c.Transport.Listen
-	implicit := listen == nil || listen.Automatic
-	if listen == nil {
-		listen = udpListeners(defaultUDPPort)
-	} else if listen.Automatic {
-		listen = udpListeners(0)
-	}
-	for _, ep := range listen.List() {
+	bindings, implicit := c.Transport.Listen.bindings()
+	for _, ep := range bindings {
 		family := socketNetwork(ep.Network, ep.Address.Addr())
 		if ep.Network == "udp" {
 			pc, err := lc.ListenPacket(ctx, family, ep.Address.String())

@@ -109,8 +109,8 @@ func parseCertificate(name string, data []byte) (*x509.Certificate, error) {
 
 type deploymentCredentials struct {
 	waysplice.LocalCertificates
-	root, cluster, grant *x509.Certificate
-	identity             pki.Identity
+	rootCA, clusterCA, grantLeaf *x509.Certificate
+	identity                     pki.Identity
 }
 
 func (c *settings) loadCredentials(profile *Profile, password func() (string, error)) (deploymentCredentials, error) {
@@ -123,20 +123,36 @@ func (c *settings) loadCredentials(profile *Profile, password func() (string, er
 		}
 		defer clear(profile.Key)
 	}
-	if err := set.readChains(profile); err != nil {
+	if err := set.readMember(profile); err != nil {
 		return set, err
 	}
-	if set.root == nil {
-		return set, errors.New("missing pki.root_ca")
+	err = set.loadKey(profile.Key, password)
+	return set, err
+}
+
+func (set *deploymentCredentials) readMember(p *Profile) error {
+	if err := set.readChains(p); err != nil {
+		return err
 	}
-	if err := set.loadKey(profile.Key, password); err != nil {
-		return set, err
+	if set.rootCA == nil {
+		return errors.New("missing pki.root_ca")
 	}
-	set.identity, err = pki.ReadIdentity(set.grant)
+	member, err := pki.ReadIdentity(set.grantLeaf)
 	if err != nil {
-		return set, fmt.Errorf("pki.grant: %w", err)
+		return fmt.Errorf("pki.grant: %w", err)
 	}
-	return set, nil
+	set.identity = member
+	return nil
+}
+
+func (set *deploymentCredentials) inspectKey(data []byte) error {
+	if !keyfile.Encrypted(data) {
+		return set.loadKey(data, nil)
+	}
+	if err := pki.ValidateEncryptedKeyPEM(data); err != nil {
+		return fmt.Errorf("pki.key: %w", err)
+	}
+	return nil
 }
 
 func (set *deploymentCredentials) loadKey(data []byte, password func() (string, error)) error {
@@ -178,19 +194,19 @@ func (set *deploymentCredentials) readChains(profile *Profile) error {
 	for _, cert := range chain {
 		set.Grant = append(set.Grant, cert.Raw)
 	}
-	set.cluster, set.grant = chain[len(chain)-1], chain[0]
-	if !bytes.Equal(set.grant.RawSubjectPublicKeyInfo, set.Node.Leaf.RawSubjectPublicKeyInfo) {
+	set.clusterCA, set.grantLeaf = chain[len(chain)-1], chain[0]
+	if !bytes.Equal(set.grantLeaf.RawSubjectPublicKeyInfo, set.Node.Leaf.RawSubjectPublicKeyInfo) {
 		return errors.New("node certificate does not match grant")
 	}
 	if len(profile.Root) > 0 {
-		set.root, err = parseCertificate("pki.root_ca", profile.Root)
+		set.rootCA, err = parseCertificate("pki.root_ca", profile.Root)
 		return err
 	}
 	return nil
 }
 
 func (set *deploymentCredentials) checkClusterCA() error {
-	if err := set.cluster.CheckSignatureFrom(set.root); err != nil {
+	if err := set.clusterCA.CheckSignatureFrom(set.rootCA); err != nil {
 		return fmt.Errorf("cluster CA signature: %w", err)
 	}
 	return nil

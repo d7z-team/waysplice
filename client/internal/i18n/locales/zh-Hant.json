@@ -427,6 +427,7 @@
   "limit.probe": "電路探測回應超出上限（%s 位元組）",
   "limit.vpn": "VPN 控制訊息超出上限（%s 位元組）",
   "listen.bound": "實際監聽",
+  "listen.default": "預設 UDP 連接埠 %d",
   "listen.explicit": "指定監聽位址",
   "listen.family": "同一協定和位址族只能監聽一個位址。",
   "listen.outbound": "僅主動連線 TCP",

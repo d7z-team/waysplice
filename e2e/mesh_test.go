@@ -142,7 +142,8 @@ func (l *lab) addUnderlay(h *host, segment, physical, via, transport string, pub
 		require.NoError(l.t, err)
 		var input net.PacketConn = pc
 		if *sharedPorts {
-			share := portshare.NewUDP(pc)
+			share, err := portshare.NewUDP(pc, "")
+			require.NoError(l.t, err)
 			l.t.Cleanup(func() { share.Close() })
 			input = share.Mesh()
 		} else {
@@ -162,7 +163,8 @@ func (l *lab) addUnderlay(h *host, segment, physical, via, transport string, pub
 		require.NoError(l.t, err)
 		var input net.Listener = listener
 		if *sharedPorts {
-			share := portshare.NewTCP(listener)
+			share, err := portshare.NewTCP(listener, "")
+			require.NoError(l.t, err)
 			l.t.Cleanup(func() { share.Close() })
 			input = share.Mesh()
 		} else {

@@ -427,6 +427,7 @@
   "limit.probe": "경로 탐색 응답 크기 제한 초과 (%s바이트)",
   "limit.vpn": "VPN 제어 메시지 크기 제한 초과 (%s바이트)",
   "listen.bound": "실제 수신 주소",
+  "listen.default": "기본 UDP 포트 %d",
   "listen.explicit": "수신 주소 지정",
   "listen.family": "프로토콜과 주소 체계별로 한 주소만 지정하세요.",
   "listen.outbound": "발신 TCP만",
