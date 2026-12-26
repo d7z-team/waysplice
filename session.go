@@ -102,8 +102,7 @@ type session struct {
 	q                             *quic.Conn
 	mux                           *yamux.Session
 	closed                        atomic.Bool
-	healthMu                      sync.Mutex
-	rtt, jitter                   time.Duration
+	rtt, jitter                   time.Duration // Probe samples and health are protected by n.mu.
 	failures                      int
 	loss                          float64
 	sent, lost                    uint64
@@ -336,7 +335,7 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	paths := n.peers[s.peer]
 	firstPath := paths == nil
 	if firstPath {
-		paths = &peerPaths{lastCanary: s.registeredAt}
+		paths = &peerPaths{active: s, lastAlternateProbe: s.registeredAt}
 	}
 	reuse, replaced := paths.matchSessionLocked(s)
 	if reuse != nil {

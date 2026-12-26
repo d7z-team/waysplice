@@ -512,7 +512,7 @@ func TestParallelCircuitFailover(t *testing.T) {
 	s := a.preferredSession(b.id, false)
 	require.NotNil(t, s)
 	path := slices.Clone(s.path)
-	require.ErrorIs(t, a.startCircuit(path), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(path, false), ErrPathPolicy)
 	require.NoError(t, a.SetPeerPathPolicy(path[1], Blocked))
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
 	next := a.preferredSession(b.id, false)

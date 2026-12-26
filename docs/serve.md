@@ -99,14 +99,14 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
 | 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。 |
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
-| 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
+| 路径与邻居 | `direct_paths`、`relay_paths` 统计已建路径，包含备用和试用路径。`direct_neighbors` 按直连成员去重。 |
 | 分组与规则 | `node.Groups` 为本机分组，无组时省略。`node.Firewall` 下的 `inbound_rules`、`outbound_rules`、`forward_rules` 为规则数，`active_flows` 为跟踪流数。 |
 | 出站权限 | `node.Firewall.default_outbound` 为真时显示 `outbound=allow (default)`。`outbound=0` 表示显式空列表，拒绝新出站。 |
 | 排队 | `traffic.Queued` 是等待发送或发现的包数，不含在途包。 |
 | 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和候选 `gateway`。[自动选路](addressing.md#自动选路)时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
-| 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
+| 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 包括在建和已建的中转电路。 |
 
 已有路径时，分别查看两端在一次业务请求前后的计数变化。
 
@@ -120,7 +120,7 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 方法和路径 | 含义 |
 | --- | --- |
 | `GET /status` | [节点状态](#读取状态)和实际转发端口。加 `?ip=10.13.0.8` 获取 `destination` 诊断结果。 |
-| `GET /paths` | 已建路径数组。`Active` 标记每个成员的首选路径，`RTT`、`Jitter` 单位为纳秒。中继路径的 `Circuit` 依次列出本机、中继和对端的成员 ID。 |
+| `GET /paths` | 已建路径数组。`Active` 标记每个成员的[首选路径](#自动发现与中继)。`RTT`、`Jitter` 分别为端到端探测的平滑往返时间和抖动，单位为纳秒，首次探测成功前为零。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
 | `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
 
@@ -153,9 +153,12 @@ static_peers:
 
 A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H 发现 B，再尝试直连。两端经 UDP 连接 H 时，H 可分别报告它看到的源地址和端口，供双方通过签名介绍交换并打洞。
 
-若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。要允许回退，在 H 上设置 `relay: true`。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
+要让 H 提供中继，在 H 上设置 `relay: true`，已运行的节点须[重启](serve-config.md#配置生效范围)。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
 
-如果 A 和 B 之间应当始终经中继，在两端的 `path_policy.peers` 里对彼此设为 `relay-only`，并保留各自到 H 的直连。同一个成员如果还是本机的静态入口，禁止直连也会切断经该邻居访问其他成员的路径。[路径策略配置](serve-config.md#路径策略)
+- A 和 B 保持默认的 `auto`，直连失败时可经 H 中转。有业务流量时，即使直连可用，也可能切换到持续更快的中继。[切换条件](serve-config.md#路径策略)
+- 若 A 和 B 必须经中继，在两端的 `path_policy.peers` 中对彼此设为 `relay-only`，保留各自到 H 的直连。对静态入口禁用直连会切断经该入口建立的路径。
+
+两端独立选路。验证时保持 A、B 间有业务流量，在 A 上用 B 的主地址执行 `waysplice status --ip 10.13.0.8 --json`。查询只读取快照。`destination.preferred_path.Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看本机、中继和对端的成员 ID。
 
 ### 排查 NAT 直连
 
@@ -164,9 +167,7 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 - `Source=session`、`Decision=accepted`、`Transport=udp` 的 `Endpoint` 是 H 看到的 UDP 源地址和端口。
 - `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员最近签名通告的候选端点。通告可能晚于建链到达。
 
-成员按报告邻居和地址族保留最近的有效映射。一分钟未收到更新，生成新介绍时就会跳过该映射。若持续缺少公网映射，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。
-
-在 A 上向 B 发起业务请求，再在 A 上查询 B 的主地址。查看 `destination.preferred_path`，`Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看经过的中继。
+若持续缺少公网映射，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。一分钟未收到更新的映射会从新介绍中省略。若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。
 
 ### 跟踪中继路径
 

@@ -142,6 +142,48 @@ func TestHealthSwitchesTransportAndRecovers(t *testing.T) {
 	}), "TCP fallback should still be healthy after UDP becomes preferred")
 }
 
+func TestChaosFasterRelayAndWithdrawal(t *testing.T) {
+	l := newLab(t)
+	a := l.host("wan", "192.0.2.1", "", "udp", true)
+	b := l.host("wan", "192.0.2.2", "", "udp", true)
+	c := l.host("wan", "192.0.2.3", "", "udp", true)
+	l.top.Automatic = true
+	for _, h := range l.hosts {
+		l.top.Members[h.index].Transit = true
+		h.options.DialTimeout = 3 * time.Second
+		h.options.Probe.Interval = 250 * time.Millisecond
+	}
+	left := l.top.Members[a.index].Endpoints[0].Address
+	middle := l.top.Members[b.index].Endpoints[0].Address
+	l.net.disturb(func(d datagram) disturbance {
+		switch {
+		case d.from != middle && d.to != middle:
+			return disturbance{delay: 50 * time.Millisecond}
+		case d.from == left || d.to == left:
+			return disturbance{delay: 5 * time.Millisecond}
+		default:
+			return disturbance{delay: 1500 * time.Microsecond}
+		}
+	})
+	l.start()
+	l.connect(a, b, "udp")
+	l.connect(c, b, "udp")
+	l.connect(a, c, "udp")
+	client, server := tcpPair(t, l.business(a), l.business(c), c.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+	require.Equal(t, []waysplice.PeerID{a.node.ID(), b.node.ID(), c.node.ID()}, waitPath(t, a, c, "relay").Circuit)
+	waitPath(t, c, a, "relay")
+	require.Equal(t, 1, b.node.RelayStatus().TransitCircuits)
+	receipt(t, client, server, 1)
+
+	l.top.Members[b.index].Transit = false
+	require.NoError(t, b.node.ApplyTopology(t.Context(), l.top))
+	waitPath(t, a, c, "udp")
+	waitPath(t, c, a, "udp")
+	receipt(t, client, server, 2)
+	require.Zero(t, b.node.RelayStatus().TransitCircuits)
+}
+
 func TestChaosFailoverAndReload(t *testing.T) {
 	extended(t)
 	l := newLab(t)

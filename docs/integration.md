@@ -93,7 +93,7 @@ return service.Check(ctx, "", opts)
 | --- | --- |
 | 证书或公钥 | 通过 `Auth.CheckChain` 检查链，策略变动后调用 `Revalidate`。[撤权示例](#热加载与宿主授权) |
 | 邻接、中继、VIP 与下游前缀 | `ApplyTopology` 替换完整视图。删除成员条目收回其静态权限，有效集群授权仍可允许该成员使用主地址。 |
-| 成员路径 | `ApplyPathPolicy` 按主地址配置，`SetPeerPathPolicy` 按公钥附加限制。冲突路径关闭。[选路](#选择直连或中继) |
+| 成员路径 | 按主地址和公钥限制[直连与中继](#选择直连或中继)。收紧策略会关闭不再获准的路径。 |
 | 业务包 | [`Options.Firewall`](#按分组放行) 过滤本机与下游流量。`Options.InboundPolicy` 可按认证成员、源和目的地址逐包收紧入站授权。 |
 | 物理地址披露 | `Transport.HideEndpoints` 让签名介绍省略端点。`AllowAdvertiseEndpoint` 可按来源筛选，直连邻居仍能看到实际地址。 |
 | 主动联系的地址 | `Transport.AllowOutboundEndpoint` 过滤拨号、备线探测和打洞。显式直拨被拒返回 `ErrPathPolicy`，已有会话受成员路径策略约束。 |
@@ -197,9 +197,13 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 选择直连或中继
 
-用 `Options.PathPolicy` 配置[默认方式和主地址例外](serve-config.md#路径策略)，用 `ApplyPathPolicy` 在线替换。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 清除附加限制。使用 `RelayOnly` 时须允许直连中继本身。
+`Options.PathPolicy` 控制到目标成员的[连接方式](serve-config.md#路径策略)。`Auto` 允许按端到端探测结果切换，`DirectOnly` 限定直连，`RelayOnly` 限定中继。使用中继时仍须允许直连相邻的中继节点。
 
-用 `PeerPathPolicy` 查询生效模式。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。`PreferredPath(peerID)` 给出当前首选直连地址 `Endpoint` 或中继路径 `Circuit`。节点按健康度和地址授权逐包选路，实际结果见 [`ObserveTransmit`](#ip-收发与网关)。[排查 NAT 直连](serve.md#排查-nat-直连)
+中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
+
+- `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
+- `PeerPathPolicy` 返回配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
+- `PreferredPath(peerID)` 与 `Paths()` 中的 `Active` 标记都表示当前首选路径。发送时逐包核对地址授权，实际提交路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
 
@@ -218,13 +222,9 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。上例普通邻居上限 16，骨干设为 0，仅受总量约束。Go 节点默认只限总量，`service` 另设[每邻居上限](serve-config.md#连接与带宽上限)。
 
-本机 IP 发送和中继共享 `Member.BytesPerSecond`。`RelayWeights` 按直接邻居分配份额，默认权重为 1。同一骨干后的成员共享其份额。用 `RelayStatus()` 查各邻居占用和拒绝数。
+本机 IP 发送和中继共享 `Member.BytesPerSecond`。`RelayWeights` 按入站邻居分配份额，默认权重为 1。同一骨干后的成员共享其份额。`RelayStatus()` 按邻居统计当前入站电路数，按原因统计本机累计拒绝数。
 
-维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。[中继示例](../examples/relay/main.go)
-
-### 让节点通过已连接的邻居提供中继
-
-在显式拓扑中给中继设置 `Transit` 和 `Restricted`，以双向 `Links` 限定直连邻居。在中继的视图中配置邻居端点，接收方也须允许该连接。若要隐藏中继端点，设置 `Transport.HideEndpoints` 并从其他成员的拓扑中省略该中继的物理地址。旧介绍可能缓存至到期。
+维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。
 
 ## IP 收发与网关
 
@@ -257,7 +257,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 直接调用 `waysplicetun.Open` 时，宿主负责保留[物理出口](serve.md#物理出口与断线恢复)。[Linux](serve.md#linux-主机与站点网关) 的 `PolicyMark` 非零时须指定独立的 `RouteTable`，给外层套接字设置相同的 mark。[macOS](serve.md#macos-原生-tun) 留空 `Name`。[Windows](serve.md#windows-原生-tun) 需提供 `wintun.dll`。
 
-用 `node.LinkMTU(0)` 取受 `Options.MaxIPSize` 限制的默认 MTU，`RecommendedMTU` 估算指定路径的 MTU。
+用 `node.LinkMTU(0)` 取受 `Options.MaxIPSize` 限制的默认 MTU。`RecommendedMTU(peerID, ipv6, limit)` 按该成员的首选路径估算 MTU，尚未建链时只考虑本机限制。
 
 将 `Network.DialContext` 赋给 `http.Transport.DialContext` 时，使用具体 IP 和端口。拨号 context 只约束建连，另设 `http.Client.Timeout` 限制整个请求。
 

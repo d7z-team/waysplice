@@ -2,12 +2,14 @@ package waysplice
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"net/netip"
 	"slices"
 	"sync"
+	"time"
 )
 
 const (
@@ -155,6 +157,92 @@ func (p *topologyView) relayDistances(source, target PeerID) map[PeerID]int {
 	return distance
 }
 
+const relayTrialInterval = time.Minute
+
+// Keep outage recovery independent of the rate limit on speculative circuits.
+func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerID, fallback bool) {
+	paths := n.peers[target]
+	if paths == nil || !n.peerPathModeLocked(target).allowsRelay() {
+		return nil, false
+	}
+	pair := n.pathCandidatesLocked(paths, false, nil)
+	direct, relay := pair.direct, pair.relay
+	automatic := n.policy.Load().automatic
+	if direct == nil || direct.failures > 0 {
+		if relay == nil {
+			return nil, true
+		}
+		// Explicit topologies can maintain a second independent circuit.
+		backup := !automatic && !slices.ContainsFunc(paths.sessions, func(s *session) bool {
+			return s != relay && s.kind == "relay" && !s.closed.Load() && n.sessionAllowedLocked(s)
+		})
+		return nil, backup
+	}
+
+	// Both endpoints observe IP traffic. Elect one initiator for the
+	// bidirectional circuit, then rotate first hops after failed trials.
+	margin := relayMargin(direct.rtt)
+	if relay != nil || comparePeer(n.id, target) >= 0 || direct.rtt <= margin ||
+		now.Before(paths.nextRelayTrial) || n.sessionCount >= n.o.MaxSessions {
+		return nil, false
+	}
+	if !slices.ContainsFunc(paths.sessions, func(s *session) bool {
+		return s.lastTraffic.After(s.registeredAt) && now.Sub(s.lastTraffic) < time.Minute
+	}) {
+		return nil, false
+	}
+
+	// Resume after the last peer in the current RTT order, wrapping to the fastest.
+	previous := n.preferredSessionLocked(n.peers[paths.lastTrialHop], true, nil)
+	compare := func(a, b *session) int {
+		return cmp.Or(cmp.Compare(a.rtt, b.rtt), comparePeer(a.peer, b.peer))
+	}
+	var fastest, next *session
+	for via, neighbor := range n.peers {
+		if via == target {
+			continue
+		}
+		first := n.preferredSessionLocked(neighbor, true, nil)
+		if first == nil || first.failures > 0 || first.rtt == 0 || direct.rtt-first.rtt < margin {
+			continue
+		}
+		if !automatic && !n.circuitAllowedLocked([]PeerID{n.id, via, target}) {
+			continue
+		}
+		if fastest == nil || compare(first, fastest) < 0 {
+			fastest = first
+		}
+		if previous != nil && compare(first, previous) > 0 && (next == nil || compare(first, next) < 0) {
+			next = first
+		}
+	}
+	next = cmp.Or(next, fastest)
+	if next == nil {
+		return nil, false
+	}
+	paths.lastTrialHop = next.peer
+	paths.nextRelayTrial = now.Add(relayTrialInterval)
+	return []PeerID{n.id, next.peer, target}, false
+}
+
+// Allow time to compare both directions and retain a trial carrying return
+// traffic, even when the local endpoint still prefers the direct path.
+func (n *Node) retireTrialLocked(paths *peerPaths, s *session, now time.Time) bool {
+	if s.lease == nil || !s.lease.trial {
+		return false
+	}
+	idle := now.Sub(s.lastTraffic)
+	if idle < pathHoldDown || idle/5 < n.o.Probe.Interval || paths.active == s && idle < time.Minute {
+		return false
+	}
+	direct := n.preferredSessionLocked(paths, true, nil)
+	if direct == nil || direct.rtt == 0 || direct.failures > 0 {
+		return false
+	}
+	paths.nextRelayTrial = now.Add(relayTrialInterval)
+	return true
+}
+
 func (n *Node) dialRelay(target PeerID, attempts int) error {
 	n.mu.Lock()
 	p := n.policy.Load()
@@ -171,7 +259,7 @@ func (n *Node) dialRelay(target PeerID, attempts int) error {
 		if len(path) < 3 {
 			return ErrPeerUnavailable
 		}
-		return n.startCircuit(path)
+		return n.startCircuit(path, false)
 	}
 	distance := p.relayDistances(n.id, target)
 	if distance == nil {
@@ -219,7 +307,7 @@ func (n *Node) dialRelay(target PeerID, attempts int) error {
 			continue
 		}
 		attempts--
-		last = n.startCircuit(path)
+		last = n.startCircuit(path, false)
 		if last == nil {
 			n.mu.Lock()
 			if n.routeCursors[target] == cursor {

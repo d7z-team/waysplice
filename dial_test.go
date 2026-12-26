@@ -243,10 +243,7 @@ func TestOutboundEndpointPolicyWithRelay(t *testing.T) {
 	before := len(b.queries)
 	b.mu.Unlock()
 	allowTCP.Store(true)
-	a.mu.Lock()
-	a.peers[b.ID()].lastCanary = time.Time{}
-	a.mu.Unlock()
-	a.probeAlternatePaths(a.preferredSession(b.ID(), false), 0)
+	a.probeAlternatePaths(b.ID())
 	b.mu.Lock()
 	after := len(b.queries)
 	b.mu.Unlock()

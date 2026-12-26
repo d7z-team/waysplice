@@ -13,7 +13,8 @@ import (
 )
 
 // PathStatus describes one established path to Peer. Active marks the preferred
-// general-purpose path. QUIC counters are populated for UDP paths.
+// path for general traffic. See TransmitResult for the path used by a packet.
+// QUIC counters are populated for UDP paths.
 type PathStatus struct {
 	Addresses                   pki.Addresses
 	NodeSerial, LocalNodeSerial string
@@ -33,7 +34,8 @@ type PathStatus struct {
 	// Endpoint is the physical peer address for a direct path. It is zero for a relay.
 	Endpoint netip.AddrPort
 	// Circuit lists the local endpoint, intermediate relays and peer on a relayed path.
-	Circuit     []PeerID
+	Circuit []PeerID
+	// RTT and Jitter are smoothed end-to-end measurements, zero until the first successful probe.
 	RTT, Jitter time.Duration
 	Failures    int
 	// RemoteIPLimit is the peer's authenticated receive ceiling for complete IP packets.
@@ -126,19 +128,15 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		Peer:      s.peer, Instance: s.instance, Active: active,
 		Groups:    slices.Clone(s.remoteIdentity.Groups),
 		Transport: s.kind, Endpoint: s.remoteEndpoint(), Circuit: slices.Clone(s.path),
+		RTT: s.rtt, Jitter: s.jitter, Failures: s.failures,
 		RemoteIPLimit: s.remoteIPLimit, DatagramSize: s.budget.Load(), StreamFallbacks: s.overflow.Load(),
 		ALPN: s.state.NegotiatedProtocol, TLSGroup: s.state.CurveID, TLSVersion: s.state.Version,
 		AuthorizedUntil: s.until, GrantExpires: s.remoteGrant[0].NotAfter,
 		NodeSerial: s.serials.node, LocalNodeSerial: s.serials.localNode,
 		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
 	}
-	s.healthMu.Lock()
-	st.RTT, st.Jitter, st.Failures = s.rtt, s.jitter, s.failures
-	s.healthMu.Unlock()
 	if s.q != nil {
 		q := s.q.ConnectionStats()
-		st.RTT = q.SmoothedRTT
-		st.Jitter = q.MeanDeviation
 		st.QUICBytesSent, st.QUICBytesReceived = q.BytesSent, q.BytesReceived
 		st.QUICPacketsLost, st.QUICPacketsSent, st.CongestionWindow = q.PacketsLost, q.PacketsSent, q.CongestionWindow
 	}

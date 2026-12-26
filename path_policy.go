@@ -12,8 +12,9 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-// PathMode limits which paths the local node may use for a peer. Auto permits
-// direct and relayed paths within the current topology.
+// PathMode limits which paths the local node may use for a peer.
+// Auto allows direct and relayed paths and can switch between them
+// based on end-to-end probes. Member.Transit controls relaying for others.
 type PathMode uint8
 
 const (
@@ -282,7 +283,7 @@ func (n *Node) prunePaths() {
 		var authorized bool
 		for _, s := range slices.Backward(paths.sessions) {
 			authorized = authorized || now.Before(s.until)
-			if n.sessionAllowedLocked(s) {
+			if n.sessionAllowedLocked(s) && !n.retireTrialLocked(paths, s, now) {
 				continue
 			}
 			if s.q != nil && !s.transportAllowedLocked() {

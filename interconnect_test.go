@@ -233,10 +233,7 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 		}
 	}()
 	primary := a.preferredSession(b.id, false)
-	a.mu.Lock()
-	a.peers[b.id].lastCanary = time.Time{}
-	a.mu.Unlock()
-	a.probeAlternatePaths(primary, 0)
+	a.probeAlternatePaths(b.id)
 	a.mu.Lock()
 	sessions := slices.Clone(a.peers[b.id].sessions)
 	a.mu.Unlock()
@@ -247,12 +244,12 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	port, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}, ObserveTransmit: func(r TransmitResult) { sent <- r }})
 	require.NoError(t, err)
 	setRTTs := func(primary, backup time.Duration) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
 		for i, rtt := range []time.Duration{primary, backup} {
 			s := sessions[i]
-			s.healthMu.Lock()
 			s.rtt = rtt * time.Millisecond
 			s.jitter = 0
-			s.healthMu.Unlock()
 		}
 	}
 	send := func(dst netip.Addr) netip.AddrPort {
@@ -306,11 +303,7 @@ func TestInboundTCPCanaryAndExplicitDial(t *testing.T) {
 	_, err := a.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return b.preferredSession(a.id, true) != nil }, time.Second, time.Millisecond)
-	s := b.preferredSession(a.id, true)
-	b.mu.Lock()
-	b.peers[a.id].lastCanary = time.Time{}
-	b.mu.Unlock()
-	b.probeAlternatePaths(s, 0)
+	b.probeAlternatePaths(a.id)
 	require.Len(t, b.Paths(), 1)
 	id, err := b.ConnectEndpoint(t.Context(), f.cfg.Members[0].Endpoints[0])
 	require.NoError(t, err)
@@ -467,9 +460,9 @@ func TestProbeFailureThresholdAfterRecovery(t *testing.T) {
 	f.sockets[0].drop.Store(true)
 	checkFailures(1)
 	require.Eventually(t, func() bool { return len(a.Paths()) == 0 }, 4*time.Second, 5*time.Millisecond)
-	s.healthMu.Lock()
+	a.mu.Lock()
 	failures := s.failures
-	s.healthMu.Unlock()
+	a.mu.Unlock()
 	require.Equal(t, 2, failures)
 }
 

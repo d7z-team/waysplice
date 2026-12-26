@@ -104,7 +104,7 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 身份叶允许的扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识、CRL 分发点、AIA 和 `noRevAvail`。[身份验证](../pki/pki.go)
 
-授权叶必须含 IPv4 和原生 IPv6 两个主地址，网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。对接外部签发系统时核对[扩展编码与校验规则](develop/mesh.md#证书扩展编码)。
+授权叶的 SAN 中须有 IPv4 和原生 IPv6 主地址各一个，顺序任意。网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。[Mesh 扩展编码](develop/mesh.md#证书扩展编码)
 
 ## 签名对象 API
 

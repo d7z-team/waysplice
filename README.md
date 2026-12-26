@@ -32,7 +32,7 @@ The [stateful firewall](docs/serve-config.md#防火墙) allows local outbound tr
 The guides are in Chinese. Run `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 - [CLI](docs/cli.md) · [YAML configuration](docs/serve-config.md) · [Local HTTP API](docs/serve.md#unix-http-api)
-- [Addressing and routing](docs/addressing.md) · [Firewall](docs/serve-config.md#防火墙) · [Shared TCP and UDP listeners](docs/portshare.md)
+- [Addressing and routing](docs/addressing.md) · [NAT traversal and relays](docs/serve.md#自动发现与中继) · [Shared TCP and UDP listeners](docs/portshare.md)
 - [Single-file YAML](docs/serve-config.md#单文件配置) · [Client exports and backups](docs/client.md#导出配置) · [Node credentials](docs/pki.md). Full configurations and workspace backups can contain plaintext node keys.
 
 ## Examples

@@ -380,7 +380,9 @@ func (n *Node) forwardLookup(ctx context.Context, q query, firstHop signedIntrod
 	}
 	var neighbors []*session
 	for id, paths := range n.peers {
-		if slices.Contains(q.Visited, id) {
+		// A route request needs at least one transit hop. Only the origin
+		// skips the direct destination, including when that link is failing.
+		if slices.Contains(q.Visited, id) || q.Route && len(q.Visited) == 1 && id == *q.Target {
 			continue
 		}
 		if s := n.preferredSessionLocked(paths, true, nil); s != nil {

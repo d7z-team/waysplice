@@ -72,7 +72,8 @@ func (m Member) Clone() Member {
 
 // Topology is the host-approved local view.
 type Topology struct {
-	// Automatic enables neighbor-based circuit discovery and signed service advertisements.
+	// Automatic discovers circuits through authenticated neighbors and imports
+	// signed service advertisements. PathPolicy limits which paths may be used.
 	Automatic bool `json:"automatic,omitempty"`
 	// AcceptRoutes selects the downstream prefixes imported by this node.
 	AcceptRoutes ImportedRoutes `json:"acceptRoutes,omitempty"`

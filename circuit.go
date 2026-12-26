@@ -71,6 +71,7 @@ type circuitLease struct {
 	ends    []net.Conn // streams owned by this reservation, protected by n.mu
 	inbound PeerID
 	transit bool
+	trial   bool // Only the initiating endpoint retires an exploratory circuit.
 	ready   bool // Both transit legs are established, protected by n.mu.
 }
 
@@ -81,6 +82,17 @@ func (l *circuitLease) reserve() bool {
 	l.ctx = n.ctx
 	if !l.allowedLocked() {
 		return false
+	}
+	if l.trial {
+		target := l.path[len(l.path)-1]
+		if n.peerPathModeLocked(target) != Auto || n.preferredSessionLocked(n.peers[target], true, nil) == nil {
+			return false
+		}
+		for other := range n.circuits {
+			if !other.transit && (other.path[0] == target || other.path[len(other.path)-1] == target) {
+				return false
+			}
+		}
 	}
 	if l.transit && n.relay.Draining {
 		n.relay.RejectedDraining++
@@ -248,8 +260,8 @@ func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID) (net.Conn, 
 	return c, nil
 }
 
-func (n *Node) startCircuit(path []PeerID) error {
-	l := &circuitLease{n: n, path: path}
+func (n *Node) startCircuit(path []PeerID, trial bool) error {
+	l := &circuitLease{n: n, path: path, trial: trial}
 	if len(path) == 0 || path[0] != n.id || !l.reserve() {
 		return ErrPathPolicy
 	}

@@ -127,7 +127,7 @@ func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*sess
 	return s, err
 }
 
-// Only the final selection before submission records the general-purpose path.
+// A packet-specific authorization fallback must not become the general preference.
 func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*session, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

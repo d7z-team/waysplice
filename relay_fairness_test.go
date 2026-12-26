@@ -313,9 +313,9 @@ func measureRelayLoad(t *testing.T, sessions []*session, flows []*trafficFlow) {
 	closed := 0
 	for _, s := range sessions {
 		if s.closed.Load() {
-			s.healthMu.Lock()
+			s.n.mu.Lock()
 			t.Logf("closed circuit %s -> %s failures %d rtt %s", s.n.id, s.peer, s.failures, s.rtt)
-			s.healthMu.Unlock()
+			s.n.mu.Unlock()
 			closed++
 		}
 	}

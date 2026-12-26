@@ -2,6 +2,7 @@ package waysplice
 
 import (
 	"crypto/rand"
+	"errors"
 	"slices"
 	"time"
 )
@@ -110,45 +111,163 @@ func (n *Node) probeSession(s *session) {
 	at := time.Now()
 	b, err := s.request(s.ctx, opPing, nonce[:], 8)
 	rtt := time.Since(at)
-	s.healthMu.Lock()
+	var sent, lost uint64
 	if s.q != nil {
 		q := s.q.ConnectionStats()
-		if q.PacketsSent > s.sent {
-			var lost uint64
-			if q.PacketsLost > s.lost {
-				lost = q.PacketsLost - s.lost
-			}
-			sample := min(1.0, float64(lost)/float64(q.PacketsSent-s.sent))
-			s.loss = (s.loss + sample) / 2
-		}
-		s.sent, s.lost = q.PacketsSent, q.PacketsLost
+		sent, lost = q.PacketsSent, q.PacketsLost
 	}
+	n.mu.Lock()
+	if !n.usableLocked(s) {
+		n.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if sent > s.sent {
+		var loss float64
+		if lost > s.lost {
+			loss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
+		}
+		s.loss = (s.loss + loss) / 2
+	}
+	s.sent, s.lost = sent, lost
 	if err != nil || !slices.Equal(b, nonce[:]) {
 		s.failures++
 	} else {
 		s.failures = 0
+		s.lastAlive = now
 		if s.rtt != 0 {
 			s.jitter = (3*s.jitter + (rtt - s.rtt).Abs()) / 4
 			s.rtt = (3*s.rtt + rtt) / 4
 		} else {
 			s.rtt = rtt
 		}
+		if c, ok := n.conflicts[s.peer]; ok && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
+			c.confirmedAt = now
+			n.conflicts[s.peer] = c
+		}
+	}
+	paths := n.peers[s.peer]
+	if len(paths.sessions) > 1 {
+		paths.recordProbe(n.pathCandidatesLocked(paths, false, nil), s, rtt)
 	}
 	failures := s.failures
-	s.healthMu.Unlock()
+	n.mu.Unlock()
 	if failures >= n.o.Probe.FailureThreshold {
 		s.close()
 		return
 	}
 	if failures == 0 {
-		n.mu.Lock()
-		s.lastAlive = time.Now()
-		if c, ok := n.conflicts[s.peer]; ok && c.confirmedAt.IsZero() && !at.Before(c.since) && s.lastAlive.Before(c.confirmBy) && n.usableLocked(s) && c.keep == s.instance {
-			c.confirmedAt = s.lastAlive
-			n.conflicts[s.peer] = c
-		}
-		n.mu.Unlock()
 		n.exchangeAdvert(s)
 	}
-	n.tryTask(n.alternateProbeSlots, func() { n.probeAlternatePaths(s, failures) })
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now = time.Now()
+	elapsed := now.Sub(paths.lastAlternateProbe)
+	// Compare by division so very long configured intervals cannot overflow.
+	due := elapsed >= 5*time.Second && elapsed/5 >= n.o.Probe.Interval
+	if failures == 1 {
+		due = elapsed >= n.o.Probe.Interval
+	}
+	if !due || !n.usableLocked(s) {
+		return
+	}
+	if n.tryTaskLocked(n.alternateProbeSlots, func() { n.probeAlternatePaths(s.peer) }) {
+		paths.lastAlternateProbe = now
+	}
+}
+
+func (n *Node) probeAlternatePaths(peer PeerID) {
+	n.mu.Lock()
+	paths := n.peers[peer]
+	if paths == nil {
+		n.mu.Unlock()
+		return
+	}
+	start := paths.nextEndpoint
+	allowDirect := n.peerPathModeLocked(peer).allowsDirect()
+	var eps []Endpoint
+	if allowDirect {
+		eps = n.endpointsLocked(peer)
+	}
+	direct := n.preferredSessionLocked(paths, true, nil)
+	failed := direct != nil && direct.failures > 0
+	n.mu.Unlock()
+
+	// A healthy inbound TCP connection already reaches this address. A
+	// reverse dial to the sole listener in its family adds no alternate IP.
+	tcpCandidates := 0
+	if direct != nil && !failed && direct.kind == "tcp" && !direct.outgoing {
+		for _, ep := range eps {
+			if ep.Network == "tcp" && ep.Address.Addr().BitLen() == direct.endpoint.Addr().BitLen() {
+				tcpCandidates++
+			}
+		}
+	}
+	var hadCandidate bool
+	for i := range eps {
+		index := (start + i) % len(eps)
+		ep := eps[index]
+		if tcpCandidates == 1 && ep.Network == "tcp" && ep.Address.Addr() == direct.endpoint.Addr() {
+			continue
+		}
+		if ep.Network == "udp" && n.transports[ep.Address.Addr().Is6()] == nil {
+			continue
+		}
+		n.mu.Lock()
+		matched, outgoing := n.directEndpointLocked(peer, ep, false)
+		if matched != nil || !failed && outgoing >= maxDirectPerFamily {
+			n.mu.Unlock()
+			continue
+		}
+		paths.nextEndpoint = (index + 1) % len(eps)
+		n.mu.Unlock()
+		hadCandidate = true
+		_, err := n.dialEndpoint(n.ctx, peer, ep, false)
+		if err == errOutboundEndpointDenied {
+			continue
+		}
+		if ep.Network == "udp" && err != nil && !errors.Is(err, ErrPathPolicy) {
+			n.retryUDPAfterRendezvous(peer, ep, eps)
+		}
+		break
+	}
+	if !hadCandidate && allowDirect && direct == nil {
+		_, _ = n.dialDirect(n.ctx, peer)
+	}
+	n.mu.Lock()
+	trial, fallback := n.alternateRelayLocked(peer, time.Now())
+	n.mu.Unlock()
+	if trial != nil {
+		_ = n.startCircuit(trial, true)
+	} else if fallback {
+		_ = n.dialRelay(peer, 1)
+	}
+}
+
+// Prefer a newly learned NAT mapping. The failed endpoint may also work once
+// both peers have opened their UDP filters.
+func (n *Node) retryUDPAfterRendezvous(peer PeerID, failed Endpoint, previous []Endpoint) {
+	if !n.rendezvous(n.ctx, peer).answered {
+		return
+	}
+	n.mu.Lock()
+	updated := n.endpointsLocked(peer)
+	n.mu.Unlock()
+	var retry Endpoint
+	for _, ep := range updated {
+		if n.outboundUDP(ep) == nil {
+			continue
+		}
+		if !slices.Contains(previous, ep) {
+			retry = ep
+			break
+		}
+		if ep == failed {
+			retry = ep
+		}
+	}
+	if retry.Valid() {
+		_, _ = n.dialEndpoint(n.ctx, peer, retry, false)
+	}
 }
