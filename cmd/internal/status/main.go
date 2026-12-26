@@ -34,9 +34,13 @@ func formatStatus(s localapi.Snapshot) string {
 	if t := s.Traffic; t.PeerQueueDrops != 0 || t.DiscoveryQueueDrops != 0 {
 		fmt.Fprintf(&b, "Queue drops: %d peer, %d discovery\n", t.PeerQueueDrops, t.DiscoveryQueueDrops)
 	}
-	if f := s.Node.Firewall; f != nil {
-		fmt.Fprintf(&b, "Firewall: %d inbound rules, %d outbound rules, %d active flows\nDropped: %d inbound, %d outbound\n", f.InboundRules, f.OutboundRules, f.ActiveFlows, f.DroppedInbound, f.DroppedOutbound)
+	f := s.Node.Firewall
+	outbound := fmt.Sprint(f.OutboundRules)
+	if f.DefaultOutbound {
+		outbound = "allow (default)"
 	}
+	fmt.Fprintf(&b, "Firewall: inbound=%d outbound=%s forward=%d active_flows=%d\n", f.InboundRules, outbound, f.ForwardRules, f.ActiveFlows)
+	fmt.Fprintf(&b, "Dropped: %d inbound, %d outbound, %d forward\n", f.DroppedInbound, f.DroppedOutbound, f.DroppedForward)
 	for _, f := range s.Forwards {
 		fmt.Fprintf(&b, "Forward %s %s: %s -> %s\n", f.Direction, f.Protocol, f.Listen, f.Target)
 	}

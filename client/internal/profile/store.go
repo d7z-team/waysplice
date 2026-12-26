@@ -36,7 +36,6 @@ type settings[Paths, Filter any] struct {
 		Imports               *waysplice.ImportedRoutes `yaml:",omitempty"`
 		PathPolicy            Paths                     `yaml:"path_policy,omitempty"`
 		Firewall              Filter                    `yaml:",omitempty"`
-		DisableFirewall       bool                      `yaml:"disable_firewall,omitempty"`
 	} `yaml:",omitempty"`
 }
 
@@ -77,10 +76,9 @@ func (s Store) Save(record *Record) error {
 		if !r.Paths().Equal(r.Base.PathPolicy) {
 			o.PathPolicy = (*policyyaml.PathPolicy)(p.PathPolicy)
 		}
-		if p.Firewall != nil && (p.DisableFirewall || !p.Firewall.Equal(r.Base.Firewall)) {
+		if !r.Firewall().Equal(r.Base.Firewall) {
 			o.Firewall = p.Firewall
 		}
-		o.DisableFirewall = p.DisableFirewall
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
@@ -142,7 +140,6 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 		Config: files["node.yml"], Key: key, Root: files["pki/root.pem"],
 		Node: files["pki/node.pem"], Grant: files["pki/grant.pem"],
 		Overrides: o.NodeOverrides, Mode: o.Mode, Entrypoints: o.Entrypoints, Imports: o.Imports,
-		DisableFirewall: o.DisableFirewall,
 	}
 	if name := r.Profile.MissingFile(); name != "" {
 		return r, i18n.Problem{Code: "error.missing", Value: name}
@@ -160,12 +157,14 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 		}
 		r.Profile.PathPolicy = &policy
 	}
-	filter, err := policyyaml.DecodeFirewall(o.Firewall)
-	if err != nil {
-		return r, err
+	if !o.Firewall.IsZero() {
+		policy, err := policyyaml.DecodeFirewall(o.Firewall)
+		if err != nil {
+			return r, err
+		}
+		r.Profile.Firewall = &policy
 	}
-	r.Profile.Firewall = filter
-	err = r.inspect(ctx, o.Forwards == nil)
+	err := r.inspect(ctx, o.Forwards == nil)
 	return r, err
 }
 

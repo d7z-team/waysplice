@@ -283,7 +283,7 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 				draft.Restore(category)
 			}
 		}
-		warnings = append(c.filterWarnings(previous.Filter(), draft.Filter()), c.defaultWarnings(previous, draft)...)
+		warnings = append(c.firewallWarnings(previous.Firewall(), draft.Firewall()), c.defaultWarnings(previous, draft)...)
 		preview.Objects = c.deploymentChanges(previous, draft, warnings).Objects
 		preview.Refresh()
 		summary.Objects = c.deploymentSummary(draft).Objects

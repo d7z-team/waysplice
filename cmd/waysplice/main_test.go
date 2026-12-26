@@ -155,7 +155,12 @@ func TestRunProcesses(t *testing.T) {
 		config := fmt.Sprintf("static_peers:\n  - tcp://%s\ntransport:\n  listen: {tcp: ['127.0.0.1:0']}\nforwards:\n%s\n", hubListener.Addr(), forward)
 		config += "path_policy:\n  peers:\n    fd13::3: direct-only\n"
 		if i == 1 {
-			config += "anycast_ips: [10.13.0.200]\n"
+			config += `anycast_ips: [10.13.0.200]
+firewall:
+  inbound:
+    - {proto: udp, port: 8053, peer: any}
+    - {proto: tcp, port: 8443, peer: any}
+`
 		}
 		var socketArgs []string
 		client := localapi.Client{}

@@ -28,9 +28,9 @@ type Options struct {
 	Probe     ProbeOptions
 	// PathPolicy limits direct and relayed paths to certified member addresses.
 	PathPolicy PathPolicy
-	// Firewall filters authenticated inner packets. Nil disables filtering;
-	// an empty configuration denies new traffic in both directions.
-	Firewall *firewall.Config
+	// Firewall filters authenticated inner packets. By default only local
+	// outbound traffic and its tracked replies are allowed.
+	Firewall firewall.Config
 	// MaintenanceInterval sets the cadence of neighbor retries and expiry cleanup. Zero selects two seconds.
 	MaintenanceInterval time.Duration
 	// DialTimeout is the base timeout for dialing, handshakes, control exchanges

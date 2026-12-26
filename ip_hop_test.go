@@ -63,6 +63,7 @@ func TestRelayHopLimits(t *testing.T) {
 		// IPv4 options and an odd payload exercise the quoted header and checksum.
 		v4 := testIPv4(f.ips[0], f.ips[3], string(bytes.Repeat([]byte{1}, 17+i*600)))
 		v4[0], v4[8], v4[9] = 0x46, hop, 17
+		binary.BigEndian.PutUint16(v4[28:], uint16(len(v4)-24))
 		binary.BigEndian.PutUint16(v4[10:], ^checksum.Checksum(v4[:24], 0))
 		require.NoError(t, ports[a].WriteIP(PeerID{}, v4))
 		reply := receive(relay)
@@ -77,7 +78,7 @@ func TestRelayHopLimits(t *testing.T) {
 
 		reverse := f.nodes[2-i]
 		v6 := testIPv6(b.Addresses().IPv6, a.Addresses().IPv6, 73+i*1300)
-		v6[6], v6[7] = 6, hop
+		v6[6], v6[7], v6[52] = 6, hop, 0x50
 		require.NoError(t, ports[b].WriteIP(PeerID{}, v6))
 		reply = receive(reverse)
 		require.Len(t, reply, min(1280, 48+len(v6)))
@@ -89,8 +90,8 @@ func TestRelayHopLimits(t *testing.T) {
 		require.EqualValues(t, 0xffff, checksum.Checksum(reply[40:], checksum.Checksum(pseudo, 0)))
 		require.Equal(t, v6[:len(reply)-48], reply[48:])
 	}
-	v4 := testIPv4(f.ips[0], f.ips[3], "payload")
-	v4[8], v4[9] = 64, 17
+	v4 := testUDP4(f.ips[0], f.ips[3], 5000, 53)
+	v4[8] = 64
 	binary.BigEndian.PutUint16(v4[10:], ^checksum.Checksum(v4[:20], 0))
 	require.NoError(t, ports[a].WriteIP(PeerID{}, v4))
 	got := receive(a)
@@ -99,6 +100,7 @@ func TestRelayHopLimits(t *testing.T) {
 	require.EqualValues(t, 0xffff, checksum.Checksum(got[:20], 0))
 	v6 := testIPv6(b.Addresses().IPv6, a.Addresses().IPv6, 60)
 	v6[6], v6[7] = 17, 3
+	binary.BigEndian.PutUint16(v6[44:], uint16(len(v6)-40))
 	require.NoError(t, ports[b].WriteIP(PeerID{}, v6))
 	require.EqualValues(t, 1, receive(b)[7])
 	require.EqualValues(t, 2, ports[a].Stats().RejectedOutbound)
@@ -131,10 +133,10 @@ func TestCircuitProbeBindingAndPathSwitch(t *testing.T) {
 	f.link(1, 2)
 	f.cfg.Members[1].Transit = true
 	allow := firewall.Config{Outbound: []firewall.Rule{{Proto: "udp", Peer: f.cfg.Members[2].ID.String(), Port: "53"}}}
-	f.opts[0].Firewall = &allow
+	f.opts[0].Firewall = allow
 	revoked := make(chan error, 1)
 	f.opts[0].InboundPolicy = func(PeerID, netip.Addr, netip.Addr) bool {
-		revoked <- f.nodes[0].ApplyFirewall(firewall.Config{})
+		revoked <- f.nodes[0].ApplyFirewall(firewall.Config{Outbound: []firewall.Rule{}})
 		return true
 	}
 	f.start()

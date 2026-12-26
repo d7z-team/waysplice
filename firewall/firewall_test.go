@@ -44,7 +44,7 @@ func udpPacket(src, dst netip.Addr, sport, dport uint16) []byte {
 
 func TestRuleConditions(t *testing.T) {
 	r := Rule{Proto: "udp", Port: "80-82", Groups: []string{"web", "Ops"}, Peer: member.ID.String(), CIDR: "10.0.0.0/24"}
-	p, err := Compile(&Config{Inbound: []Rule{r, {Proto: "udp", Port: "53", CIDR: "fd00::/64"}}})
+	p, err := Compile(Config{Inbound: []Rule{r, {Proto: "udp", Port: "53", CIDR: "fd00::/64"}}})
 	require.NoError(t, err)
 	r.Groups[0] = "mutated"
 	var tracker Tracker
@@ -69,9 +69,12 @@ func TestRuleConditions(t *testing.T) {
 	check(other, remote4, member.Local.IPv4, 80, false)
 	vip := netip.MustParseAddr("10.0.0.55")
 	check(member, remote4, vip, 80, false)
-	p, err = Compile(&Config{Inbound: []Rule{{Proto: "any", LocalCIDR: "10.0.0.55/32", Peer: "any"}}})
+	other = member
+	other.LocalVIPs = []netip.Addr{vip}
+	check(other, remote4, vip, 80, true)
+	p, err = Compile(Config{Inbound: []Rule{{Proto: "any", LocalCIDR: "10.0.0.55/32", Peer: "any"}}})
 	require.NoError(t, err)
-	check(member, remote4, vip, 80, true)
+	check(other, remote4, vip, 80, true)
 	check(member, remote4, member.Local.IPv4, 80, false)
 	require.False(t, tracker.Allow(p, &member, udpPacket(vip, remote4, 80, 80), false, false, false, time.Now()))
 	require.Empty(t, tracker.flows)
@@ -90,21 +93,21 @@ func TestInvalidRules(t *testing.T) {
 		{Proto: "any", Peer: "any", LocalCIDR: "fd00::"},
 		{Proto: "any", Groups: []string{"Ops", "Ops"}},
 	} {
-		_, err := Compile(&Config{Outbound: []Rule{r}})
+		_, err := Compile(Config{Outbound: []Rule{r}})
 		require.ErrorContains(t, err, "firewall.outbound[0]", r)
 	}
 	for _, port := range []string{"", "0", "65536", "1-0", "80-22", "22-", "1-2-3", " 80", "80,443"} {
-		_, err := Compile(&Config{Inbound: []Rule{{Proto: "tcp", Peer: "any", Port: port}}})
+		_, err := Compile(Config{Inbound: []Rule{{Proto: "tcp", Peer: "any", Port: port}}})
 		require.ErrorContains(t, err, "port")
 	}
 }
 
 func TestFragmentsAndHeaders(t *testing.T) {
-	narrow, err := Compile(&Config{Inbound: []Rule{{Proto: "udp", Port: "53", Peer: "any"}}})
+	narrow, err := Compile(Config{Inbound: []Rule{{Proto: "udp", Port: "53", Peer: "any"}}})
 	require.NoError(t, err)
-	wide, err := Compile(&Config{Inbound: []Rule{{Proto: "udp", Port: "any", Peer: "any"}}})
+	wide, err := Compile(Config{Inbound: []Rule{{Proto: "udp", Port: "any", Peer: "any"}}})
 	require.NoError(t, err)
-	all, err := Compile(&Config{Inbound: []Rule{{Proto: "any", Peer: "any", LocalCIDR: "any"}}})
+	all, err := Compile(Config{Inbound: []Rule{{Proto: "any", Peer: "any", LocalCIDR: "any"}}})
 	require.NoError(t, err)
 	var tracker Tracker
 	allow := func(p *Policy, b []byte, group bool) bool {
@@ -127,7 +130,9 @@ func TestFragmentsAndHeaders(t *testing.T) {
 		require.False(t, allow(narrow, b, false))
 		require.True(t, allow(wide, b, false))
 	}
-	require.True(t, allow(all, udpPacket(remote4, netip.MustParseAddr("239.0.0.1"), 80, 53), true))
+	group := udpPacket(remote4, netip.MustParseAddr("239.0.0.1"), 80, 53)
+	require.False(t, allow(wide, group, true))
+	require.True(t, allow(all, group, true))
 	require.Empty(t, tracker.flows)
 	for _, bad := range [][]byte{
 		nil,
@@ -153,7 +158,7 @@ func BenchmarkFirewall(b *testing.B) {
 			rules[i] = Rule{Proto: "udp", Port: "443", Groups: []string{"Group" + strconv.Itoa(i)}}
 		}
 		rules[count-1].Groups = slices.Clone(member.Groups)
-		policy, err := Compile(&Config{Inbound: rules})
+		policy, err := Compile(Config{Inbound: rules})
 		require.NoError(b, err)
 		for _, cached := range []bool{false, true} {
 			b.Run(fmt.Sprintf("%d/cached=%t", count, cached), func(b *testing.B) {

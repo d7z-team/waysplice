@@ -2,9 +2,11 @@
 
 本页适用于 `waysplice run`。图形界面见[网络客户端](client.md)，在 Go 程序内运行见[接入指南](integration.md)。
 
-按[最小配置](../examples/config/minimal.yml)准备 `node.yml` 和[节点凭据](pki.md#签发证书)，或直接使用[客户端导出的完整 YAML](client.md#导出配置)。限制私钥和完整配置的读取权限，迁移时先停用原实例。确认接口和路由后[校验并启动](cli.md#run)。
+准备 `node.yml` 和[节点凭据](pki.md#签发证书)，或使用[客户端导出的完整 YAML](client.md#导出配置)。限制私钥和完整配置的读取权限，迁移时先停用原实例。
 
-启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机通过授权检查。实际连通性还取决于邻居路径和防火墙。若凭据过期或仍在等待吊销证据，可通过[本机管理接口](#查询正在运行的节点)排查。
+[最小配置](../examples/config/minimal.yml)只选择用户态栈。主动加入网络需配置[入口](#自动发现与中继)。用用户态栈向 Mesh 提供宿主服务时，设置[端口映射](#用户态端口映射)并放行入站。确认后[校验并启动](cli.md#run)，也可按[双节点示例](quickstart.md)验证。
+
+启动日志中的 `ready` 表示资源就绪，`authorized=true` 表示本机授权有效。若业务不通，先查[路径、凭据和丢包计数](#读取状态)。
 
 下文 YAML 均为配置片段。按节点角色合并到 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得[相应授权](cli.md#角色参数组合)。
 
@@ -98,14 +100,18 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 | 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。 |
 | 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
 | 路径与邻居 | `direct_paths`、`relay_paths` 分别统计直连和中继路径。`direct_neighbors` 按直连成员去重。 |
-| 证书分组和过滤 | `node.Groups` 为本机分组。启用后 `node.Firewall` 包含双向规则数、跟踪流数和当前 IP 端口的丢包数。 |
-| 流量与队列 | `traffic.Queued` 是当前等待发送或发现的包数，不含在途包。文本中的 `Queue drops` 是累计溢出次数，已计入 `traffic.RejectedOutbound`。 |
+| 分组与规则 | `node.Groups` 为本机分组，无组时省略。`node.Firewall` 下的 `inbound_rules`、`outbound_rules`、`forward_rules` 为规则数，`active_flows` 为跟踪流数。 |
+| 出站权限 | `node.Firewall.default_outbound` 为真时显示 `outbound=allow (default)`。`outbound=0` 表示显式空列表，拒绝新出站。 |
+| 排队 | `traffic.Queued` 是等待发送或发现的包数，不含在途包。 |
 | 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
 | 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和候选 `gateway`。[自动选路](addressing.md#自动选路)时不同流可能选中不同成员。 |
 | 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
 | 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 是仍在使用的中转电路数。 |
 
-排查丢包时，对比两次状态快照。若 `traffic.PeerQueueDrops` 增长，检查目标路径和[本机限速](serve-config.md#连接与带宽上限)，必要时降低发送速率。若 `traffic.DiscoveryQueueDrops` 增长，检查入口连接和目标地址通告。
+已有路径时，分别查看两端在一次业务请求前后的计数变化。
+
+- `Dropped` 对应 `node.Firewall` 的拒绝计数。发起端看 `dropped_outbound`，服务端看 `dropped_inbound`，站点网关看 `dropped_forward`。按增长方向核对[放行规则](serve-config.md#防火墙)。
+- `Queue drops` 对应队列溢出，计入 `traffic.RejectedOutbound`。`traffic.PeerQueueDrops` 增长时检查路径和[限速](serve-config.md#连接与带宽上限)，`traffic.DiscoveryQueueDrops` 增长时检查入口和目的地址通告。
 
 启动时 quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)涉及外层套接字。仅凭该提示无法判断是否丢包。上面的队列计数只反映节点内部的 IP 排队情况。
 
@@ -122,22 +128,16 @@ Linux 和 macOS 上[启用管理接口](cli.md#run)后，以服务用户运行 [
 
 无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
 
-以下命令适用于以 root 运行的 Linux 服务。其他部署将 `sock` 换为日志中的实际路径，以服务用户执行命令。暂停接纳后等待 `relay.Draining` 为真且 `relay.TransitCircuits` 降到零。
+以下示例为 Linux 服务排空中继。其他部署用服务用户执行，将 `sock` 换为实际路径。等待 `relay.Draining` 为真且 `relay.TransitCircuits` 降到零后再停机。
 
 ```sh
 sock=/run/waysplice/waysplice.sock
-sudo curl --unix-socket "$sock" http://localhost/paths
 sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
   --data '{"enabled":true}' http://localhost/relay/drain
 sudo waysplice status --socket "$sock" --json
 ```
 
-维护结束后恢复接纳。
-
-```sh
-sudo curl --unix-socket "$sock" -X PUT -H 'Content-Type: application/json' \
-  --data '{"enabled":false}' http://localhost/relay/drain
-```
+如需在原进程恢复接纳，将上面的 `true` 改为 `false` 再执行一次。
 
 ## 自动发现与中继
 
@@ -170,9 +170,9 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 ### 跟踪中继路径
 
-原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。在 Linux 上用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。开启 `relay` 的节点即使采用 `interface.mode: none` 也能应答。站点网关转发到 LAN 时，内核另计一跳。
+原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。在 Linux 上用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。站点网关转发到 LAN 时，内核另计一跳。
 
-中继耗时包含控制请求往返和签名校验。限流、超时或电路切换时可能出现 `*`。
+发起端须允许探测包出站，目标端拒绝入站时末跳可能显示 `*`。中继通过电路应答，`interface.mode: none` 也可用，无需放行下游转发。耗时含控制请求往返和签名校验，限流、超时或电路切换也可能导致缺跳。
 
 ## 用户态端口映射
 
@@ -184,11 +184,15 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 在集群网段 `10.13.0.0/24` 中预留任播池 `10.13.0.192/27`。由站点签发时先委派相应范围。两台 DNS 节点使用不同的主地址，分别取得 VIP `10.13.0.200` 的授权。
 
-每台宿主机在 `127.0.0.1:5353` 提供 UDP 和 TCP DNS 服务。两台节点都启用 VIP 并转发 53 端口。启用[防火墙](serve-config.md#防火墙)时，入站规则的 `local_cidr` 须覆盖 `10.13.0.200/32`。
+每台宿主机在 `127.0.0.1:5353` 提供 UDP 和 TCP DNS 服务。两台节点都启用 VIP，放行对该地址的 TCP 和 UDP 53 端口访问。
 
 ```yaml
 anycast_ips:
   - 10.13.0.200
+firewall:
+  inbound:
+    - {proto: udp, port: 53, peer: any, local_cidr: 10.13.0.200/32}
+    - {proto: tcp, port: 53, peer: any, local_cidr: 10.13.0.200/32}
 forwards:
   - direction: in
     protocol: udp
@@ -211,7 +215,7 @@ forwards:
 
 ### 转发到站点 LAN
 
-先在 CA 和网关授权中许可下游前缀，再由站点网关通告这些网段。
+先在 CA 和网关授权中许可下游前缀，再由站点网关通告。下例允许 `Clients` 组访问这两个下游网段。
 
 ```yaml
 interface:
@@ -220,6 +224,9 @@ routes:
   advertise:
     - 172.30.0.0/24
     - "2001:db8:42::/64"
+firewall:
+  forward:
+    - {direction: in, proto: any, groups: [Clients]}
 ```
 
 客户端通过可信入口加入，并导入需要访问的网段。
@@ -238,11 +245,13 @@ routes:
 
 IPv4 只经 `10.13.0.3`，该成员离线或撤回通告时停止转发。IPv6 自动选择满足条件的最长前缀。[网关匹配与回程](addressing.md#自动选路)
 
-网关须开启 Linux IP 转发，放行对应流量。LAN 主机需有经网关返回成员网段的路由，或在网关配置 SNAT。
+网关须开启 Linux IP 转发并放行对应流量。LAN 主机需有经网关返回成员网段的路由，或在网关配置 SNAT。
+
+LAN 主机以原地址主动访问 Mesh 时，网关需放行 `direction: out`，目标节点需接收该来源网段的路由并放行入站。若宿主提前把源地址改成本机主地址，节点按本机出站处理，原始来源由宿主过滤。
 
 ## 配置默认路由
 
-在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告。仅接收路由的客户端使用普通成员授权。
+在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告，并用 [`firewall.forward`](serve-config.md#防火墙) 的 `direction: in` 允许指定成员访问外部网络。仅接收路由的客户端使用普通成员授权。
 
 `vpn` 模式自动管理[物理出口](#物理出口与断线恢复)。以下步骤仅适用于 Linux 的 `tun` 模式。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
 

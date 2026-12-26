@@ -1,4 +1,4 @@
-// Package firewall implements allow lists for authenticated inner IP traffic.
+// Package firewall filters local and downstream IP traffic by authenticated peer.
 package firewall
 
 import (
@@ -12,15 +12,39 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-// Config denies new traffic in each direction unless a rule matches.
+// Config allows new local outbound traffic by default. A non-nil Outbound
+// list replaces that default, including when empty. Inbound and Forward
+// traffic require a matching rule.
 type Config struct {
-	Inbound  []Rule `yaml:",omitempty"`
-	Outbound []Rule `yaml:",omitempty"`
+	Inbound  []Rule
+	Outbound []Rule
+	Forward  []Rule
 }
 
-// Rule requires every specified condition, including every group. Port is
-// the destination port. LocalCIDR defaults to the two local primary addresses.
+// MarshalYAML preserves an explicit empty outbound list.
+func (c Config) MarshalYAML() (any, error) {
+	out := struct {
+		Inbound  []Rule  `yaml:",omitempty"`
+		Outbound *[]Rule `yaml:",omitempty"`
+		Forward  []Rule  `yaml:",omitempty"`
+	}{Inbound: c.Inbound, Forward: c.Forward}
+	if c.Outbound != nil {
+		out.Outbound = &c.Outbound
+	}
+	return out, nil
+}
+
+const (
+	ForwardIn  = "in"  // Mesh to downstream.
+	ForwardOut = "out" // Downstream to mesh.
+)
+
+// Rule matches the authenticated peer and the inner IP packet. All conditions
+// must match, including every group. Port matches the destination. CIDR matches
+// the remote address and LocalCIDR the local or downstream address.
+// Only Forward rules take a Direction (ForwardIn or ForwardOut).
 type Rule struct {
+	Direction string   `yaml:",omitempty"`
 	Proto     string   `yaml:",omitempty"`
 	Port      string   `yaml:",omitempty"`
 	Groups    []string `yaml:",omitempty"`
@@ -29,24 +53,19 @@ type Rule struct {
 	LocalCIDR string   `yaml:"local_cidr,omitempty"`
 }
 
-// Equal compares rule lists in order. A nil configuration disables filtering,
-// while an empty configuration denies new traffic in both directions.
-func (a *Config) Equal(b *Config) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
+// Equal compares rules in order and distinguishes default outbound from deny-all.
+func (a Config) Equal(b Config) bool {
 	equal := func(x, y Rule) bool {
-		return x.Proto == y.Proto && x.Port == y.Port && x.Peer == y.Peer && x.CIDR == y.CIDR && x.LocalCIDR == y.LocalCIDR && slices.Equal(x.Groups, y.Groups)
+		return x.Direction == y.Direction && x.Proto == y.Proto && x.Port == y.Port &&
+			x.Peer == y.Peer && x.CIDR == y.CIDR && x.LocalCIDR == y.LocalCIDR && slices.Equal(x.Groups, y.Groups)
 	}
-	return slices.EqualFunc(a.Inbound, b.Inbound, equal) && slices.EqualFunc(a.Outbound, b.Outbound, equal)
+	return (a.Outbound == nil) == (b.Outbound == nil) && slices.EqualFunc(a.Inbound, b.Inbound, equal) &&
+		slices.EqualFunc(a.Outbound, b.Outbound, equal) && slices.EqualFunc(a.Forward, b.Forward, equal)
 }
 
 type matcher struct {
 	groups        []string
-	peer          pki.PeerID
+	peer          *pki.PeerID
 	remote, local netip.Prefix
 	anyLocal      bool
 	first, last   uint16
@@ -61,34 +80,47 @@ const (
 
 var protocolNames = [...]string{anyProto: "any", tcp: "tcp", udp: "udp", icmp: "icmp"}
 
-type table [len(protocolNames)][]matcher
+type ruleTable [len(protocolNames)][]matcher
 
-// Policy is an immutable compiled pair of rule tables.
+// Policy is immutable after compilation.
 type Policy struct {
-	inbound, outbound table
-	revision          *byte
+	inbound, outbound, forwardIn, forwardOut ruleTable
+	defaultOutbound                          bool
+	// A flow can identify an old revision without retaining its rule tables.
+	revision *byte
 }
 
-// Compile takes a private copy. A nil configuration disables filtering.
-func Compile(config *Config) (*Policy, error) {
-	if config == nil {
-		return nil, nil //nolint:nilnil // Absence disables filtering. An empty policy denies all traffic.
-	}
-	policy := Policy{revision: new(byte)}
-	for _, dir := range []struct {
+// Compile takes a private copy of the rule conditions.
+func Compile(config Config) (*Policy, error) {
+	policy := Policy{revision: new(byte), defaultOutbound: config.Outbound == nil}
+	for _, list := range []struct {
 		name  string
 		rules []Rule
-		dest  *table
+		table *ruleTable
 	}{
 		{"inbound", config.Inbound, &policy.inbound},
 		{"outbound", config.Outbound, &policy.outbound},
+		{"forward", config.Forward, nil},
 	} {
-		for i, r := range dir.rules {
+		for i, r := range list.rules {
+			table := list.table
+			switch {
+			case table != nil:
+				if r.Direction != "" {
+					return nil, fmt.Errorf("firewall.%s[%d]: direction requires a forward rule", list.name, i)
+				}
+			case r.Direction == ForwardIn:
+				table = &policy.forwardIn
+			case r.Direction == ForwardOut:
+				table = &policy.forwardOut
+			default:
+				return nil, fmt.Errorf("firewall.forward[%d]: direction must be in or out", i)
+			}
 			proto, m, err := r.compile()
 			if err != nil {
-				return nil, fmt.Errorf("firewall.%s[%d]: %w", dir.name, i, err)
+				return nil, fmt.Errorf("firewall.%s[%d]: %w", list.name, i, err)
 			}
-			dir.dest[proto] = append(dir.dest[proto], m)
+			table[proto] = append(table[proto], m)
 		}
 	}
 	return &policy, nil
@@ -120,7 +152,8 @@ func (r Rule) compile() (int, matcher, error) {
 		return 0, m, errors.New("peer, groups or cidr required")
 	}
 	if r.Peer != "" && r.Peer != "any" {
-		if err := m.peer.UnmarshalText([]byte(r.Peer)); err != nil || m.peer == (pki.PeerID{}) {
+		m.peer = new(pki.PeerID)
+		if err := m.peer.UnmarshalText([]byte(r.Peer)); err != nil || *m.peer == (pki.PeerID{}) {
 			return 0, m, fmt.Errorf("invalid peer %q", r.Peer)
 		}
 	}
@@ -150,18 +183,30 @@ func (r Rule) compile() (int, matcher, error) {
 // Peer binds traffic to the actual authenticated end-to-end member. Binding
 // covers the member key, remote instance and both grant fingerprints.
 type Peer struct {
-	ID      pki.PeerID
-	Groups  []string
-	Local   pki.Addresses
-	Binding [32]byte
+	ID        pki.PeerID
+	Groups    []string
+	Local     pki.Addresses
+	LocalVIPs []netip.Addr
+	Binding   [32]byte
+}
+
+// Forwards reports whether the authorized local-side address is downstream.
+// A received multicast or broadcast packet is delivered locally.
+func (p *Peer) Forwards(local netip.Addr, groupDestination bool) bool {
+	return !groupDestination && local != p.Local.IPv4 && local != p.Local.IPv6 && !slices.Contains(p.LocalVIPs, local)
 }
 
 func (p *Policy) matches(peer *Peer, k *flow, inbound, later bool) bool {
-	rules := &p.outbound
-	port := k.remotePort
-	if inbound {
-		rules = &p.inbound
-		port = k.localPort
+	rules, port := &p.outbound, k.remotePort
+	switch {
+	case inbound && k.forward:
+		rules, port = &p.forwardIn, k.localPort
+	case inbound:
+		rules, port = &p.inbound, k.localPort
+	case k.forward:
+		rules = &p.forwardOut
+	case p.defaultOutbound:
+		return true
 	}
 	proto := anyProto
 	switch k.protocol {
@@ -172,7 +217,6 @@ func (p *Policy) matches(peer *Peer, k *flow, inbound, later bool) bool {
 	case 1, 58:
 		proto = icmp
 	}
-	primary := k.local == peer.Local.IPv4 || k.local == peer.Local.IPv6
 	for {
 	nextRule:
 		for i := range rules[proto] {
@@ -180,14 +224,14 @@ func (p *Policy) matches(peer *Peer, k *flow, inbound, later bool) bool {
 			if r.first != 0 && (later || port < r.first || port > r.last) {
 				continue
 			}
-			if r.peer != (pki.PeerID{}) && r.peer != peer.ID || r.remote.IsValid() && !r.remote.Contains(k.remote) {
+			if r.peer != nil && *r.peer != peer.ID || r.remote.IsValid() && !r.remote.Contains(k.remote) {
 				continue
 			}
 			if r.local.IsValid() {
 				if !r.local.Contains(k.local) {
 					continue
 				}
-			} else if !r.anyLocal && !primary {
+			} else if !r.anyLocal && k.groupDestination {
 				continue
 			}
 			for _, g := range r.groups {

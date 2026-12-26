@@ -13,6 +13,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 	"gopkg.d7z.net/waysplice/waysplicetun"
 )
@@ -32,6 +33,9 @@ func run() (result error) {
 	}
 	for _, n := range nodes {
 		defer n.Close()
+	}
+	if err := nodes[1].ApplyFirewall(firewall.Config{Inbound: []firewall.Rule{{Proto: "tcp", Port: "8443", Peer: nodes[0].ID().String()}}}); err != nil {
+		return err
 	}
 	device, err := waysplicetun.Open(nodes[0], waysplicetun.Options{})
 	if err != nil {

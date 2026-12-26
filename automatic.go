@@ -178,11 +178,7 @@ func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete b
 	if pin := p.flows[key]; now.Before(pin.until) {
 		intro := n.introductions.byPeer[pin.peer]
 		if !now.Before(intro.retryAfter) && intro.importedPrefix(cfg, ip.destination, n.peerPathOverrides[pin.peer], now).IsValid() {
-			if n.filter == nil {
-				pin.until = now.Add(flowIdleTimeout)
-				p.flows[key] = pin
-			}
-			return pin.peer, n.filter != nil, nil
+			return pin.peer, true, nil
 		}
 	}
 	peer, bits := n.selectGatewayLocked(ip.destination, key)
@@ -199,11 +195,8 @@ func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete b
 	} else if !now.Before(p.lookupUntil[ip.destination]) && (vip || bits < rule.Prefix.Bits() || bits == 0) {
 		return PeerID{}, false, ErrPeerUnavailable
 	}
-	// With filtering enabled, commit the route pin only after submission.
-	if n.filter == nil {
-		p.rememberFlowLocked(key, peer, now)
-	}
-	return peer, n.filter != nil, nil
+	// Commit automatic route bindings only after a successful submission.
+	return peer, true, nil
 }
 
 // Both outgoing selections and replies arriving through a gateway use the same

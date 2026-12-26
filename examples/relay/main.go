@@ -11,6 +11,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 func main() {
@@ -31,6 +32,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	options[0].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: b.ID.String()}}
+	options[2].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: a.ID.String()}}
 	options[1].Transport.HideEndpoints = true
 	options[1].InboundCircuitLimits.Default = 8
 	// The relay probes every five seconds and retries offline neighbors every two.

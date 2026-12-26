@@ -23,7 +23,9 @@ With the Go version specified in [go.mod](go.mod) or later, run two authenticate
 go run ./examples/quickstart
 ```
 
-Bob connects to Alice and sends an IPv6 packet. The example prints the negotiated transport and key exchange group, followed by `IPv6 fd13::2 -> fd13::1 (40 bytes)`.
+Bob sends an IPv6 packet to Alice. The example prints the transport and key exchange group, followed by `IPv6 fd13::2 -> fd13::1 (40 bytes)`.
+
+The [stateful firewall](docs/serve-config.md#防火墙) allows local outbound traffic and tracked replies by default. New inbound and forwarded traffic require explicit rules. In this example Alice allows packets from Bob.
 
 ## Reference
 

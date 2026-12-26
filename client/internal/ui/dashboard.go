@@ -54,10 +54,6 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 		settingValue = c.T("count.servers", n)
 	}
 
-	firewall := c.T("firewall.disabled")
-	if rules := r.Info.Firewall; rules != nil {
-		firewall = c.T("firewall.summary", len(rules.Inbound), len(rules.Outbound))
-	}
 	list := container.New(layout.NewCustomPaddedVBoxLayout(0))
 	add := func(title, summary string, icon fyne.Resource, open func()) pairedLabel {
 		return newRowButton(title, icon, open).addSummaryTo(list, summary)
@@ -66,7 +62,7 @@ func (c *client) dashboard(content *fyne.Container, r profile.Record) {
 	paths := add(c.T("network.paths"), "", theme.ListIcon(), func() { c.paths(r.ID) })
 	add(routeName, c.T("count.subnets", len(r.Info.Routes)), theme.StorageIcon(), func() { c.routes(r, routeName) })
 	validity := add(c.T("network.identity"), "", theme.AccountIcon(), func() { c.identityDetails(r) })
-	add(c.T("network.firewall"), firewall, theme.ConfirmIcon(), func() { c.firewall(r) })
+	add(c.T("network.firewall"), c.firewallSummary(r.Info.Firewall), theme.ConfirmIcon(), func() { c.firewall(r) })
 	add(c.T("advanced.title"), fmt.Sprintf("MTU %d", cmp.Or(r.Info.MTU, waysplice.DefaultMTU)), theme.GridIcon(), func() { c.advanced(r) })
 	content.Add(card(panel, list))
 

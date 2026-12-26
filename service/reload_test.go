@@ -21,6 +21,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service/localapi"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
@@ -45,20 +46,27 @@ func TestFirewallReload(t *testing.T) {
 	node, trust, err := c.prepare(t.Context(), true)
 	require.NoError(t, err)
 	defer node.Close()
-	require.Nil(t, node.ControlStatus().Firewall)
-	write("firewall: {inbound: [{proto: tcp, port: 80, groups: [007]}], outbound: [{proto: any, groups: [Ops, 007]}]}")
+	require.True(t, node.ControlStatus().Firewall.DefaultOutbound)
+	write(`firewall:
+  inbound: [{proto: tcp, port: 80, groups: [007]}]
+  outbound: [{proto: any, groups: [Ops, 007]}]
+  forward: [{direction: in, proto: icmp, peer: any}]
+`)
 	report := c.reload(t.Context(), node, trust)
 	require.Contains(t, report.Applied, "firewall")
 	require.Equal(t, []string{"007"}, c.opts.Firewall.Inbound[0].Groups)
 	require.Equal(t, []string{"Ops", "007"}, c.opts.Firewall.Outbound[0].Groups)
-	before := node.ControlStatus()
-	require.Equal(t, 1, before.Firewall.InboundRules)
-	require.Equal(t, 1, before.Firewall.OutboundRules)
+	before := node.ControlStatus().Firewall
+	require.Equal(t, firewall.Status{InboundRules: 1, OutboundRules: 1, ForwardRules: 1}, before)
 	require.Contains(t, c.reload(t.Context(), node, trust).Unchanged, "firewall")
 	for _, bad := range []string{
 		"null",
 		"{wrong: []}",
 		"{inbound: null}",
+		"{outbound: null}",
+		"{forward: [{proto: any, peer: any}]}",
+		"{forward: [{direction: both, proto: any, peer: any}]}",
+		"{inbound: [{direction: in, proto: any, peer: any}]}",
 		"{inbound: [], inbound: []}",
 		"{outbound: [{proto: tcp, port: 0, peer: any}]}",
 		"{inbound: [{proto: any, peer: any, groups: []}]}",
@@ -67,17 +75,20 @@ func TestFirewallReload(t *testing.T) {
 		"{inbound: [{proto: any, peer: any, group: Ops}]}",
 	} {
 		write("firewall: " + bad)
-		require.Error(t, Check(t.Context(), path, Options{}), bad)
-		require.NotEmpty(t, c.reload(t.Context(), node, trust).Failed, bad)
-		require.Equal(t, before.Firewall, node.ControlStatus().Firewall)
+		err := Check(t.Context(), path, Options{})
+		require.Error(t, err, bad)
+		report := c.reload(t.Context(), node, trust)
+		require.Equal(t, []string{strings.TrimPrefix(err.Error(), path+": ")}, report.Failed, bad)
+		require.Equal(t, before, node.ControlStatus().Firewall)
 	}
-	write("")
-	require.Contains(t, c.reload(t.Context(), node, trust).Restart, "firewall")
-	require.Equal(t, before.Firewall, node.ControlStatus().Firewall)
-	write("firewall: {}")
+	write("firewall: {outbound: []}")
 	require.Contains(t, c.reload(t.Context(), node, trust).Applied, "firewall")
-	require.NotNil(t, node.ControlStatus().Firewall)
-	require.Zero(t, *node.ControlStatus().Firewall)
+	require.Zero(t, node.ControlStatus().Firewall)
+	write("")
+	require.Contains(t, c.reload(t.Context(), node, trust).Applied, "firewall")
+	require.True(t, node.ControlStatus().Firewall.DefaultOutbound)
+	write("firewall: {}")
+	require.Contains(t, c.reload(t.Context(), node, trust).Unchanged, "firewall")
 }
 
 func TestPathPolicyReload(t *testing.T) {
@@ -113,7 +124,7 @@ func TestPathPolicyReload(t *testing.T) {
 		"{peers: {'fd13::2': auto, 'fd13:0::2': direct-only}}",
 		"{unknown: auto}",
 	} {
-		write("path_policy: " + invalid + "\nfirewall: {}\n")
+		write("path_policy: " + invalid + "\nfirewall: {outbound: []}\n")
 		report, err := svc.Reload(t.Context())
 		require.NoError(t, err)
 		if i == 0 {
@@ -202,6 +213,7 @@ func TestChaosForwardReload(t *testing.T) {
 	physical, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	opts[1].Transport.TCP4 = physical
+	opts[1].Firewall.Inbound = []firewall.Rule{{Proto: "tcp", Port: "80", Peer: "any"}}
 	peer, err := waysplice.New(t.Context(), opts[1])
 	require.NoError(t, err)
 	defer peer.Close()
@@ -276,7 +288,7 @@ func TestChaosForwardReload(t *testing.T) {
 	}
 	// Withdraw the rule while the forwarded connection has unacknowledged
 	// data, then let TCP retransmit over the same sockets after restoration.
-	report := reload(strings.Replace(original, allow, "firewall: {}\n", 1))
+	report := reload(strings.Replace(original, allow, "firewall: {outbound: []}\n", 1))
 	require.Contains(t, report.Applied, "firewall")
 	blocked, err := svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
@@ -291,7 +303,7 @@ func TestChaosForwardReload(t *testing.T) {
 	partial = strings.Replace(partial, "listen: {}", "listen: {automatic: true}", 1)
 	report = reload(partial)
 	require.Equal(t, []string{"transport.listen"}, report.Restart)
-	require.Contains(t, strings.Join(report.Failed, " "), "firewall.outbound[0]")
+	require.Equal(t, []string{"firewall.outbound[0]: invalid group"}, report.Failed)
 	blocked, err = svc.Status(t.Context(), netip.Addr{})
 	require.NoError(t, err)
 	require.Zero(t, blocked.Node.Firewall.OutboundRules)

@@ -12,7 +12,7 @@ func TestStateAndPolicyChanges(t *testing.T) {
 	var tr Tracker
 	now := time.Now()
 	cfg := Config{Outbound: []Rule{{Proto: "udp", Port: "53", Groups: []string{"Ops"}}}}
-	policy, err := Compile(&cfg)
+	policy, err := Compile(cfg)
 	require.NoError(t, err)
 	send := udpPacket(member.Local.IPv4, remote4, 9000, 53)
 	reply := udpPacket(remote4, member.Local.IPv4, 53, 9000)
@@ -23,21 +23,45 @@ func TestStateAndPolicyChanges(t *testing.T) {
 	replacement := member
 	replacement.Binding[0]++
 	require.False(t, tr.Allow(policy, &replacement, reply, true, false, true, now))
-	policy, err = Compile(&cfg)
+	policy, err = Compile(cfg)
 	require.NoError(t, err)
 	require.True(t, tr.Allow(policy, &member, reply, true, false, true, now.Add(time.Minute)))
 	require.True(t, tr.Allow(policy, &member, reply, true, false, false, now.Add(3*time.Minute)))
 	require.False(t, tr.Allow(policy, &member, reply, true, false, true, now.Add(4*time.Minute)))
 	require.True(t, tr.Allow(policy, &member, send, false, false, true, now.Add(5*time.Minute)))
 	cfg.Outbound[0].Groups = []string{"Admin"}
-	policy, err = Compile(&cfg)
+	policy, err = Compile(cfg)
 	require.NoError(t, err)
 	require.False(t, tr.Allow(policy, &member, reply, true, false, true, now.Add(5*time.Minute)))
 	require.Empty(t, tr.flows)
 }
 
+func TestForwardFlowScope(t *testing.T) {
+	host := netip.MustParseAddr("2001:db8::5")
+	out := udpPacket(host, remote6, 8100, 53)
+	reply := udpPacket(remote6, host, 53, 8100)
+	now := time.Now()
+	var tr Tracker
+	cfg := Config{Forward: []Rule{{Direction: ForwardOut, Proto: "udp", Port: "53", Groups: []string{"Ops"}, CIDR: "fd00::/64"}}}
+	p, err := Compile(cfg)
+	require.NoError(t, err)
+	require.False(t, tr.Allow(p, &member, udpPacket(remote6, host, 8100, 53), true, false, true, now))
+	require.False(t, tr.Allow(p, &member, udpPacket(host, remote6, 8100, 54), false, false, true, now))
+	require.True(t, tr.Allow(p, &member, out, false, false, true, now))
+	require.True(t, tr.Allow(p, &member, reply, true, false, true, now))
+
+	other := member
+	other.LocalVIPs = []netip.Addr{host}
+	require.False(t, tr.Allow(p, &other, reply, true, false, true, now))
+	cfg.Forward[0].Direction = ForwardIn
+	p, err = Compile(cfg)
+	require.NoError(t, err)
+	require.False(t, tr.Allow(p, &member, reply, true, false, true, now))
+	require.Empty(t, tr.flows)
+}
+
 func TestTCPState(t *testing.T) {
-	policy, err := Compile(&Config{Inbound: []Rule{{Proto: "tcp", Port: "443", Peer: "any"}}})
+	policy, err := Compile(Config{Outbound: []Rule{}, Inbound: []Rule{{Proto: "tcp", Port: "443", Peer: "any"}}})
 	require.NoError(t, err)
 	now := time.Now()
 	var tr Tracker
@@ -65,7 +89,7 @@ func TestTCPState(t *testing.T) {
 }
 
 func TestEchoAndRelatedErrors(t *testing.T) {
-	policy, err := Compile(&Config{Outbound: []Rule{{Proto: "icmp", Peer: "any"}, {Proto: "tcp", Port: "443", Peer: "any"}}})
+	policy, err := Compile(Config{Outbound: []Rule{{Proto: "icmp", Peer: "any"}, {Proto: "tcp", Port: "443", Peer: "any"}}})
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		local, remote                      netip.Addr
@@ -103,7 +127,7 @@ func TestEchoAndRelatedErrors(t *testing.T) {
 func TestConcurrentEchoIdentifiers(t *testing.T) {
 	var tracker Tracker
 	both := []Rule{{Proto: "icmp", Peer: "any"}}
-	p, err := Compile(&Config{Inbound: both, Outbound: both})
+	p, err := Compile(Config{Inbound: both, Outbound: both})
 	require.NoError(t, err)
 	now := time.Now()
 	for _, inbound := range []bool{false, true} {
@@ -114,7 +138,7 @@ func TestConcurrentEchoIdentifiers(t *testing.T) {
 		require.True(t, tracker.Allow(p, &member, datagram(src, dst, 1, 8, 0, 0, 0, 0, 7, 0, 1), inbound, false, true, now))
 	}
 	require.Equal(t, 2, p.Status(&tracker).ActiveFlows)
-	p, err = Compile(&Config{Outbound: both})
+	p, err = Compile(Config{Outbound: both})
 	require.NoError(t, err)
 	require.True(t, tracker.Allow(p, &member, datagram(remote4, member.Local.IPv4, 1, 0, 0, 0, 0, 0, 7, 0, 1), true, false, true, now))
 }
@@ -122,7 +146,7 @@ func TestConcurrentEchoIdentifiers(t *testing.T) {
 func TestFlowLimit(t *testing.T) {
 	var tr Tracker
 	now := time.Now()
-	policy, err := Compile(&Config{Inbound: []Rule{{Proto: "udp", Peer: "any", Port: "53"}}})
+	policy, err := Compile(Config{Inbound: []Rule{{Proto: "udp", Peer: "any", Port: "53"}}})
 	require.NoError(t, err)
 	for i := 1; i <= maxFlows; i++ {
 		if !tr.Allow(policy, &member, udpPacket(remote4, member.Local.IPv4, uint16(i), 53), true, false, true, now) {

@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。按需单独运行以下场景。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。按需单独复现下列场景。
 
 | 场景 | 命令 |
 | --- | --- |
@@ -11,11 +11,11 @@
 | 多节点中继 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |
 | 收发基准 | `go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .` |
 
-[收发基准](../../mesh_test.go)按单包计时，`tcp-burst32` 按整批 32 个包计时。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发，作业上限一小时。
+[收发基准](../../mesh_test.go)中 `tcp-burst32` 按 32 个包计时，其余按单包计时。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
 
 ## 联调与发布 yamux
 
-临时工作区让三个模块使用本地 `yamux/`。
+用临时工作区联调本地 `yamux/`。
 
 ```sh
 root=$PWD
@@ -24,22 +24,22 @@ work=$(mktemp -d)
 GOWORK="$work/go.work" make race
 ```
 
-发布 `yamux/vX.Y.Z` 后，在根目录执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，核对依赖并用发布版重新验证。
+发布 `yamux/vX.Y.Z` 后，执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，用发布版重新验证。
 
 ## CLI 构建与打包
 
-- `make build` 生成 `build/waysplice`。用 `export PATH="$PWD/build:$PATH"` 在当前终端运行示例。
-- `make package` 将 Linux 包和校验和写入 `build/packages/`。单独生成补全与手册用 `make cli-assets`。
-- 离线构建时解压[含依赖的源码包](../../.github/workflows/packages.yml)，在包内执行 `go build -mod=vendor ./cmd/waysplice`。
+运行 `make build`，用 `export PATH="$PWD/build:$PATH"` 在当前终端调用 CLI。离线构建可在[含依赖的源码包](../../.github/workflows/packages.yml)内执行 `go build -mod=vendor ./cmd/waysplice`。
+
+`make package` 将 Linux 包和校验和写入 `build/packages/`。单独生成补全与手册用 `make cli-assets`。
 
 ## 网络客户端
 
-[桌面包](../../Makefile)输出到 `build/client/`，macOS 可用 `make client-macos VERSION=X.Y.Z` 指定版本。Android 调试包输出到 `client/android/build/outputs/apk/debug/`。
+[桌面包](../../Makefile)输出到 `build/client/`，macOS 同时生成安装 DMG 和含 CLI 的 ZIP。Android 调试包输出到 `client/android/build/outputs/apk/debug/`。
 
 | 目标 | 构建环境 |
 | --- | --- |
 | `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`。 |
-| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 需 Xcode 命令行工具。Linux 需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。 |
+| [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 需 Xcode 命令行工具。Linux 需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。可传 `VERSION=X.Y.Z`。 |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 21、Gradle 9.2.1、[SDK 36](../../client/android/build.gradle.kts) 和 NDK 29。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
 

@@ -41,7 +41,7 @@ func TestProfileDeployment(t *testing.T) {
 	require.Equal(t, []string{"Ops"}, info.Member.Groups)
 	require.Equal(t, "10.13.0.2", info.Member.IPv4.String())
 	require.Equal(t, []string{"tcp://192.0.2.1:4242"}, info.Entrypoints)
-	require.NotNil(t, info.Firewall)
+	require.Nil(t, info.Firewall.Outbound)
 	require.Contains(t, info.Routes, netip.MustParsePrefix("192.0.2.0/24"))
 	require.Len(t, info.Root, 64)
 	require.NotEmpty(t, info.MTU)
@@ -144,7 +144,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	next.Key, err = pki.EncodeKeyPEM(key, "secret")
 	require.NoError(t, err)
-	next.Firewall = &firewall.Config{}
+	next.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	incomplete := *next
 	incomplete.Config = []byte("transport: {")
 	current = &incomplete
@@ -172,7 +172,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, status.Node.Groups)
 	equivalent := *next
-	equivalent.Firewall = &firewall.Config{Inbound: []firewall.Rule{}}
+	equivalent.Firewall = &firewall.Config{Inbound: []firewall.Rule{}, Outbound: []firewall.Rule{}}
 	current = &equivalent
 	report, err = svc.Reload(t.Context())
 	require.NoError(t, err)
@@ -188,12 +188,12 @@ func TestProfileOverrides(t *testing.T) {
 	p.Entrypoints = &[]string{}
 	p.Imports = &waysplice.ImportedRoutes{}
 	p.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
-	p.DisableFirewall = true
+	p.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	local, err := InspectProfile(ctx, p)
 	require.NoError(t, err)
 	require.Empty(t, local.Entrypoints)
 	require.Empty(t, local.Imports)
-	require.Nil(t, local.Firewall)
+	require.Equal(t, []firewall.Rule{}, local.Firewall.Outbound)
 	require.Equal(t, waysplice.DirectOnly, local.PathPolicy.Default)
 	require.Equal(t, base.Settings(NodeOverrides{}), local.Settings(NodeOverrides{}))
 	p.Overrides.Relay = new(true)
@@ -204,7 +204,6 @@ func TestProfileOverrides(t *testing.T) {
 	_, err = InspectProfile(ctx, p)
 	require.ErrorContains(t, err, "missing UDP listener")
 	p.Entrypoints = nil
-	p.DisableFirewall = false
 	p.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "any", Groups: []string{"bad group"}}}}
 	_, err = p.ExportYAML()
 	require.ErrorContains(t, err, "firewall.inbound[0]")
@@ -239,7 +238,7 @@ func TestInlineReload(t *testing.T) {
 	require.Equal(t, []string{"pki.root_ca"}, report.Restart)
 	require.Error(t, Check(ctx, path, Options{}))
 	p.Root = originalRoot
-	p.Firewall = &firewall.Config{}
+	p.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	write()
 	report, err = svc.Reload(ctx)
 	require.NoError(t, err)
@@ -252,7 +251,7 @@ func TestInlineReload(t *testing.T) {
 	require.NotEmpty(t, report.Failed)
 	status, err := svc.Status(ctx, netip.Addr{})
 	require.NoError(t, err)
-	require.NotNil(t, status.Node.Firewall)
+	require.False(t, status.Node.Firewall.DefaultOutbound)
 }
 
 func TestDeploymentInspection(t *testing.T) {

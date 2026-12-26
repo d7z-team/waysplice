@@ -30,8 +30,7 @@ type Request struct {
 func LiveUpdate(change profile.Change, r profile.Record) (Request, bool) {
 	switch change {
 	case profile.ApplyFirewall:
-		filter := r.Filter()
-		return Request{Firewall: filter}, filter != nil
+		return Request{Firewall: new(r.Firewall())}, true
 	case profile.ApplyPaths:
 		return Request{Paths: new(r.Paths())}, true
 	case profile.ReplaceCertificates:
@@ -115,7 +114,7 @@ func (h *host) apply(ctx context.Context, req Request) error {
 		next.Node, next.Grant = req.Node, req.Grant
 	case req.Firewall != nil && req.Paths == nil:
 		field = "firewall"
-		next.Firewall, next.DisableFirewall = req.Firewall, false
+		next.Firewall = req.Firewall
 	case req.Paths != nil && req.Firewall == nil:
 		field = "path_policy"
 		next.PathPolicy = req.Paths

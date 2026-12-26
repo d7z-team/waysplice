@@ -3,8 +3,8 @@ package service
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"slices"
+	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/sets"
@@ -52,7 +52,11 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	record := func(name string, changed bool, err error) {
 		switch {
 		case err != nil:
-			report.Failed = append(report.Failed, fmt.Sprintf("%s: %v", name, err))
+			message := err.Error()
+			if !strings.HasPrefix(message, name+".") && !strings.HasPrefix(message, name+":") {
+				message = name + ": " + message
+			}
+			report.Failed = append(report.Failed, message)
 		case changed:
 			report.Applied = append(report.Applied, name)
 		default:
@@ -76,29 +80,21 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		} else if !sets.Equal(c.opts.Auth.TrustedEndpoints, endpoints) {
 			report.Restart = append(report.Restart, "static_peers")
 		}
-		filter, filterErr := profile.firewall(next)
-		switch {
-		case filterErr != nil:
-			record("firewall", false, filterErr)
-		case filter == nil && c.opts.Firewall != nil:
-			report.Restart = append(report.Restart, "firewall")
-		case filter != nil:
-			changed := !c.opts.Firewall.Equal(filter)
-			if changed {
-				filterErr = node.ApplyFirewall(*filter)
-				if filterErr == nil {
-					c.opts.Firewall = filter
-				}
+		filter, err := profile.firewall(next)
+		changed := err == nil && !c.opts.Firewall.Equal(filter)
+		if changed {
+			err = node.ApplyFirewall(filter)
+			if err == nil {
+				c.opts.Firewall = filter
 			}
-			record("firewall", changed, filterErr)
 		}
+		record("firewall", changed, err)
 		policy, err := profile.pathPolicy(next)
-		active := &c.opts.PathPolicy
-		changed := err == nil && !active.Equal(policy)
+		changed = err == nil && !c.opts.PathPolicy.Equal(policy)
 		if changed {
 			err = node.ApplyPathPolicy(policy)
 			if err == nil {
-				*active = policy
+				c.opts.PathPolicy = policy
 			}
 		}
 		record("path_policy", changed, err)

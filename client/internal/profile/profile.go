@@ -199,9 +199,6 @@ func (r Record) UpdateProfile(ctx context.Context, p service.Profile) (Record, e
 	// Keep overrides only while they differ from both deployment baselines.
 	previous, incoming := r.Differences(r.Imported()), next.Differences(next.Imported())
 	for _, category := range categories {
-		if category == Firewall && r.Profile.DisableFirewall && r.Profile.Firewall != nil {
-			continue // Keep dormant rules available for re-enabling.
-		}
 		if !slices.Contains(previous, category) || !slices.Contains(incoming, category) {
 			next.Restore(category)
 		}

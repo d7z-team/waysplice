@@ -63,8 +63,8 @@ func (r Record) ChangeTo(next Record) Change {
 		}
 		change = ApplyPaths
 	}
-	if !r.Filter().Equal(next.Filter()) {
-		if change != SaveOnly || next.Filter() == nil {
+	if !r.Firewall().Equal(next.Firewall()) {
+		if change != SaveOnly {
 			return Reconnect
 		}
 		change = ApplyFirewall
@@ -102,12 +102,9 @@ func (r Record) Paths() waysplice.PathPolicy {
 	return r.Base.PathPolicy
 }
 
-func (r Record) Filter() *firewall.Config {
-	if r.Profile.DisableFirewall {
-		return nil
-	}
+func (r Record) Firewall() firewall.Config {
 	if v := r.Profile.Firewall; v != nil {
-		return v
+		return *v
 	}
 	return r.Base.Firewall
 }
@@ -118,7 +115,7 @@ func (r Record) Edited(next Record) bool {
 	return r.Name != next.Name || !r.DNS.equal(next.DNS) ||
 		!bytes.Equal(a.Config, b.Config) || !SameChains(a, b) ||
 		!sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) ||
-		a.DisableFirewall != b.DisableFirewall || !a.Firewall.Equal(b.Firewall) ||
+		(a.Firewall == nil) != (b.Firewall == nil) ||
 		(a.Entrypoints == nil) != (b.Entrypoints == nil) || (a.Imports == nil) != (b.Imports == nil) ||
 		(a.PathPolicy == nil) != (b.PathPolicy == nil) || len(r.Differences(next)) > 0
 }
@@ -196,7 +193,7 @@ func (r Record) Differences(next Record) []Category {
 	add(Entrypoints, !slices.Equal(r.Entrypoints(), next.Entrypoints()))
 	add(Routes, !slices.Equal(r.Imports(), next.Imports()))
 	add(Paths, !r.Paths().Equal(next.Paths()))
-	add(Firewall, !r.Filter().Equal(next.Filter()))
+	add(Firewall, !r.Firewall().Equal(next.Firewall()))
 	before, after := r.categorySettings(), next.categorySettings()
 	for _, category := range nodeCategories {
 		add(category, nodeDiffers(category, &before, &after))
@@ -227,7 +224,6 @@ func (r *Record) Restore(category Category) {
 		r.Profile.PathPolicy = nil
 	case Firewall:
 		r.Profile.Firewall = nil
-		r.Profile.DisableFirewall = false
 	case Listen:
 		r.Profile.Overrides.Listen = nil
 	case Publication:
@@ -262,9 +258,6 @@ func (r Record) Deployment() *service.Profile {
 	if p.Mode == service.ModeVPN {
 		p.Forwards = nil
 	}
-	if p.DisableFirewall {
-		p.Firewall = nil
-	}
 	if d := p.Overrides.Delivery; d != nil && !d.Multicast && len(d.Groups) > 0 {
 		active := *d
 		active.Groups = nil
@@ -296,11 +289,6 @@ func (r *Record) checkedDeployment() (*service.Profile, error) {
 			return nil, err
 		}
 	}
-	if r.Profile.DisableFirewall && r.Profile.Firewall != nil {
-		if _, err := firewall.Compile(r.Profile.Firewall); err != nil {
-			return nil, err
-		}
-	}
 	p := r.Deployment()
 	data, err := p.ExportYAML()
 	clear(data)
@@ -312,7 +300,7 @@ func (r *Record) checkedDeployment() (*service.Profile, error) {
 
 func hasOverrides(p *service.Profile) bool {
 	return p.Mode != "" || p.Forwards != nil || p.Entrypoints != nil || p.Imports != nil ||
-		p.PathPolicy != nil || p.Firewall != nil || p.DisableFirewall || p.Overrides.Active()
+		p.PathPolicy != nil || p.Firewall != nil || p.Overrides.Active()
 }
 
 func (r *Record) Inspect(ctx context.Context) error {

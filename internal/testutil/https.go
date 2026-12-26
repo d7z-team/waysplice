@@ -1,4 +1,4 @@
-// Package testutil provides HTTPS fixtures for the revocation tests.
+// Package testutil provides shared test fixtures.
 package testutil
 
 import (

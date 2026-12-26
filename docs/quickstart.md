@@ -69,12 +69,12 @@ done
 
 ## 4. 保存节点配置
 
-将两份示例分别保存到下表中的位置。[防火墙](serve-config.md#防火墙)按证书分组放行新连接，自动允许回包。
+将两份配置保存到下表中的位置。[防火墙](serve-config.md#防火墙)按证书分组和 Mesh 侧目的端口放行连接，HTTP 回包自动放行。
 
 | 示例 | 保存位置 | 作用 |
 | --- | --- | --- |
-| [alice.yml](../examples/config/quickstart/alice.yml) | `alice/node.yml` | 监听 UDP 4242，只允许 `bob` 组访问集群 TCP 8080，转发到本机 HTTP 服务。 |
-| [bob.yml](../examples/config/quickstart/bob.yml) | `bob/node.yml` | 连接 Alice，将本机 TCP 28080 转发到 `[fd13::1]:8080`，只允许访问 `alice` 组的 TCP 8080。 |
+| [alice.yml](../examples/config/quickstart/alice.yml) | `alice/node.yml` | 监听 UDP 4242。入站只放行 `bob` 组访问 TCP 8080，映射到本机 HTTP 服务。 |
+| [bob.yml](../examples/config/quickstart/bob.yml) | `bob/node.yml` | 连接 Alice，将本机 TCP 28080 映射到 `[fd13::1]:8080`。新出站只放行到 `alice` 组的 TCP 8080。 |
 
 若源码目录 `waysplice` 和实验目录 `waysplice-demo` 同级，可直接复制。
 
@@ -129,6 +129,6 @@ curl --fail --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:28080
 hello
 ```
 
-若请求失败，先检查两个节点日志中的 `authorized=true` 和实际监听地址，再确认 Bob 的出站规则与 Alice 的入站规则都允许这条连接。
+若请求失败，先检查两个节点日志中的 `authorized=true` 和实际监听地址，再核对 Bob 的出站和 Alice 的入站是否都允许 TCP 8080。[排查丢包](serve.md#读取状态)
 
 在三个服务终端分别按 Ctrl+C 停止进程。本例的入口和监听地址只适用于同一台机器。跨设备部署时使用[可达的物理入口](serve.md#自动发现与中继)，在各设备上生成并保管私钥。[客户端申请与导入](client.md#导入与换证) · [节点换证](serve.md#在线重载)

@@ -54,10 +54,9 @@ return service.Check(ctx, "", opts)
 
 `info, err := service.InspectProfile(ctx, profile)` 离线检查证书链和部署设置，并核对明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。签发端用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
 
-- [`Profile.Overrides`](../service/overrides.go) 按组替换设置，`nil` 继承原值，`DenyPeers` 追加到部署名单。入口、接收路由、路径策略和防火墙直接在 [`Profile`](../service/profile.go) 上指定。
-- `info.Settings(overrides)` 预览编辑值，保留自动 MTU 的零值和 VIP 顺序。共享切片和指针只读。实际 MTU 和去重后的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
-- 预览结果中，`Listen == nil` 使用[默认 UDP 端口](serve-config.md#外层传输与探活)，`&service.ListenerConfig{Automatic: true}` 自动分配 UDP 端口，`&service.ListenerConfig{}` 仅主动连接 TCP。
-- `Profile.Mode` 留空且 `Profile.Forwards == nil` 时沿用 YAML。`service.ModeForward` 用 `Forwards` 替换规则，空列表清空规则。`service.ModeVPN` 要求转发列表为空。用 `info.ValidateForwards(rules)` 校验转发规则。
+- [`Profile`](../service/profile.go) 直接指定入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
+- [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承，`DenyPeers` 追加。`info.Settings(overrides)` 用于编辑，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
+- `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求列表为空，`service.ModeForward` 替换[端口映射](../service/forward.go)。方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`，用 `info.ValidateForwards(rules)` 校验。
 
 | 导出方法 | 内容 |
 | --- | --- |
@@ -83,7 +82,7 @@ return service.Check(ctx, "", opts)
 ### 节点生命周期
 
 1. `waysplice.New(ctx, opts)` 成功后节点接管传入的套接字和监听器，失败时由宿主关闭。创建成功即安排 `defer node.Close()`。
-2. 要接收首包，在 `Start` 前调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。[运行状态](#运行状态)分别报告启动、本机授权和路径。
+2. 要接收首包，在 `Start` 前配置[入站规则](#按分组放行)并调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。[运行状态](#运行状态)分别报告启动、本机授权和路径。
 3. 单次拨号使用独立超时。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
 
 [双节点示例](../examples/quickstart/main.go)可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
@@ -95,7 +94,7 @@ return service.Check(ctx, "", opts)
 | 证书或公钥 | 通过 `Auth.CheckChain` 检查链，策略变动后调用 `Revalidate`。[撤权示例](#热加载与宿主授权) |
 | 邻接、中继、VIP 与下游前缀 | `ApplyTopology` 替换完整视图。删除成员条目收回其静态权限，有效集群授权仍可允许该成员使用主地址。 |
 | 成员路径 | `ApplyPathPolicy` 按主地址配置，`SetPeerPathPolicy` 按公钥附加限制。冲突路径关闭。[选路](#选择直连或中继) |
-| 业务包 | `ApplyFirewall` 替换双向规则。`Options.InboundPolicy` 可按认证成员、源和目的地址逐包收紧入站授权。 |
+| 业务包 | [`Options.Firewall`](#按分组放行) 过滤本机与下游流量。`Options.InboundPolicy` 可按认证成员、源和目的地址逐包收紧入站授权。 |
 | 物理地址披露 | `Transport.HideEndpoints` 让签名介绍省略端点。`AllowAdvertiseEndpoint` 可按来源筛选，直连邻居仍能看到实际地址。 |
 | 主动联系的地址 | `Transport.AllowOutboundEndpoint` 过滤拨号、备线探测和打洞。显式直拨被拒返回 `ErrPathPolicy`，已有会话受成员路径策略约束。 |
 
@@ -103,7 +102,7 @@ return service.Check(ctx, "", opts)
 
 ### 按分组放行
 
-签发时填写 `pki.GrantProfile` 中的 `Scope.Groups`。在接收端导入 `gopkg.d7z.net/waysplice/firewall`，用以下配置只允许 `Clients` 访问本机 UDP 8053。回包自动放行。[可运行示例](../examples/netstack/main.go)
+签发时在 `pki.GrantProfile` 中填写 [`Scope.Groups`](pki.md#证书分组)。接收端导入 `gopkg.d7z.net/waysplice/firewall`，在创建节点前配置 `waysplice.Options`。下例只允许 `Clients` 访问本机 UDP 8053，回包自动放行。[可运行示例](../examples/netstack/main.go)
 
 ```go
 cfg := firewall.Config{
@@ -111,10 +110,12 @@ cfg := firewall.Config{
         {Proto: "udp", Port: "8053", Groups: []string{"Clients"}},
     },
 }
-opts.Firewall = &cfg
+opts.Firewall = cfg
 ```
 
-`opts.Firewall == nil` 表示启动时关闭过滤，`&firewall.Config{}` 拒绝双向新流量。运行中用 `node.ApplyFirewall(cfg)` 替换[双向规则](serve-config.md#防火墙)。入站包和回包还须通过 `Options.InboundPolicy`。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
+零值 `firewall.Config{}` 允许本机出站，拒绝新入站和下游转发。设置 `Outbound: []firewall.Rule{}` 拒绝新出站。`Forward` 规则用 `Direction: firewall.ForwardIn` 或 `firewall.ForwardOut` 指定方向。[规则语义](serve-config.md#防火墙) · [网关示例](../examples/gateway/main.go)
+
+运行中用 `node.ApplyFirewall(cfg)` 原子替换三个方向，失败时保留原策略。所有入站包（含回包）还须通过 `Options.InboundPolicy`。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
 
 ### 只通告指定物理端点
 
@@ -198,17 +199,11 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 用 `Options.PathPolicy` 配置[默认方式和主地址例外](serve-config.md#路径策略)，用 `ApplyPathPolicy` 在线替换。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 清除附加限制。使用 `RelayOnly` 时须允许直连中继本身。
 
-用 `PeerPathPolicy` 查询叠加拓扑后的生效模式。`PeerPathPolicyByIP` 返回零 ID 时，只能确定配置策略。
-
-节点在同一成员的可用路径间按健康度选路。`PreferredPath(peerID)` 返回当前首选路径，`Endpoint` 为直连地址，`Circuit` 为中继路径。单包可能因地址授权或路径变化改走其他会话，实际提交结果见 [`ObserveTransmit`](#ip-收发与网关)。
-
-UDP 映射可能晚于会话建立才到达。已通过中继连接时，后续拨号或路径恢复仍可利用新端点尝试直连。[排查 NAT 直连](serve.md#排查-nat-直连)
+用 `PeerPathPolicy` 查询生效模式。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。`PreferredPath(peerID)` 给出当前首选直连地址 `Endpoint` 或中继路径 `Circuit`。节点按健康度和地址授权逐包选路，实际结果见 [`ObserveTransmit`](#ip-收发与网关)。[排查 NAT 直连](serve.md#排查-nat-直连)
 
 ### 拨号、探活与容量参数
 
-[`Options`](../options.go) 中的 `MaxInboundHandshakes`、`MaxSessions` 和 `MaxCircuits` 分别限制入站建链、已登记路径和中继电路。建链返回 `ErrQueueFull` 时，用 `Paths()` 核对会话占用。达到上限后，只有符合[闲置回收条件](serve-config.md#连接与带宽上限)的直连可以腾出名额。[共享端口容量](portshare.md#部署边界)
-
-`DialTimeout` 影响建链和控制交换。设置 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。默认值见 `go doc waysplice.Options` 和 `go doc waysplice.ProbeOptions`。
+建链返回 `ErrQueueFull` 时，对照 [`Options`](../options.go) 检查并发握手、`Paths()` 和 `ControlStatus().Circuits`。达到会话上限时只有符合[闲置回收条件](serve-config.md#连接与带宽上限)的直连可以腾出名额。调整 `DialTimeout` 和 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。
 
 ### 中继额度、权重与排空
 
@@ -221,9 +216,9 @@ opts.InboundCircuitLimits = waysplice.InboundCircuitLimits{
 opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 ```
 
-用 `ControlStatus().Circuits` 查看总占用。入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。示例中普通邻居上限 16，指定骨干的零值仅受总量约束。Go 节点默认仅受总量约束，部署服务另有[每邻居上限](serve-config.md#连接与带宽上限)。
+入站电路从建链起占用直接邻居额度，含在本机终止的电路。本机始发只计入总量。上例普通邻居上限 16，骨干设为 0，仅受总量约束。Go 节点默认只限总量，`service` 另设[每邻居上限](serve-config.md#连接与带宽上限)。
 
-本机 `Member.BytesPerSecond` 限制发送 IP 包和中继流共用的字节速率。`ControlStatus().BytesScheduled` 统计已获调度的字节，实际交付以业务回执为准。`RelayWeights` 按直接邻居分配份额，默认权重为 1，同一骨干后的成员共享其份额。用 `RelayStatus()` 查看各邻居占用和拒绝计数。
+本机 IP 发送和中继共享 `Member.BytesPerSecond`。`RelayWeights` 按直接邻居分配份额，默认权重为 1。同一骨干后的成员共享其份额。用 `RelayStatus()` 查各邻居占用和拒绝数。
 
 维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。[中继示例](../examples/relay/main.go)
 
@@ -233,24 +228,22 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 ## IP 收发与网关
 
-每个节点可挂接一个 IP 端口。用 `OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 注册 `receive(from, packet)`，接收认证发送方 ID 和完整 IP 包。回调可能并发，须在回调外关闭节点。
+每个节点可挂接一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将认证成员 ID 和完整 IP 包交给 `receive(from, packet)`。回调可能并发，须在回调外关闭节点。默认可[保留切片](../examples/quickstart/main.go)，设 [`BorrowReceiveBuffer: true`](../examples/addressing/main.go) 时只在回调内有效。
 
-默认可在回调返回后[保留收到的切片](../examples/quickstart/main.go)。[同步处理](../examples/addressing/main.go)时可设 `BorrowReceiveBuffer: true` 复用缓冲区，此时 `packet` 仅在回调内有效。
-
-`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，宿主可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。发往同一成员的流量共用队列。已连接且本机未限速时，新队列可吸收短时突发。
+`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。同一成员共用发送队列。
 
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
 | 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
 | 提交 | `ObserveTransmit` 报告发现或转入成员队列时的失败，以及出队后的提交结果。未确定成员时 `Peer` 为零。超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
-| 过滤 | 出站防火墙拒绝通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 统计双向防火墙拒绝数。 |
+| 过滤 | 发送时被拒绝会通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 分别统计本机入站、出站拒绝数，`FirewallForward` 合计下游两个方向的拒绝数。 |
 
 直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 
 `ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。等待地址发现的包仍会继续解析。提交成功只表示传输层已接收，无法撤回。远端交付用业务回执确认。
 
-原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口可设 `CountRelayHops: true` 启用。跳数耗尽时，`ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证后，`Deliver` 以该中继的 ID 收到 ICMP 超时报文。[中继示例](../examples/relay/main.go) · [路由跟踪](serve.md#跟踪中继路径)
+原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口用 `CountRelayHops: true` 启用。耗尽时 `ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证和 `InboundPolicy` 后，`Deliver` 收到以该中继为来源的 ICMP 超时报文。[路由跟踪](serve.md#跟踪中继路径)
 
 ### 选择接入方式
 
@@ -262,13 +255,9 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
 
-直接调用 `waysplicetun.Open` 时，宿主负责为外层套接字保留物理路径。[物理出口自动管理](serve.md#物理出口与断线恢复)由 `service` 提供。
+直接调用 `waysplicetun.Open` 时，宿主负责保留[物理出口](serve.md#物理出口与断线恢复)。[Linux](serve.md#linux-主机与站点网关) 的 `PolicyMark` 非零时须指定独立的 `RouteTable`，给外层套接字设置相同的 mark。[macOS](serve.md#macos-原生-tun) 留空 `Name`。[Windows](serve.md#windows-原生-tun) 需提供 `wintun.dll`。
 
-- [Linux](serve.md#linux-主机与站点网关) 需要 `/dev/net/tun` 和 `CAP_NET_ADMIN`。`waysplicetun.Options.PolicyMark` 非零时须指定独立的 `RouteTable`，并给外层套接字设置相同的 mark。
-- [macOS](serve.md#macos-原生-tun) 需要 root 权限，留空 `waysplicetun.Options.Name`。
-- [Windows](serve.md#windows-原生-tun) 需要管理员权限及与可执行文件同目录的 `wintun.dll`。
-
-`Options.MaxIPSize` 默认为 65535，范围为 `waysplice.MinMTU` 至 65535 字节。`node.LinkMTU(0)` 返回 `waysplice.DefaultMTU` 和接收上限中的较小值。用 `RecommendedMTU` 估算指定路径的 MTU。
+用 `node.LinkMTU(0)` 取受 `Options.MaxIPSize` 限制的默认 MTU，`RecommendedMTU` 估算指定路径的 MTU。
 
 将 `Network.DialContext` 赋给 `http.Transport.DialContext` 时，使用具体 IP 和端口。拨号 context 只约束建连，另设 `http.Client.Timeout` 限制整个请求。
 

@@ -91,14 +91,14 @@ func (p PathPolicy) MarshalYAML() (any, error) {
 
 // DecodeFirewall preserves names like 007 and rejects empty or null selectors
 // that would otherwise broaden a rule.
-func DecodeFirewall(node yaml.Node) (*firewall.Config, error) {
+func DecodeFirewall(node yaml.Node) (firewall.Config, error) {
+	var cfg firewall.Config
 	if node.IsZero() {
-		return nil, nil //nolint:nilnil // Only an omitted firewall disables filtering.
+		return cfg, nil
 	}
 	if node.Kind != yaml.MappingNode {
-		return nil, errors.New("firewall must be a mapping")
+		return cfg, errors.New("firewall: expected a mapping")
 	}
-	var cfg firewall.Config
 	for i := 0; i < len(node.Content); i += 2 {
 		name, list := node.Content[i].Value, node.Content[i+1]
 		var dst *[]firewall.Rule
@@ -107,28 +107,33 @@ func DecodeFirewall(node yaml.Node) (*firewall.Config, error) {
 			dst = &cfg.Inbound
 		case "outbound":
 			dst = &cfg.Outbound
+		case "forward":
+			dst = &cfg.Forward
 		default:
-			return nil, fmt.Errorf("unknown firewall field %q", name)
+			return firewall.Config{}, fmt.Errorf("firewall: unknown field %q", name)
 		}
 		if *dst != nil || list.Kind != yaml.SequenceNode {
-			return nil, fmt.Errorf("firewall.%s must be a single list", name)
+			return firewall.Config{}, fmt.Errorf("firewall.%s: expected a single list", name)
 		}
 		rules := make([]firewall.Rule, len(list.Content))
 		for j, row := range list.Content {
 			if err := decodeRule(row, &rules[j]); err != nil {
-				return nil, fmt.Errorf("firewall.%s[%d]: %w", name, j, err)
+				return firewall.Config{}, fmt.Errorf("firewall.%s[%d]: %w", name, j, err)
 			}
 		}
 		*dst = rules
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
 func decodeRule(row *yaml.Node, r *firewall.Rule) error {
 	if row.Kind != yaml.MappingNode {
 		return errors.New("expected a rule")
 	}
-	fields := map[string]*string{"proto": &r.Proto, "port": &r.Port, "peer": &r.Peer, "cidr": &r.CIDR, "local_cidr": &r.LocalCIDR}
+	fields := map[string]*string{
+		"direction": &r.Direction, "proto": &r.Proto, "port": &r.Port,
+		"peer": &r.Peer, "cidr": &r.CIDR, "local_cidr": &r.LocalCIDR,
+	}
 	for i := 0; i < len(row.Content); i += 2 {
 		key, value := row.Content[i].Value, row.Content[i+1]
 		if key != "groups" {

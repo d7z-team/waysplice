@@ -241,7 +241,7 @@ func (n *Node) maintain() {
 	upkeep := func() {
 		n.prunePaths()
 		n.mu.Lock()
-		if n.filter != nil && n.port != nil {
+		if n.port != nil {
 			n.port.tracker.Expire(time.Now())
 		}
 		nextNeighbor = n.dialNeighborsLocked(nextNeighbor)

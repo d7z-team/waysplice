@@ -89,7 +89,7 @@ type session struct {
 	registeredAt, lastAlive       time.Time
 	lastTraffic                   time.Time // Protected by n.mu. Probes and advertisements do not extend residency.
 	localIdentity, remoteIdentity pki.Identity
-	filterPeer                    firewall.Peer
+	firewallPeer                  firewall.Peer
 	remoteIPLimit                 int
 	localEndpoint                 netip.AddrPort
 	forwardedContact              netip.AddrPort // Configured TCP contact when the host dialer remaps it.
@@ -292,9 +292,10 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	binding.Write(s.instance[:])
 	binding.Write(local[:])
 	binding.Write(remote[:])
-	s.filterPeer = firewall.Peer{
+	s.firewallPeer = firewall.Peer{
 		ID: s.peer, Groups: s.remoteIdentity.Groups,
-		Local: s.localIdentity.Addresses, Binding: [sha256.Size]byte(binding.Sum(nil)),
+		Local: s.localIdentity.Addresses, LocalVIPs: s.localIdentity.AnycastIPs,
+		Binding: [sha256.Size]byte(binding.Sum(nil)),
 	}
 	s.refreshBudget()
 	ctx, cancel := context.WithTimeout(n.ctx, n.o.DialTimeout)

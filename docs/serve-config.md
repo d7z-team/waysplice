@@ -17,9 +17,9 @@
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
 | `management` | `false` | 在 Linux 和 macOS 启用同用户 Unix 管理接口。[路径与权限](serve.md#查询正在运行的节点) · [命令行覆盖](cli.md#run) |
-| `relay` | `false` | 在已有认证邻接间为其他成员建立中继电路。端点可隐藏。 |
-| `firewall` | 关闭 | [双向 IP 防火墙](#防火墙)。空映射 `{}` 拒绝双向新流量并清空连接跟踪状态。 |
-| `forwards` | 空列表 | netstack 端口转发列表，见[端口转发](#端口转发)。 |
+| `relay` | `false` | 在已认证的邻居间[中转加密电路](serve.md#自动发现与中继)。 |
+| `firewall` | `{}` | [IP 防火墙](#防火墙)始终生效。默认允许本机出站，拒绝新入站和下游转发。 |
+| `forwards` | 空列表 | 在宿主和 Mesh 之间建立 [TCP、UDP 端口映射](#端口转发)，仅限 `netstack`。 |
 
 ### 外层传输与探活
 
@@ -51,10 +51,10 @@
 | `interface.name` | Linux、Windows 为 `waysplice0` | 仅用于 `tun`。[macOS](serve.md#macos-原生-tun) 由系统分配接口名，省略此项。Linux 接口名最多 15 字节。[Windows 适配器名](serve.md#windows-原生-tun)最多 128 个 UTF-16 代码单元。 |
 | `interface.route_table` | `0`（主表） | 仅用于 Linux 的 `tun` 模式。253、255 保留，254 为主表。导入默认路由须使用独立表并设置[策略规则](serve.md#配置默认路由)。 |
 | `interface.mtu` | `1300` | `vpn`、`tun`、`netstack` 和 `external` 的 MTU，可设为 1280～65535 字节。 |
-| `routes.advertise` | 空列表 | 本机提供的下游 CIDR，须在本机授权内。站点转发由 TUN 所在的系统网络栈或外部 VPN 宿主负责。[站点网关](serve.md#linux-主机与站点网关) |
+| `routes.advertise` | 空列表 | 本机通告的下游 CIDR，须在授权内。[站点网关](serve.md#转发到站点-lan)还需放行 [`firewall.forward`](#防火墙) 并配置宿主转发。 |
 | `routes.accept` | 空列表 | 每项包含目的 `prefix`，可选的 `via` 为另一成员的集群主地址。前缀须获集群许可，同一前缀只填一次。重叠时取最长前缀。[固定网关和自动选路](addressing.md#自动选路) |
 | `anycast_ips` | 空列表 | 本机启用并通告的服务 VIP，每项须获本机授权。节点在 TUN 或 netstack 上配置这些地址。external 模式交给宿主安装。 |
-| `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。 |
+| `broadcast` | `false` | 向有效发现视图中的成员尽力分发 IPv4 广播。[接收广播和组播](addressing.md#广播与组播)需显式放行目的地址。 |
 | `multicast.enabled`、`multicast.groups` | `false`、空列表 | 启用组播后可订阅组播地址。IPv6 地址省略接口标识，作用域 0 和 15 保留。[组播投递范围](addressing.md#广播与组播) |
 
 `vpn` 由平台管理接口、路由表和外层套接字策略，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。物理监听端口为 0 或至少 1024。Linux 使用表 31842、优先级 11000 和外层 mark `0x5753`，冲突时启动失败，退出时清理。[各平台的物理出口](serve.md#物理出口与断线恢复)
@@ -122,7 +122,7 @@ transport: {listen: {automatic: true}}
 | `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
 | `overrides.path_policy` | 整体替换[路径策略](#路径策略)，`{}` 恢复自动选路。 |
-| `overrides.firewall`、`overrides.disable_firewall` | 整体替换[双向规则](#防火墙)，`{}` 拒绝双向新流量。设 `disable_firewall: true` 停用过滤并保留规则。 |
+| `overrides.firewall` | 整体替换[防火墙策略](#防火墙)。省略时继承部署，`{}` 使用节点默认策略。 |
 | `overrides.listen` | 整体替换 [`transport.listen`](#外层传输与探活)。省略时继承部署设置，`{}` 仅主动连接 TCP。 |
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
 | `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
@@ -139,13 +139,17 @@ transport: {listen: {automatic: true}}
 | 操作 | 生效方式 |
 | --- | --- |
 | 替换身份链和授权链、更改凭据路径或切换为内联 PEM | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
-| 更新 `trust`、`path_policy`、新增或替换 `firewall` | 各项独立重载。防火墙两方向作为一个整体校验。 |
-| 关闭已启用的防火墙 | 省略整个 `firewall` 并重启。`firewall: {}` 表示双向拒绝，可立即重载。 |
+| 更新 `trust`、`path_policy` 或 `firewall` | 各项独立重载。[防火墙](#防火墙)三个方向整体替换。 |
 | 更换身份、信任锚或修改其他启动设置 | 重启。仅调整 `static_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
+端口映射按 **Mesh 侧的目的端口** 匹配[本机防火墙](#防火墙)。下例用 `inbound` 放行 TCP 8080，宿主服务监听 18080。访问远端 UDP 53 使用本机 `outbound`，远端需放行入站。
+
 ```yaml
+firewall:
+  inbound:
+    - {proto: tcp, port: 8080, groups: [Clients]}
 forwards:
   - direction: in
     protocol: tcp
@@ -157,7 +161,7 @@ forwards:
     target: '[fd13::2]:53'
 ```
 
-每条规则须填齐四个字段，按声明顺序启动。方向以本机为参照。YAML 接受长名和短名，导出与状态查询统一使用长名。
+仅 `interface.mode: netstack` 支持端口映射。四个字段均必填，按声明顺序启动。方向以本机为参照，导出与状态查询统一使用长名。
 
 | 字段 | 约束 |
 | --- | --- |
@@ -166,15 +170,23 @@ forwards:
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
 | `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |
 
-转发仅限 `interface.mode: netstack`。宿主和集群可使用相同端口。固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址会占用对应地址族的全部 IP。例如 `0.0.0.0:8080` 与 `127.0.0.1:8080` 冲突，和 `[::]:8080` 可同时使用。
-
-端口冲突按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
+固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。冲突时按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
 
 TCP 和 UDP 转发拨号的超时均为 15 秒。每个 TCP 监听器最多 128 条连接，含正在拨号的连接，双向空闲 5 分钟释放。每个 UDP 监听器最多 1024 个客户端会话，双向空闲 2 分钟释放。
 
 ## 防火墙
 
-启动时省略 `firewall` 会关闭过滤。启用后，每个方向只允许规则匹配的流量及有效回包。省略某个方向等于该方向没有放行规则。以下节点允许同时属于 `Ops` 和 `Web` 的成员访问本机 TCP 443，允许 `Clients` 访问本机 VIP 的 UDP 53，并可向任意成员发起 ping。
+防火墙在收发端按内层 IP 包和端到端认证成员过滤。每个方向只放行规则匹配的新流量及有效回包，省略的方向使用下表默认值。
+
+| 规则 | 本机侧地址 | 省略时对新流量的处理 |
+| --- | --- | --- |
+| `inbound` | 目的为本机主地址、启用的 VIP 或接收的广播、组播地址 | 拒绝 |
+| `outbound` | 源为本机主地址或启用的 VIP | 允许 |
+| `forward` | 目的或源为本机获准转发的下游地址 | 拒绝 |
+
+**`outbound: []` 拒绝本机发起的新流量，省略 `outbound` 则允许。** 重载时三个方向整体替换。例如只提交 `inbound` 会恢复默认出站，省略 `firewall` 或写 `firewall: {}` 会恢复全部默认值。
+
+下例把本机出站限定为 ICMP，允许同时属于 `Ops` 和 `Web` 的成员访问本机 TCP 443，并允许 `Clients` 访问 VIP 上的 UDP 53 和下游 DNS。
 
 ```yaml
 firewall:
@@ -183,24 +195,30 @@ firewall:
     - {proto: udp, port: 53, groups: [Clients], local_cidr: 10.13.0.200/32}
   outbound:
     - {proto: icmp, peer: any}
+  forward:
+    - {direction: in, proto: udp, port: 53, groups: [Clients], local_cidr: 172.30.0.53/32}
+    - {direction: in, proto: tcp, port: 53, groups: [Clients], local_cidr: 172.30.0.53/32}
 ```
 
-同一条规则的所有条件必须满足，多条规则匹配任一即可。省略不需要的条件，字段不能重复或留空。CIDR 的主机位须为零，单个 IP 用 `/32` 或 `/128`。每条至少指定 `groups`、`peer`、`cidr` 之一。匹配对象是内层 IP 包及其端到端会话，任播和网关使用实际选中的成员身份。规则仍受证书、路由和路径策略约束。
+每条规则至少指定 `groups`、`peer`、`cidr` 之一。同一条的条件全部满足，多条匹配任一即可。省略不用的条件，字段不能重复或留空。CIDR 主机位须为零，单个 IP 用 `/32` 或 `/128`。
 
 | 字段 | 含义 |
 | --- | --- |
+| `direction` | 仅用于 `forward`，必填。只接受 `in`（Mesh → 下游）或 `out`（下游 → Mesh）。 |
 | `proto` | 必填，`tcp`、`udp`、`icmp`（含 ICMPv6）或 `any`。 |
 | `port` | 仅 TCP、UDP 必填。目的端口 `1` 至 `65535`、闭区间如 `8000-8099` 或 `any`。 |
 | `groups` | 非空列表，要求对端具备全部列出的[证书分组](pki.md#证书分组)。单组也写成列表，如 `[Clients]`。 |
 | `peer` | 对端完整的 PeerID（64 个十六进制字符）或 `any`。 |
-| `cidr` | 对端网络前缀或 `any`。入站看源地址，出站看目的地址。 |
-| `local_cidr` | 本地地址前缀或 `any`。入站看目的地址，出站看源地址。默认仅匹配本机双栈主地址，VIP、下游地址和入站广播、组播需显式放行。 |
+| `cidr` | 远端前缀或 `any`。从 Mesh 收包时看源地址，向 Mesh 发包时看目的地址。 |
+| `local_cidr` | 本机侧前缀或 `any`。省略时本机规则覆盖主地址与 VIP，转发规则覆盖下游地址。入站广播、组播需显式匹配目的前缀或 `any`。 |
 
-拒绝时静默丢包。握手、发现和中继密文由[路径策略](#路径策略)及成员授权管理。
+`forward` 只管网关的三层转发。[端口映射](#端口转发)走本机入站或出站。`local_cidr: any` 仅覆盖所属方向。任播和网关按实际选中的成员匹配，仍须通过证书、路由和[路径策略](#路径策略)检查。
 
-- 每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。TCP FIN 将期限缩短到 30 秒，RST 结束跟踪。ICMP 错误须引用同一成员的有效流才能作为回包放行。
-- 广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，放行 TCP 或 UDP 非首片须用 `port: any` 或 `proto: any`。
-- 重载失败保留原规则。成功后已有流在下一包按原发起方向复核，空规则集立即清空连接状态。
+握手、发现、打洞和探活在外层进行。纯中继按 `relay` 和成员策略转发密文，两端分别过滤内层 IP。
+
+- 拒绝时静默丢包。每个 IP 端口最多跟踪 16,384 条流，满表时拒绝新增状态。TCP、UDP 和 ICMP Echo 空闲期限分别为 12 分钟、3 分钟和 30 秒。ICMP 错误须引用同一成员的有效流才能作为回包放行。
+- 广播、组播逐成员检查，分片逐片检查，两者均不建立状态。非首片缺少端口信息，显式规则要放行 TCP 或 UDP 非首片须用 `port: any` 或 `proto: any`。
+- 防火墙重载失败保留原规则。成功后已有流在下一包按原发起方向复核，拒绝全部新流量时立即清空跟踪状态。[检查生效策略与丢包](serve.md#读取状态)
 
 ## 路径策略
 

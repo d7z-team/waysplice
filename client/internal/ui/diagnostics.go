@@ -236,7 +236,8 @@ func (h *sessionHistory) exportLog() string {
 		t := snapshot.Traffic
 		fmt.Fprintf(&log, "sent_bytes=%d received_bytes=%d\ndirect_paths=%d relay_paths=%d\n", t.SentBytes, t.ReceivedBytes, snapshot.DirectPaths, snapshot.RelayPaths)
 		fmt.Fprintf(&log, "peer_queue_drops=%d discovery_queue_drops=%d\n", t.PeerQueueDrops, t.DiscoveryQueueDrops)
-		fmt.Fprintf(&log, "dial_failures=%d rejected_handshakes=%d\nfirewall_in=%d firewall_out=%d\n", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes, t.FirewallInbound, t.FirewallOutbound)
+		fmt.Fprintf(&log, "dial_failures=%d rejected_handshakes=%d\n", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes)
+		fmt.Fprintf(&log, "firewall_in=%d firewall_out=%d firewall_forward=%d\n", t.FirewallInbound, t.FirewallOutbound, t.FirewallForward)
 	}
 	for _, e := range h.events {
 		fmt.Fprintf(&log, "%s  %s\n", e.at.UTC().Format(time.RFC3339), e.state)
@@ -332,7 +333,7 @@ func (c *client) diagnostics(rec profile.Record) {
 			traffic.setText("↑ " + formatBytes(t.SentBytes) + "  ·  ↓ " + formatBytes(t.ReceivedBytes))
 			pathCounts.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
 			failures.setText(c.T("diagnostics.attempts", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes))
-			denied.setText(c.T("firewall.summary", t.FirewallInbound, t.FirewallOutbound))
+			denied.setText(c.T("firewall.summary", t.FirewallInbound, fmt.Sprint(t.FirewallOutbound), t.FirewallForward))
 			counters.Show()
 		} else {
 			counters.Hide()

@@ -198,7 +198,11 @@ func (c *settings) marshalConfig(p *Profile, credentials credentialSources) ([]b
 	return c.marshal(credentials, paths, filter)
 }
 
-func (fields *nodeFields) marshal(credentials credentialSources, paths waysplice.PathPolicy, filter *firewall.Config) ([]byte, error) {
+func (fields *nodeFields) marshal(credentials credentialSources, paths waysplice.PathPolicy, filter firewall.Config) ([]byte, error) {
+	var rules *firewall.Config
+	if !filter.Equal(firewall.Config{}) {
+		rules = &filter
+	}
 	data, err := yaml.Marshal(struct {
 		PKI        credentialSources `yaml:",omitempty"`
 		nodeFields `yaml:",inline"`
@@ -208,7 +212,7 @@ func (fields *nodeFields) marshal(credentials credentialSources, paths waysplice
 		PKI:        credentials,
 		nodeFields: *fields,
 		PathPolicy: policyyaml.PathPolicy(paths),
-		Firewall:   filter,
+		Firewall:   rules,
 	})
 	if err != nil {
 		return nil, err
@@ -237,7 +241,7 @@ func (p Profile) ExportSigned() ([]byte, error) {
 		return nil, err
 	}
 	if len(p.Config) == 0 {
-		return (&nodeFields{}).marshal(p.inlinePEM(), waysplice.PathPolicy{}, nil)
+		return (&nodeFields{}).marshal(p.inlinePEM(), waysplice.PathPolicy{}, firewall.Config{})
 	}
 	if len(p.Root) == 0 {
 		return nil, errors.New("missing pki.root_ca")

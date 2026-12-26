@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 func main() {
@@ -41,6 +42,8 @@ func run() error {
 			return ep.Address.Addr().IsLoopback()
 		}
 	}
+	options[1].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: gateway.ID.String()}}
+	options[2].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: client.ID.String()}}
 	options[1].Topology.AcceptRoutes = waysplice.ImportedRoutes{{Prefix: gateway.RoutedPrefixes[0], Via: gateway.IPv4}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

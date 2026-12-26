@@ -158,8 +158,8 @@ func (n *Node) PortStats() PortStats {
 
 // ControlStatus describes local node readiness and cumulative transport activity.
 type ControlStatus struct {
-	Groups   []string         `json:",omitempty"`
-	Firewall *firewall.Status `json:",omitempty"`
+	Groups   []string `json:",omitempty"`
+	Firewall firewall.Status
 	Peer     PeerID
 	// Instance identifies this Node for its lifetime.
 	Instance     InstanceID
@@ -194,18 +194,15 @@ func (n *Node) ControlStatus() ControlStatus {
 	defer n.mu.Unlock()
 	credentials := n.cred.Load()
 	leaf := credentials.cmsSigner.Leaf
-	var filter *firewall.Status
-	if n.filter != nil {
-		var tracker *firewall.Tracker
-		if n.port != nil {
-			tracker = &n.port.tracker
-		}
-		stats := n.filter.Status(tracker)
-		if n.port != nil {
-			stats.DroppedInbound = n.port.deniedInbound.Load()
-			stats.DroppedOutbound = n.port.deniedOutbound.Load()
-		}
-		filter = &stats
+	var tracker *firewall.Tracker
+	if n.port != nil {
+		tracker = &n.port.tracker
+	}
+	filter := n.firewall.Status(tracker)
+	if n.port != nil {
+		filter.DroppedInbound = n.port.deniedInbound.Load()
+		filter.DroppedOutbound = n.port.deniedOutbound.Load()
+		filter.DroppedForward = n.port.deniedForward.Load()
 	}
 	return ControlStatus{
 		Groups:                    slices.Clone(credentials.identity.Groups),

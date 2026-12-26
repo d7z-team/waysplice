@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
-	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
@@ -114,28 +113,18 @@ func (c *client) appendDeployment(box *fyne.Container, rec profile.Record) {
 	for _, rule := range sortedPathRules(policy) {
 		box.Add(c.pathRuleRow(rule))
 	}
-	if f := rec.Filter(); f != nil {
-		rules := container.NewVBox()
-		for i, dir := range [][]firewall.Rule{f.Inbound, f.Outbound} {
-			key := "firewall.inbound"
-			if i == 1 {
-				key = "firewall.outbound"
-			}
-			rules.Add(heading(c.T(key)))
-			if len(dir) == 0 {
-				rules.Add(bodyText(c.T("firewall.empty")))
-			}
-			for _, r := range dir {
-				rules.Add(c.ruleSummary(r))
-			}
+	f := rec.Firewall()
+	rules := container.NewVBox()
+	for _, section := range firewallSections(f) {
+		rules.Add(heading(c.T(section.key)))
+		if len(section.rules) == 0 {
+			rules.Add(bodyText(c.T(section.empty)))
 		}
-		box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("network.firewall")+" · "+c.T("firewall.summary", len(f.Inbound), len(f.Outbound)), rules)))
-		for _, warning := range c.filterWarnings(nil, f) {
-			box.Add(bodyText(warning))
+		for _, r := range section.rules {
+			rules.Add(c.ruleSummary(r))
 		}
-	} else {
-		box.Add(bodyText(c.T("firewall.off")))
 	}
+	box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("network.firewall")+" · "+c.firewallSummary(f), rules)))
 }
 
 type settingDetail struct{ key, text, fallback string }

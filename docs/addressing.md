@@ -13,17 +13,7 @@
 
 用 `pki.ReadClusterCA(cert)` 读取地址规划，运行中可用 `node.Cluster()`。`MemberPrefixes()` 返回两个成员网段。`Contains(ip)` 覆盖成员网段和任播池，包括保留地址。检查具体地址可用 `ValidPrimary` 或 `ValidAnycast`。
 
-用 `cluster.MemberAddresses(within)` 在集群前缀或其子网内枚举候选地址。再按签发链的 IP 名称约束筛选，通过 `ValidateMember` 后在分配台账中同时预留两个地址。
-
-```go
-pair := pki.Addresses{
-    IPv4: netip.MustParseAddr("10.13.0.2"),
-    IPv6: netip.MustParseAddr("fd13::2"),
-}
-if err := cluster.ValidateMember(pair); err != nil {
-    return err
-}
-```
+用 `cluster.MemberAddresses(within)` 在集群前缀或子网内枚举候选地址，按签发链的 IP 名称约束筛选。用 `cluster.ValidateMember(pair)` 验证双栈地址后，在分配台账中同时预留两个地址。
 
 枚举时跳过 VIP 池和集群 CA 排除的范围。IPv4 保留集群网段的网络地址和定向广播地址，/31 和 /32 除外。IPv6 保留集群网段的全零接口标识，/127 和 /128 除外。[分配 API](../pki/cluster.go) · [RFC 3021](https://www.rfc-editor.org/rfc/rfc3021) · [RFC 6164](https://www.rfc-editor.org/rfc/rfc6164)
 
@@ -40,7 +30,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 | IPv6 接口作用域组，如 `ff01::1` | 由宿主栈在本机处理 |
 | 其余可用组播地址（含链路作用域） | 本机已知且订阅该地址的成员 |
 
-广播与组播按获准接收者分别交付，宿主栈处理本地回环。启用[防火墙](serve-config.md#防火墙)时，入站规则须显式允许目的广播或组播地址。每个接收方还须通过会话、源地址、订阅和宿主 `InboundPolicy` 校验。
+广播与组播按获准接收者分别交付，宿主栈处理本地回环。接收方的[防火墙](serve-config.md#防火墙)入站规则须用 `local_cidr` 显式允许目的广播或组播地址。每个接收方还须通过会话、源地址、订阅和宿主 `InboundPolicy` 校验。
 
 组投递只要有一个接收者入队就返回成功，启用的组没有远端接收者时也可返回成功。合格队列全部已满时返回 `ErrQueueFull`。
 
@@ -54,9 +44,9 @@ if err := cluster.ValidateMember(pair); err != nil {
 | 仅 `172.30.1.0/24` | `172.30.0.0/16` | 通告超出导入范围，不能自动选用。 |
 | `172.30.1.0/24` 固定 `via: 10.13.0.3` | 指定网关通告 `172.30.0.0/16` | 允许访问导入的 /24。该网关不可用时停止转发。 |
 
-`Via` 指定网关的集群主地址，可与目的地址跨族。固定规则约束出站、回包和宿主显式选择的下一跳。入站仍需检查来源授权，限制入站网关另用 `Options.InboundPolicy`。
+`Via` 指定网关的集群主地址，可与目的地址跨族。固定规则约束出站、回包和宿主显式选择的下一跳。要限制入站网关，在[防火墙](serve-config.md#防火墙)中用 `peer` 或 `groups` 匹配网关，用 `cidr` 限定来源网段。宿主还可用 `Options.InboundPolicy` 逐包收紧。
 
-自动选路先为流选择网关或任播成员。新流优先匹配最长前缀，等长候选按流哈希选择。TCP、UDP 按地址、协议及端口识别流，分片统一省略端口。已有流沿用有效绑定，尚未绑定的回程可沿用入站网关。空闲绑定会过期，表满时保留已有绑定。
+新流优先匹配最长前缀，等长候选按流哈希选择。TCP、UDP 按地址、协议和端口识别流，分片省略端口。出站包成功提交后才绑定网关或任播成员，未绑定的回程可沿用入站网关。空闲绑定会过期，表满时保留已有绑定。
 
 成员确定后，节点在[发包时选择到该成员的路径](integration.md#选择直连或中继)。同一条流可随路径健康度变化切换直连或中继。
 
@@ -73,7 +63,7 @@ if err := cluster.ValidateMember(pair); err != nil {
 
 VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 并复核所选成员的授权。自动模式下，省略回调或返回 `ErrNextHopRequired` 会交给[自动选路](#自动选路)。其他错误直接返回。回调返回零 ID 且无错误时，写入失败并返回 `ErrNextHopRequired`。
 
-网关的 `RoutedPrefixes` 同时批准目的和源地址。例如获准 `0.0.0.0/0` 的网关也能代表某个站点 /24 发包。
+网关的 `RoutedPrefixes` 同时授权下游目的和源地址，实际转发还需匹配网关的 [`firewall.forward`](serve-config.md#防火墙)。例如获准 `0.0.0.0/0` 的网关也能代表某个站点 /24 发包。
 
 `DownstreamGateway(dst)` 从本机视图返回匹配的导入规则和一个候选网关。要主动查找网关，用 `RefreshIP(ctx, dst)`。要确认某个包选中了哪个成员，查看 [`ObserveTransmit`](integration.md#ip-收发与网关) 的 `Peer`。[双出口示例](../examples/gateway/main.go)
 
@@ -83,7 +73,7 @@ VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 
 
 需要主动排空有状态服务时，宿主可为每条 TCP 连接指定服务成员的 `PeerID`。新连接改选其他成员，旧连接保留绑定和 VIP 授权直至结束。紧急撤权时从显式拓扑撤回该成员的 VIP，端口会清理失权的等待包。[TCP 排空示例](../examples/anycast/main.go)
 
-示例的宿主只发起一种 IPv4 TCP 服务，拨号前已知源端口。做透明转发时，宿主需要让同一 IP 数据报的分片获得一致的下一跳，或拒绝无法归属的分片。处理内层 QUIC 时，连接迁移可改变五元组，终止 QUIC 的应用可按真实连接生命周期绑定实例。[QUIC 连接迁移](https://www.rfc-editor.org/rfc/rfc9000#section-9)
+宿主自行选路时，同一数据报的分片须发往同一实例。[QUIC 连接迁移](https://www.rfc-editor.org/rfc/rfc9000#section-9)可能改变五元组，终止 QUIC 的应用可按连接生命周期绑定实例。
 
 ## gVisor 接入
 
@@ -102,7 +92,8 @@ VIP 或下游地址传零值时，端口先调用 `ResolveNextHop(dst, packet)` 
 使用 [`go.mod`](../go.mod) 指定的 gVisor 转发 IPv4 单播时，按[宿主构建步骤](develop/testing.md#gvisor-网关)应用网关补丁，确保 TTL 正确递减。
 
 1. 签发链、网关授权和 `Member.RoutedPrefixes` 均允许下游前缀。客户端已导入相应路由或在显式拓扑中批准并选择该网关。[签发参数](cli.md#角色参数组合)
-2. 网关的 mesh 和 LAN 两个 NIC 都有地址，使用 `SetNICForwarding` 为两端开启相应地址族的转发。
-3. 下游主机经网关 LAN 地址返回成员网段，或由宿主配置 SNAT。接管默认路由时给外层连接保留物理路径。[Linux 配置](serve.md#linux-主机与站点网关)
+2. 网关的 [`firewall.Config.Forward`](integration.md#按分组放行) 允许发起方向，Mesh 访问下游用 `firewall.ForwardIn`，下游主动访问 Mesh 用 `firewall.ForwardOut`。
+3. 网关的 Mesh 和 LAN 两个 NIC 都有地址，使用 `SetNICForwarding` 为两端开启相应地址族的转发。
+4. 下游主机经网关 LAN 地址返回成员网段，或由宿主配置 SNAT。接管默认路由时给外层连接保留物理路径。[Linux 配置](serve.md#linux-主机与站点网关)
 
 多网关场景可用 `ObserveReceive(from, packet)` 在协议栈接收前记录认证发送方，在 `ResolveNextHop` 中选用该回程。回调可能并发，包只读，回调外使用须先复制。[网关示例](../examples/gateway/main.go)

@@ -13,6 +13,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -46,6 +47,13 @@ func run() error {
 	options, err := demo.NodeOptions(client, site, exit)
 	if err != nil {
 		return err
+	}
+	for i, gateway := range gateways {
+		for _, prefix := range []netip.Prefix{gateway.lan4, gateway.lan6} {
+			options[i+1].Firewall.Forward = append(options[i+1].Firewall.Forward, firewall.Rule{
+				Direction: firewall.ForwardIn, Proto: "udp", Port: "8000", Peer: client.ID.String(), LocalCIDR: prefix.String(),
+			})
+		}
 	}
 	options[0].Auth.TrustedEntrypoints = []waysplice.PeerID{site.ID, exit.ID}
 	for i := range options {

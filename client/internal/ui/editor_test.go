@@ -112,25 +112,27 @@ func TestDNSOrderAndPendingInput(t *testing.T) {
 	require.Equal(t, []string{"one.example", "two.example"}, rec.DNS.Search)
 }
 
-func TestRuleConditionsAndEmptyDirection(t *testing.T) {
+func TestInboundRuleAndUndo(t *testing.T) {
 	c := editingClient(t)
 	rec := c.records[0]
-	var got firewall.Rule
-	c.editRule(rec, "Inbound", firewall.Rule{Proto: "tcp", Port: "443", LocalCIDR: "any"}, func(r firewall.Rule) { got = r })
+	var got firewall.Config
+	rec.Base.Firewall.Inbound = []firewall.Rule{{Proto: "tcp", Port: "443", LocalCIDR: "any"}}
+	c.editRule(rec, firewallSections(rec.Firewall())[0], 0, func(f firewall.Config) { got = f })
 	e := c.page
 	test.Tap(e.submit)
-	require.Empty(t, got.Proto)
+	require.Empty(t, got.Inbound)
 	controls[*widget.Select](e.content)[1].SetSelectedIndex(1)
 	fields := controls[*formEntry](e.content)
 	fields[1].SetText("442")
 	fields[3].SetText("Ops，007 Ops")
 	test.Tap(e.submit)
-	require.Empty(t, got.Proto)
+	require.Empty(t, got.Inbound)
 	fields[1].SetText("450")
 	fields[4].SetText("fd13::5")
 	test.Tap(e.submit)
-	require.Equal(t, firewall.Rule{Proto: "tcp", Port: "443-450", CIDR: "fd13::5/128", LocalCIDR: "any", Groups: []string{"Ops", "007"}}, got)
-	rec.Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{got}, Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+	require.Equal(t, []firewall.Rule{{Proto: "tcp", Port: "443-450", CIDR: "fd13::5/128", LocalCIDR: "any", Groups: []string{"Ops", "007"}}}, got.Inbound)
+	rec.Base.Firewall = got
+	rec.Base.Firewall.Outbound = []firewall.Rule{{Proto: "icmp", Peer: "any"}}
 	c.firewall(rec)
 	e = c.page
 	test.Tap(button(t, e.content, c.T("action.delete")))
@@ -141,8 +143,67 @@ func TestRuleConditionsAndEmptyDirection(t *testing.T) {
 	test.Tap(dialog.cancel)
 	test.Tap(e.undo)
 	require.False(t, e.dirty())
-	require.Len(t, rec.Filter().Inbound, 1)
-	require.Len(t, rec.Filter().Outbound, 1)
+	require.Len(t, rec.Firewall().Inbound, 1)
+	require.Len(t, rec.Firewall().Outbound, 1)
+}
+
+func TestFirewallTemplateEdits(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Base.Firewall = firewall.Config{
+		Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}},
+		Forward:  []firewall.Rule{{Direction: firewall.ForwardIn, Proto: "udp", Port: "53", Groups: []string{"Ops"}}},
+	}
+	var saved profile.Record
+	parent := c.edit("Template", widget.NewLabel(""))
+	parent.saveTemplate = func(next profile.Record) error { saved = next; return nil }
+	c.firewall(rec)
+	test.Tap(button(t, c.page.content, c.T("action.delete")))
+	test.Tap(button(t, c.page.content, c.T("action.edit")))
+	controls[*widget.Select](c.page.content)[0].SetSelected(c.T("firewall.toMesh"))
+	test.Tap(c.page.submit)
+	test.Tap(c.page.submit)
+	test.Tap(c.window.Canvas().Overlays().Top().(*modal).submit)
+	require.Equal(t, []firewall.Rule{}, saved.Firewall().Outbound)
+	require.Equal(t, []firewall.Rule{{Direction: firewall.ForwardOut, Proto: "udp", Port: "53", Groups: []string{"Ops"}}}, saved.Firewall().Forward)
+	require.Equal(t, firewall.ForwardIn, rec.Firewall().Forward[0].Direction)
+
+	c.firewall(saved)
+	test.Tap(controls[*widget.Check](c.page.content)[0])
+	require.True(t, c.page.dirty())
+	test.Tap(controls[*widget.Check](c.page.content)[0])
+	require.False(t, c.page.dirty())
+	test.Tap(button(t, c.page.content, c.T("firewall.defaults")))
+	test.Tap(c.page.submit)
+	test.Tap(c.window.Canvas().Overlays().Top().(*modal).submit)
+	require.Equal(t, firewall.Config{}, saved.Firewall())
+}
+
+func TestFirewallResetOutbound(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Base.Firewall = firewall.Config{
+		Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}, {Proto: "icmp", Groups: []string{"Ops"}}},
+		Forward:  []firewall.Rule{{Direction: firewall.ForwardIn, Proto: "icmp", Peer: "any"}},
+	}
+	var saved profile.Record
+	parent := c.edit("Template", widget.NewLabel(""))
+	parent.saveTemplate = func(next profile.Record) error { saved = next; return nil }
+	c.firewall(rec)
+	c.editRule(rec, firewallSections(rec.Firewall())[1], 1, func(f firewall.Config) { t.Fatal("accepted invalid peer") })
+	peer := controls[*formEntry](c.page.content)[0]
+	peer.SetText("invalid")
+	test.Tap(c.page.submit)
+	require.Contains(t, c.page.message.Text, "firewall.outbound[1]")
+	peer.SetText("")
+	test.Tap(c.page.cancel)
+
+	test.Tap(controls[*widget.Check](c.page.content)[0])
+	test.Tap(button(t, c.page.content, c.T("firewall.defaults")))
+	test.Tap(controls[*widget.Check](c.page.content)[0])
+	test.Tap(c.page.submit)
+	test.Tap(c.window.Canvas().Overlays().Top().(*modal).submit)
+	require.Equal(t, firewall.Config{Outbound: []firewall.Rule{}}, saved.Firewall())
 }
 
 func TestForwardDualStackAndConflict(t *testing.T) {
@@ -260,7 +321,7 @@ func TestPolicyWriteFailure(t *testing.T) {
 			require.NoError(t, err)
 			c.records[0].Profile = editorDeployment(t, opts[0].Auth, "{}")
 			c.records[0].Profile.Mode = service.ModeVPN
-			c.records[0].Base.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+			c.records[0].Base.Firewall = firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
 			old := c.records[0]
 			c.commands = make(chan platform.Command, 1)
 			c.activeID = old.ID
@@ -283,7 +344,7 @@ func TestPolicyWriteFailure(t *testing.T) {
 				select {
 				case cmd := <-c.commands:
 					if category == profile.Firewall {
-						require.Equal(t, want.Filter(), cmd.Firewall)
+						require.Equal(t, want.Firewall(), *cmd.Firewall)
 					} else {
 						require.Equal(t, want.Paths(), *cmd.Paths)
 					}
@@ -326,6 +387,7 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	u.Result.Snapshot.Node.Started = true
 	u.Result.Snapshot.DirectPaths, u.Result.Snapshot.RelayPaths = 12, 3
 	u.Result.Snapshot.Traffic.ReceivedBytes = 12345
+	u.Result.Snapshot.Traffic.FirewallForward = 9
 	u.Result.Snapshot.Traffic.PeerQueueDrops, u.Result.Snapshot.Traffic.DiscoveryQueueDrops = 7, 2
 	u.Result.Snapshot.Node.LastError = "dial tcp 192.0.2.3:8443: timeout"
 	u.Result.Snapshot.Node.ListenerErrors = map[string]string{"udp4": "bind 192.0.2.3:4242: address in use"}
@@ -343,6 +405,7 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 	runWithFeedback(t, func() { test.Tap(copyLog) })
 	log := c.app.Clipboard().Content()
 	require.Contains(t, log, "received_bytes=12345")
+	require.Contains(t, log, "firewall_forward=9")
 	require.Contains(t, log, "peer_queue_drops=7 discovery_queue_drops=2")
 	require.Contains(t, log, "direct_paths=1 relay_paths=3")
 	require.Contains(t, log, "snapshot=")
@@ -360,15 +423,15 @@ func TestStoppedDiagnosticsRetainLastCounters(t *testing.T) {
 func TestDeploymentConflictKeepsBothSourcesUntilConfirmed(t *testing.T) {
 	c := editingClient(t)
 	rec := c.records[0]
-	rec.Profile.Config = []byte("firewall: {}")
-	rec.Base.Firewall = &firewall.Config{}
+	rec.Profile.Config = []byte("firewall: {outbound: []}")
+	rec.Base.Firewall = firewall.Config{Outbound: []firewall.Rule{}}
 	rec.Profile.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
 	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
 	c.records[0] = rec
 
 	next := rec
 	next.Profile.Config = []byte("{}")
-	next.Base.Firewall = nil
+	next.Base.Firewall = firewall.Config{}
 	c.confirmImport(next, &rec, true)
 	e := c.page
 	test.Tap(e.submit)
@@ -378,7 +441,7 @@ func TestDeploymentConflictKeepsBothSourcesUntilConfirmed(t *testing.T) {
 	choices[0].SetSelected(c.T("settings.inherited"))
 	test.Tap(e.submit)
 	warning := c.window.Canvas().Overlays().Top().(*modal)
-	require.Equal(t, c.T("firewall.off"), warning.scroll.Content.(*widget.Label).Text)
+	require.Equal(t, c.T("firewall.denyIn"), warning.scroll.Content.(*widget.Label).Text)
 	test.Tap(warning.cancel)
 	test.Tap(e.cancel)
 	test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.discard")))

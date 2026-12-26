@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 func main() {
@@ -28,6 +29,7 @@ func run(hybrid bool) error {
 	if err != nil {
 		return err
 	}
+	options[0].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: b.ID.String()}}
 	if hybrid {
 		for i := range options {
 			options[i].Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}

@@ -160,20 +160,29 @@ firewall:
   inbound:
     - {proto: any, groups: [a]}
 YAML
+cat >> b/node.yml <<YAML
+firewall:
+  inbound:
+    - {proto: icmp, groups: [a]}
+    - {proto: tcp, port: 8080, groups: [a]}
+YAML
 cat >> site/node.yml <<YAML
 firewall:
   inbound:
-    - {proto: icmp, peer: any}
+    - {proto: icmp, peer: any, local_cidr: 10.13.0.3/32}
     - {proto: icmp, groups: [a], local_cidr: 10.13.0.200/32}
-    - {proto: icmp, groups: [a], local_cidr: 172.30.0.0/24}
-    - {proto: icmp, groups: [a], local_cidr: '2001:db8:42::/64'}
-  outbound:
-    - {proto: icmp, groups: [a], local_cidr: any}
+  forward:
+    - {direction: in, proto: icmp, groups: [a]}
+    - {direction: out, proto: icmp, groups: [a]}
+YAML
+cat >> exit/node.yml <<YAML
+firewall:
+  forward:
+    - {direction: in, proto: icmp, groups: [a]}
+    - {direction: out, proto: icmp, groups: [a]}
 YAML
 cat > a/node.yml <<YAML
 firewall:
-  outbound:
-    - {proto: any, peer: any}
   inbound:
     - {proto: icmp, peer: any}
 management: true
@@ -243,7 +252,7 @@ ping_from a 172.30.0.2
 ip netns exec a "$binary" status --ip 172.30.0.2 > status.log
 grep -q '^Groups: a$' status.log
 grep -q '^Peer groups: site$' status.log
-grep -q '^Firewall: 1 inbound rules, 1 outbound rules' status.log
+grep -q '^Firewall: inbound=1 outbound=allow (default) forward=0' status.log
 grep -Eq '^Preferred path: (tcp|udp) ' status.log
 ping_from b 10.13.0.3
 ping_from a 10.13.0.3

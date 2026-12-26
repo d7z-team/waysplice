@@ -125,7 +125,7 @@ func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 	_, err = b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { delivered <- b }})
 	require.NoError(t, err)
 	probe := testIPv6(a.Addresses().IPv6, b.Addresses().IPv6, 56)
-	probe[6], probe[7] = 17, 2
+	probe[7] = 2
 	require.NoError(t, port.WriteIP(PeerID{}, probe))
 	select {
 	case <-checking:
@@ -133,7 +133,7 @@ func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 		t.Fatal("second relay did not answer")
 	}
 	data := testIPv6(a.Addresses().IPv6, b.Addresses().IPv6, 64)
-	data[6], data[7] = 17, 12
+	data[7] = 12
 	require.NoError(t, port.WriteIP(PeerID{}, data))
 	select {
 	case packet := <-delivered:
@@ -184,10 +184,10 @@ func TestAutomaticRoutingAndServiceWithdrawal(t *testing.T) {
 		f.opts[i].Topology = Topology{Network: "lab", Members: []Member{m}, Automatic: true, EnableMulticast: true, EnableBroadcast: true}
 	}
 	site := f.cfg.Members[2].ID
-	f.opts[0].Firewall = &firewall.Config{
-		Inbound:  []firewall.Rule{{Proto: "any", Peer: site.String()}, {Proto: "udp", Port: "53", CIDR: lan.String()}},
-		Outbound: []firewall.Rule{{Proto: "any", Peer: "any"}},
-	}
+	f.opts[0].Firewall = firewall.Config{Inbound: []firewall.Rule{
+		{Proto: "any", Peer: site.String()},
+		{Proto: "udp", Port: "53", CIDR: lan.String()},
+	}}
 	f.opts[0].Auth.CheckChain = func(_ context.Context, check ChainCheck) (time.Time, error) {
 		if revoked.Load() && check.Member == site && check.Purpose == ClusterGrant {
 			return time.Time{}, errors.New("site withdrawn")

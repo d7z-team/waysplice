@@ -41,6 +41,7 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 		p.mu.Unlock()
 		s, err := p.transmitIP(ctx, peer, q)
 		p.mu.Lock()
+		path := q.current.path
 		q.current = ipSubmission{}
 		if err == nil {
 			p.stats.SentPackets++
@@ -56,7 +57,11 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 			p.rejectOutboundLocked(err, 1)
 			switch {
 			case errors.Is(err, ErrFirewallDenied):
-				p.deniedOutbound.Add(1)
+				if path != nil && path.firewallPeer.Forwards(packet.source, false) {
+					p.deniedForward.Add(1)
+				} else {
+					p.deniedOutbound.Add(1)
+				}
 			case errors.Is(err, ErrHopLimitExceeded), errors.Is(err, errNoOutboundPath),
 				errors.Is(err, ErrAddressUnauthorized), errors.Is(err, ErrPacketTooLarge),
 				s != nil && errors.Is(err, ErrPathPolicy):
@@ -154,7 +159,8 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 	if len(packet.payload()) > s.remoteIPLimit {
 		return s, ErrPacketTooLarge
 	}
-	if !s.firewallAllowsLocked(packet.innerPacket, packet.payload(), false, false) {
+	packet.path = s
+	if !s.allowsOutboundLocked(packet.outboundPacket, false) {
 		return s, ErrFirewallDenied
 	}
 	if submitting {
@@ -163,8 +169,13 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 			paths.active = s
 		}
 	}
-	packet.path = s
 	return s, nil
+}
+
+func (s *session) allowsOutboundLocked(packet *outboundPacket, commit bool) bool {
+	n := s.n
+	group := n.policy.Load().isGroup(packet.destination)
+	return n.port != nil && n.port.tracker.Allow(n.firewall, &s.firewallPeer, packet.payload(), false, group, commit, time.Now())
 }
 
 func (s *session) checkIPSubmission(ctx context.Context, packet *outboundPacket, commit bool) error {
@@ -186,7 +197,7 @@ func (s *session) checkIPSubmission(ctx context.Context, packet *outboundPacket,
 	if !packet.authorizedOn(n, s.localIdentity, s.remoteIdentity) {
 		return ErrAddressUnauthorized
 	}
-	if !s.firewallAllowsLocked(packet.innerPacket, packet.payload(), false, commit) {
+	if !s.allowsOutboundLocked(packet, commit) {
 		return ErrFirewallDenied
 	}
 	return nil
@@ -265,7 +276,7 @@ func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
 				current.cancel(ErrAddressUnauthorized)
 			case current.path != nil && !n.sessionAllowedLocked(current.path):
 				current.cancel(ErrPathPolicy)
-			case current.path != nil && !current.path.firewallAllowsLocked(current.innerPacket, current.payload(), false, false):
+			case current.path != nil && !current.path.allowsOutboundLocked(current.outboundPacket, false):
 				current.cancel(ErrFirewallDenied)
 			}
 		}

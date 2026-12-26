@@ -9,6 +9,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 
 	"github.com/stretchr/testify/require"
 )
@@ -59,6 +60,7 @@ func TestGatewayFallbackWithCustomSelection(t *testing.T) {
 	}
 	delivered := make(chan waysplice.PeerID, 2)
 	for _, gateway := range nodes[1:] {
+		require.NoError(t, gateway.ApplyFirewall(firewall.Config{Forward: []firewall.Rule{{Direction: firewall.ForwardIn, Proto: "udp", Port: "53", Peer: client.ID.String()}}}))
 		port, e := gateway.OpenIPPort(waysplice.IPPortOptions{Deliver: func(waysplice.PeerID, []byte) {
 			select {
 			case delivered <- gateway.ID():

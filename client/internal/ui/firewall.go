@@ -11,6 +11,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -18,6 +19,12 @@ func (c *client) ruleSummary(rule firewall.Rule) fyne.CanvasObject {
 	proto := strings.ToUpper(rule.Proto)
 	if rule.Proto == "any" {
 		proto = c.T("firewall.any")
+	}
+	switch rule.Direction {
+	case firewall.ForwardIn:
+		proto = c.T("firewall.toLAN") + " · " + proto
+	case firewall.ForwardOut:
+		proto = c.T("firewall.toMesh") + " · " + proto
 	}
 	box := container.NewVBox()
 	if rule.Port == "" || rule.Port == "any" {
@@ -32,7 +39,11 @@ func (c *client) ruleSummary(rule firewall.Rule) fyne.CanvasObject {
 		box.Add(kvRow(c.T("firewall.remote"), monoText(rule.CIDR)))
 	}
 	if rule.LocalCIDR != "" {
-		box.Add(kvRow(c.T("firewall.local"), monoText(rule.LocalCIDR)))
+		label := c.T("firewall.local")
+		if rule.Direction != "" {
+			label = c.T("firewall.downstream")
+		}
+		box.Add(kvRow(label, monoText(rule.LocalCIDR)))
 	}
 	if rule.Peer != "" && rule.Peer != "any" {
 		box.Add(widget.NewAccordion(widget.NewAccordionItem(c.T("firewall.peer"), monoText(rule.Peer))))
@@ -42,21 +53,57 @@ func (c *client) ruleSummary(rule firewall.Rule) fyne.CanvasObject {
 	return box
 }
 
-func (c *client) filterWarnings(old, next *firewall.Config) []string {
-	if old.Equal(next) {
-		return nil
-	}
-	if next == nil {
-		return []string{c.T("firewall.off")}
-	}
+func (c *client) firewallWarnings(old, next firewall.Config) []string {
 	var warnings []string
-	if len(next.Inbound) == 0 && (old == nil || len(old.Inbound) > 0) {
+	if len(next.Inbound) == 0 && len(old.Inbound) > 0 {
 		warnings = append(warnings, c.T("firewall.denyIn"))
 	}
-	if len(next.Outbound) == 0 && (old == nil || len(old.Outbound) > 0) {
+	if next.Outbound == nil && old.Outbound != nil {
+		warnings = append(warnings, c.T("firewall.allowOut"))
+	} else if next.Outbound != nil && len(next.Outbound) == 0 && (old.Outbound == nil || len(old.Outbound) > 0) {
 		warnings = append(warnings, c.T("firewall.denyOut"))
 	}
+	if len(next.Forward) == 0 && len(old.Forward) > 0 {
+		warnings = append(warnings, c.T("firewall.denyForward"))
+	}
 	return warnings
+}
+
+func (c *client) firewallSummary(f firewall.Config) string {
+	out := strconv.Itoa(len(f.Outbound))
+	if f.Outbound == nil {
+		out = c.T("firewall.all")
+	}
+	return c.T("firewall.summary", len(f.Inbound), out, len(f.Forward))
+}
+
+type ruleSection struct {
+	key, empty string
+	rules      []firewall.Rule
+}
+
+func firewallSections(f firewall.Config) []ruleSection {
+	out := "firewall.denyOut"
+	if f.Outbound == nil {
+		out = "firewall.allowOut"
+	}
+	return []ruleSection{
+		{"firewall.inbound", "firewall.denyIn", f.Inbound},
+		{"firewall.outbound", out, f.Outbound},
+		{"firewall.forward", "firewall.denyForward", f.Forward},
+	}
+}
+
+func (s ruleSection) replace(f firewall.Config, rules []firewall.Rule) firewall.Config {
+	switch s.key {
+	case "firewall.inbound":
+		f.Inbound = rules
+	case "firewall.outbound":
+		f.Outbound = rules
+	case "firewall.forward":
+		f.Forward = rules
+	}
+	return f
 }
 
 func (c *client) firewall(rec profile.Record) {
@@ -64,71 +111,71 @@ func (c *client) firewall(rec profile.Record) {
 	body := container.NewVBox()
 	e := c.edit(c.T("network.firewall"), body)
 	changed := e.bindDraft(rec, &draft)
+	outboundDraft := []firewall.Rule{}
 	var render func()
+	update := func(f firewall.Config) {
+		e.undo.Hide()
+		if f.Equal(draft.Base.Firewall) {
+			draft.Restore(profile.Firewall)
+		} else {
+			draft.Profile.Firewall = &f
+		}
+		render()
+	}
 	render = func() {
 		body.RemoveAll()
-		f := draft.Filter()
-		enabled := widget.NewCheck(c.T("firewall.enable"), nil)
-		enabled.SetChecked(f != nil)
-		enabled.OnChanged = func(on bool) {
-			e.undo.Hide()
-			if draft.Profile.Firewall == nil {
-				cfg := draft.Base.Firewall
-				if cfg == nil {
-					cfg = &firewall.Config{}
-				}
-				draft.Profile.Firewall = cfg
-			}
-			draft.Profile.DisableFirewall = !on
-			empty := len(draft.Profile.Firewall.Inbound)+len(draft.Profile.Firewall.Outbound) == 0
-			if draft.Filter().Equal(draft.Base.Firewall) && (on || empty) {
-				draft.Restore(profile.Firewall)
-			}
-			render()
+		f := draft.Firewall()
+		if draft.Profile.Firewall != nil && !draft.Base.Firewall.Equal(firewall.Config{}) {
+			body.Add(e.restoreButton(&draft, profile.Firewall, func() {
+				outboundDraft = []firewall.Rule{}
+				render()
+			}))
 		}
-		body.Add(enabled)
-		if draft.Profile.Firewall != nil || draft.Profile.DisableFirewall {
-			body.Add(e.restoreButton(&draft, profile.Firewall, render))
+		if !f.Equal(firewall.Config{}) {
+			body.Add(widget.NewButton(c.T("firewall.defaults"), func() {
+				outboundDraft = []firewall.Rule{}
+				update(firewall.Config{})
+			}))
+		}
+		for _, section := range firewallSections(f) {
+			body.Add(pad(0, 4, heading(c.T(section.key))))
+			if section.key == "firewall.outbound" {
+				allow := widget.NewCheck(c.T("firewall.allowOut"), nil)
+				allow.SetChecked(f.Outbound == nil)
+				allow.OnChanged = func(on bool) {
+					if on {
+						outboundDraft, f.Outbound = f.Outbound, nil
+					} else {
+						f.Outbound = outboundDraft
+					}
+					update(f)
+				}
+				body.Add(allow)
+				if allow.Checked {
+					continue
+				}
+			}
+			if len(section.rules) == 0 {
+				body.Add(bodyText(c.T(section.empty)))
+			}
+			set := func(items []firewall.Rule) { update(section.replace(f, items)) }
+			edit := func(index int) { c.editRule(draft, section, index, update) }
+			body.Add(editableRows(e, section.rules, c.ruleSummary, edit, set))
+			body.Add(action(c.T("firewall.add"), theme.ContentAddIcon(), func() { edit(-1) }))
 		}
 		changed()
-		if f == nil {
-			body.Add(bodyText(c.T("firewall.off")))
-			return
-		}
-		body.Add(bodyText(c.T("firewall.policy")))
-		for i, rules := range [][]firewall.Rule{f.Inbound, f.Outbound} {
-			title, empty := c.T("firewall.inbound"), c.T("firewall.denyIn")
-			if i == 1 {
-				title, empty = c.T("firewall.outbound"), c.T("firewall.denyOut")
-			}
-			set := func(items []firewall.Rule) {
-				cfg := *f
-				if i == 0 {
-					cfg.Inbound = items
-				} else {
-					cfg.Outbound = items
-				}
-				draft.Profile.Firewall = &cfg
-				if draft.Base.Firewall.Equal(&cfg) {
-					draft.Restore(profile.Firewall)
-				}
-				e.undo.Hide()
-				render()
-			}
-			body.Add(pad(0, 4, heading(title)))
-			if len(rules) == 0 {
-				body.Add(bodyText(empty))
-			}
-			body.Add(editList(e, "firewall.add", rules, c.ruleSummary, func(r firewall.Rule, apply func(firewall.Rule)) { c.editRule(draft, title, r, apply) }, set))
-		}
 	}
 	render()
 	e.submit.OnTapped = func() {
-		e.checkWarnings(c.filterWarnings(rec.Filter(), draft.Filter()), func() { e.saveDraft(draft) })
+		e.checkWarnings(c.firewallWarnings(rec.Firewall(), draft.Firewall()), func() { e.saveDraft(draft) })
 	}
 }
 
-func (c *client) editRule(rec profile.Record, title string, rule firewall.Rule, apply func(firewall.Rule)) {
+func (c *client) editRule(rec profile.Record, section ruleSection, index int, apply func(firewall.Config)) {
+	var rule firewall.Rule
+	if index >= 0 {
+		rule = section.rules[index]
+	}
 	protos := []string{"tcp", "udp", "icmp", "any"}
 	protocol := widget.NewSelect([]string{"TCP", "UDP", "ICMP", c.T("firewall.any")}, nil)
 	const (
@@ -187,7 +234,19 @@ func (c *client) editRule(rec profile.Record, title string, rule firewall.Rule, 
 	addGroup, groups := c.ruleGroups(rec, rule.Groups)
 	remote := c.rulePrefix("firewall.anyRemote", rule.CIDR)
 	local := c.rulePrefix("firewall.anyLocal", rule.LocalCIDR)
+	localTitle := c.T("firewall.localIP")
 	local.ip.SetPlaceHolder(c.T("firewall.primary"))
+	var direction *widget.Select
+	if section.key == "firewall.forward" {
+		direction = widget.NewSelect([]string{c.T("firewall.toLAN"), c.T("firewall.toMesh")}, nil)
+		localTitle = c.T("firewall.downstream")
+		local.any.SetText(c.T("firewall.anyDownstream"))
+		local.ip.SetPlaceHolder(localTitle)
+		direction.SetSelectedIndex(0)
+		if rule.Direction == firewall.ForwardOut {
+			direction.SetSelectedIndex(1)
+		}
+	}
 	pick := c.peerChoices(rec.ID, peer, true)
 	all.OnChanged = func(on bool) {
 		if on {
@@ -204,10 +263,15 @@ func (c *client) editRule(rec profile.Record, title string, rule firewall.Rule, 
 		widget.NewLabel(c.T("firewall.peer")), all, pick, peer,
 		bodyText(c.T("firewall.groupHint")), addGroup, groups.Container,
 		widget.NewLabel(c.T("firewall.remoteIP")), remote.any, remote.row,
-		bodyText(c.T("firewall.localIP")), local.any, local.row,
+		bodyText(localTitle), local.any, local.row,
 	)
-	e := c.edit(title, body)
-	e.watch(protocol, ports, first, last, all, peer, groups, remote.any, remote.ip, remote.bits, local.any, local.ip, local.bits)
+	controls := []fyne.CanvasObject{protocol, ports, first, last, all, peer, groups, remote.any, remote.ip, remote.bits, local.any, local.ip, local.bits}
+	if direction != nil {
+		body = container.NewVBox(direction, body)
+		controls = append(controls, direction)
+	}
+	e := c.edit(c.T(section.key), body)
+	e.watch(controls...)
 	e.submit.OnTapped = func() {
 		r := firewall.Rule{Proto: protos[protocol.SelectedIndex()], Peer: strings.TrimSpace(peer.Text), Groups: groups.values()}
 		if all.Checked {
@@ -246,12 +310,19 @@ func (c *client) editRule(rec profile.Record, title string, rule firewall.Rule, 
 			e.fail(c.T("firewall.required"))
 			return
 		}
-		if _, err := firewall.Compile(&firewall.Config{Inbound: []firewall.Rule{r}}); err != nil {
+		if direction != nil {
+			r.Direction = firewall.ForwardIn
+			if direction.SelectedIndex() == 1 {
+				r.Direction = firewall.ForwardOut
+			}
+		}
+		cfg := section.replace(rec.Firewall(), replaceItem(section.rules, index, r))
+		if _, err := firewall.Compile(cfg); err != nil {
 			groups.reset(r.Groups)
 			e.fail(c.Explain(err))
 			return
 		}
-		e.checkWarnings(warnings, func() { c.popPages(e.parent); apply(r) })
+		e.checkWarnings(warnings, func() { c.popPages(e.parent); apply(cfg) })
 	}
 }
 
@@ -268,9 +339,9 @@ func (c *client) ruleGroups(rec profile.Record, initial []string, known ...strin
 	for _, p := range c.knownPeers(rec.ID) {
 		known = append(known, p.Groups...)
 	}
-	if filter := rec.Filter(); filter != nil {
-		for _, r := range slices.Concat(filter.Inbound, filter.Outbound) {
-			known = append(known, r.Groups...)
+	for _, section := range firewallSections(rec.Firewall()) {
+		for _, rule := range section.rules {
+			known = append(known, rule.Groups...)
 		}
 	}
 	slices.Sort(known)

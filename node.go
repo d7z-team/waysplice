@@ -72,7 +72,7 @@ type Node struct {
 	sessionCount           int
 	peerPathOverrides      map[PeerID]PathMode
 	pathPolicy             PathPolicy
-	filter                 *firewall.Policy
+	firewall               *firewall.Policy
 	introductions          introductionIndex
 	attempts               map[PeerID]*peerAttempt
 	directDials            map[endpointDialKey]*endpointAttempt
@@ -162,7 +162,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	o.Firewall = nil
+	o.Firewall = firewall.Config{}
 	pathPolicy := o.PathPolicy
 	pathPolicy.Peers = maps.Clone(pathPolicy.Peers)
 	o.PathPolicy = PathPolicy{}
@@ -180,7 +180,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		conflicts:         make(map[PeerID]instanceConflict),
 		peerPathOverrides: make(map[PeerID]PathMode),
 		pathPolicy:        pathPolicy,
-		filter:            filter,
+		firewall:          filter,
 		attempts:          make(map[PeerID]*peerAttempt),
 		directDials:       make(map[endpointDialKey]*endpointAttempt),
 		deniedUDP:         make(map[netip.AddrPort]deniedEndpoint),

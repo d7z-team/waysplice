@@ -1,6 +1,6 @@
 # 与网站共享 TCP 和 UDP 端口
 
-同一进程可在 TCP/443 接收 HTTPS 和 mesh TLS，在 UDP/443 接收 HTTP/3 和 mesh QUIC。网站仍可按 SNI 选证书、按 HTTP Host 或 `:authority` 路由到多个站点。
+同一进程可在 TCP/443 接收 HTTPS 和 Mesh TLS，在 UDP/443 接收 HTTP/3 和 Mesh QUIC。分流器只处理物理端口。网站可按 SNI 选证书，Mesh 内的 IP 服务仍按[防火墙规则](serve-config.md#防火墙)放行。
 
 ```sh
 go run ./examples/portshare

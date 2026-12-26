@@ -13,11 +13,85 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChaosFirewallAcrossRelay(t *testing.T) {
+	f := newFixture(t, "tcp", "both", "udp")
+	for i := range f.opts {
+		f.cfg.Members[i].Restricted = true
+		f.opts[i].Firewall = firewall.Config{}
+	}
+	f.link(0, 1)
+	f.link(1, 2)
+	f.cfg.Members[1].Transit = true
+	f.opts[1].Firewall.Outbound = []firewall.Rule{}
+	lan := netip.MustParsePrefix("192.0.2.0/24")
+	vip := netip.MustParseAddr("10.13.0.200")
+	gw := &f.cfg.Members[2]
+	gw.RoutedPrefixes, gw.AnycastIPs = []netip.Prefix{lan}, []netip.Addr{vip}
+	f.opts[2].Auth.Certificates = f.issue(gw.IPv4, pki.Scope{RoutedPrefixes: gw.RoutedPrefixes, AnycastIPs: gw.AnycastIPs})
+	f.start()
+	client, relay, gateway := f.nodes[0], f.nodes[1], f.nodes[2]
+	require.NoError(t, client.ConnectPeerID(t.Context(), relay.ID()))
+	require.NoError(t, gateway.ConnectPeerID(t.Context(), relay.ID()))
+	require.NoError(t, client.ConnectPeerID(t.Context(), gateway.ID()))
+	path, ok := client.PreferredPath(gateway.ID())
+	require.True(t, ok)
+	require.Equal(t, []PeerID{client.ID(), relay.ID(), gateway.ID()}, path.Circuit)
+
+	delivered := make(chan []byte, 8)
+	receive := IPPortOptions{Deliver: func(_ PeerID, data []byte) { delivered <- data }}
+	a, err := client.OpenIPPort(receive)
+	require.NoError(t, err)
+	b, err := gateway.OpenIPPort(receive)
+	require.NoError(t, err)
+	_, err = relay.OpenIPPort(receive)
+	require.NoError(t, err)
+	expect := func(want []byte) {
+		t.Helper()
+		select {
+		case got := <-delivered:
+			require.Equal(t, want, got)
+		case <-time.After(3 * time.Second):
+			t.Fatal("no packet received")
+		}
+	}
+	request := func(dst netip.Addr) {
+		t.Helper()
+		require.NoError(t, a.WriteIP(gateway.ID(), testUDP4(f.ips[0], dst, 8100, 53)))
+	}
+	request(gw.IPv4)
+	require.Eventually(t, func() bool { return b.Stats().FirewallInbound == 1 }, 3*time.Second, time.Millisecond)
+	local := firewall.Config{Inbound: []firewall.Rule{{Proto: "udp", Peer: client.ID().String(), Port: "53", LocalCIDR: "any"}}}
+	require.NoError(t, gateway.ApplyFirewall(local))
+	request(vip)
+	expect(testUDP4(f.ips[0], vip, 8100, 53))
+
+	host := netip.MustParseAddr("192.0.2.5")
+	reply := testUDP4(host, f.ips[0], 53, 8100)
+	request(host)
+	require.NoError(t, b.WriteIP(client.ID(), reply))
+	require.Eventually(t, func() bool { return b.Stats().FirewallForward == 2 }, time.Second, time.Millisecond)
+	require.Zero(t, b.Stats().FirewallOutbound)
+	require.Empty(t, delivered)
+
+	allow := local
+	allow.Forward = []firewall.Rule{{Direction: firewall.ForwardIn, Proto: "udp", Port: "53", Peer: client.ID().String(), LocalCIDR: lan.String()}}
+	require.NoError(t, gateway.ApplyFirewall(allow))
+	request(host)
+	expect(testUDP4(f.ips[0], host, 8100, 53))
+	require.NoError(t, b.WriteIP(client.ID(), reply))
+	expect(reply)
+
+	require.NoError(t, gateway.ApplyFirewall(local))
+	require.NoError(t, b.WriteIP(client.ID(), reply))
+	require.Eventually(t, func() bool { return gateway.ControlStatus().Firewall.DroppedForward == 3 }, time.Second, time.Millisecond)
+	require.Zero(t, relay.ControlStatus().Firewall)
+}
+
 func TestChaosFirewallGrantChange(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp")
 	f.opts[0].Auth.Certificates = f.issue(f.ips[0], pki.Scope{Groups: []string{"Clients", "Ops"}})
-	f.opts[0].Firewall = &firewall.Config{Outbound: []firewall.Rule{{Proto: "udp", Port: "53", Peer: "any"}}}
-	f.opts[1].Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "udp", Port: "53", Groups: []string{"Clients", "Ops"}}}}
+	f.opts[0].Firewall = firewall.Config{Outbound: []firewall.Rule{{Proto: "udp", Port: "53", Peer: "any"}}}
+	f.opts[1].Firewall = firewall.Config{Outbound: []firewall.Rule{}, Inbound: []firewall.Rule{{Proto: "udp", Port: "53", Groups: []string{"Clients", "Ops"}}}}
 	var paused atomic.Bool
 	f.opts[1].InboundPolicy = func(PeerID, netip.Addr, netip.Addr) bool { return !paused.Load() }
 	f.start()
@@ -79,8 +153,7 @@ func TestChaosFirewallGrantChange(t *testing.T) {
 func TestChaosFirewallWhileShaping(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp")
 	f.cfg.Members[0].BytesPerSecond = 1
-	allow := firewall.Config{Outbound: []firewall.Rule{{Proto: "any", Peer: "any"}}}
-	f.opts[0].Firewall = &allow
+	f.opts[0].Firewall = firewall.Config{}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
@@ -102,7 +175,7 @@ func TestChaosFirewallWhileShaping(t *testing.T) {
 	require.Eventually(t, func() bool { return len(results) == 1 && len(in) == 1 }, time.Second, time.Millisecond)
 	require.NoError(t, (<-results).Err)
 	require.Equal(t, string(dns[20:]), <-in)
-	require.NoError(t, a.ApplyFirewall(allow))
+	require.NoError(t, a.ApplyFirewall(firewall.Config{}))
 	require.NoError(t, out.WriteIP(b.id, testIPv4(f.ips[0], f.ips[1], "fresh")))
 	require.Eventually(t, func() bool { return len(in) == 1 }, time.Second, time.Millisecond)
 	require.Equal(t, "fresh", <-in)
@@ -116,7 +189,7 @@ func TestFirewallPerMulticastRecipient(t *testing.T) {
 		f.cfg.Members[i].MulticastGroups = []netip.Addr{group}
 	}
 	f.opts[1].Auth.Certificates = f.issue(f.ips[1], pki.Scope{Groups: []string{"Receivers"}})
-	f.opts[0].Firewall = &firewall.Config{Outbound: []firewall.Rule{{Proto: "any", Groups: []string{"Receivers"}}}}
+	f.opts[0].Firewall = firewall.Config{Outbound: []firewall.Rule{{Proto: "any", Groups: []string{"Receivers"}}}}
 	f.start()
 	received := make(chan PeerID, 2)
 	for _, n := range f.nodes[1:] {
@@ -133,8 +206,8 @@ func TestFirewallPerMulticastRecipient(t *testing.T) {
 func TestFilteredDatagramFallback(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
 	rule := []firewall.Rule{{Proto: "tcp", Peer: "any", Port: "443"}}
-	f.opts[0].Firewall = &firewall.Config{Outbound: rule}
-	f.opts[1].Firewall = &firewall.Config{Inbound: rule}
+	f.opts[0].Firewall = firewall.Config{Outbound: rule}
+	f.opts[1].Firewall = firewall.Config{Inbound: rule, Outbound: []firewall.Rule{}}
 	f.start()
 	client, server := f.nodes[0], f.nodes[1]
 	require.NoError(t, client.ConnectPeerID(t.Context(), server.ID()))

@@ -17,6 +17,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 
 	"github.com/stretchr/testify/require"
@@ -34,6 +35,7 @@ func TestExternalDeviceRecovery(t *testing.T) {
 	a.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 	options, err := demo.NodeOptions(a, b)
 	require.NoError(t, err)
+	options[1].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: a.ID.String()}}
 	nodes, err := demo.Listen(ctx, "tcp", options[1:])
 	require.NoError(t, err)
 	remote := nodes[0]
@@ -52,7 +54,13 @@ func TestExternalDeviceRecovery(t *testing.T) {
 	require.NoError(t, demo.WriteCredentials(dir, options[0].Auth))
 	path := filepath.Join(dir, "node.yml")
 	ep := options[1].Transport.TCP4.Addr()
-	config := fmt.Sprintf("interface: {mode: external, mtu: 1400}\nanycast_ips: [10.13.0.200]\nroutes: {accept: [{prefix: 0.0.0.0/0, via: fd13::3}]}\nstatic_peers: ['tcp://%s']\ntransport: {listen: {udp: ['127.0.0.1:0'], tcp: ['127.0.0.1:0']}}\n", ep)
+	config := fmt.Sprintf(`firewall: {inbound: [{proto: any, cidr: 'fd13::2/128'}]}
+interface: {mode: external, mtu: 1400}
+anycast_ips: [10.13.0.200]
+routes: {accept: [{prefix: 0.0.0.0/0, via: fd13::3}]}
+static_peers: ['tcp://%s']
+transport: {listen: {udp: ['127.0.0.1:0'], tcp: ['127.0.0.1:0']}}
+`, ep)
 	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
 	require.NoError(t, service.Check(ctx, path, service.Options{}))
 	_, err = service.Start(ctx, path, service.Options{})

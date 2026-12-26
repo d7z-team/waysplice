@@ -12,11 +12,11 @@ import (
 const maxFlows = 16384
 
 type flow struct {
-	binding               [32]byte
-	local, remote         netip.Addr
-	localPort, remotePort uint16
-	protocol              byte
-	echoInbound           bool
+	binding                                [32]byte
+	local, remote                          netip.Addr
+	localPort, remotePort                  uint16
+	protocol                               byte
+	echoInbound, forward, groupDestination bool
 }
 
 type state struct {
@@ -45,17 +45,21 @@ func (t *Tracker) Expire(now time.Time) {
 type Status struct {
 	InboundRules    int    `json:"inbound_rules"`
 	OutboundRules   int    `json:"outbound_rules"`
+	DefaultOutbound bool   `json:"default_outbound"` // True when Config.Outbound is nil.
+	ForwardRules    int    `json:"forward_rules"`
 	ActiveFlows     int    `json:"active_flows"`
 	DroppedInbound  uint64 `json:"dropped_inbound"`
 	DroppedOutbound uint64 `json:"dropped_outbound"`
+	DroppedForward  uint64 `json:"dropped_forward"`
 }
 
 // Status reports installed rules and stored flows.
 func (p *Policy) Status(t *Tracker) Status {
-	var s Status
+	s := Status{DefaultOutbound: p.defaultOutbound}
 	for i := range p.inbound {
 		s.InboundRules += len(p.inbound[i])
 		s.OutboundRules += len(p.outbound[i])
+		s.ForwardRules += len(p.forwardIn[i]) + len(p.forwardOut[i])
 	}
 	if t != nil {
 		s.ActiveFlows = len(t.flows)
@@ -64,7 +68,7 @@ func (p *Policy) Status(t *Tracker) Status {
 }
 
 // flowKey normalizes both directions to local and remote addresses and ports.
-func flowKey(peer *Peer, src, dst netip.Addr, p packet.Payload, inbound bool) flow {
+func flowKey(peer *Peer, src, dst netip.Addr, p packet.Payload, inbound, group bool) flow {
 	k := flow{binding: peer.Binding, local: src, remote: dst, protocol: p.Proto}
 	if !p.Later && len(p.Data) >= 4 && (p.Proto == 6 || p.Proto == 17) {
 		k.localPort = binary.BigEndian.Uint16(p.Data)
@@ -73,12 +77,14 @@ func flowKey(peer *Peer, src, dst netip.Addr, p packet.Payload, inbound bool) fl
 	if inbound {
 		k.local, k.remote = dst, src
 		k.localPort, k.remotePort = k.remotePort, k.localPort
+		k.groupDestination = group
 	}
 	if (p.Proto == 1 || p.Proto == 58) && len(p.Data) >= 8 {
 		// Both ends may ping concurrently using the same identifier.
 		k.localPort = binary.BigEndian.Uint16(p.Data[4:])
 		k.echoInbound = inbound
 	}
+	k.forward = peer.Forwards(k.local, k.groupDestination)
 	return k
 }
 
@@ -119,8 +125,8 @@ func (t *Tracker) related(policy *Policy, peer *Peer, outer *flow, quote []byte,
 	default:
 		return false
 	}
-	k := flowKey(peer, src, dst, p, !inbound)
-	if inbound && outer.local != src || !inbound && outer.remote != src {
+	k := flowKey(peer, src, dst, p, !inbound, false)
+	if k.forward != outer.forward || inbound && outer.local != src || !inbound && outer.remote != src {
 		return false
 	}
 	_, found := t.lookup(policy, peer, &k, now)
@@ -179,7 +185,7 @@ func transportUpdate(p packet.Payload) (flowUpdate, bool) {
 }
 
 // Allow checks a validated inner IP packet. Only the final handoff commits
-// state. Multicast, broadcast and fragments always require an explicit rule.
+// state. Multicast, broadcast and fragments never establish flows.
 func (t *Tracker) Allow(policy *Policy, peer *Peer, b []byte, inbound, group, commit bool, now time.Time) bool {
 	src, dst, ok := packet.Addresses(b, false)
 	if !ok || src.Is4In6() || dst.Is4In6() {
@@ -192,7 +198,7 @@ func (t *Tracker) Allow(policy *Policy, peer *Peer, b []byte, inbound, group, co
 	if p.Proto == 1 && !src.Is4() || p.Proto == 58 && !src.Is6() {
 		return false
 	}
-	k := flowKey(peer, src, dst, p, inbound)
+	k := flowKey(peer, src, dst, p, inbound, group)
 	if p.Later {
 		return policy.matches(peer, &k, inbound, true)
 	}

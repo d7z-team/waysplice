@@ -33,7 +33,7 @@ func run() (result error) {
 	if err != nil {
 		return err
 	}
-	options[1].Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "udp", Port: "8053", Groups: []string{"Clients"}}}}
+	options[1].Firewall = firewall.Config{Inbound: []firewall.Rule{{Proto: "udp", Port: "8053", Groups: []string{"Clients"}}}}
 	nodes, err := demo.Listen(ctx, "udp", options)
 	if err != nil {
 		return err

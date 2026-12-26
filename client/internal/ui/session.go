@@ -278,12 +278,7 @@ func (c *client) applyAndSave(rec profile.Record) {
 			}
 			c.saveFailed(err)
 		}
-		// Disabling a newly enabled firewall requires a restart.
-		restore, ok := platform.LiveUpdate(change, previous)
-		if !ok {
-			rollback(platform.Result{}, errors.New(c.T("error.reconnect")))
-			return
-		}
+		restore, _ := platform.LiveUpdate(change, previous)
 		c.send(restore, rollback)
 	}
 	persist := func() {

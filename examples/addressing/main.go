@@ -11,6 +11,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 )
 
 func main() {
@@ -33,6 +34,9 @@ func run() error {
 	for i := range options {
 		options[i].Topology.EnableBroadcast = true
 		options[i].Topology.EnableMulticast = true
+		if i != 0 {
+			options[i].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: client.ID.String(), LocalCIDR: "any"}}
+		}
 	}
 	nodes, err := demo.Listen(ctx, "udp", options)
 	if err != nil {

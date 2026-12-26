@@ -14,6 +14,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -39,6 +40,9 @@ func run() error {
 	options, err := demo.NodeOptions(client, a, b)
 	if err != nil {
 		return err
+	}
+	for i := 1; i < len(options); i++ {
+		options[i].Firewall.Inbound = []firewall.Rule{{Proto: "tcp", Port: "8080", Peer: client.ID.String(), LocalCIDR: vip.String() + "/32"}}
 	}
 	nodes, err := demo.Listen(ctx, "udp", options)
 	if err != nil {

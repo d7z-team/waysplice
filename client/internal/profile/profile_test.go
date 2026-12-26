@@ -339,7 +339,7 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	require.Equal(t, local.Profile.Key, next.Profile.Key)
 	require.Equal(t, service.ModeForward, next.Profile.Mode)
 	require.Equal(t, []string{"tcp://192.0.2.2:443"}, next.Info.Entrypoints)
-	require.Equal(t, local.Profile.Firewall, next.Info.Firewall)
+	require.Equal(t, *local.Profile.Firewall, next.Info.Firewall)
 	require.Equal(t, waysplice.DirectOnly, next.Info.PathPolicy.Default)
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&next))
@@ -348,13 +348,10 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 	require.Len(t, records, 1)
 	stored := records[0]
 	require.False(t, next.Edited(stored))
-	stored.Profile.DisableFirewall = true
-	require.Equal(t, Reconnect, next.ChangeTo(stored))
-	require.Nil(t, stored.Deployment().Firewall)
 	stored.Restore(Firewall)
 	require.Equal(t, ApplyFirewall, next.ChangeTo(stored))
-	require.NotNil(t, stored.Filter())
-	require.Empty(t, stored.Filter().Inbound)
+	require.Nil(t, stored.Firewall().Outbound)
+	require.Empty(t, stored.Firewall().Inbound)
 	stored.Restore(Paths)
 	require.Equal(t, waysplice.Auto, stored.Paths().Default)
 	_, err = local.Update(ctx, deploymentYAML(t, map[string][]byte{"node.yml": cfg, "pki/node.pem": files["pki/node.pem"]}))
@@ -368,8 +365,7 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	require.NoError(t, err)
 	rec.Profile.Entrypoints = new([]string)
 	rec.Profile.Imports = new(waysplice.ImportedRoutes)
-	rec.Profile.DisableFirewall = true
-	rec.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+	rec.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&rec))
 	records, err := store.Load(t.Context())
@@ -378,17 +374,15 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	got := records[0]
 	require.Empty(t, got.Info.Entrypoints)
 	require.Empty(t, got.Info.Imports)
-	require.Nil(t, got.Info.Firewall)
+	require.Equal(t, []firewall.Rule{}, got.Info.Firewall.Outbound)
 	require.Equal(t, []Category{Entrypoints, Routes, Firewall}, got.Differences(got.Imported()))
-	disabled, err := got.Update(t.Context(), strings.NewReader("{}"))
+	updated, err := got.Update(t.Context(), strings.NewReader("firewall: {inbound: [{proto: icmp, peer: any}]}"))
 	require.NoError(t, err)
-	require.NoError(t, disabled.Inspect(t.Context()))
-	restored, err := disabled.Update(t.Context(), deploymentYAML(t, files))
-	require.NoError(t, err)
-	require.Nil(t, restored.Filter())
-	require.Equal(t, rec.Profile.Firewall, restored.Profile.Firewall)
-	got.Profile.DisableFirewall = false
-	require.Equal(t, rec.Profile.Firewall, got.Filter())
+	require.NoError(t, updated.Inspect(t.Context()))
+	require.Equal(t, rec.Firewall(), updated.Firewall())
+	updated.Restore(Firewall)
+	require.Len(t, updated.Firewall().Inbound, 1)
+	require.Nil(t, updated.Firewall().Outbound)
 	got.Restore(Routes)
 	require.Len(t, got.Imports(), 1)
 	require.Empty(t, got.Entrypoints())
@@ -403,7 +397,7 @@ func TestEffectiveChanges(t *testing.T) {
 	require.Equal(t, SaveOnly, r.ChangeTo(next))
 	next.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
 	require.Equal(t, ApplyPaths, r.ChangeTo(next))
-	next.Profile.Firewall = &firewall.Config{}
+	next.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	require.Equal(t, Reconnect, r.ChangeTo(next))
 	next.Profile.PathPolicy = nil
 	require.Equal(t, ApplyFirewall, r.ChangeTo(next))
@@ -448,7 +442,11 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 	rec.Profile.Imports = &waysplice.ImportedRoutes{}
 	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly, Peers: map[netip.Addr]waysplice.PathMode{netip.MustParseAddr("fd13::3"): waysplice.Auto}}
 	rec.Profile.Forwards = []service.ForwardRule{{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0", Target: "[fd13::3]:80"}}
-	rec.Profile.Firewall = &firewall.Config{Inbound: []firewall.Rule{{Proto: "tcp", Port: "80", Groups: []string{"007", "Dev"}, LocalCIDR: "any"}}, Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}}}
+	rec.Profile.Firewall = &firewall.Config{
+		Inbound:  []firewall.Rule{{Proto: "tcp", Port: "80", Groups: []string{"007", "Dev"}, LocalCIDR: "any"}},
+		Outbound: []firewall.Rule{{Proto: "icmp", Peer: "any"}},
+		Forward:  []firewall.Rule{{Direction: firewall.ForwardIn, Proto: "udp", Port: "53", Groups: []string{"007"}, LocalCIDR: "192.0.2.0/24"}},
+	}
 	for _, mode := range []string{service.ModeVPN, service.ModeForward} {
 		rec.Profile.Mode = mode
 		require.NoError(t, rec.Inspect(ctx))
@@ -468,7 +466,7 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		require.Equal(t, rec.Info.Member.ID, restored.Info.Member.ID)
 		require.Equal(t, p.Forwards, restored.Info.Forwards)
 		require.Equal(t, rec.Paths(), restored.Paths())
-		require.Equal(t, rec.Filter(), restored.Filter())
+		require.Equal(t, rec.Firewall(), restored.Firewall())
 		require.Equal(t, rec.Settings(), restored.Settings())
 		require.Equal(t, rec.Info.MTU, restored.Info.MTU)
 		require.Empty(t, restored.DNS)
@@ -488,9 +486,8 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 	}
 	rec.Profile.Mode = service.ModeVPN
 	rec.Profile.Imports = &waysplice.ImportedRoutes{{Prefix: netip.MustParsePrefix("0.0.0.0/0")}}
-	rec.Profile.Firewall = &firewall.Config{}
-	for _, disabled := range []bool{false, true} {
-		rec.Profile.DisableFirewall = disabled
+	for _, policy := range []firewall.Config{{}, {Outbound: []firewall.Rule{}}} {
+		rec.Profile.Firewall = &policy
 		data, err := rec.Deployment().ExportYAML()
 		require.NoError(t, err)
 		full := filepath.Join(dir, "default.yml")
@@ -498,7 +495,7 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 		require.NoError(t, service.Check(ctx, full, service.Options{}))
 		restored, err := Import(ctx, bytes.NewReader(data), nil)
 		require.NoError(t, err)
-		require.Equal(t, rec.Filter(), restored.Filter())
+		require.Equal(t, rec.Firewall(), restored.Firewall())
 		require.Equal(t, rec.Imports(), restored.Imports())
 	}
 }
@@ -510,12 +507,12 @@ func TestDeploymentFollowsConvergedOverrides(t *testing.T) {
 	r.Profile.Entrypoints = &[]string{"tcp://192.0.2.1:443"}
 	r.Profile.Imports = &waysplice.ImportedRoutes{{Prefix: netip.MustParsePrefix("192.0.2.0/24")}}
 	r.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
-	r.Profile.Firewall = &firewall.Config{}
+	r.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
 	require.NoError(t, r.Inspect(t.Context()))
 	matching := []byte(`static_peers: [tcp://192.0.2.1:443]
 routes: {accept: [{prefix: 192.0.2.0/24}]}
 path_policy: {default: direct-only}
-firewall: {}`)
+firewall: {outbound: []}`)
 	next, err := r.Update(t.Context(), bytes.NewReader(matching))
 	require.NoError(t, err)
 	require.False(t, next.Edited(next.Imported()), "matching deployment values should follow the imported source")
@@ -648,7 +645,7 @@ func TestLocalOverrideValidation(t *testing.T) {
 		"firewall: null",
 		"firewall: {inbound: [{proto: any, peer: any, groups: [null]}]}",
 		"firewall: {inbound: [{proto: any, peer: any, cidr: ''}]}",
-		"disable_firewall: true\n  firewall: {inbound: [{proto: any, groups: ['bad group']}]}",
+		"firewall: {inbound: [{proto: any, groups: ['bad group']}]}",
 	} {
 		files["client.yml"] = []byte("name: Lab\noverrides:\n  " + override + "\n")
 		_, err := ReadNetwork(ctx, "lab", files)
@@ -666,7 +663,7 @@ func TestLocalOverrideValidation(t *testing.T) {
 	files["client.yml"] = []byte("name: Lab")
 	inherited, err := ReadNetwork(ctx, "lab", files)
 	require.NoError(t, err)
-	require.True(t, r.Filter().Equal(inherited.Filter()))
+	require.True(t, r.Firewall().Equal(inherited.Firewall()))
 	files["node.yml"] = append(cfg, []byte("path_policy: {default: direct-only}\n")...)
 	files["client.yml"] = []byte("name: Lab\noverrides: {firewall: {}, path_policy: {}}")
 	empty, err := ReadNetwork(ctx, "lab", files)
@@ -679,7 +676,7 @@ func TestLocalOverrideValidation(t *testing.T) {
 	loaded, err := store.Load(ctx)
 	require.NoError(t, err)
 	require.Len(t, loaded, 1)
-	require.Equal(t, &firewall.Config{}, loaded[0].Filter())
+	require.Equal(t, firewall.Config{}, loaded[0].Firewall())
 	require.Equal(t, waysplice.Auto, loaded[0].Paths().Default)
 	files["client.yml"] = []byte("name: '  '")
 	_, err = ReadNetwork(ctx, "lab", files)

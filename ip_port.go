@@ -29,7 +29,9 @@ type PortStats struct {
 	ReceivedPackets, ReceivedBytes    uint64
 	SentPackets, SentBytes            uint64
 	RejectedInbound, RejectedOutbound uint64
-	FirewallInbound, FirewallOutbound uint64
+	// Firewall drops count local inbound, local outbound and both directions
+	// of downstream forwarding, respectively.
+	FirewallInbound, FirewallOutbound, FirewallForward uint64
 	// Each queue overflow counts once in RejectedOutbound and in the
 	// corresponding queue counter. Group delivery counts each rejected peer.
 	PeerQueueDrops, DiscoveryQueueDrops uint64
@@ -137,8 +139,8 @@ type IPPort struct {
 	lookupUntil map[netip.Addr]time.Time
 	stats       PortStats
 
-	tracker                       firewall.Tracker // Protected by Node.mu, like the current policy.
-	deniedInbound, deniedOutbound atomic.Uint64
+	tracker                                      firewall.Tracker // Protected by Node.mu, like the current policy.
+	deniedInbound, deniedOutbound, deniedForward atomic.Uint64
 }
 
 // OpenIPPort attaches the sole IP receiver, including before Start.
@@ -252,6 +254,7 @@ func (p *IPPort) Stats() PortStats {
 	stats := p.stats
 	stats.FirewallInbound = p.deniedInbound.Load()
 	stats.FirewallOutbound = p.deniedOutbound.Load()
+	stats.FirewallForward = p.deniedForward.Load()
 	return stats
 }
 
@@ -461,12 +464,19 @@ func (n *Node) receiveIP(s *session, b []byte) []byte {
 			err = ErrAddressUnauthorized
 		}
 	}
-	if err == nil && !s.firewallAllowsLocked(ip, b, true, true) {
-		err = ErrFirewallDenied
-		port.deniedInbound.Add(1)
-	}
 	if err == nil {
-		s.lastTraffic = time.Now()
+		group := n.policy.Load().isGroup(ip.destination)
+		now := time.Now()
+		if port.tracker.Allow(n.firewall, &s.firewallPeer, b, true, group, true, now) {
+			s.lastTraffic = now
+		} else {
+			err = ErrFirewallDenied
+			if s.firewallPeer.Forwards(ip.destination, group) {
+				port.deniedForward.Add(1)
+			} else {
+				port.deniedInbound.Add(1)
+			}
+		}
 	}
 	pinReply := err == nil && ip.source != s.remoteIdentity.IPv4 && ip.source != s.remoteIdentity.IPv6 &&
 		!n.policy.Load().importRoute(ip.source).Via.IsValid() && n.importsAddressLocked(s.peer, ip.source)
@@ -509,10 +519,10 @@ func (p *IPPort) rejectInbound(err error) {
 	}
 }
 
-// ApplyFirewall atomically installs both allow lists, including on an attached
-// port. Existing flows revalidate their original direction on next use.
+// ApplyFirewall atomically replaces all three rule lists. Tracked flows are
+// checked against the new policy in their original direction on next use.
 func (n *Node) ApplyFirewall(config firewall.Config) error {
-	policy, err := firewall.Compile(&config)
+	policy, err := firewall.Compile(config)
 	if err != nil {
 		return err
 	}
@@ -521,9 +531,9 @@ func (n *Node) ApplyFirewall(config firewall.Config) error {
 		n.mu.Unlock()
 		return ErrNodeClosed
 	}
-	n.filter = policy
+	n.firewall = policy
 	port := n.port
-	if port != nil && len(config.Inbound) == 0 && len(config.Outbound) == 0 {
+	if port != nil && config.Outbound != nil && len(config.Inbound)+len(config.Outbound)+len(config.Forward) == 0 {
 		port.tracker = firewall.Tracker{}
 	}
 	n.mu.Unlock()
@@ -531,14 +541,4 @@ func (n *Node) ApplyFirewall(config firewall.Config) error {
 		port.revalidateQueues(nil)
 	}
 	return nil
-}
-
-func (s *session) firewallAllowsLocked(ip innerPacket, b []byte, inbound, commit bool) bool {
-	n := s.n
-	if n.filter == nil {
-		return true
-	}
-	cfg := n.policy.Load()
-	group := cfg.isGroup(ip.destination)
-	return n.port != nil && n.port.tracker.Allow(n.filter, &s.filterPeer, b, inbound, group, commit, time.Now())
 }

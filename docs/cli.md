@@ -181,7 +181,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 `--routes`、`--anycast-ips`、`--anycast-pools` 和 `--permit-ips` 可用逗号分隔或重复传入。站点 CA 每个地址族至少委派一个网段。[地址分配](addressing.md#签发和分配)
 
-`--groups` 和 `--permit-groups` 各用一个半角逗号分隔的参数，如 `Ops,Web`，省略表示无组。[证书分组](pki.md#证书分组)在[防火墙 YAML](serve-config.md#防火墙) 中写成列表，如 `groups: [Ops, Web]`。
+`--groups` 和 `--permit-groups` 各接受一个半角逗号分隔的参数，如 `Ops,Web`，省略表示无组。[分组限制](pki.md#证书分组) · [防火墙匹配规则](serve-config.md#防火墙)
 
 ## pki inspect
 

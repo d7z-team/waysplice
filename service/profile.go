@@ -35,10 +35,9 @@ type Profile struct {
 	Entrypoints *[]string
 	Imports     *waysplice.ImportedRoutes
 	PathPolicy  *waysplice.PathPolicy
-	Firewall    *firewall.Config
-	// DisableFirewall takes precedence over saved rules.
-	DisableFirewall bool
-	Overrides       NodeOverrides
+	// Nil inherits the deployment policy. An empty Config restores the node defaults.
+	Firewall  *firewall.Config
+	Overrides NodeOverrides
 }
 
 // ProfileInfo describes a deployment without its private key. MTU and AnycastIPs
@@ -55,7 +54,7 @@ type ProfileInfo struct {
 	Routes                    []netip.Prefix
 	Imports                   waysplice.ImportedRoutes
 	MTU                       uint32
-	Firewall                  *firewall.Config
+	Firewall                  firewall.Config
 	fields                    *nodeFields
 }
 
@@ -227,12 +226,9 @@ func (p *Profile) pathPolicy(c *settings) (waysplice.PathPolicy, error) {
 	return policy, nil
 }
 
-func (p *Profile) firewall(c *settings) (*firewall.Config, error) {
-	if p == nil || (!p.DisableFirewall && p.Firewall == nil) {
-		return policyyaml.DecodeFirewall(c.Firewall)
+func (p *Profile) firewall(c *settings) (firewall.Config, error) {
+	if p != nil && p.Firewall != nil {
+		return *p.Firewall, nil
 	}
-	if p.DisableFirewall {
-		return nil, nil //nolint:nilnil // An absent filter allows all authenticated IP traffic.
-	}
-	return p.Firewall, nil
+	return policyyaml.DecodeFirewall(c.Firewall)
 }

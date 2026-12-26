@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/testutil"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -129,6 +130,7 @@ func newFixture(t testing.TB, transports ...string) *fixture {
 		id := labPeer(a)
 		cert := f.issue(a, pki.Scope{})
 		o := Options{
+			Firewall:            testutil.OpenFirewall(),
 			Auth:                AuthOptions{RootCA: anchor, ClusterCA: ca, Certificates: cert},
 			MaintenanceInterval: 120 * time.Millisecond,
 			DialTimeout:         700 * time.Millisecond,
@@ -264,7 +266,7 @@ func testUDP4(src, dst netip.Addr, sport, dport uint16) []byte {
 
 func testIPv6(src, dst netip.Addr, size int) []byte {
 	b := make([]byte, size)
-	b[0] = 0x60
+	b[0], b[6] = 0x60, 253
 	binary.BigEndian.PutUint16(b[4:6], uint16(size-40))
 	copy(b[8:24], src.AsSlice())
 	copy(b[24:40], dst.AsSlice())

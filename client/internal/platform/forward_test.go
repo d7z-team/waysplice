@@ -14,6 +14,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
@@ -28,6 +29,7 @@ func TestForwardSession(t *testing.T) {
 	transport, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	opts[1].Transport.TCP4 = transport
+	opts[1].Firewall.Inbound = []firewall.Rule{{Proto: "tcp", Port: "80", Peer: "any"}, {Proto: "udp", Port: "53", Peer: "any"}}
 	peer, err := waysplice.New(ctx, opts[1])
 	require.NoError(t, err)
 	defer peer.Close()
@@ -35,7 +37,14 @@ func TestForwardSession(t *testing.T) {
 	require.NoError(t, err)
 	defer remote.Close()
 	require.NoError(t, peer.Start())
-	config := fmt.Sprintf("transport: {listen: {}}\nstatic_peers: ['tcp://%s']\nroutes: {accept: [{prefix: 0.0.0.0/0}]}\n", transport.Addr())
+	config := fmt.Sprintf(`firewall:
+  inbound:
+    - {proto: tcp, port: any, peer: any}
+    - {proto: udp, port: any, peer: any}
+transport: {listen: {}}
+static_peers: ['tcp://%s']
+routes: {accept: [{prefix: 0.0.0.0/0}]}
+`, transport.Addr())
 	rec := profile.Record{Profile: *deploymentFixture(t, opts[0].Auth, service.ModeForward, config), DNS: profile.DNS{Servers: []string{"10.13.0.200"}, Search: []string{"corp.example"}}}
 	// Exercise receive and publish paths through the same session and physical peer.
 	hostTCP, err := net.Listen("tcp4", "127.0.0.1:0")
