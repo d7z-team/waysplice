@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gopkg.d7z.net/waysplice/pki"
@@ -175,7 +176,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		hub.mu.Unlock()
 		require.True(t, learned.authorizedUntil.Equal(until))
 		require.True(t, learned.Expires.After(until))
-		ack, _ := hub.advert(&session{peer: peer.id})
+		ack := hub.advert(&session{peer: peer.id})
 		require.Equal(t, learned.Expires.UnixNano(), ack.Seen)
 	}
 	peer := f.nodes[1]
@@ -306,21 +307,144 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 }
 
 func TestInboundTCPCanaryAndExplicitDial(t *testing.T) {
-	f := newFixture(t, "tcp", "tcp")
+	f := newFixture(t, "both", "both")
 	for i := range f.opts {
 		f.opts[i].MaintenanceInterval = time.Hour
 	}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-	_, err := a.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return b.preferredSession(a.id, true) != nil }, time.Second, time.Millisecond)
+	for _, ep := range f.cfg.Members[1].Endpoints {
+		_, err := a.ConnectEndpoint(t.Context(), ep)
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { return len(b.Paths()) == 2 }, time.Second, time.Millisecond)
+	require.Equal(t, "udp", b.preferredSession(a.id, true).kind)
 	b.probeAlternatePaths(a.id)
-	require.Len(t, b.Paths(), 1)
-	id, err := b.ConnectEndpoint(t.Context(), f.cfg.Members[0].Endpoints[0])
+	require.Len(t, b.Paths(), 2)
+	id, err := b.ConnectEndpoint(t.Context(), f.cfg.Members[0].Endpoints[1])
 	require.NoError(t, err)
 	require.Equal(t, a.id, id)
-	require.Len(t, b.Paths(), 2)
+	require.Len(t, b.Paths(), 3)
+}
+
+func advanceProbes(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+func lastProbeReply(s *session) time.Time {
+	s.n.mu.Lock()
+	defer s.n.mu.Unlock()
+	return s.lastAlive
+}
+
+func TestIdlePathMaintenance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.opts[0].MaintenanceInterval = 0
+		f.opts[1].Probe.Interval = 3 * time.Second
+		f.cfg.Members[1].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+		f.opts[0].Transport.DialTCP = func(context.Context, string, string) (net.Conn, error) {
+			return nil, net.ErrClosed
+		}
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		synctest.Wait()
+		out := a.preferredSession(b.id, true)
+		in := b.preferredSession(a.id, true)
+
+		// A missing acknowledgement should not resend the signed record on every ping.
+		out.acknowledgedIntro.Store(0)
+		advanceProbes(4 * time.Second)
+		require.Equal(t, time.Now(), lastProbeReply(out))
+		require.Zero(t, out.acknowledgedIntro.Load())
+		advanceProbes(2 * time.Second)
+		require.Positive(t, out.acknowledgedIntro.Load())
+
+		advanceProbes(62 * time.Second)
+		last := lastProbeReply(out)
+		failures := a.ControlStatus().DialFailures
+		require.Positive(t, failures)
+		advanceProbes(7 * time.Second)
+		require.Equal(t, last, lastProbeReply(out))
+		fixed := lastProbeReply(in)
+		advanceProbes(3 * time.Second)
+		require.Equal(t, 3*time.Second, lastProbeReply(in).Sub(fixed))
+		require.Equal(t, 10*time.Second, lastProbeReply(out).Sub(last))
+		require.Equal(t, failures, a.ControlStatus().DialFailures)
+
+		// Inbound IP traffic resumes both probing and backup discovery.
+		_, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+		require.NoError(t, err)
+		port, err := b.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+		require.NoError(t, err)
+		require.NoError(t, port.WriteIP(a.id, testIPv4(f.ips[1], f.ips[0], "resume")))
+		advanceProbes(2 * time.Second)
+		require.Equal(t, time.Now(), lastProbeReply(out))
+		require.Greater(t, a.ControlStatus().DialFailures, failures)
+	})
+}
+
+func TestChaosIdleIntroductionChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.opts[0].MaintenanceInterval = 0
+		f.opts[1].Probe.Interval = 2 * time.Minute
+		route := netip.MustParsePrefix("172.30.0.0/24")
+		f.cfg.Members[1].RoutedPrefixes = []netip.Prefix{route}
+		var rejectGrant atomic.Bool
+		f.opts[0].Auth.CheckChain = func(_ context.Context, check ChainCheck) (time.Time, error) {
+			if !check.Local && check.Purpose == ClusterGrant && rejectGrant.Load() {
+				return time.Time{}, ErrPathPolicy
+			}
+			return time.Time{}, nil
+		}
+		dials := make(chan string, 1)
+		f.opts[0].Transport.DialTCP = func(_ context.Context, _, addr string) (net.Conn, error) {
+			dials <- addr
+			return nil, net.ErrClosed
+		}
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		// A long ping interval must still refresh the record before expiry.
+		first := b.localIntroduction(b.policy.Load())
+		time.Sleep(10 * time.Second)
+		connectPipe(t, a, b)
+		advanceProbes(42 * time.Second)
+		matches := a.ipMatches(f.ips[1], nil)
+		require.Len(t, matches, 1)
+		require.True(t, matches[0].ValidUntil.After(first.Expires))
+		path := b.preferredSession(a.id, true)
+		require.NotNil(t, path)
+		require.Equal(t, path.registeredAt, lastProbeReply(path))
+
+		advanceProbes(30 * time.Second)
+		target := route.Addr().Next()
+		require.Empty(t, a.ipMatches(target, nil))
+
+		// The first Hello after rotation can only acknowledge the old grant.
+		rejectGrant.Store(true)
+		next := f.issue(f.ips[1], pki.Scope{RoutedPrefixes: []netip.Prefix{route}})
+		require.NoError(t, b.ReloadCertificates(t.Context(), next))
+		advanceProbes(4 * time.Second)
+		require.Empty(t, a.ipMatches(target, nil))
+		rejectGrant.Store(false)
+		advanceProbes(5 * time.Second)
+		matches = a.ipMatches(target, nil)
+		require.Len(t, matches, 1)
+		require.Equal(t, route, matches[0].Prefix)
+
+		// Withdraw the route and publish a new listener while the IP port is idle.
+		ep := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.1:8443")}
+		f.cfg.Members[1].RoutedPrefixes = nil
+		f.cfg.Members[1].Endpoints = []Endpoint{ep}
+		require.NoError(t, b.ApplyTopology(t.Context(), f.cfg))
+		advanceProbes(7 * time.Second)
+		require.Empty(t, a.ipMatches(target, nil))
+		require.Len(t, dials, 1)
+		require.Equal(t, ep.Address.String(), <-dials)
+	})
 }
 
 func TestMaintenanceProbesWholeHub(t *testing.T) {
@@ -394,55 +518,30 @@ func TestMaintenanceReachesLaterNeighbors(t *testing.T) {
 	}, 4*time.Second, 10*time.Millisecond)
 }
 
-func TestSlowProbeRenewsIntroductionAndReconnects(t *testing.T) {
+func TestNeighborReconnect(t *testing.T) {
 	f := newFixture(t, "", "tcp")
 	f.link(0, 1)
 	for i := range f.opts {
 		f.opts[i].MaintenanceInterval = 40 * time.Millisecond
 		f.opts[i].Probe.Interval = 2 * time.Minute
 	}
-	var online atomic.Bool
+	var offline atomic.Bool
 	f.opts[0].Transport.DialTCP = func(ctx context.Context, network, address string) (net.Conn, error) {
-		if !online.Load() {
+		if offline.Load() {
 			return nil, errors.New("link down")
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, address)
 	}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-
-	// Start with a valid signed record about to enter its renewal window.
-	intro := a.localIntroduction(a.policy.Load())
-	intro.Expires = time.Now().UTC().Add(introductionRefreshLead + 2*time.Second)
-	var err error
-	intro.record, err = a.signIntroduction(intro.introduction, a.cred.Load().cmsSigner)
-	require.NoError(t, err)
-	intro.wire, err = a.encodeIntroduction(intro.record, a.cred.Load())
-	require.NoError(t, err)
-	a.introMu.Lock()
-	a.introCache = intro
-	a.introMu.Unlock()
-	online.Store(true)
-	require.Eventually(t, func() bool {
-		m := b.ipMatches(a.Addresses().IPv4, nil)
-		return len(m) == 1 && m[0].ValidUntil.Equal(intro.Expires)
-	}, 2*time.Second, 5*time.Millisecond)
-	require.Eventually(t, func() bool {
-		m := b.ipMatches(a.Addresses().IPv4, nil)
-		return len(m) == 1 && m[0].ValidUntil.After(intro.Expires)
-	}, 7*time.Second, 10*time.Millisecond)
-	require.True(t, time.Now().Before(intro.Expires))
-	path, ok := a.PreferredPath(b.id)
-	require.True(t, ok)
-	require.Zero(t, path.RTT)
-
-	online.Store(false)
+	require.Eventually(t, func() bool { return a.preferredSession(b.id, true) != nil }, 2*time.Second, 5*time.Millisecond)
+	offline.Store(true)
 	failures := a.ControlStatus().DialFailures
 	a.preferredSession(b.id, true).close()
 	require.Eventually(t, func() bool {
 		return len(a.Paths()) == 0 && a.ControlStatus().DialFailures > failures
 	}, 2*time.Second, 5*time.Millisecond)
-	online.Store(true)
+	offline.Store(false)
 	require.Eventually(t, func() bool { return len(a.Paths()) == 1 }, 2*time.Second, 5*time.Millisecond)
 }
 
@@ -660,8 +759,8 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 	require.NotNil(t, r)
 	require.NotNil(t, s)
 	n.mu.Lock()
-	r.lastTraffic = time.Now().Add(-3 * time.Minute)
-	s.lastTraffic = time.Now().Add(-2 * time.Minute)
+	r.lastIPTraffic = time.Now().Add(-3 * time.Minute)
+	s.lastIPTraffic = time.Now().Add(-2 * time.Minute)
 	n.mu.Unlock()
 	received := make(chan struct{}, 1)
 	_, err := n.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) { received <- struct{}{} }})
@@ -677,7 +776,7 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 	require.ErrorIs(t, connect(3), ErrQueueFull)
 	require.True(t, n.usable(s))
 	n.mu.Lock()
-	s.lastTraffic = time.Now().Add(-2 * time.Minute)
+	s.lastIPTraffic = time.Now().Add(-2 * time.Minute)
 	n.mu.Unlock()
 	n.exchangeAdvert(s)
 	require.NoError(t, connect(3))

@@ -1,6 +1,6 @@
 # 节点与客户端 YAML 配置参考
 
-`node.yml` 描述节点部署，图形客户端的[本机设置](#客户端本机设置)单独保存在 `client.yml`。每个文件只接受一个 YAML 文档，未知字段会报错。路径相对配置文件所在目录，时长可写 `500ms`、`4s` 或 `5m`。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
+`node.yml` 描述节点部署，图形客户端的[本机设置](#客户端本机设置)单独保存在 `client.yml`。每个文件只接受一个 YAML 文档，未知字段会报错。路径相对配置文件所在目录。时长带单位，如 `500ms`、`4s` 或 `5m`，省略或写 `0s` 使用默认值。[最小配置](../examples/config/minimal.yml) · [命令与离线检查](cli.md#run) · [Linux 服务](serve.md#安装-linux-服务)
 
 ## 节点配置
 
@@ -40,8 +40,11 @@
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
-| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时。填零使用默认值。 |
-| `probe.interval`、`probe.failure_threshold` | `2s`、`3` | 路径探测目标间隔、关闭路径所需的连续失败次数。填零使用默认值。 |
+| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时。 |
+| `probe.interval` | 自动 | 省略或写 `0s` 时，活跃路径的目标探测间隔为 2 秒，稳定空闲 1 分钟后延长至 10 秒。指定正时长可固定间隔，如 `2s`。 |
+| `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭该路径。探测成功后重新计数。填 `0` 使用默认值。 |
+
+间隔越长，发现静默故障越慢。使用 UDP 时，间隔应短于 NAT 映射期限和 QUIC 空闲超时（默认 30 秒）。[排查空闲断线](serve.md#排查空闲断线)
 
 ### IP 接口与路由
 
@@ -128,7 +131,7 @@ transport: {listen: {automatic: true}}
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
 | `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
 | `overrides.delivery` | `broadcast`、`multicast` 为开关。`groups` 保存[组播订阅](#ip-接口与路由)，关闭组播时仍校验地址。 |
-| `overrides.mtu`、`overrides.timing` | 接口 MTU。计时设置包含 `dial_timeout`、`interval`、`failure_threshold`。 |
+| `overrides.mtu`、`overrides.timing` | 接口 MTU。计时设置中的 `dial_timeout`、`interval`、`failure_threshold` 分别对应[拨号超时、探测间隔和失败阈值](#外层传输与探活)。 |
 | `overrides.limits` | `max_sessions`、`max_circuits`、`circuits_per_neighbor` 和 `bytes_per_second`。 |
 | `overrides.tls` | `alpn` 和 `curve_preferences`。 |
 | `overrides.deny_peers`、`overrides.deny_certificates` | 本机额外拒绝的 PeerID 和单张 PEM 证书，分别与部署名单取并集。 |
@@ -173,7 +176,7 @@ forwards:
 
 固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。冲突时按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
 
-所有映射共用以下空闲超时。任一方向有数据转发就重新计时，填零使用默认值。拨号超时为 15 秒。
+所有映射共用以下空闲超时。任一方向有数据转发就重新计时。拨号超时为 15 秒。
 
 | 字段 | 默认值 | 作用范围 |
 | --- | --- | --- |
@@ -252,17 +255,11 @@ path_policy:
 
 任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。两者冲突时该成员不可达，[查询结果](serve.md#读取状态)显示 `blocked`。
 
-`auto` 和 `prefer-direct` 均允许直连失败后经中继建链。直连健康时，`prefer-direct` 优先走直连，`auto` 可为近期有 IP 流量的成员试用中继。试用电路占用[电路额度](#连接与带宽上限)，无优势且无业务时会提前回收。
+`auto` 和 `prefer-direct` 在直连失败时都可借用中继。直连健康时，`prefer-direct` 优先直连，`auto` 可为近期有 IP 流量的成员试用中继。
 
-自动选路比较端到端往返时间和计入抖动、丢包的平滑代价。两条路径都取得新样本算一轮。每项门槛取 5 毫秒与直连对应值的 20% 中较大者。正常切换至少间隔 30 秒。
+`auto` 比较端到端往返时间和计入抖动、丢包的代价。连续 3 轮中，两项都比直连低至少 5 毫秒且降幅至少为 20%，才主动切到中继。正常切换至少间隔 30 秒，中继持续变慢时可提前回切。主动切换要求能沿用[防火墙连接状态](#连接跟踪)。[验证选路](serve.md#自动发现与中继)
 
-| 连续 3 轮的比较结果 | 动作 |
-| --- | --- |
-| 中继两项优势均达到门槛 | 切到中继 |
-| 中继两项优势均不超过门槛的一半 | 切回直连 |
-| 中继两项均比直连差，差值都达到门槛 | 可提前切回直连 |
-
-主动切换仅限能沿用[防火墙连接状态](#连接跟踪)的健康路径。故障和撤权独立处理。[验证选路](serve.md#自动发现与中继)
+试用电路占用[电路额度](#连接与带宽上限)。未选中且未承载业务的电路尽早回收。首选或收发过 IP 包的试用电路须空闲至少 10 分钟且有健康直连可接管，才会因空闲而回收。
 
 ## 吊销
 

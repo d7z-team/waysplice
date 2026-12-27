@@ -33,23 +33,24 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 	original := sender.cred.Load()
 	to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
 	from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
-	first, expires := sender.advert(to)
+	first := sender.advert(to)
 	require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
 	restored, err := from.restoreIntroduction(first.Record)
 	require.NoError(t, err)
-	require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, restored)
+	initial := sender.localIntroduction(sender.policy.Load())
+	require.Equal(t, initial.record, restored)
 	receiver.receiveAdvert(from, first)
-	ack, _ := receiver.advert(from)
-	require.Equal(t, expires.UnixNano(), ack.Seen)
+	ack := receiver.advert(from)
+	require.Equal(t, initial.Expires.UnixNano(), ack.Seen)
 
 	set := f.opts[0].Auth.Certificates
 	reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
 	for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
 		to.acknowledgedIntro.Store(ack.Seen)
-		ad, _ := sender.advert(to)
+		ad := sender.advert(to)
 		require.Empty(t, ad.Record)
 		require.NoError(t, sender.ReloadCertificates(t.Context(), next))
-		ad, _ = sender.advert(to)
+		ad = sender.advert(to)
 		require.True(t, bytes.Contains(ad.Record, next.Node.Certificate[0]))
 		require.True(t, bytes.Contains(ad.Record, next.Grant[0]))
 		require.False(t, bytes.Contains(ad.Record, f.ca.Raw))
@@ -60,7 +61,7 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 		peer, ok := receiver.learnIntroduction(t.Context(), record, nil)
 		require.True(t, ok)
 		require.Equal(t, sender.id, peer)
-		ack, _ = receiver.advert(from)
+		ack = receiver.advert(from)
 		require.Equal(t, local.Expires.UnixNano(), ack.Seen)
 		wrong, err := from.restoreIntroduction(local.wire.direct)
 		require.NoError(t, err)
@@ -68,7 +69,7 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 		require.False(t, accepted)
 	}
 	require.NoError(t, sender.ReloadCertificates(t.Context(), set))
-	again, _ := sender.advert(to)
+	again := sender.advert(to)
 	require.False(t, bytes.Contains(again.Record, set.Grant[0]))
 	record, err := from.restoreIntroduction(again.Record)
 	require.NoError(t, err)

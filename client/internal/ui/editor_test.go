@@ -653,7 +653,8 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 		options, err := demo.NodeOptions(host)
 		require.NoError(t, err)
-		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "static_peers: ['udp://192.0.2.5:4242']"), nil)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, `static_peers: ['udp://192.0.2.5:4242']
+probe: {interval: 2s}`), nil)
 		require.NoError(t, err)
 		c := editingStoredNetwork(t, &rec)
 		tap := func(key string) { test.Tap(button(t, c.page.content, c.T(key))) }
@@ -708,8 +709,10 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		controls[*formEntry](c.page.content)[0].SetText("1400")
 		accordion := controls[*widget.Accordion](c.page.content)[0]
 		accordion.Open(0)
-		controls[*formEntry](accordion.Items[0].Detail)[0].SetText("1500")
+		timing := controls[*formEntry](accordion.Items[0].Detail)
+		timing[0].SetText("1500")
 		controls[*widget.Select](accordion.Items[0].Detail)[0].SetSelected("ms")
+		timing[1].SetText("")
 		accordion.Open(1)
 		controls[*formEntry](accordion.Items[1].Detail)[3].SetText("3")
 		controls[*widget.Select](accordion.Items[1].Detail)[0].SetSelected("KiB/s")
@@ -730,6 +733,7 @@ func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 		require.Len(t, s.Delivery.Groups, 2)
 		require.Equal(t, uint32(1400), s.MTU)
 		require.Equal(t, 1500*time.Millisecond, s.Timing.DialTimeout)
+		require.Zero(t, s.Timing.Interval)
 		require.Equal(t, 3072, s.Limits.BytesPerSecond)
 		require.Equal(t, []string{"X25519"}, s.TLS.CurvePreferences)
 	})

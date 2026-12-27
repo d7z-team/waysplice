@@ -157,7 +157,10 @@ func (p *topologyView) relayDistances(source, target PeerID) map[PeerID]int {
 	return distance
 }
 
-const relayTrialInterval = time.Minute
+const (
+	relayTrialInterval = time.Minute
+	relayIdleTimeout   = 10 * time.Minute
+)
 
 // Keep outage recovery independent of the rate limit on speculative circuits.
 func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerID, fallback bool) {
@@ -188,7 +191,7 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 		return nil, false
 	}
 	if !slices.ContainsFunc(paths.sessions, func(s *session) bool {
-		return s.lastTraffic.After(s.registeredAt) && now.Sub(s.lastTraffic) < time.Minute
+		return now.Sub(s.lastIPTraffic) < pathIdleAfter
 	}) {
 		return nil, false
 	}
@@ -232,20 +235,27 @@ func (n *Node) retireTrialLocked(paths *peerPaths, s *session, now time.Time) bo
 	if s.lease == nil || !s.lease.trial {
 		return false
 	}
-	idle := now.Sub(s.lastTraffic)
-	if idle/5 < n.o.Probe.Interval || paths.active == s && idle < time.Minute {
+	idle := now.Sub(s.ipIdleSince())
+	used := paths.active == s || !s.lastIPTraffic.IsZero()
+	if idle/5 < n.o.Probe.Interval || used && idle < relayIdleTimeout {
 		return false
 	}
 	direct := n.pathCandidatesLocked(paths, false, nil).direct
 	if direct == nil || direct.rtt == 0 || direct.failures > 0 {
 		return false
 	}
-	if paths.active == s && !s.sharesBinding(direct) {
-		return false
+	if used {
+		if !s.sharesBinding(direct) {
+			return false
+		}
+		// After idle retirement the next burst can try the fastest hop again.
+		paths.nextRelayTrial = time.Time{}
+		paths.lastTrialHop = PeerID{}
+		return true
 	}
 	if idle < pathHoldDown {
 		c := &paths.comparison
-		if !s.lastTraffic.Equal(s.registeredAt) || c.direct != direct || c.relay != s || c.stableRounds < pathDecisionRounds {
+		if c.direct != direct || c.relay != s || c.stableRounds < pathDecisionRounds {
 			return false
 		}
 	}

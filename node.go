@@ -158,6 +158,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
+	automaticProbes := o.Probe.Interval == 0
 	view, filter, err := o.prepareDeployment(cluster, c.identity)
 	if err != nil {
 		return nil, err
@@ -180,6 +181,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		conflicts:         make(map[PeerID]instanceConflict),
 		peerPathOverrides: make(map[PeerID]PathMode),
 		pathPolicy:        pathPolicy,
+		probes:            probeBatch{automatic: automaticProbes},
 		firewall:          filter,
 		attempts:          make(map[PeerID]*peerAttempt),
 		directDials:       make(map[endpointDialKey]*endpointAttempt),

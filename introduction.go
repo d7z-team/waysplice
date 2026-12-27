@@ -384,6 +384,9 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro l
 	} else if oldValid && old.Instance != intro.Instance {
 		n.recordObservationLocked(old.observation(peer, "different signed instance"), old.RoutedPrefixes)
 	}
+	if paths := n.peers[peer]; paths != nil && !slices.Equal(old.Endpoints, intro.Endpoints) {
+		paths.lastPathChange = intro.lastSeen
+	}
 	n.introductions.store(peer, intro)
 	return true
 }

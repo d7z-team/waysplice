@@ -1,6 +1,7 @@
 package waysplice
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -86,8 +87,7 @@ type session struct {
 	lease                         *circuitLease
 	peer                          PeerID
 	instance                      InstanceID
-	registeredAt, lastAlive       time.Time
-	lastTraffic                   time.Time // Protected by n.mu. Probes and advertisements do not extend residency.
+	registeredAt                  time.Time
 	localIdentity, remoteIdentity pki.Identity
 	firewallPeer                  firewall.Peer
 	remoteIPLimit                 int
@@ -102,18 +102,34 @@ type session struct {
 	q                             *quic.Conn
 	mux                           *yamux.Session
 	closed                        atomic.Bool
-	rtt, jitter                   time.Duration // Probe samples and health are protected by n.mu.
-	failures                      int
-	loss                          float64
-	sent, lost                    uint64
-	probing                       bool      // protected by n.mu
-	confirmProbe                  bool      // a collision requires a fresh ping; protected by n.mu
-	lastProbe                     time.Time // protected by n.mu
-	nextHello                     time.Time // local introduction refresh or retry; protected by n.mu
 	ipStreamMu                    sync.Mutex
 	ipStream                      net.Conn
 	budget                        atomic.Int64
 	overflow                      atomic.Uint64
+
+	// Node.mu protects path activity, probe scheduling and measurements.
+	lastIPTraffic        time.Time
+	lastCircuitTraffic   time.Time // A direct leg also carries opaque traffic for other peers.
+	lastProbe, lastHello time.Time
+	lastAlive            time.Time
+	reportedEndpoint     netip.AddrPort // Remote UDP address reported in the last successful Hello.
+	probing              bool
+	confirmProbe         bool // An instance collision requires a fresh ping.
+	rtt, jitter          time.Duration
+	failures             int
+	loss                 float64
+	sent, lost           uint64
+}
+
+func (s *session) ipIdleSince() time.Time {
+	return cmp.Or(s.lastIPTraffic, s.registeredAt)
+}
+
+func (s *session) recordIPTrafficLocked(now time.Time) {
+	s.lastIPTraffic = now
+	if s.lease != nil {
+		s.lease.recordForwardLocked(now)
+	}
 }
 
 func (s *session) remoteEndpoint() netip.AddrPort {
@@ -328,7 +344,6 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 		return nil, err
 	}
 	s.registeredAt = time.Now()
-	s.lastTraffic = s.registeredAt
 	s.lastAlive = s.registeredAt
 	s.lastProbe = s.registeredAt
 	n.introductions.setRetry(s.peer, time.Time{})
@@ -571,7 +586,7 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 			return
 		}
 		n.receiveAdvert(s, a)
-		reply, _ := n.advert(s)
+		reply := n.advert(s)
 		if n.usable(s) {
 			_ = writeFrame(c, reply.frame())
 		}

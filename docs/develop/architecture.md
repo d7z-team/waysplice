@@ -5,10 +5,10 @@
 | 组件 | 职责 |
 | --- | --- |
 | [pki](../../pki) | 签发和验证节点身份与集群授权。 |
-| [Node](../../node.go) | 按 [Mesh 协议](mesh.md)认证和发现成员，为每个成员[选择直连或中继](../../paths.go)。中继只转发电路密文。 |
+| [Node](../../node.go) | 按 [Mesh 协议](mesh.md)认证和发现成员，[探测已建路径](../../probe.go)并为每个成员[选择直连或中继](../../paths.go)。 |
 | [IPPort](../../ip_port.go) | 收发 IP 包，[按流选择网关或任播成员](../../automatic.go)，发送时逐包核对授权。 |
 | [firewall](../../firewall) | 过滤本机与下游 IP 流量。连接状态绑定对端身份、运行实例和双方授权，与传输路径无关。 |
-| [service](../../service) | 管理物理出口、接口、[端口映射](../../portmap)和[本机管理接口](../../service/localapi)。 |
+| [service](../../service) | 管理物理出口、[静态入口重连](../../service/transport.go)、IP 接口、[端口映射](../../portmap)和[本机管理接口](../../service/localapi)。 |
 
 ## 网络客户端
 

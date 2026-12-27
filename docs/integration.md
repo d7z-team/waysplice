@@ -208,7 +208,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ### 拨号、探活与容量参数
 
-建链返回 `ErrQueueFull` 时，对照 [`Options`](../options.go) 检查并发握手、`Paths()` 和 `ControlStatus().Circuits`。达到会话上限时只有符合[闲置回收条件](serve-config.md#连接与带宽上限)的直连可以腾出名额。调整 `DialTimeout` 和 `Probe` 时为排队、UDP 映射和 QUIC 空闲超时留出余量。
+`Options.MaintenanceInterval` 控制拓扑邻居重连和过期清理，默认 2 秒。`Probe.Interval` 为零时沿用该间隔，稳定空闲一分钟后将探测间隔提高到至少 10 秒。设为正值可[单独固定探测间隔](../examples/relay/main.go)。[NAT 与空闲超时](serve-config.md#外层传输与探活)
+
+建链返回 `ErrQueueFull` 时，对照 `len(node.Paths())` 和 `MaxSessions` 检查[会话容量](serve-config.md#连接与带宽上限)。入站握手受 `MaxInboundHandshakes` 限制，超限次数见 `ControlStatus().RejectedInboundHandshakes`。
 
 ### 中继额度、权重与排空
 

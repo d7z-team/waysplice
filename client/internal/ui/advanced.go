@@ -30,7 +30,7 @@ func (c *client) advanced(rec profile.Record) {
 
 	timing := container.NewVBox()
 	dial := c.number(timing, "advanced.timeout", "", durationUnits)
-	interval := c.number(timing, "advanced.interval", "", durationUnits)
+	interval := c.number(timing, "advanced.interval", c.T("label.auto"), durationUnits)
 	threshold := c.number(timing, "advanced.threshold", strconv.Itoa(waysplice.DefaultFailureThreshold), nil)
 	bind(timing, profile.Timing, func(s *service.NodeSettings) {
 		dial.set(int64(s.Timing.DialTimeout))
@@ -87,7 +87,7 @@ func (c *client) advanced(rec profile.Record) {
 		o.TLS = &service.TLSOptions{ALPN: alpn.Text, CurvePreferences: slices.Clone(groups.Selected)}
 	}
 	dial.bindDuration(waysplice.DefaultDialTimeout, update)
-	interval.bindDuration(waysplice.DefaultMaintenanceInterval, update)
+	interval.bindDuration(0, update)
 	for _, field := range []*numericField{mtu, threshold, sessions, circuits, neighbor, rate} {
 		field.value.OnChanged = update
 	}

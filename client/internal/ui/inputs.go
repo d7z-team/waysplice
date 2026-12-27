@@ -143,6 +143,9 @@ func (c *client) number(section *fyne.Container, key, placeholder string, units 
 func (f *numericField) bindDuration(fallback time.Duration, change func(string)) {
 	f.limit = math.MaxInt64
 	refresh := func() {
+		if fallback == 0 {
+			return
+		}
 		divisor := f.units[f.unit.SelectedIndex()].factor
 		f.value.SetPlaceHolder(strconv.FormatInt(int64(fallback)/divisor, 10))
 	}

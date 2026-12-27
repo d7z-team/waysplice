@@ -23,14 +23,14 @@ type observation struct {
 	expires  time.Time
 }
 
-func (n *Node) advert(s *session) (advert, time.Time) {
+func (n *Node) advert(s *session) advert {
 	p := n.policy.Load()
 	var a advert
 	if s.q != nil {
 		a.Observed = s.remoteEndpoint()
 	}
 	if !n.memberOf(p) {
-		return a, time.Time{}
+		return a
 	}
 	now := time.Now()
 	n.mu.Lock()
@@ -42,27 +42,25 @@ func (n *Node) advert(s *session) (advert, time.Time) {
 	if intro.wire != nil && s.acknowledgedIntro.Load() != intro.Expires.UnixNano() {
 		a.Record = intro.wire.forSession(s)
 	}
-	return a, intro.Expires
+	return a
 }
 
-// exchangeAdvert schedules renewal from the expiry of the actual signed record.
-// Different paths may have last received different versions of the record.
 func (n *Node) exchangeAdvert(s *session) {
-	a, expires := n.advert(s)
-	body := a.frame()
-	reply, err := s.request(s.ctx, opHello, body, maxControlFrame)
+	a := n.advert(s)
+	reply, err := s.request(s.ctx, opHello, a.frame(), maxControlFrame)
 	remote, ok := parseAdvert(reply)
-	var next time.Time
-	if err == nil && ok {
-		n.receiveAdvert(s, remote)
-		next = expires.Add(-introductionRefreshLead)
+	if err != nil || !ok {
+		return
 	}
-	now := time.Now()
-	if !next.After(now) {
-		next = now.Add(n.o.Probe.scanInterval())
+	n.receiveAdvert(s, remote)
+	if !a.Observed.IsValid() {
+		return
 	}
 	n.mu.Lock()
-	s.nextHello = next
+	if s.reportedEndpoint.IsValid() && a.Observed != s.reportedEndpoint && n.usableLocked(s) {
+		n.peers[s.peer].lastPathChange = time.Now()
+	}
+	s.reportedEndpoint = a.Observed
 	n.mu.Unlock()
 }
 

@@ -1,7 +1,6 @@
 package waysplice
 
 import (
-	"net"
 	"net/netip"
 	"testing"
 	"testing/synctest"
@@ -63,20 +62,10 @@ func TestChaosPeerBurstDuringRateChange(t *testing.T) {
 		f := newFixture(t, "", "")
 		f.start()
 		a, b := f.nodes[0], f.nodes[1]
-		left, right := net.Pipe()
-		defer left.Close()
-		defer right.Close()
-		accepted := make(chan error, 1)
-		go func() {
-			_, err := b.attachTLS(b.ctx, right, a.id, nil, false, nil, netip.AddrPort{})
-			accepted <- err
-		}()
-		_, err := a.attachTLS(a.ctx, left, b.id, nil, true, nil, netip.AddrPort{})
-		require.NoError(t, err)
-		require.NoError(t, <-accepted)
+		connectPipe(t, a, b)
 
 		var received []byte
-		_, err = b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, pkt []byte) {
+		_, err := b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, pkt []byte) {
 			received = append(received, pkt[20])
 		}})
 		require.NoError(t, err)

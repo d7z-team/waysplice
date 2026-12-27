@@ -39,7 +39,8 @@ type Options struct {
 	// Firewall filters authenticated inner packets. By default only local
 	// outbound traffic and its tracked replies are allowed.
 	Firewall firewall.Config
-	// MaintenanceInterval sets the cadence of neighbor retries and expiry cleanup. Zero selects two seconds.
+	// MaintenanceInterval controls neighbor retries, expiry cleanup and the
+	// active interval for automatic probes. Zero selects two seconds.
 	MaintenanceInterval time.Duration
 	// DialTimeout is the base timeout for dialing, handshakes, control exchanges
 	// and transport writes. Circuit setup budgets one timeout per remaining hop.
@@ -71,7 +72,9 @@ type Options struct {
 
 // ProbeOptions configures authenticated health checks for each established path.
 type ProbeOptions struct {
-	// Interval sets the target time between probes. Zero inherits MaintenanceInterval.
+	// Interval fixes the target time between probes. Zero uses MaintenanceInterval
+	// and raises the target to at least ten seconds after a minute of stable
+	// inactivity. Signed introductions refresh independently.
 	Interval time.Duration
 	// FailureThreshold closes a path after this many consecutive failed probes.
 	// A successful probe resets the count. Zero selects three.

@@ -164,7 +164,7 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 		return s, ErrFirewallDenied
 	}
 	if submitting {
-		s.lastTraffic = time.Now()
+		s.recordIPTrafficLocked(time.Now())
 		if s == preferred {
 			paths.active = s
 		}

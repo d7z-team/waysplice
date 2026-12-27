@@ -362,6 +362,12 @@ func TestChaosMobileHandover(t *testing.T) {
 			return ok && p.Transport == "udp" && p.Endpoint == endpoint
 		}, 12*time.Second, 20*time.Millisecond, "handover %d: expected active endpoint %s", step, endpoint)
 	}
+	final := waysplice.Endpoint{Network: "udp", Address: netip.AddrPortFrom(g.public.Addr(), g.bindings[0].port)}
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(fixed.node.InspectIP(mobile.ip), func(o waysplice.IPObservation) bool {
+			return o.Source == "introduction" && slices.Contains(o.Advertised, final)
+		})
+	}, 8*time.Second, 50*time.Millisecond, "the signed introduction must follow the final NAT mapping")
 }
 
 func TestChaosCanaryAfterNATRebind(t *testing.T) {

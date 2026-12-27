@@ -212,6 +212,23 @@ func (f *fixture) start() {
 	}
 }
 
+func connectPipe(t *testing.T, a, b *Node) {
+	t.Helper()
+	left, right := net.Pipe()
+	t.Cleanup(func() {
+		left.Close()
+		right.Close()
+	})
+	accepted := make(chan error, 1)
+	go func() {
+		_, err := b.attachTLS(b.ctx, right, a.id, nil, false, nil, netip.AddrPort{})
+		accepted <- err
+	}()
+	_, err := a.attachTLS(a.ctx, left, b.id, nil, true, nil, netip.AddrPort{})
+	require.NoError(t, err)
+	require.NoError(t, <-accepted)
+}
+
 // Each node starts with its own member only. For each requested adjacency,
 // wait until both ends can use it to forward a discovery query.
 func (f *fixture) startDiscovery(neighbors ...int) {

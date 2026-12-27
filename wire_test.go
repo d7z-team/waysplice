@@ -354,7 +354,7 @@ func BenchmarkHello(b *testing.B) {
 	n := f.nodes[0]
 	cred := n.cred.Load()
 	s := &session{n: n, peer: f.nodes[1].id, localNode: cred.nodeChain, localGrant: cred.grantChain}
-	a, _ := n.advert(s)
+	a := n.advert(s)
 	require.NotEmpty(b, a.Record)
 	b.ReportAllocs()
 	for b.Loop() {

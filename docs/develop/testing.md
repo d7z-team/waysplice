@@ -5,8 +5,8 @@
 | 场景 | 命令 |
 | --- | --- |
 | 重放故障，将 7 换为日志中的种子 | `go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7` |
-| NAT 穿透 | `go test -race -count=1 -run '^TestNAT' ./e2e` |
-| 中继切换、撤权与换证 | `go test -race -count=1 -run '^TestChaos.*Relay' ./e2e -args -extended` |
+| NAT 穿透与重绑定 | `go test -race -count=1 -run NAT ./e2e -args -extended` |
+| 移动切网、中继切换、撤权与换证 | `go test -race -count=1 -run '^TestChaos' ./e2e -args -extended` |
 | 共享端口 | `go test -race -count=1 ./e2e -args -extended -portshare` |
 | 中继电路容量 | `go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity` |
 | 多节点中继 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |

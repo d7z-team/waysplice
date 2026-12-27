@@ -7,18 +7,67 @@ import (
 	"time"
 )
 
-const maxPathProbes = 4
+const (
+	maxPathProbes      = 4
+	pathIdleAfter      = time.Minute
+	idleProbeInterval  = 10 * time.Second
+	helloRetryInterval = introductionRefreshLead / 2
+)
+
+type scheduledProbe struct {
+	*session
+	ping, hello bool
+}
 
 // The node lock protects both the batch and each session's probe schedule.
 type probeBatch struct {
-	pending []*session
-	active  int
-	rescan  bool
+	pending      []scheduledProbe
+	active       int
+	rescan       bool
+	automatic    bool
+	introExpires time.Time
+	endpoints    []Endpoint
 }
 
 // Even a slow health probe must leave time to renew signed introductions.
 func (p ProbeOptions) scanInterval() time.Duration {
-	return min(p.Interval, introductionRefreshLead/2)
+	return min(p.Interval, helloRetryInterval)
+}
+
+// Sample both sides of a comparison at the same cadence, including on resume.
+func (paths *peerPaths) idle(now time.Time) bool {
+	if paths.comparison.switchRounds > 0 || now.Sub(paths.lastPathChange) < pathIdleAfter {
+		return false
+	}
+	for _, s := range paths.sessions {
+		if s.failures > 0 || now.Sub(s.ipIdleSince()) < pathIdleAfter {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *Node) scanProbes() {
+	n.mu.Lock()
+	connected := n.sessionCount > 0
+	n.mu.Unlock()
+	if !connected {
+		return
+	}
+	// Listener and advertisement callbacks run outside the node lock.
+	intro := n.localIntroduction(n.policy.Load())
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.probes.introExpires = intro.Expires
+	if !slices.Equal(n.probes.endpoints, intro.Endpoints) {
+		n.probes.endpoints = intro.Endpoints
+		now := time.Now()
+		for _, paths := range n.peers {
+			paths.lastPathChange = now
+		}
+	}
+	n.probes.rescan = true
+	n.dispatchProbesLocked()
 }
 
 // Registration and collision detection request work on one known path.
@@ -31,8 +80,49 @@ func (n *Node) requestProbeLocked(s *session) {
 		n.probes.rescan = true
 		return
 	}
-	n.probes.pending = append(n.probes.pending, s)
+	n.probes.pending = append(n.probes.pending, scheduledProbe{session: s, hello: s.lastHello.IsZero()})
 	n.dispatchProbesLocked()
+}
+
+func (n *Node) collectProbesLocked(now time.Time) {
+	batch := &n.probes
+	clear(batch.pending)
+	batch.pending = batch.pending[:0]
+	// Allow a late start in the preceding round without skipping a whole tick.
+	slack := n.o.Probe.scanInterval() / 4
+	issued := batch.introExpires.Add(-introductionLifetime)
+	version := batch.introExpires.UnixNano()
+	for _, paths := range n.peers {
+		idle := batch.automatic && paths.idle(now)
+		for _, s := range paths.sessions {
+			if s.probing {
+				continue
+			}
+			interval := n.o.Probe.Interval
+			if idle && now.Sub(s.lastCircuitTraffic) >= interval {
+				interval = max(interval, idleProbeInterval)
+			}
+			ping := now.Sub(s.lastProbe) >= interval-slack
+			hello := s.lastHello.IsZero() || s.q != nil && s.remoteEndpoint() != s.reportedEndpoint
+			if !batch.introExpires.IsZero() && s.acknowledgedIntro.Load() != version {
+				// Send changes immediately, but space retries of the same signed record.
+				hello = hello || s.lastHello.Before(issued) || now.Sub(s.lastHello) >= helloRetryInterval
+			}
+			if s.confirmProbe || ping || hello {
+				batch.pending = append(batch.pending, scheduledProbe{s, ping, hello})
+			}
+		}
+	}
+	// Pop from the end so subsequent scans can reuse the whole buffer.
+	slices.SortFunc(batch.pending, func(a, b scheduledProbe) int {
+		if a.confirmProbe != b.confirmProbe {
+			if a.confirmProbe {
+				return 1
+			}
+			return -1
+		}
+		return b.lastProbe.Compare(a.lastProbe)
+	})
 }
 
 func (n *Node) dispatchProbesLocked() {
@@ -41,70 +131,69 @@ func (n *Node) dispatchProbesLocked() {
 		return
 	}
 	now := time.Now()
-	// Allow a late start in the preceding round without skipping a whole tick.
-	probeAfter := n.o.Probe.Interval - n.o.Probe.scanInterval()/4
 	if batch.rescan {
-		clear(batch.pending)
-		batch.pending = batch.pending[:0]
-		for _, paths := range n.peers {
-			for _, s := range paths.sessions {
-				if !s.probing && (s.confirmProbe || now.Sub(s.lastProbe) >= probeAfter || !now.Before(s.nextHello)) {
-					batch.pending = append(batch.pending, s)
-				}
-			}
-		}
-		// Pop from the end so subsequent scans can reuse the whole buffer.
-		slices.SortFunc(batch.pending, func(a, b *session) int {
-			if a.confirmProbe != b.confirmProbe {
-				if a.confirmProbe {
-					return 1
-				}
-				return -1
-			}
-			return b.lastProbe.Compare(a.lastProbe)
-		})
+		n.collectProbesLocked(now)
 		batch.rescan = false
 	}
 	for batch.active < maxPathProbes && len(batch.pending) > 0 {
 		last := len(batch.pending) - 1
-		s := batch.pending[last]
-		batch.pending[last] = nil
+		work := batch.pending[last]
+		s := work.session
+		batch.pending[last] = scheduledProbe{}
 		batch.pending = batch.pending[:last]
-		if !n.usableLocked(s) {
+		if s.probing || !n.usableLocked(s) {
 			continue
 		}
-		ping := now.Sub(s.lastProbe) >= probeAfter
 		if s.confirmProbe {
 			c := n.conflicts[s.peer]
-			ping = ping || c.keep == s.instance && c.confirmedAt.IsZero() && now.Before(c.confirmBy)
+			work.ping = work.ping || c.keep == s.instance && c.confirmedAt.IsZero() && now.Before(c.confirmBy)
 			s.confirmProbe = false
 		}
-		if !ping && now.Before(s.nextHello) {
+		if !work.ping && !work.hello {
 			continue
 		}
-		if ping {
+		if work.ping {
 			s.lastProbe = now
+		}
+		if work.hello {
+			s.lastHello = now
 		}
 		batch.active++
 		s.probing = true
-		n.wg.Go(func() {
-			if ping {
-				n.probeSession(s)
-			} else {
-				n.exchangeAdvert(s)
-			}
-			n.mu.Lock()
-			batch.active--
-			s.probing = false
-			// A collision during an exchange needs a fresh ping after it.
-			batch.rescan = batch.rescan || s.confirmProbe
-			n.dispatchProbesLocked()
-			n.mu.Unlock()
-		})
+		n.wg.Go(func() { n.runProbe(work) })
 	}
 }
 
-func (n *Node) probeSession(s *session) {
+func (n *Node) runProbe(work scheduledProbe) {
+	s := work.session
+	healthy := !work.ping || n.pingSession(s)
+	if healthy && work.hello {
+		n.exchangeAdvert(s)
+	}
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if work.ping && n.usableLocked(s) {
+		paths := n.peers[s.peer]
+		now := time.Now()
+		elapsed := now.Sub(paths.lastAlternateProbe)
+		// Compare by division so very long configured intervals cannot overflow.
+		due := elapsed >= 5*time.Second && elapsed/5 >= n.o.Probe.Interval
+		if s.failures == 1 {
+			due = elapsed >= n.o.Probe.Interval
+		}
+		if due && !paths.idle(now) && n.tryTaskLocked(n.alternateProbeSlots, func() { n.probeAlternatePaths(s.peer) }) {
+			paths.lastAlternateProbe = now
+		}
+	}
+	n.probes.active--
+	s.probing = false
+	// A collision during an exchange needs a fresh ping after it.
+	n.probes.rescan = n.probes.rescan || s.confirmProbe
+	n.dispatchProbesLocked()
+}
+
+func (n *Node) pingSession(s *session) bool {
 	s.refreshBudget()
 	var nonce [8]byte
 	rand.Read(nonce[:])
@@ -119,7 +208,7 @@ func (n *Node) probeSession(s *session) {
 	n.mu.Lock()
 	if !n.usableLocked(s) {
 		n.mu.Unlock()
-		return
+		return false
 	}
 	now := time.Now()
 	if sent > s.sent {
@@ -154,27 +243,8 @@ func (n *Node) probeSession(s *session) {
 	n.mu.Unlock()
 	if failures >= n.o.Probe.FailureThreshold {
 		s.close()
-		return
 	}
-	if failures == 0 {
-		n.exchangeAdvert(s)
-	}
-
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	now = time.Now()
-	elapsed := now.Sub(paths.lastAlternateProbe)
-	// Compare by division so very long configured intervals cannot overflow.
-	due := elapsed >= 5*time.Second && elapsed/5 >= n.o.Probe.Interval
-	if failures == 1 {
-		due = elapsed >= n.o.Probe.Interval
-	}
-	if !due || !n.usableLocked(s) {
-		return
-	}
-	if n.tryTaskLocked(n.alternateProbeSlots, func() { n.probeAlternatePaths(s.peer) }) {
-		paths.lastAlternateProbe = now
-	}
+	return failures == 0
 }
 
 func (n *Node) probeAlternatePaths(peer PeerID) {
@@ -194,29 +264,32 @@ func (n *Node) probeAlternatePaths(peer PeerID) {
 	failed := direct != nil && direct.failures > 0
 	n.mu.Unlock()
 
-	// A healthy inbound TCP connection already reaches this address. A
-	// reverse dial to the sole listener in its family adds no alternate IP.
-	tcpCandidates := 0
-	if direct != nil && !failed && direct.kind == "tcp" && !direct.outgoing {
-		for _, ep := range eps {
-			if ep.Network == "tcp" && ep.Address.Addr().BitLen() == direct.endpoint.Addr().BitLen() {
-				tcpCandidates++
-			}
+	// A healthy inbound TCP connection covers the sole listener at that IP,
+	// even when UDP is preferred. Multiple listeners can be distinct paths.
+	tcpListeners := make(map[int]int)
+	for _, ep := range eps {
+		if ep.Network == "tcp" {
+			tcpListeners[ep.Address.Addr().BitLen()]++
 		}
 	}
 	var hadCandidate bool
 	for i := range eps {
 		index := (start + i) % len(eps)
 		ep := eps[index]
-		if tcpCandidates == 1 && ep.Network == "tcp" && ep.Address.Addr() == direct.endpoint.Addr() {
-			continue
-		}
-		if ep.Network == "udp" && n.transports[ep.Address.Addr().Is6()] == nil {
+		ip := ep.Address.Addr()
+		if ep.Network == "udp" && n.transports[ip.Is6()] == nil {
 			continue
 		}
 		n.mu.Lock()
 		matched, outgoing := n.directEndpointLocked(peer, ep, false)
-		if matched != nil || !failed && outgoing >= maxDirectPerFamily {
+		covered := matched != nil || !failed && outgoing >= maxDirectPerFamily
+		if !covered && ep.Network == "tcp" && tcpListeners[ip.BitLen()] == 1 {
+			covered = slices.ContainsFunc(paths.sessions, func(s *session) bool {
+				return s.kind == "tcp" && !s.outgoing && s.endpoint.Addr() == ip &&
+					s.failures == 0 && !s.closed.Load() && n.sessionAllowedLocked(s)
+			})
+		}
+		if covered {
 			n.mu.Unlock()
 			continue
 		}

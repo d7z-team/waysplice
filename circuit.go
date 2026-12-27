@@ -75,6 +75,12 @@ type circuitLease struct {
 	ready   bool // Both transit legs are established, protected by n.mu.
 }
 
+func (l *circuitLease) recordForwardLocked(now time.Time) {
+	for _, leg := range l.legs {
+		leg.lastCircuitTraffic = now
+	}
+}
+
 func (l *circuitLease) reserve() bool {
 	n := l.n
 	n.mu.Lock()
@@ -358,6 +364,9 @@ func (l *circuitLease) forward(dst, src net.Conn, direction relayDirection) {
 			}
 			n.mu.Lock()
 			permit := l.allowedLocked()
+			if permit {
+				l.recordForwardLocked(time.Now())
+			}
 			n.mu.Unlock()
 			if permit {
 				_, err = dst.Write(data[:size])

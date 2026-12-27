@@ -14,6 +14,7 @@ type peerPaths struct {
 	comparison         pathComparison
 	switchedAt         time.Time
 	lastAlternateProbe time.Time
+	lastPathChange     time.Time
 	nextEndpoint       int
 	nextRelayTrial     time.Time
 	lastTrialHop       PeerID
@@ -59,6 +60,9 @@ func (n *Node) removeSessionLocked(s *session) {
 	if i := slices.Index(paths.sessions, s); i >= 0 {
 		paths.sessions = slices.Delete(paths.sessions, i, i+1)
 		n.sessionCount--
+		if s.lease == nil && s.closed.Load() {
+			paths.lastPathChange = time.Now()
+		}
 	}
 	if paths.active == s {
 		paths.active = nil
@@ -93,20 +97,21 @@ func (n *Node) idleSessionLocked(now time.Time) *session {
 			protected[leg.peer] = true
 		}
 	}
-	before := now.Add(-time.Minute)
+	before := now.Add(-pathIdleAfter)
 	var oldest *session
 	for id, paths := range n.peers {
 		if protected[id] || p.members[id].Transit || n.attempts[id] != nil {
 			continue
 		}
 		for _, candidate := range paths.sessions {
-			if candidate.lease != nil || candidate.closed.Load() || !candidate.lastTraffic.Before(before) {
+			last := candidate.ipIdleSince()
+			if candidate.lease != nil || candidate.closed.Load() || !last.Before(before) {
 				continue
 			}
 			if candidate.outgoing && slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{candidate.kind, candidate.contactEndpoint()}) {
 				continue
 			}
-			before, oldest = candidate.lastTraffic, candidate
+			before, oldest = last, candidate
 		}
 	}
 	return oldest
@@ -382,10 +387,7 @@ func (n *Node) maintain() {
 		case <-maintenance.C:
 			upkeep()
 		case <-probes.C:
-			n.mu.Lock()
-			n.probes.rescan = true
-			n.dispatchProbesLocked()
-			n.mu.Unlock()
+			n.scanProbes()
 		}
 	}
 }

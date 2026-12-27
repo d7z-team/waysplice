@@ -165,9 +165,9 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	require.Zero(t, a.ControlStatus().Circuits)
 	require.NoError(t, fast.SetTransitDraining(true))
 	a.mu.Lock()
-	direct.lastTraffic = time.Now()
+	direct.lastIPTraffic = time.Now()
 	direct.rtt = 6 * time.Millisecond
-	trial, fallback := a.alternateRelayLocked(c.id, direct.lastTraffic)
+	trial, fallback := a.alternateRelayLocked(c.id, direct.lastIPTraffic)
 	backoff := paths.nextRelayTrial
 	direct.rtt = 100 * time.Millisecond
 	paths.nextRelayTrial = time.Time{}
@@ -201,7 +201,7 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	a.prunePaths()
 	require.Equal(t, 1, a.ControlStatus().Circuits)
 	a.mu.Lock()
-	relay.lastTraffic = time.Now().Add(-10 * time.Minute)
+	relay.lastIPTraffic = time.Now().Add(-10 * time.Minute)
 	direct.failures = 1
 	a.mu.Unlock()
 	a.prunePaths()
@@ -227,7 +227,7 @@ func TestRelayTrialRetirement(t *testing.T) {
 	direct.rtt = 100 * time.Millisecond
 	start := time.Now()
 	relay := &session{
-		kind: "relay", rtt: 95 * time.Millisecond, registeredAt: start, lastTraffic: start,
+		kind: "relay", rtt: 95 * time.Millisecond, registeredAt: start,
 		firewallPeer: direct.firewallPeer, lease: &circuitLease{trial: true},
 	}
 	pair := pathPair{direct: direct, relay: relay}
@@ -238,15 +238,20 @@ func TestRelayTrialRetirement(t *testing.T) {
 		paths.recordProbe(pair, relay, relay.rtt)
 	}
 	require.True(t, a.retireTrialLocked(paths, relay, at))
-	relay.lastTraffic = start.Add(time.Second)
-	require.False(t, a.retireTrialLocked(paths, relay, at.Add(time.Second)))
+	require.True(t, paths.nextRelayTrial.After(at))
 
+	// Either endpoint can win the comparison and start using the circuit.
+	idle := start.Add(10 * time.Minute)
 	paths.active = relay
-	idle := relay.lastTraffic.Add(time.Minute)
+	require.False(t, a.retireTrialLocked(paths, relay, idle.Add(-time.Second)))
+	paths.active = direct
+	relay.recordIPTrafficLocked(start)
+	require.False(t, a.retireTrialLocked(paths, relay, idle.Add(-time.Second)))
 	relay.firewallPeer.Binding[0] ^= 1
 	require.False(t, a.retireTrialLocked(paths, relay, idle))
 	relay.firewallPeer = direct.firewallPeer
 	require.True(t, a.retireTrialLocked(paths, relay, idle))
+	require.True(t, paths.nextRelayTrial.IsZero())
 }
 
 func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {

@@ -468,7 +468,7 @@ func (n *Node) receiveIP(s *session, b []byte) []byte {
 		group := n.policy.Load().isGroup(ip.destination)
 		now := time.Now()
 		if port.tracker.Allow(n.firewall, &s.firewallPeer, b, true, group, true, now) {
-			s.lastTraffic = now
+			s.recordIPTrafficLocked(now)
 		} else {
 			err = ErrFirewallDenied
 			if s.firewallPeer.Forwards(ip.destination, group) {
