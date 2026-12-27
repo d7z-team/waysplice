@@ -261,6 +261,8 @@ LAN 主机以原地址主动访问 Mesh 时，网关需放行 `direction: out`�
 
 在集群 CA、可选的站点 CA 和出口节点的授权中明确允许 `0.0.0.0/0` 或 `::/0`，由出口节点在 `routes.advertise` 中通告，并用 [`firewall.forward`](serve-config.md#防火墙) 的 `direction: in` 允许指定成员访问外部网络。仅接收路由的客户端使用普通成员授权。
 
+有多张网卡或 WireGuard 隧道时，可以在同一台 Linux 网关上[按成员分配网络出口](egress.md)。
+
 `vpn` 模式自动管理[物理出口](#物理出口与断线恢复)。以下步骤仅适用于 Linux 的 `tun` 模式。导入任一地址族的默认路由都需要独立路由表和策略规则。示例使用表 200，外层套接字使用 mark 42。
 
 ```yaml
