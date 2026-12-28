@@ -38,7 +38,7 @@
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点。收到会合请求时跳过 UDP 打洞，收到中继首包时跳过反向 UDP 试拨。本机仍可主动直连，直连邻居能看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | Linux [物理出口网卡](serve.md#物理出口与断线恢复)。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
-| `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
+| `transport.alpn` | `waysplice-mesh/1` | TLS 分流标识，留空采用默认值，自定义时为 1 至 255 字节。互联节点和[共享端口分流器](portshare.md)使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
 | `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。探活可按往返时间和抖动缩短等待。多次尝试或多跳建链的总耗时可超过此值。 |
 | `probe.interval` | 自动 | 省略或写 `0s` 时，活跃路径的目标探测间隔为 2 秒，稳定空闲 1 分钟后延长至 10 秒。指定正时长可固定间隔，如 `2s`。 |

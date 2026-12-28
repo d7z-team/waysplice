@@ -20,8 +20,8 @@
 ### 部署检查
 
 - CSR 或证书链输入文件各限 4 MiB。每个 CSR 文件只放一份申请，证书链按上表顺序拼接 PEM 块。PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。[单文件配置限制](serve-config.md#单文件配置) · [CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
-- 按完整 DER 分别计算，身份链最多 65,536 字节，授权链最多 65,518 字节。固定集群 CA 只在授权链末尾出现一次。[CLI 验证](cli.md#pki-verify)按角色检查单链。
-- 完整的签名介绍还须为转发路径和查询签名留出空间。用 [`waysplice run --check`](cli.md#run) 检查实际部署，超限时缩短证书链或精简通告。[Mesh 帧限制](develop/mesh.md#cms-证书传输)
+- [`pki verify`](cli.md#pki-verify) 按完整 DER 检查单链。身份链最多 65,536 字节，授权链最多 65,510 字节，包含末尾的固定集群 CA。
+- 用 [`waysplice run --check`](cli.md#run) 检查完整部署。两条链和通告还须一起装入[签名介绍](develop/mesh.md#cms-证书传输)，超限时缩短证书链或精简通告。
 
 ### 交付客户端配置
 

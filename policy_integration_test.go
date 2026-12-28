@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -110,12 +112,12 @@ func TestRoleCredentialsAndObjectAuthorization(t *testing.T) {
 	s := y.preferredSession(x.ID(), false)
 	require.Equal(t, creds.Node.Certificate[0], s.state.PeerCertificates[0].Raw)
 	record := x.localIntroduction(x.policy.Load()).record
-	_, _, accepted := y.learnIntroduction(t.Context(), record, nil)
+	_, _, accepted := y.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
 	require.True(t, accepted)
 	deny.Store(true)
 	require.NoError(t, y.Revalidate(t.Context()))
 	require.Nil(t, y.preferredSession(x.ID(), false))
-	_, _, accepted = y.learnIntroduction(t.Context(), record, nil)
+	_, _, accepted = y.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
 	require.False(t, accepted)
 	wrong := creds
 	wrong.Grant = f.opts[1].Auth.Certificates.Grant
@@ -434,9 +436,9 @@ func TestGatewaySessionCertificateCeiling(t *testing.T) {
 	stream, err := a.preferredSession(id, false).open(t.Context())
 	require.NoError(t, err)
 	defer stream.Close()
-	_, err = stream.Write([]byte{opIP})
+	_, err = stream.Write([]byte{byte(protocol.Op_IP)})
 	require.NoError(t, err)
-	require.NoError(t, writeFrame(stream, denied))
+	require.NoError(t, protocol.WriteFrame(stream, 0, protocol.Raw(denied)))
 	require.Eventually(t, func() bool { return sink.Stats().RejectedInbound == 1 }, time.Second, time.Millisecond)
 	require.NoError(t, a.SetPeerPathPolicy(id, Blocked))
 	require.NoError(t, a.SetPeerPathPolicy(id, Auto))
@@ -491,7 +493,7 @@ func TestSharedAddressAdmission(t *testing.T) {
 		ep := f.cfg.Members[1].Endpoints[0]
 		publish := func(source *Node, value introduction) {
 			t.Helper()
-			record, err := source.signIntroduction(value, source.cred.Load().cmsSigner)
+			record, err := value.encodeCMS(source.Cluster().Network(), source.cred.Load().cmsSigner, true)
 			require.NoError(t, err)
 			_, _, ok := n.learnIntroduction(t.Context(), record, nil)
 			require.True(t, ok)

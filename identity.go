@@ -9,7 +9,6 @@ import (
 	"slices"
 	"time"
 
-	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/revocation"
 	"gopkg.d7z.net/waysplice/pki"
 )
@@ -84,36 +83,6 @@ func (c LocalCertificates) parseChains(cluster pki.Cluster) (*credentials, error
 	}
 	signer := tls.Certificate{PrivateKey: c.Node.PrivateKey, Leaf: grants[0], Certificate: slices.Concat(c.Grant, c.Node.Certificate)}
 	return &credentials{LocalCertificates: c, cmsSigner: signer, nodeChain: nodes, grantChain: grants, identity: id}, nil
-}
-
-// SizeError reports the object, measured size and allowed limit. Sizes are
-// in bytes except for the number of advertised endpoints.
-type SizeError = limits.Error
-
-// CheckCredentialSize checks the TLS identity and grant chains independently.
-// Either chain may be omitted for split issuance. Options.ValidateDeployment
-// also checks the complete signed introduction.
-func CheckCredentialSize(nodes, grants []*x509.Certificate) error {
-	if len(nodes) == 0 && len(grants) == 0 {
-		return errors.New("missing credential chain")
-	}
-	for _, item := range []struct {
-		name  string
-		chain []*x509.Certificate
-		limit int
-	}{{"identity chain", nodes, maxControlFrame}, {"grant chain", grants, maxControlFrame - grantHeaderBytes}} {
-		size := 0
-		for _, cert := range item.chain {
-			if cert == nil {
-				return errors.New("missing certificate")
-			}
-			size += len(cert.Raw)
-		}
-		if size > item.limit {
-			return &limits.Error{Object: item.name, Actual: size, Limit: item.limit}
-		}
-	}
-	return nil
 }
 
 func cloneBytesList(list [][]byte) [][]byte {

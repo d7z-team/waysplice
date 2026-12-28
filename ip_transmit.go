@@ -7,6 +7,8 @@ import (
 	"slices"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	"github.com/quic-go/quic-go"
 )
 
@@ -306,7 +308,7 @@ func (tx *ipSubmission) send(ctx context.Context) error {
 			return err
 		}
 		if err = c.SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout)); err == nil {
-			err = writeExact(c, []byte{opIP})
+			err = protocol.WriteExact(c, []byte{byte(protocol.Op_IP)})
 		}
 		if err != nil {
 			c.Close()
@@ -319,7 +321,7 @@ func (tx *ipSubmission) send(ctx context.Context) error {
 	}
 	err := s.ipStream.SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout))
 	if err == nil {
-		err = writeExact(s.ipStream, tx.frame)
+		err = protocol.WriteExact(s.ipStream, tx.frame)
 	}
 	if err != nil {
 		s.ipStream.Close()

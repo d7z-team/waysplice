@@ -3,9 +3,9 @@ package waysplice
 import (
 	"bytes"
 	"crypto/mldsa"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"net"
 	"net/netip"
@@ -14,29 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	"github.com/stretchr/testify/require"
 )
 
-func TestControlFrameBudget(t *testing.T) {
-	for _, delta := range []int{-1, 0, 1} {
-		var wire bytes.Buffer
-		payload := bytes.Repeat([]byte{42}, maxControlFrame+delta)
-		require.NoError(t, writeFrame(&wire, payload))
-		got, err := readFrame(&wire, maxControlFrame)
-		if delta > 0 {
-			require.ErrorIs(t, err, errFrameTooLarge)
-			require.Equal(t, len(payload), wire.Len())
-		} else {
-			require.NoError(t, err)
-			require.Equal(t, payload, got)
-		}
-	}
-}
-
 func TestWireStreams(t *testing.T) {
-	require.Equal(t, []byte{1, 2, 3, 4, 5, 6}, []byte{
-		opPing, opHello, opLookup, opCircuit, opIP, opCircuitProbe,
-	})
 	f := newFixture(t, "tcp", "tcp", "tcp")
 	f.link(0, 1)
 	f.link(1, 2)
@@ -55,17 +38,29 @@ func TestWireStreams(t *testing.T) {
 		return c
 	}
 	t.Run("reject oversized headers before payload", func(t *testing.T) {
-		for op, limit := range map[byte]int{opPing: 32, opHello: maxControlFrame, opLookup: maxControlFrame, opCircuit: maxPathBytes, opCircuitProbe: circuitProbeSize} {
+		for op, limit := range map[protocol.Op]int{
+			protocol.Op_PING:          maxPingFrame,
+			protocol.Op_HELLO:         protocol.MaxControlFrame,
+			protocol.Op_LOOKUP:        protocol.MaxControlFrame,
+			protocol.Op_CIRCUIT:       maxCircuitFrame,
+			protocol.Op_CIRCUIT_PROBE: maxCircuitProbeFrame,
+		} {
 			c := open(t)
-			_, err := c.Write(binary.BigEndian.AppendUint32([]byte{op}, uint32(limit+1)))
+			_, err := c.Write(binary.BigEndian.AppendUint32([]byte{byte(op)}, uint32(limit+1)))
 			require.NoError(t, err)
 			_, err = c.Read(make([]byte, 1))
 			require.ErrorIs(t, err, io.EOF)
 		}
 	})
-	t.Run("ping", func(t *testing.T) {
+	t.Run("unknown opcode closes only its stream", func(t *testing.T) {
 		c := open(t)
-		_, err := c.Write([]byte{0x01, 0, 0, 0, 3, 'p', '2', 'p'})
+		_, err := c.Write([]byte{0xff})
+		require.NoError(t, err)
+		_, err = c.Read(make([]byte, 1))
+		require.ErrorIs(t, err, io.EOF)
+
+		c = open(t)
+		_, err = c.Write([]byte{0x01, 0, 0, 0, 3, 'p', '2', 'p'})
 		require.NoError(t, err)
 		response, err := io.ReadAll(c)
 		require.NoError(t, err)
@@ -78,7 +73,7 @@ func TestWireStreams(t *testing.T) {
 		defer port.Close()
 		// The receiver decides at the header, before waiting for any payload.
 		overLimit := open(t)
-		_, err = overLimit.Write(binary.BigEndian.AppendUint32([]byte{opIP}, uint32(relay.MaxIPSize()+1)))
+		_, err = overLimit.Write(binary.BigEndian.AppendUint32([]byte{byte(protocol.Op_IP)}, uint32(relay.MaxIPSize()+1)))
 		require.NoError(t, err)
 		_, err = overLimit.Read(make([]byte, 1))
 		require.ErrorIs(t, err, io.EOF)
@@ -106,11 +101,9 @@ func TestWireStreams(t *testing.T) {
 	t.Run("circuit acknowledgement", func(t *testing.T) {
 		path := appendPath(nil, []PeerID{client.ID(), relay.ID(), f.nodes[2].ID()})
 		c := open(t)
-		_, err := c.Write([]byte{opCircuit})
-		require.NoError(t, err)
-		require.NoError(t, writeFrame(c, path))
+		require.NoError(t, protocol.WriteFrame(c, protocol.Op_CIRCUIT, &protocol.Circuit{Path: path}))
 		var ack [1]byte
-		_, err = io.ReadFull(c, ack[:])
+		_, err := io.ReadFull(c, ack[:])
 		require.NoError(t, err)
 		require.Equal(t, byte(0x01), ack[0])
 	})
@@ -232,8 +225,8 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	// The receiver stops reading after the first frame of this single write.
 	// The remaining bytes exceed the initial QUIC stream window.
 	var frame bytes.Buffer
-	require.NoError(t, writeFrame(&frame, testIPv4(a.Addresses().IPv4, b.Addresses().IPv4, "state")))
-	batch := append([]byte{opIP}, bytes.Repeat(frame.Bytes(), (1<<20)/frame.Len())...)
+	require.NoError(t, protocol.WriteFrame(&frame, 0, protocol.Raw(testIPv4(a.Addresses().IPv4, b.Addresses().IPv4, "state"))))
+	batch := append([]byte{byte(protocol.Op_IP)}, bytes.Repeat(frame.Bytes(), (1<<20)/frame.Len())...)
 	written := make(chan error, 1)
 	go func() {
 		_, err := c.Write(batch)
@@ -254,7 +247,7 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 
 	// A sibling stream on the same connection delivers its final response and FIN.
 	payload := []byte("still connected")
-	ping, err := s.openRequest(t.Context(), opPing, payload)
+	ping, err := s.openRequest(t.Context(), protocol.Op_PING, protocol.Raw(payload))
 	require.NoError(t, err)
 	defer ping.Close()
 	reply, err := io.ReadAll(ping)
@@ -262,88 +255,97 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	require.Equal(t, append(binary.BigEndian.AppendUint32(nil, uint32(len(payload))), payload...), reply)
 }
 
-func TestWireEncoding(t *testing.T) {
-	ep := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:4242")}
-	intro := introduction{Instance: InstanceID{1}, Endpoints: []Endpoint{ep}, RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("172.16.1.0/24")}, Expires: time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.UTC)}
-	data, err := json.Marshal(intro)
+func TestHelloWithExtension(t *testing.T) {
+	// Sequence comes first, with an unknown field between the address and port.
+	body, err := hex.DecodeString("28070901000000000000001204c0000201782a1892212202fbff")
 	require.NoError(t, err)
-	const want = `{"instance":"01000000000000000000000000000000","endpoints":[{"network":"udp","address":"[2001:db8::1]:4242"}],"routedPrefixes":["172.16.1.0/24"],"expires":"2026-01-02T03:04:05.123456789Z"}`
-	if string(data) != want {
-		t.Fatalf("unexpected canonical introduction: %s", data)
+	got, ok := parseHello(body)
+	require.True(t, ok)
+	require.Equal(t, hello{
+		Sequence: 7, Seen: 1, Observed: netip.MustParseAddrPort("192.0.2.1:4242"), Record: []byte{0xfb, 0xff},
+	}, got)
+}
+
+func TestCircuitPathEncoding(t *testing.T) {
+	path := make([]PeerID, maxCircuitNodes+1)
+	for i := range path {
+		path[i][0] = byte(i + 1)
 	}
-	for _, a := range []advert{{}, {Observed: ep.Address, Record: signedIntroduction{0xfb, 0xff}, Seen: 1}, {Observed: netip.MustParseAddrPort("192.0.2.1:53")}} {
-		b := a.frame()
-		if a.Observed == ep.Address {
-			require.Equal(t, "00000000000000010620010db80000000000000000000000011092fbff", hex.EncodeToString(b))
-		}
-		got, ok := parseAdvert(b)
-		require.True(t, ok)
-		require.Equal(t, a, got)
-		for i := range len(b) - len(a.Record) {
-			_, ok = parseAdvert(b[:i])
-			require.False(t, ok)
-		}
-	}
-	_, ok := parseAdvert((advert{Observed: netip.MustParseAddrPort("192.0.2.1:0")}).frame())
-	require.False(t, ok)
-	id := PeerID{1}
-	for _, tc := range []struct {
-		ip        netip.Addr
-		target    *PeerID
-		route     bool
-		kind, dst string
-	}{
-		{netip.MustParseAddr("10.13.0.1"), nil, false, "01", "0a0d0001"},
-		{netip.MustParseAddr("2001:db8::1"), nil, false, "02", "20010db8000000000000000000000001"},
-		{netip.Addr{}, &id, false, "03", id.String()},
-		{netip.Addr{}, &id, true, "04", id.String()},
-	} {
-		q := query{ID: [16]byte{1}, IP: tc.ip, Target: tc.target, Route: tc.route, Expires: 2, Budget: 3, Origin: []byte{0xfa}, Signature: []byte{0xfb, 0xfc}, Visited: []PeerID{{2}}}
-		data := q.frame()
-		require.Equal(t, tc.kind+"01"+strings.Repeat("00", 15)+"00000000000000020000000000000003"+tc.dst+"01"+q.Visited[0].String()+"0002fbfcfa", hex.EncodeToString(data))
-		got, ok := parseQuery(data)
-		require.True(t, ok)
-		require.Equal(t, q, got)
-		for i := range data {
-			_, ok = parseQuery(data[:i])
-			require.False(t, ok)
-		}
-	}
-	for _, ids := range [][]PeerID{nil, {{}}, {{1}, {1}}, make([]PeerID, maxCircuitNodes+1)} {
-		path, _ := parsePath(appendPath(nil, ids))
-		require.Nil(t, path)
+	full := appendPath(nil, path[:maxCircuitNodes])
+	require.Equal(t, path[:maxCircuitNodes], parsePath(full))
+	require.Nil(t, parsePath(full[:len(full)-1]))
+	for _, invalid := range [][]PeerID{nil, {{}}, {{1}, {1}}, path} {
+		require.Nil(t, parsePath(appendPath(nil, invalid)))
 	}
 }
 
 func TestLookupFrameCapacity(t *testing.T) {
-	sig := mldsa.MLDSA87().SignatureSize()
-	q := query{Target: &PeerID{1}, Origin: make([]byte, maxControlFrame-maxQueryMetadata-sig), Visited: make([]PeerID, maxCircuitNodes-1), Route: true, Signature: make([]byte, sig), Expires: time.Now().UnixNano(), Budget: lookupLifetime}
-	for i := range q.Visited {
-		q.Visited[i][0] = byte(i + 2)
+	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	require.NoError(t, err)
+	leaf := &x509.Certificate{PublicKey: key.Public()}
+	target := PeerID{1}
+	body, err := (&protocol.Query{Id: make([]byte, queryIDSize), Expires: time.Now().UnixNano(), Kind: protocol.Query_ROUTE, Target: target[:]}).MarshalVT()
+	require.NoError(t, err)
+	visited := make([]PeerID, maxCircuitNodes-1)
+	for i := range visited {
+		visited[i][0] = byte(i + 2)
 	}
-	body := q.frame()
-	require.Len(t, body, maxControlFrame)
-	got, ok := parseQuery(body)
+	m := protocol.Lookup{
+		Query:       body,
+		BudgetNanos: int64(lookupLifetime),
+		Visited:     appendPath(nil, visited),
+		Origin:      make([]byte, introductionLimit(leaf)),
+		Signature:   make([]byte, mldsa.MLDSA87().SignatureSize()),
+	}
+	var frame bytes.Buffer
+	require.NoError(t, protocol.WriteFrame(&frame, protocol.Op_LOOKUP, &m))
+	require.Equal(t, []byte{byte(protocol.Op_LOOKUP)}, frame.Next(1))
+	wire, err := protocol.ReadFrame(&frame, protocol.MaxControlFrame)
+	require.NoError(t, err)
+	require.Len(t, wire, protocol.MaxControlFrame)
+	got, ok := parseQuery(wire)
 	require.True(t, ok)
-	require.Equal(t, q, got)
-	q.Origin = append(q.Origin, 0)
-	require.Nil(t, q.frame())
-	_, ok = parseQuery(append(body, 0))
-	require.False(t, ok)
+	require.Equal(t, visited, got.Visited)
+	require.Equal(t, target, *got.Target)
+	require.True(t, got.Route)
+	m.Origin = append(m.Origin, 0)
+	require.ErrorIs(t, protocol.WriteFrame(&frame, protocol.Op_LOOKUP, &m), protocol.ErrFrameTooLarge)
+	require.Zero(t, frame.Len())
 }
 
 func FuzzControlFrames(f *testing.F) {
-	f.Add((advert{Observed: netip.MustParseAddrPort("[2001:db8::1]:443")}).frame())
-	f.Add((query{IP: netip.MustParseAddr("10.0.0.1"), Visited: []PeerID{{1}}, Expires: 2, Budget: 1, Origin: []byte{1}, Signature: []byte{2}}).frame())
+	h, err := (hello{Observed: netip.MustParseAddrPort("[2001:db8::1]:443"), Sequence: 1}).message().MarshalVT()
+	require.NoError(f, err)
+	f.Add(h)
+	f.Add([]byte{0x28, 1, 0x22, 0})
+	body, err := (&protocol.Query{Id: make([]byte, queryIDSize), Kind: protocol.Query_IPV4, Target: []byte{10, 13, 0, 1}, Expires: 2}).MarshalVT()
+	require.NoError(f, err)
+	wire, err := (&protocol.Lookup{Query: body, Visited: appendPath(nil, []PeerID{{1}}), Signature: []byte{1}, Origin: []byte{2}, BudgetNanos: 1}).MarshalVT()
+	require.NoError(f, err)
+	f.Add(wire)
+	f.Add(appendPath(nil, []PeerID{{1}, {2}, {3}}))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		if a, ok := parseAdvert(b); ok {
-			require.Equal(t, b, a.frame())
+		if a, ok := parseHello(b); ok {
+			encoded, err := a.message().MarshalVT()
+			require.NoError(t, err)
+			decoded, ok := parseHello(encoded)
+			require.True(t, ok)
+			require.Equal(t, a.Observed, decoded.Observed)
+			require.Equal(t, a.Seen, decoded.Seen)
+			require.Equal(t, a.Sequence, decoded.Sequence)
+			require.True(t, bytes.Equal(a.Record, decoded.Record))
 		}
 		if q, ok := parseQuery(b); ok {
-			require.Equal(t, b, q.frame())
+			encoded, err := q.wire.MarshalVT()
+			require.NoError(t, err)
+			var decoded protocol.Lookup
+			require.NoError(t, decoded.UnmarshalVT(encoded))
+			require.Equal(t, q.wire.Query, decoded.Query)
+			require.Equal(t, q.wire.Signature, decoded.Signature)
+			require.Equal(t, appendPath(nil, q.Visited), decoded.Visited)
 		}
-		if path, rest := parsePath(b); path != nil {
-			require.Equal(t, b[:len(b)-len(rest)], appendPath(nil, path))
+		if path := parsePath(b); path != nil {
+			require.Equal(t, b, appendPath(nil, path))
 		}
 	})
 }
@@ -354,11 +356,20 @@ func BenchmarkHello(b *testing.B) {
 	n := f.nodes[0]
 	cred := n.cred.Load()
 	s := &session{n: n, peer: f.nodes[1].id, localNode: cred.nodeChain, localGrant: cred.grantChain}
-	a := n.advert(s)
-	require.NotEmpty(b, a.Record)
-	b.ReportAllocs()
-	for b.Loop() {
-		data := a.frame()
-		b.ReportMetric(float64(len(data)), "wire-B")
+	initial := n.newHello(s)
+	require.NotEmpty(b, initial.Record)
+	ack := hello{Seen: time.Now().UnixNano(), Sequence: 2}
+	observed := ack
+	observed.Observed = netip.MustParseAddrPort("192.0.2.1:45678")
+	for name, a := range map[string]hello{"initial": initial, "ack": ack, "observation": observed} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := protocol.WriteFrame(io.Discard, protocol.Op_HELLO, a.message()); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(1+protocol.HeaderSize+a.message().SizeVT()), "wire-B")
+		})
 	}
 }

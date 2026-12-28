@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -116,14 +117,16 @@ func TestCredentialBudget(t *testing.T) {
 	member, err := pki.ReadIdentity(grant)
 	require.NoError(t, err)
 
+	grantFrame := protocol.SessionGrant{MaxIpSize: MaxIPPacketSize, Instance: make([]byte, len(InstanceID{})), ChainDer: make([]byte, maxGrantChain)}
+	require.Equal(t, protocol.MaxControlFrame, grantFrame.SizeVT())
 	for _, delta := range []int{-1, 0, 1} {
 		for _, identity := range []bool{false, true} {
-			size := maxControlFrame + delta
+			size := protocol.MaxControlFrame + delta
 			var nodes, grants []*x509.Certificate
 			if identity {
 				nodes = []*x509.Certificate{{Raw: make([]byte, size)}}
 			} else {
-				grants = []*x509.Certificate{{Raw: make([]byte, size-grantHeaderBytes-len(f.ca.Raw))}, f.ca}
+				grants = []*x509.Certificate{{Raw: make([]byte, maxGrantChain+delta-len(f.ca.Raw))}, f.ca}
 			}
 			err := CheckCredentialSize(nodes, grants)
 			if delta > 0 {

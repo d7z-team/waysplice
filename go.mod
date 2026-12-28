@@ -3,6 +3,7 @@ module gopkg.d7z.net/waysplice
 go 1.27.3
 
 require (
+	github.com/aperturerobotics/protobuf-go-lite v0.20.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.0.9

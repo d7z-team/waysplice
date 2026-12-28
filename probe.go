@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/protocol"
 )
 
 const (
@@ -146,7 +148,7 @@ func (n *Node) collectProbesLocked(now time.Time) {
 			}
 			ping := now.Sub(s.lastProbe) >= interval-slack
 			hello := s.lastHello.IsZero() || s.q != nil && s.remoteEndpoint() != s.reportedEndpoint
-			if !batch.introExpires.IsZero() && s.acknowledgedIntro.Load() != version {
+			if !batch.introExpires.IsZero() && s.acknowledgedIntro != version {
 				// Send changes immediately, but space retries of the same signed record.
 				hello = hello || s.lastHello.Before(issued) || now.Sub(s.lastHello) >= helloRetryInterval
 			}
@@ -212,7 +214,7 @@ func (n *Node) runProbe(work scheduledProbe) {
 	s := work.session
 	healthy := !work.ping || n.pingSession(s, work.timeout)
 	if healthy && work.hello {
-		n.exchangeAdvert(s)
+		n.exchangeHello(s)
 	}
 
 	n.mu.Lock()
@@ -287,7 +289,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	rand.Read(nonce[:])
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	at := time.Now()
-	b, err := s.request(ctx, opPing, nonce[:], 8)
+	b, err := s.request(ctx, protocol.Op_PING, protocol.Raw(nonce[:]), len(nonce))
 	cancel()
 	rtt := time.Since(at)
 	var sent, lost uint64

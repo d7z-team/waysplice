@@ -12,7 +12,7 @@ go run ./examples/portshare -port 8443 -alpn acme-mesh
 
 ## 接入与关闭
 
-在同一地址和端口分别绑定 TCP 和 UDP，调用 `portshare.NewTCP(listener, opts.Transport.ALPN)` 和 `portshare.NewUDP(socket, opts.Transport.ALPN)`。两者均返回分流器和错误。空字符串使用 [Mesh v1](develop/mesh.md) 的 `meshwire.ALPN`。双方节点和分流器使用相同的 mesh ALPN，网站使用其他 ALPN。
+双方节点和分流器使用相同的 ALPN，留空时采用 [`meshwire.ALPN`](../meshwire/transport.go)。网站使用其他 ALPN。绑定监听地址后，用 `portshare.NewTCP(listener, opts.Transport.ALPN)` 和 `portshare.NewUDP(socket, opts.Transport.ALPN)` 创建分流器。
 
 ```go
 opts.Transport.TCP4, opts.Transport.UDP4 = tcp.Mesh(), udp.Mesh()

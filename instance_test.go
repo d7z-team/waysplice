@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -175,18 +176,18 @@ func TestInstanceRestartAndSignedIntroductions(t *testing.T) {
 		require.Len(t, rows, 1)
 		return rows[0]
 	}
-	_, _, ok := client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
 	require.True(t, ok)
 	first := discovered()
 	require.NotEmpty(t, first.Advertised)
 	endpoint := first.Advertised[0]
 	first.Advertised[0] = Endpoint{}
 	require.Equal(t, endpoint, discovered().Advertised[0])
-	_, _, ok = client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
 	require.True(t, ok)
 	require.Equal(t, first.LastSeen, discovered().LastSeen)
 	require.NoError(t, client.ConnectPeerID(t.Context(), a.id))
-	_, _, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
 	require.False(t, ok)
 	require.True(t, slices.ContainsFunc(client.InspectIP(a.Addresses().IPv4), func(o IPObservation) bool {
 		return o.Source == "introduction" && o.Instance == b.instance && o.Decision == "instance mismatch"
@@ -198,9 +199,9 @@ func TestInstanceRestartAndSignedIntroductions(t *testing.T) {
 	require.Eventually(t, func() bool { _, ok := client.PreferredPath(a.id); return !ok }, time.Second, time.Millisecond)
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.NoError(t, err)
-	_, _, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
 	require.True(t, ok)
-	_, _, ok = client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
 	require.False(t, ok)
 	require.Equal(t, b.instance, client.Paths()[0].Instance)
 }
@@ -261,7 +262,7 @@ func TestInspectAddressClaims(t *testing.T) {
 	client, b := f.nodes[0], f.nodes[2]
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.Error(t, err)
-	_, _, ok := client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
 	require.False(t, ok)
 	for _, ip := range []netip.Addr{addr.IPv4, addr.IPv6} {
 		obs := client.InspectIP(ip)
@@ -370,7 +371,7 @@ func TestChaosRestartWithClockSkew(t *testing.T) {
 	client, hub, current, previous := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
 	old := previous.localIntroduction(previous.policy.Load()).introduction
 	old.Expires = old.Expires.Add(4 * time.Second)
-	record, err := previous.signIntroduction(old, previous.cred.Load().cmsSigner)
+	record, err := old.encodeCMS(previous.Cluster().Network(), previous.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
 	require.NoError(t, previous.Close())
 	_, _, ok := client.learnIntroduction(t.Context(), record, nil)

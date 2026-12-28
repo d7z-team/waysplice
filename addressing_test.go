@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -84,15 +85,15 @@ func TestIngressVIPAndGroupAuthority(t *testing.T) {
 	stream, err := n.preferredSession(remote.id, false).open(t.Context())
 	require.NoError(t, err)
 	defer stream.Close()
-	_, err = stream.Write([]byte{opIP})
+	_, err = stream.Write([]byte{byte(protocol.Op_IP)})
 	require.NoError(t, err)
 	for _, packet := range [][]byte{testIPv4(vip, b, "source"), testIPv4(a, vip, "destination"), testIPv4(netip.MustParseAddr("10.13.0.255"), b, "broadcast source")} {
-		require.NoError(t, writeFrame(stream, packet))
+		require.NoError(t, protocol.WriteFrame(stream, 0, protocol.Raw(packet)))
 	}
 	require.Eventually(t, func() bool { return sink.Stats().RejectedInbound == 3 }, time.Second, time.Millisecond)
 	f.cfg.EnableMulticast = false
 	require.NoError(t, remote.ApplyTopology(t.Context(), f.cfg))
-	require.NoError(t, writeFrame(stream, testIPv4(a, group, "group disabled at receiver")))
+	require.NoError(t, protocol.WriteFrame(stream, 0, protocol.Raw(testIPv4(a, group, "group disabled at receiver"))))
 	require.Eventually(t, func() bool { return sink.Stats().RejectedInbound == 4 }, time.Second, time.Millisecond)
 	require.Empty(t, rx)
 }

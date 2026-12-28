@@ -4,19 +4,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"net"
 	"slices"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 )
 
-// The stream number is scoped to the authenticated direct session. Each relay
-// replaces it with the stream number of the other leg of that same lease.
-const circuitProbeSize = 8 + 1 + 16
+const probeNonceSize = 16
 
 func circuitStreamID(conn net.Conn) uint64 {
 	switch stream := conn.(type) {
@@ -31,22 +29,21 @@ func circuitStreamID(conn net.Conn) uint64 {
 
 // The signed challenge binds the nonce and the hop to the full ordered path.
 // The link-local stream ID changes at every hop and is excluded.
-func probeChallenge(request []byte, path []PeerID) []byte {
-	body := make([]byte, 0, circuitProbeSize-8+len(path)*len(PeerID{}))
-	body = append(body, request[8:]...)
-	for _, id := range path {
-		body = append(body, id[:]...)
-	}
-	return body
+func probeChallenge(request protocol.CircuitProbe, path []PeerID) []byte {
+	body := make([]byte, 1, 1+probeNonceSize+len(path)*len(PeerID{}))
+	body[0] = byte(request.Hop)
+	body = append(body, request.Nonce...)
+	return appendPath(body, path)
 }
 
-func (l *circuitLease) probeLeg(ctx context.Context, leg int, request []byte) ([]byte, error) {
-	binary.BigEndian.PutUint64(request, circuitStreamID(l.ends[leg]))
-	return l.legs[leg].request(ctx, opCircuitProbe, request, pki.MaxDocument)
+func (l *circuitLease) probeLeg(ctx context.Context, leg int, request protocol.CircuitProbe) ([]byte, error) {
+	request.StreamId = circuitStreamID(l.ends[leg])
+	return l.legs[leg].request(ctx, protocol.Op_CIRCUIT_PROBE, &request, pki.MaxDocument)
 }
 
-func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
-	if len(request) != circuitProbeSize || request[8] == 0 || request[8] > maxCircuitNodes-2 || !n.circuitProbeRate.Allow() {
+func (n *Node) handleCircuitProbe(in *session, reply net.Conn, b []byte) {
+	var request protocol.CircuitProbe
+	if request.UnmarshalVT(b) != nil || request.Hop == 0 || request.Hop > maxCircuitNodes-2 || len(request.Nonce) != probeNonceSize || !n.circuitProbeRate.Allow() {
 		return
 	}
 	select {
@@ -55,7 +52,7 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 	default:
 		return
 	}
-	streamID := binary.BigEndian.Uint64(request)
+	streamID := request.StreamId
 	if streamID >= 1<<62 { // QUIC stream IDs are 62 bits, yamux IDs are 32.
 		return
 	}
@@ -82,7 +79,7 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 		path = slices.Clone(path)
 		slices.Reverse(path)
 	}
-	hop := int(request[8])
+	hop := int(request.Hop)
 	pos := slices.Index(path, n.id)
 	if hop < pos || hop >= len(path)-1 {
 		return
@@ -90,9 +87,10 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 	var response []byte
 	var err error
 	if pos == hop {
-		response, err = pki.SignObject(policy.cluster.Network(), "circuit-probe", probeChallenge(request, path), cred.cmsSigner)
+		var signed cms.Object
+		signed, err = cms.Encode(policy.cluster.Network(), "circuit-probe", probeChallenge(request, path), cred.cmsSigner, true, pki.MaxDocument)
 		if err == nil {
-			response, err = cms.Forward(response, n.o.Auth.ClusterCA)
+			response, err = signed.Forward(n.o.Auth.ClusterCA)
 		}
 	} else {
 		ctx, cancel := context.WithTimeout(lease.ctx, n.o.DialTimeout)
@@ -106,16 +104,16 @@ func (n *Node) handleCircuitProbe(in *session, reply net.Conn, request []byte) {
 	allowed := n.ready(policy) && n.cred.Load() == cred && !n.reviewing.Load() && lease.allowedLocked() && n.usableLocked(in)
 	n.mu.Unlock()
 	if allowed {
-		_ = writeFrame(reply, response)
+		_ = protocol.WriteFrame(reply, 0, protocol.Raw(response))
 	}
 }
 
-func (s *session) verifyCircuitProbe(ctx context.Context, policy *topologyView, request, response []byte) (pki.Identity, time.Time, error) {
+func (s *session) verifyCircuitProbe(ctx context.Context, policy *topologyView, request protocol.CircuitProbe, response []byte) (pki.Identity, time.Time, error) {
 	record, err := cms.Restore(response, s.n.o.Auth.ClusterCA, nil, nil)
 	if err != nil {
 		return pki.Identity{}, time.Time{}, err
 	}
-	body, chain, err := pki.VerifyObjectSignature(record, policy.cluster.Network(), "circuit-probe")
+	body, chain, err := record.Verify(policy.cluster.Network(), "circuit-probe")
 	if err != nil {
 		return pki.Identity{}, time.Time{}, err
 	}
@@ -126,7 +124,7 @@ func (s *session) verifyCircuitProbe(ctx context.Context, policy *topologyView, 
 	if err != nil {
 		return pki.Identity{}, time.Time{}, err
 	}
-	if identity.ID != s.path[request[8]] {
+	if identity.ID != s.path[request.Hop] {
 		return pki.Identity{}, time.Time{}, ErrPathPolicy
 	}
 	return identity, until, nil
@@ -140,15 +138,14 @@ func (p *IPPort) probeExpiredPacket(tx ipSubmission, hop int) {
 	if tx.check(ctx, false) != nil {
 		return
 	}
-	var request [circuitProbeSize]byte
-	request[8] = byte(hop)
-	rand.Read(request[9:])
-	response, err := s.lease.probeLeg(ctx, 0, request[:])
+	request := protocol.CircuitProbe{Hop: uint32(hop), Nonce: make([]byte, probeNonceSize)}
+	rand.Read(request.Nonce)
+	response, err := s.lease.probeLeg(ctx, 0, request)
 	if err != nil {
 		return
 	}
 	policy := n.policy.Load()
-	identity, until, err := s.verifyCircuitProbe(ctx, policy, request[:], response)
+	identity, until, err := s.verifyCircuitProbe(ctx, policy, request, response)
 	if err != nil {
 		return
 	}

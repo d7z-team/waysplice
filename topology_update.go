@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/internal/revocation"
 )
 
@@ -114,7 +115,7 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 		}
 	}
 	for id, old := range introductions {
-		_, checked, err := n.verifyIntroduction(ctx, p, old.record, nil)
+		_, checked, err := n.verifyIntroduction(ctx, p, cms.Object{DER: old.record}, nil)
 		if err != nil {
 			delete(introductions, id)
 			continue

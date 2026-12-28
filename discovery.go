@@ -6,12 +6,38 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/protocol"
 )
 
-type advert struct {
+type hello struct {
 	Observed netip.AddrPort
 	Record   []byte
 	Seen     int64
+	Sequence uint64
+}
+
+func (a hello) message() *protocol.Hello {
+	return &protocol.Hello{
+		Seen: a.Seen, Sequence: a.Sequence, Record: a.Record,
+		ObservedIp: a.Observed.Addr().AsSlice(), ObservedPort: uint32(a.Observed.Port()),
+	}
+}
+
+func parseHello(b []byte) (hello, bool) {
+	var m protocol.Hello
+	if len(b) > protocol.MaxControlFrame || m.UnmarshalVTUnsafe(b) != nil || m.Seen < 0 || m.Sequence == 0 {
+		return hello{}, false
+	}
+	a := hello{Seen: m.Seen, Record: m.Record, Sequence: m.Sequence}
+	if len(m.ObservedIp) > 0 || m.ObservedPort != 0 {
+		ip, ok := netip.AddrFromSlice(m.ObservedIp)
+		if !ok || ip.Is4In6() || m.ObservedPort == 0 || m.ObservedPort > 65535 {
+			return hello{}, false
+		}
+		a.Observed = netip.AddrPortFrom(ip, uint16(m.ObservedPort))
+	}
+	return a, true
 }
 
 type observer struct {
@@ -25,36 +51,40 @@ type observation struct {
 	registered       time.Time
 }
 
-func (n *Node) advert(s *session) advert {
+func (n *Node) newHello(s *session) hello {
 	p := n.policy.Load()
-	var a advert
+	n.mu.Lock()
+	s.helloSent++
+	a := hello{Sequence: s.helloSent}
 	if s.q != nil {
 		a.Observed = s.remoteEndpoint()
 	}
-	if !n.memberOf(p) {
-		return a
-	}
-	now := time.Now()
-	n.mu.Lock()
-	if d := n.introductions.byPeer[s.peer]; now.Before(d.authorizedUntil) {
+	if d := n.introductions.byPeer[s.peer]; time.Now().Before(d.authorizedUntil) {
 		a.Seen = d.Expires.UnixNano()
 	}
+	ack := s.acknowledgedIntro
 	n.mu.Unlock()
+	if !n.memberOf(p) {
+		return hello{Sequence: a.Sequence}
+	}
 	intro := n.localIntroduction(p)
-	if intro.wire != nil && s.acknowledgedIntro.Load() != intro.Expires.UnixNano() {
+	if intro.wire != nil && ack != intro.Expires.UnixNano() {
 		a.Record = intro.wire.forSession(s)
 	}
 	return a
 }
 
-func (n *Node) exchangeAdvert(s *session) {
-	a := n.advert(s)
-	reply, err := s.request(s.ctx, opHello, a.frame(), maxControlFrame)
-	remote, ok := parseAdvert(reply)
-	if err != nil || !ok {
+func (n *Node) exchangeHello(s *session) {
+	a := n.newHello(s)
+	reply, err := s.request(s.ctx, protocol.Op_HELLO, a.message(), protocol.MaxControlFrame)
+	if err != nil {
 		return
 	}
-	n.receiveAdvert(s, remote)
+	remote, ok := parseHello(reply)
+	if !ok {
+		return
+	}
+	n.receiveHello(s, remote)
 	if !a.Observed.IsValid() {
 		return
 	}
@@ -66,24 +96,36 @@ func (n *Node) exchangeAdvert(s *session) {
 	n.mu.Unlock()
 }
 
-func (n *Node) receiveAdvert(s *session, a advert) {
+func (n *Node) receiveHello(s *session, a hello) {
 	p := n.policy.Load()
 	if !n.memberOf(p) {
 		return
 	}
-	s.acknowledgedIntro.Store(a.Seen)
+	// Requests and replies can arrive out of order on independent streams.
+	// A signed introduction has its own expiry-based ordering.
+	n.mu.Lock()
+	newer := a.Sequence > s.helloReceived
+	if newer {
+		s.helloReceived = a.Sequence
+		s.acknowledgedIntro = a.Seen
+	}
+	n.mu.Unlock()
 	if len(a.Record) > 0 {
 		record, err := s.restoreIntroduction(a.Record)
 		if err == nil {
 			n.learnIntroduction(n.ctx, record, nil)
 		}
 	}
-	if n.o.Transport.HideEndpoints || s.q == nil || !n.mayAdvertise(p, EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}) {
+	if !newer || n.o.Transport.HideEndpoints || s.q == nil {
+		return
+	}
+	candidate := EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}
+	if !n.mayAdvertise(p, candidate) {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p != n.policy.Load() || !n.usableLocked(s) || s.failures > 0 {
+	if a.Sequence != s.helloReceived || p != n.policy.Load() || !n.usableLocked(s) || s.failures > 0 {
 		return
 	}
 	key := observer{s.peer, a.Observed.Addr().Is6()}
@@ -129,7 +171,7 @@ func (n *Node) rendezvous(ctx context.Context, target PeerID) rendezvousResult {
 	n.mu.Unlock()
 
 	reply, advertised := n.lookupTarget(ctx, query{Target: &target})
-	if reply.record != nil && ctx.Err() == nil {
+	if reply.object.DER != nil && ctx.Err() == nil {
 		eps := n.punch(target, reply.endpoints)
 		call.result = rendezvousResult{answered: true, advertised: advertised, endpoints: eps}
 	}

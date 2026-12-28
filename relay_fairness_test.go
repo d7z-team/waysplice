@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -140,7 +142,7 @@ func TestRelayFairness(t *testing.T) {
 			var samples []time.Duration
 			for range 20 {
 				at := time.Now()
-				reply, err := ping.request(t.Context(), opPing, []byte("ping"), 4)
+				reply, err := ping.request(t.Context(), protocol.Op_PING, protocol.Raw("ping"), 4)
 				require.NoError(t, err)
 				require.Equal(t, []byte("ping"), reply)
 				samples = append(samples, time.Since(at))
@@ -286,7 +288,7 @@ func measureRelayLoad(t *testing.T, sessions []*session, flows []*trafficFlow) {
 			budget := s.n.o.DialTimeout
 			ctx, cancel := context.WithDeadline(t.Context(), begin.Add(budget))
 			defer cancel()
-			reply, err := s.request(ctx, opPing, []byte("ping"), 4)
+			reply, err := s.request(ctx, protocol.Op_PING, protocol.Raw("ping"), 4)
 			pings[i] = time.Since(begin)
 			if err != nil || string(reply) != "ping" || pings[i] > budget {
 				missed.Add(1)

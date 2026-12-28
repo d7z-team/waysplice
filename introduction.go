@@ -6,8 +6,8 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -16,8 +16,8 @@ import (
 	"weak"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
-	"gopkg.d7z.net/waysplice/internal/limits"
 	ippacket "gopkg.d7z.net/waysplice/internal/packet"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
@@ -29,18 +29,18 @@ const (
 )
 
 type introduction struct {
-	pki.Addresses   `json:"-"`     // Derived from the verified grant.
-	Instance        InstanceID     `json:"instance"`
-	Endpoints       []Endpoint     `json:"endpoints"`
-	AnycastIPs      []netip.Addr   `json:"anycastIPs,omitempty"`
-	MulticastGroups []netip.Addr   `json:"multicastGroups,omitempty"`
-	RoutedPrefixes  []netip.Prefix `json:"routedPrefixes,omitempty"`
-	Expires         time.Time      `json:"expires"`
+	pki.Addresses   // Derived from the verified grant.
+	Instance        InstanceID
+	Endpoints       []Endpoint
+	AnycastIPs      []netip.Addr
+	MulticastGroups []netip.Addr
+	RoutedPrefixes  []netip.Prefix
+	Expires         time.Time
 }
 
 type learnedIntroduction struct {
 	introduction
-	record              signedIntroduction
+	record              []byte
 	retryAfter          time.Time // Route selection cooldown after failed path establishment.
 	authorizedUntil     time.Time
 	grantHash, nodeHash [sha256.Size]byte
@@ -53,7 +53,7 @@ func (intro *learnedIntroduction) active(mode PathMode, now time.Time) bool {
 
 type cachedIntroduction struct {
 	introduction
-	record     signedIntroduction
+	record     []byte
 	wire       *introductionWire
 	policy     weak.Pointer[topologyView]
 	sampledAt  time.Time
@@ -86,7 +86,7 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 	}
 	fixed := len(endpoints)
 	if fixed > maxIntroductionEndpoints {
-		return nil, 0, &limits.Error{Object: "advertised endpoints", Actual: fixed, Limit: maxIntroductionEndpoints}
+		return nil, 0, &SizeError{Object: "advertised endpoints", Actual: fixed, Limit: maxIntroductionEndpoints}
 	}
 	if !includeDynamic || fixed == maxIntroductionEndpoints {
 		return endpoints, fixed, nil
@@ -171,8 +171,6 @@ func (n *Node) buildIntroduction(p *topologyView, id pki.Identity, endpoints []E
 	return intro
 }
 
-type signedIntroduction []byte
-
 // Keep the signed record for queries and policy reviews. Only local records
 // have a session encoding, bound to the exact chains used when signing.
 type introductionWire struct {
@@ -193,52 +191,51 @@ func (w *introductionWire) forSession(s *session) []byte {
 	return w.forward
 }
 
-func (s *session) restoreIntroduction(wire []byte) (signedIntroduction, error) {
+func (s *session) restoreIntroduction(wire []byte) (cms.Object, error) {
 	return cms.Restore(wire, s.n.o.Auth.ClusterCA, s.state.PeerCertificates, s.remoteGrant)
 }
 
-// A cached introduction must also fit when forwarded on the longest route.
-func introductionLimit(leaf *x509.Certificate) int {
-	return maxControlFrame - max(maxHelloHeader, maxPathBytes, maxQueryMetadata+pki.MaxSignatureSize(leaf.PublicKey))
+func (i introduction) marshalBody() ([]byte, error) {
+	m := protocol.Introduction{
+		Instance: i.Instance[:], Expires: i.Expires.UnixNano(),
+		Endpoints: make([]*protocol.Endpoint, 0, len(i.Endpoints)),
+		Routes:    make([]*protocol.Prefix, 0, len(i.RoutedPrefixes)),
+	}
+	for _, ep := range i.Endpoints {
+		var network protocol.Endpoint_Network
+		switch ep.Network {
+		case "udp":
+			network = protocol.Endpoint_UDP
+		case "tcp":
+			network = protocol.Endpoint_TCP
+		default:
+			return nil, ErrPathPolicy
+		}
+		ip := ep.Address.Addr()
+		m.Endpoints = append(m.Endpoints, &protocol.Endpoint{Network: network, Ip: ip.AsSlice(), Port: uint32(ep.Address.Port()), Zone: ip.Zone()})
+	}
+	for _, addr := range i.AnycastIPs {
+		m.AnycastIps = append(m.AnycastIps, addr.AsSlice())
+	}
+	for _, addr := range i.MulticastGroups {
+		m.MulticastGroups = append(m.MulticastGroups, addr.AsSlice())
+	}
+	for _, route := range i.RoutedPrefixes {
+		m.Routes = append(m.Routes, &protocol.Prefix{Ip: route.Addr().AsSlice(), Bits: uint32(route.Bits())})
+	}
+	return m.MarshalVT()
 }
 
-func (n *Node) signIntroduction(value introduction, signer tls.Certificate) (signedIntroduction, error) {
-	b, err := json.Marshal(value)
+func (i introduction) encodeCMS(network string, signer tls.Certificate, sign bool) (cms.Object, error) {
+	body, err := i.marshalBody()
 	if err != nil {
-		return nil, err
+		return cms.Object{}, err
 	}
-	record, err := pki.SignObject(n.Cluster().Network(), "introduction", b, signer)
-	if limit := introductionLimit(signer.Leaf); len(record) > limit {
-		return nil, &limits.Error{Object: "introduction", Actual: len(record), Limit: limit, Cause: pki.ErrDocumentTooLarge}
-	}
-	return record, err
+	return cms.Encode(network, "introduction", body, signer, sign, introductionLimit(signer.Leaf))
 }
 
-func (n *Node) checkControlCapacity(p *topologyView, cred *credentials) error {
-	endpoints, _, err := n.introductionEndpoints(p, false)
-	if err != nil {
-		return err
-	}
-	// A future refresh can use all nine fractional digits of RFC 3339.
-	expires := time.Unix(time.Now().Unix(), 999999999)
-	intro := n.buildIntroduction(p, cred.identity, endpoints, expires)
-	if err := n.checkIntroductionSize(p, cred.cmsSigner, intro); err != nil {
-		return err
-	}
-	var challenge [circuitProbeSize - 8 + maxCircuitNodes*len(PeerID{})]byte
-	return pki.CheckObjectSize(p.cluster.Network(), "circuit-probe", challenge[:], cred.cmsSigner, maxControlFrame)
-}
-
-func (n *Node) checkIntroductionSize(p *topologyView, signer tls.Certificate, intro introduction) error {
-	body, err := json.Marshal(intro)
-	if err != nil {
-		return err
-	}
-	return pki.CheckObjectSize(p.cluster.Network(), "introduction", body, signer, introductionLimit(signer.Leaf))
-}
-
-func (n *Node) encodeIntroduction(record signedIntroduction, cred *credentials) (*introductionWire, error) {
-	object, err := cms.WithoutClusterCA(record, n.o.Auth.ClusterCA)
+func (n *Node) introductionEncodings(record cms.Object, cred *credentials) (*introductionWire, error) {
+	object, err := record.WithoutClusterCA(n.o.Auth.ClusterCA)
 	if err != nil {
 		return nil, err
 	}
@@ -288,75 +285,115 @@ func (n *Node) localIntroduction(p *topologyView) cachedIntroduction {
 		expires = cache.Expires.Add(time.Nanosecond)
 	}
 	intro := n.buildIntroduction(p, cred.identity, endpoints, expires)
-	record, err := n.signIntroduction(intro, signer)
+	network := p.cluster.Network()
+	record, err := intro.encodeCMS(network, signer, true)
 	if errors.Is(err, pki.ErrDocumentTooLarge) && len(endpoints) > fixed {
 		// The fixed prefix fits and the full list overflowed. Find how many
 		// dynamic endpoints fit between them before invoking the signer again.
 		count := sort.Search(len(endpoints)-fixed-1, func(i int) bool {
 			intro.Endpoints = endpoints[:fixed+i+1]
-			return n.checkIntroductionSize(p, signer, intro) != nil
+			_, err := intro.encodeCMS(network, signer, false)
+			return err != nil
 		})
 		intro.Endpoints = endpoints[:fixed+count]
-		record, err = n.signIntroduction(intro, signer)
+		record, err = intro.encodeCMS(network, signer, true)
 	}
 	if err != nil {
 		return cachedIntroduction{}
 	}
-	wire, err := n.encodeIntroduction(record, cred)
+	wire, err := n.introductionEncodings(record, cred)
 	if err != nil {
 		return cachedIntroduction{}
 	}
-	*cache = cachedIntroduction{introduction: intro, record: record, wire: wire, policy: policy, sampledAt: now, candidates: endpoints}
+	*cache = cachedIntroduction{introduction: intro, record: record.DER, wire: wire, policy: policy, sampledAt: now, candidates: endpoints}
 	return *cache
 }
 
-func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record signedIntroduction, request *query) (pki.Identity, learnedIntroduction, error) {
-	body, chain, err := pki.VerifyObjectSignature(record, p.cluster.Network(), "introduction")
+func parseIntroduction(body []byte, p *topologyView, identity pki.Identity) (introduction, error) {
+	// Only value types and interned netip zones outlive the borrowed message.
+	var m protocol.Introduction
+	if err := m.UnmarshalVTUnsafe(body); err != nil {
+		return introduction{}, fmt.Errorf("decode introduction: %w", err)
+	}
+	if len(m.Instance) != len(InstanceID{}) || InstanceID(m.Instance) == (InstanceID{}) || len(m.Endpoints) > maxIntroductionEndpoints {
+		return introduction{}, ErrPathPolicy
+	}
+	i := introduction{Addresses: identity.Addresses, Instance: InstanceID(m.Instance), Expires: time.Unix(0, m.Expires).UTC()}
+	for _, ep := range m.Endpoints {
+		ip, ok := netip.AddrFromSlice(ep.Ip)
+		if !ok || ep.Port == 0 || ep.Port > 65535 || ep.Zone != "" && !ip.Is6() {
+			return introduction{}, ErrPathPolicy
+		}
+		endpoint := Endpoint{Address: netip.AddrPortFrom(ip.WithZone(ep.Zone), uint16(ep.Port))}
+		switch ep.Network {
+		case protocol.Endpoint_UDP:
+			endpoint.Network = "udp"
+		case protocol.Endpoint_TCP:
+			endpoint.Network = "tcp"
+		default:
+			return introduction{}, ErrPathPolicy
+		}
+		if !p.physicalEndpoint(endpoint) {
+			return introduction{}, ErrPathPolicy
+		}
+		i.Endpoints = append(i.Endpoints, endpoint)
+	}
+	for _, b := range m.AnycastIps {
+		ip, ok := netip.AddrFromSlice(b)
+		if !ok || !p.cluster.ValidAnycast(ip) || !slices.Contains(identity.AnycastIPs, ip) {
+			return introduction{}, ErrPathPolicy
+		}
+		i.AnycastIPs = append(i.AnycastIPs, ip)
+	}
+	for _, b := range m.MulticastGroups {
+		ip, ok := netip.AddrFromSlice(b)
+		if !ok || !ippacket.ValidMulticastGroup(ip) {
+			return introduction{}, ErrPathPolicy
+		}
+		i.MulticastGroups = append(i.MulticastGroups, ip)
+	}
+	i.RoutedPrefixes = make([]netip.Prefix, 0, len(m.Routes))
+	for _, r := range m.Routes {
+		ip, ok := netip.AddrFromSlice(r.Ip)
+		if !ok || ip.Is4In6() || r.Bits > uint32(ip.BitLen()) {
+			return introduction{}, ErrPathPolicy
+		}
+		prefix := netip.PrefixFrom(ip, int(r.Bits))
+		if prefix != prefix.Masked() || !identity.AllowsRoute(prefix) {
+			return introduction{}, ErrPathPolicy
+		}
+		i.RoutedPrefixes = append(i.RoutedPrefixes, prefix)
+	}
+	return i, nil
+}
+
+func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, object cms.Object, request *query) (pki.Identity, learnedIntroduction, error) {
+	record := object.DER
+	body, chain, err := object.Verify(p.cluster.Network(), "introduction")
 	if err != nil {
 		return pki.Identity{}, learnedIntroduction{}, err
 	}
 	if limit := introductionLimit(chain[0]); len(record) > limit {
-		return pki.Identity{}, learnedIntroduction{}, &limits.Error{Object: "introduction", Actual: len(record), Limit: limit, Cause: pki.ErrDocumentTooLarge}
+		return pki.Identity{}, learnedIntroduction{}, &SizeError{Object: "introduction", Actual: len(record), Limit: limit, Cause: pki.ErrDocumentTooLarge}
 	}
 	identity, nodeLeaf, until, err := n.authorizeObjectSigner(ctx, p, chain)
 	if err != nil {
 		return identity, learnedIntroduction{}, err
 	}
-	intro := introduction{Addresses: identity.Addresses}
-	if err := json.Unmarshal(body, &intro); err != nil {
-		return identity, learnedIntroduction{}, ErrPathPolicy
-	}
-	canonical, err := json.Marshal(intro)
-	if err != nil || !bytes.Equal(body, canonical) {
-		return identity, learnedIntroduction{}, ErrPathPolicy
+	intro, err := parseIntroduction(body, p, identity)
+	if err != nil {
+		return identity, learnedIntroduction{}, err
 	}
 	now := time.Now()
-	if intro.Instance == (InstanceID{}) || len(intro.Endpoints) > maxIntroductionEndpoints {
-		return identity, learnedIntroduction{}, ErrPathPolicy
-	}
 	if !now.Before(intro.Expires) || intro.Expires.After(now.Add(introductionLifetime+introductionClockSkew)) {
 		return identity, learnedIntroduction{}, ErrPathPolicy
 	}
-	if request != nil && (identity.ID != request.Visited[0] || request.Expires > intro.Expires.UnixNano() || pki.VerifyLookup(chain[0], request.digest(n.clusterFingerprint, record), request.Signature) != nil) {
-		return identity, learnedIntroduction{}, ErrPathPolicy
-	}
-	for _, vip := range intro.AnycastIPs {
-		if !p.cluster.ValidAnycast(vip) || !slices.Contains(identity.AnycastIPs, vip) {
+	if request != nil {
+		if identity.ID != request.Visited[0] || request.Expires > intro.Expires.UnixNano() {
 			return identity, learnedIntroduction{}, ErrPathPolicy
 		}
-	}
-	for _, group := range intro.MulticastGroups {
-		if !ippacket.ValidMulticastGroup(group) {
-			return identity, learnedIntroduction{}, ErrPathPolicy
-		}
-	}
-	for _, prefix := range intro.RoutedPrefixes {
-		if !identity.AllowsRoute(prefix) {
-			return identity, learnedIntroduction{}, ErrPathPolicy
-		}
-	}
-	for _, ep := range intro.Endpoints {
-		if !p.physicalEndpoint(ep) {
+		digest := request.digest(n.clusterFingerprint, record)
+		if pki.VerifyLookup(chain[0], digest, request.wire.Signature) != nil {
 			return identity, learnedIntroduction{}, ErrPathPolicy
 		}
 	}
@@ -371,13 +408,20 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, record s
 	}, nil
 }
 
-func (n *Node) learnIntroduction(ctx context.Context, record signedIntroduction, reply *query) (PeerID, learnedIntroduction, bool) {
+func (n *Node) learnIntroduction(ctx context.Context, object cms.Object, reply *query) (PeerID, learnedIntroduction, bool) {
 	p := n.policy.Load()
-	identity, intro, err := n.verifyIntroduction(ctx, p, record, nil)
-	if err != nil || reply != nil && !intro.match(*reply, identity.ID, p.cluster.Contains(reply.IP)).IsValid() {
+	identity, intro, err := n.verifyIntroduction(ctx, p, object, nil)
+	matches := func() bool {
+		return reply == nil || intro.match(*reply, identity.ID, p.cluster.Contains(reply.IP)).IsValid()
+	}
+	if err != nil || !matches() {
 		return identity.ID, learnedIntroduction{}, false
 	}
 	ok := n.cacheIntroduction(p, identity, &intro, reply != nil && reply.Target != nil)
+	// A newer cached record can withdraw a route advertised by a delayed reply.
+	if ok && !bytes.Equal(intro.record, object.DER) {
+		ok = matches()
+	}
 	return identity.ID, intro, ok
 }
 

@@ -17,6 +17,10 @@ go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 
 [收发基准](../../mesh_test.go)中 `tcp-burst32` 按 32 个包计时，其余按单包计时。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
 
+## 协议代码生成
+
+修改 [mesh.proto](../../internal/protocol/mesh.proto) 后，确保 `protoc` 在 `PATH` 中，执行 `make proto` 并一同提交 `mesh.pb.go`。生成器版本取自 [go.mod](../../go.mod)。
+
 ## 联调与发布 yamux
 
 ```sh
@@ -60,7 +64,7 @@ bash client/test-linux.sh
 
 ## gVisor 网关
 
-在宿主模块根目录为 [IPv4 网关](../addressing.md#网关转发检查)应用 [TTL 补丁](../../patches/gvisor-ipv4-ttl.patch)。首条命令会重建 `vendor/`。
+在宿主模块根目录为 [IPv4 网关](../addressing.md#网关转发检查)应用 [TTL 补丁](../../patches/gvisor-ipv4-ttl.patch)。外部项目将补丁路径换为本地实际位置。`go mod vendor` 会重建 `vendor/`。
 
 ```sh
 go mod vendor

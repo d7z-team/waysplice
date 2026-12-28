@@ -3,9 +3,20 @@ NFPM_PACKAGE ?= github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
 VERSION ?= 0.0.0
 RELEASE ?= 1
 
-.PHONY: check fmt lint test race chaos vet tidy build cli-assets package
+.PHONY: check fmt lint test race chaos vet tidy build cli-assets package proto
 
 check: vet test
+
+proto:
+	@set -eu; \
+	bin=$$(mktemp -d); \
+	trap 'rm -rf "$$bin"' EXIT; \
+	module=github.com/aperturerobotics/protobuf-go-lite; \
+	version=$$(go list -m -f '{{.Version}}' "$$module"); \
+	GOBIN="$$bin" go install "$$module/cmd/protoc-gen-go-lite@$$version"; \
+	protoc --plugin="$$bin/protoc-gen-go-lite" --go-lite_out=. \
+		--go-lite_opt=paths=source_relative,features=marshal+unmarshal+unmarshal_unsafe+size \
+		internal/protocol/mesh.proto
 
 fmt:
 	go run $(GOLANGCI_LINT_PACKAGE) fmt ./...

@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -176,7 +177,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		hub.mu.Unlock()
 		require.True(t, learned.authorizedUntil.Equal(until))
 		require.True(t, learned.Expires.After(until))
-		ack := hub.advert(&session{peer: peer.id})
+		ack := hub.newHello(&session{peer: peer.id})
 		require.Equal(t, learned.Expires.UnixNano(), ack.Seen)
 	}
 	peer := f.nodes[1]
@@ -192,7 +193,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 	require.True(t, deadline.Equal(shorter))
 	require.Equal(t, peer.id, owner)
 	cutoff.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
-	_, _, ok := hub.learnIntroduction(t.Context(), peer.localIntroduction(peer.policy.Load()).record, nil)
+	_, _, ok := hub.learnIntroduction(t.Context(), cms.Object{DER: peer.localIntroduction(peer.policy.Load()).record}, nil)
 	require.True(t, ok)
 	require.Eventually(t, func() bool {
 		hub.prunePaths()
@@ -375,12 +376,14 @@ func TestIdlePathMaintenance(t *testing.T) {
 		require.Zero(t, a.Paths()[0].LastProbeSuccess)
 
 		// A missing acknowledgement should not resend the signed record on every ping.
-		out.acknowledgedIntro.Store(0)
+		a.mu.Lock()
+		out.acknowledgedIntro = 0
+		a.mu.Unlock()
 		advanceProbes(4 * time.Second)
 		require.Equal(t, time.Now(), a.Paths()[0].LastProbeSuccess)
-		require.Zero(t, out.acknowledgedIntro.Load())
+		require.NotEmpty(t, a.newHello(out).Record)
 		advanceProbes(2 * time.Second)
-		require.Positive(t, out.acknowledgedIntro.Load())
+		require.Empty(t, a.newHello(out).Record)
 
 		advanceProbes(62 * time.Second)
 		last := a.Paths()[0].LastProbeSuccess
@@ -795,7 +798,7 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 	n.mu.Lock()
 	s.lastIPTraffic = time.Now().Add(-2 * time.Minute)
 	n.mu.Unlock()
-	n.exchangeAdvert(s)
+	n.exchangeHello(s)
 	require.NoError(t, connect(3))
 	require.True(t, n.usable(r))
 	require.False(t, n.usable(s))

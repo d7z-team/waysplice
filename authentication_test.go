@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -35,35 +37,35 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 		original := sender.cred.Load()
 		to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
 		from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
-		first := sender.advert(to)
+		first := sender.newHello(to)
 		require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
 		restored, err := from.restoreIntroduction(first.Record)
 		require.NoError(t, err)
 		initial := sender.localIntroduction(sender.policy.Load())
-		require.Equal(t, initial.record, restored)
-		receiver.receiveAdvert(from, first)
-		ack := receiver.advert(from)
+		require.Equal(t, initial.record, restored.DER)
+		receiver.receiveHello(from, first)
+		ack := receiver.newHello(from)
 		require.Equal(t, initial.Expires.UnixNano(), ack.Seen)
 
 		set := f.opts[0].Auth.Certificates
 		reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
 		for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
-			to.acknowledgedIntro.Store(ack.Seen)
-			ad := sender.advert(to)
+			to.acknowledgedIntro = ack.Seen
+			ad := sender.newHello(to)
 			require.Empty(t, ad.Record)
 			require.NoError(t, sender.ReloadCertificates(t.Context(), next))
-			ad = sender.advert(to)
+			ad = sender.newHello(to)
 			require.True(t, bytes.Contains(ad.Record, next.Node.Certificate[0]))
 			require.True(t, bytes.Contains(ad.Record, next.Grant[0]))
 			require.False(t, bytes.Contains(ad.Record, f.ca.Raw))
 			record, err := from.restoreIntroduction(ad.Record)
 			require.NoError(t, err)
 			local := sender.localIntroduction(sender.policy.Load())
-			require.Equal(t, local.record, record)
+			require.Equal(t, local.record, record.DER)
 			peer, _, ok := receiver.learnIntroduction(t.Context(), record, nil)
 			require.True(t, ok)
 			require.Equal(t, sender.id, peer)
-			ack = receiver.advert(from)
+			ack = receiver.newHello(from)
 			require.Equal(t, local.Expires.UnixNano(), ack.Seen)
 			wrong, err := from.restoreIntroduction(local.wire.direct)
 			require.NoError(t, err)
@@ -71,11 +73,11 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 			require.False(t, accepted)
 		}
 		require.NoError(t, sender.ReloadCertificates(t.Context(), set))
-		again := sender.advert(to)
+		again := sender.newHello(to)
 		require.False(t, bytes.Contains(again.Record, set.Grant[0]))
 		record, err := from.restoreIntroduction(again.Record)
 		require.NoError(t, err)
-		require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, record)
+		require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, record.DER)
 	})
 }
 
@@ -151,9 +153,13 @@ func TestRevalidateDuringGrantWrite(t *testing.T) {
 		require.NoError(t, later.SetWriteDeadline(time.Now().Add(time.Second)))
 		second := startGrantWrite(n, peer, later)
 		synctest.Wait()
-		body, err := readFrame(r, maxControlFrame)
+		body, err := protocol.ReadFrame(r, protocol.MaxControlFrame)
 		require.NoError(t, err)
-		require.Equal(t, n.cred.Load().Grant[0], body[grantHeaderBytes:])
+		var grant protocol.SessionGrant
+		require.NoError(t, grant.UnmarshalVT(body))
+		require.Equal(t, n.cred.Load().Grant[0], grant.ChainDer)
+		require.Equal(t, n.instance[:], grant.Instance)
+		require.EqualValues(t, n.o.MaxIPSize, grant.MaxIpSize)
 		require.NoError(t, <-first)
 		synctest.Wait()
 		require.Len(t, reviews, 1)
@@ -232,7 +238,7 @@ func TestReloadDuringTLSHandshake(t *testing.T) {
 			require.NotNil(t, s)
 			require.Equal(t, kind, s.kind)
 			require.True(t, s.state.PeerCertificates[0].Equal(old))
-			response, err := s.request(t.Context(), opPing, []byte("old session"), 16)
+			response, err := s.request(t.Context(), protocol.Op_PING, protocol.Raw("old session"), 16)
 			require.NoError(t, err)
 			require.Equal(t, "old session", string(response))
 			path, ok := b.PreferredPath(a.id)
@@ -314,6 +320,28 @@ func TestGrantDisclosure(t *testing.T) {
 				require.NoError(t, err)
 				require.False(t, scoped)
 			}
+
+			t.Run("full frame with a grant extension", func(t *testing.T) {
+				grant := protocol.SessionGrant{MaxIpSize: uint32(b.MaxIPSize()), Instance: b.instance[:], ChainDer: b.cred.Load().Grant[0]}
+				body, err := grant.MarshalVT()
+				require.NoError(t, err)
+				// Unknown fields consume frame capacity independently of the restored chain.
+				padding := protocol.MaxControlFrame - len(body) - 4
+				body = binary.AppendUvarint(append(body, 0x7a), uint64(padding))
+				body = append(body, make([]byte, padding)...)
+				require.Len(t, body, protocol.MaxControlFrame)
+				var incoming bytes.Buffer
+				incoming.Write(tags[32:])
+				require.NoError(t, protocol.WriteFrame(&incoming, 0, protocol.Raw(body)))
+				stream := struct {
+					io.Reader
+					io.Writer
+				}{&incoming, io.Discard}
+				out := &session{n: a, state: clientState, outgoing: true}
+				require.NoError(t, out.exchangeGrants(t.Context(), stream, a.cred.Load()))
+				require.Equal(t, b.instance, out.instance)
+				require.Equal(t, b.id, out.remoteIdentity.ID)
+			})
 
 			// Give a second cluster the same ordinary root and node key. Only
 			// its grant and pinned issuing CA differ from the original server.

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 )
 
 // MaxIPPacketSize is the largest inner packet accepted by a node, in bytes.
@@ -87,11 +88,11 @@ type outboundPacket struct {
 }
 
 var unicastPackets = sync.Pool{New: func() any {
-	return &outboundPacket{frame: make([]byte, frameHeaderSize+maxReusableIPSize), pooled: true}
+	return &outboundPacket{frame: make([]byte, protocol.HeaderSize+maxReusableIPSize), pooled: true}
 }}
 
 func (packet *outboundPacket) payload() []byte {
-	return packet.frame[frameHeaderSize:]
+	return packet.frame[protocol.HeaderSize:]
 }
 
 func (packet *outboundPacket) release() {
@@ -279,7 +280,7 @@ func (p *IPPort) WriteIP(via PeerID, b []byte) error {
 	// Copy before taking the port and node locks. Group queues share one
 	// immutable packet whose lifetime extends through the last recipient.
 	var packet *outboundPacket
-	size := frameHeaderSize + len(b)
+	size := protocol.HeaderSize + len(b)
 	if len(b) <= maxReusableIPSize && !p.node.policy.Load().isGroup(ip.destination) {
 		packet = unicastPackets.Get().(*outboundPacket)
 		packet.frame = packet.frame[:size]

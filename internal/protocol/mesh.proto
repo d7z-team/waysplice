@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package protocol;
+option go_package = "gopkg.d7z.net/waysplice/internal/protocol";
+
+// The stream starts with one raw byte. Replies inherit the request type.
+enum Op {
+  UNSPECIFIED = 0;
+  PING = 1;
+  HELLO = 2;
+  LOOKUP = 3;
+  CIRCUIT = 4;
+  IP = 5;
+  CIRCUIT_PROBE = 6;
+}
+
+message SessionGrant {
+  uint32 max_ip_size = 1;
+  bytes instance = 2;
+  bytes chain_der = 3;
+}
+
+message Hello {
+  // Acknowledge the peer's signed expiry, independently of session ordering.
+  sfixed64 seen = 1;
+  bytes observed_ip = 2;
+  uint32 observed_port = 3;
+  bytes record = 4;
+  uint64 sequence = 5;
+}
+
+message Endpoint {
+  enum Network {
+    UNSPECIFIED = 0;
+    UDP = 1;
+    TCP = 2;
+  }
+  Network network = 1;
+  bytes ip = 2;
+  uint32 port = 3;
+  string zone = 4;
+}
+
+message Prefix {
+  bytes ip = 1;
+  uint32 bits = 2;
+}
+
+message Introduction {
+  bytes instance = 1;
+  repeated Endpoint endpoints = 2;
+  repeated bytes anycast_ips = 3;
+  repeated bytes multicast_groups = 4;
+  repeated Prefix routes = 5;
+  sfixed64 expires = 6; // Unix nanoseconds, also the version within an instance.
+}
+
+message Query {
+  enum Kind {
+    UNSPECIFIED = 0;
+    IPV4 = 1;
+    IPV6 = 2;
+    PEER = 3;
+    ROUTE = 4;
+  }
+  bytes id = 1;
+  sfixed64 expires = 2; // Unix nanoseconds.
+  Kind kind = 3;
+  bytes target = 4;
+}
+
+message Lookup {
+  // Relays must retain the exact signed Query, including unknown fields.
+  bytes query = 1;
+  int64 budget_nanos = 2;
+  bytes visited = 3;
+  bytes signature = 4;
+  bytes origin = 5;
+}
+
+message LookupReply {
+  bytes record = 1;
+  bytes path = 2;
+}
+
+message Circuit {
+  bytes path = 1;
+}
+
+message CircuitProbe {
+  fixed64 stream_id = 1;
+  uint32 hop = 2;
+  bytes nonce = 3;
+}

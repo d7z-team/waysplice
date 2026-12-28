@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/cms"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -390,7 +391,7 @@ func TestChaosPinnedGatewayWithdrawal(t *testing.T) {
 	cfg.Members[0].RoutedPrefixes = nil
 	require.NoError(t, gateway.ApplyTopology(t.Context(), cfg))
 	// Deliver the signed withdrawal before the periodic exchange is due.
-	_, _, ok := client.learnIntroduction(t.Context(), gateway.localIntroduction(gateway.policy.Load()).record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: gateway.localIntroduction(gateway.policy.Load()).record}, nil)
 	require.True(t, ok)
 	send(PeerID{})
 	cfg.Members[0].RoutedPrefixes = []netip.Prefix{exit}
@@ -535,7 +536,7 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 			t.Helper()
 			value.Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort(address)}, denied}
 			value.Expires = time.Now().Add(introductionLifetime).UTC()
-			record, err := b.signIntroduction(value, b.cred.Load().cmsSigner)
+			record, err := value.encodeCMS(b.Cluster().Network(), b.cred.Load().cmsSigner, true)
 			require.NoError(t, err)
 			_, _, ok := a.learnIntroduction(t.Context(), record, nil)
 			require.True(t, ok)

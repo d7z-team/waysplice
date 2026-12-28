@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 
@@ -76,8 +76,8 @@ func (s *qStream) Close() error {
 }
 
 type session struct {
-	discloseToEndpoint            bool // Explicit permission for this outbound TLS connection.
-	acknowledgedIntro             atomic.Int64
+	discloseToEndpoint bool // Explicit permission for this outbound TLS connection.
+
 	localGrant, remoteGrant       []*x509.Certificate
 	localNode                     []*x509.Certificate
 	until                         time.Time // protected by n.mu
@@ -108,18 +108,20 @@ type session struct {
 	overflow                      atomic.Uint64
 
 	// Node.mu protects path activity, probe scheduling and measurements.
-	lastIPTraffic        time.Time
-	ipRetryAfter         time.Time
-	lastCircuitTraffic   time.Time // A direct leg also carries opaque traffic for other peers.
-	lastProbe, lastHello time.Time
-	lastProbeSuccess     time.Time
-	reportedEndpoint     netip.AddrPort // Remote UDP address reported in the last successful Hello.
-	probing              bool
-	confirmProbe         bool // An instance collision requires a fresh ping.
-	rtt, jitter          time.Duration
-	failures             int
-	loss                 float64
-	sent, lost           uint64
+	helloSent, helloReceived uint64
+	acknowledgedIntro        int64
+	lastIPTraffic            time.Time
+	ipRetryAfter             time.Time
+	lastCircuitTraffic       time.Time // A direct leg also carries opaque traffic for other peers.
+	lastProbe, lastHello     time.Time
+	lastProbeSuccess         time.Time
+	reportedEndpoint         netip.AddrPort // Remote UDP address reported in the last successful Hello.
+	probing                  bool
+	confirmProbe             bool // An instance collision requires a fresh ping.
+	rtt, jitter              time.Duration
+	failures                 int
+	loss                     float64
+	sent, lost               uint64
 }
 
 func (s *session) ipIdleSince() time.Time {
@@ -457,50 +459,7 @@ func (n *Node) serveSession(s *session, cancelDial context.CancelFunc) {
 	}
 }
 
-const frameHeaderSize = 4
-
-func writeExact(w io.Writer, b []byte) error {
-	n, err := w.Write(b)
-	if err == nil && n != len(b) {
-		return io.ErrShortWrite
-	}
-	return err
-}
-
-func writeFrame(w io.Writer, b []byte) error {
-	var size [frameHeaderSize]byte
-	binary.BigEndian.PutUint32(size[:], uint32(len(b)))
-	if err := writeExact(w, size[:]); err != nil {
-		return err
-	}
-	return writeExact(w, b)
-}
-
-var errFrameTooLarge = errors.New("frame too large")
-
-func readFrame(r io.Reader, limit int) ([]byte, error) {
-	return readFrameInto(r, limit, make([]byte, frameHeaderSize))
-}
-
-// The scratch buffer must fit the length prefix. The payload replaces it.
-func readFrameInto(r io.Reader, limit int, buf []byte) ([]byte, error) {
-	header := buf[:frameHeaderSize]
-	if _, err := io.ReadFull(r, header); err != nil {
-		return nil, err
-	}
-	n := binary.BigEndian.Uint32(header)
-	if uint64(n) > uint64(limit) {
-		return nil, errFrameTooLarge
-	}
-	if cap(buf) < int(n) {
-		buf = make([]byte, int(n))
-	}
-	b := buf[:n]
-	_, err := io.ReadFull(r, b)
-	return b, err
-}
-
-func (s *session) request(ctx context.Context, op byte, body []byte, limit int) ([]byte, error) {
+func (s *session) request(ctx context.Context, op protocol.Op, body protocol.Message, limit int) ([]byte, error) {
 	c, err := s.openRequest(ctx, op, body)
 	if err != nil {
 		return nil, err
@@ -508,10 +467,10 @@ func (s *session) request(ctx context.Context, op byte, body []byte, limit int) 
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { _ = c.SetReadDeadline(time.Now()) })
 	defer stop()
-	return readFrame(c, limit)
+	return protocol.ReadFrame(c, limit)
 }
 
-func (s *session) openRequest(ctx context.Context, op byte, body []byte) (net.Conn, error) {
+func (s *session) openRequest(ctx context.Context, op protocol.Op, body protocol.Message) (net.Conn, error) {
 	c, err := s.open(ctx)
 	if err != nil {
 		return nil, err
@@ -520,9 +479,7 @@ func (s *session) openRequest(ctx context.Context, op byte, body []byte) (net.Co
 	if !s.n.usable(s) {
 		err = ErrPathPolicy
 	} else if err = c.SetDeadline(s.n.exchangeDeadline(ctx)); err == nil {
-		if err = writeExact(c, []byte{op}); err == nil {
-			err = writeFrame(c, body)
-		}
+		err = protocol.WriteFrame(c, op, body)
 	}
 	if err != nil {
 		c.Close()
@@ -548,16 +505,21 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 	if !n.usable(s) {
 		return
 	}
-	if op[0] == opIP {
+	read := func(limit int) ([]byte, bool) {
+		b, err := protocol.ReadFrame(c, limit)
+		return b, err == nil && n.usable(s)
+	}
+	switch protocol.Op(op[0]) {
+	case protocol.Op_IP:
 		if err := c.SetDeadline(time.Time{}); err != nil {
 			return
 		}
-		header := make([]byte, frameHeaderSize)
+		header := make([]byte, protocol.HeaderSize)
 		buf := header
 		for {
-			b, err := readFrameInto(c, n.o.MaxIPSize, buf)
+			b, err := protocol.ReadFrameInto(c, n.o.MaxIPSize, buf)
 			if err != nil {
-				if err == errFrameTooLarge {
+				if err == protocol.ErrFrameTooLarge {
 					n.mu.Lock()
 					port := n.port
 					n.mu.Unlock()
@@ -572,49 +534,42 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 				buf = header
 			}
 		}
-	}
-	limit := maxControlFrame
-	switch op[0] {
-	case opPing:
-		limit = 32
-	case opHello, opLookup:
-	case opCircuit, opCircuitProbe:
-		if len(s.path) > 0 {
-			return
+	case protocol.Op_PING:
+		if b, ok := read(maxPingFrame); ok {
+			_ = protocol.WriteFrame(c, 0, protocol.Raw(b))
 		}
-		limit = maxPathBytes
-		if op[0] == opCircuitProbe {
-			limit = circuitProbeSize
-		}
-	default:
-		return
-	}
-	b, err := readFrame(c, limit)
-	if err != nil {
-		return
-	}
-	if !n.usable(s) {
-		return
-	}
-	switch op[0] {
-	case opHello:
-		a, ok := parseAdvert(b)
+	case protocol.Op_HELLO:
+		b, ok := read(protocol.MaxControlFrame)
 		if !ok {
 			return
 		}
-		n.receiveAdvert(s, a)
-		reply := n.advert(s)
-		if n.usable(s) {
-			_ = writeFrame(c, reply.frame())
+		a, ok := parseHello(b)
+		if !ok {
+			return
 		}
-	case opPing:
-		_ = writeFrame(c, b)
-	case opLookup:
-		n.handleLookup(s, c, b)
-	case opCircuitProbe:
-		n.handleCircuitProbe(s, c, b)
-	case opCircuit:
-		owned = !n.forwardCircuit(s, c, b)
+		n.receiveHello(s, a)
+		reply := n.newHello(s)
+		if n.usable(s) {
+			_ = protocol.WriteFrame(c, 0, reply.message())
+		}
+	case protocol.Op_LOOKUP:
+		if b, ok := read(protocol.MaxControlFrame); ok {
+			n.handleLookup(s, c, b)
+		}
+	case protocol.Op_CIRCUIT:
+		if len(s.path) > 0 {
+			return
+		}
+		if b, ok := read(maxCircuitFrame); ok {
+			owned = !n.forwardCircuit(s, c, b)
+		}
+	case protocol.Op_CIRCUIT_PROBE:
+		if len(s.path) > 0 {
+			return
+		}
+		if b, ok := read(maxCircuitProbeFrame); ok {
+			n.handleCircuitProbe(s, c, b)
+		}
 	}
 }
 

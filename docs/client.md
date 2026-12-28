@@ -1,6 +1,6 @@
 # 网络客户端
 
-Waysplice 在 Linux、macOS、Windows 和 Android 上一次连接一个网络。需要让系统应用直接访问集群地址时选 **VPN**，只访问指定 TCP 或 UDP 服务时选 **端口转发**。[从源码构建](develop/testing.md#网络客户端) · [独立运行节点](serve.md)
+Waysplice 在 Linux、macOS、Windows 和 Android 上一次连接一个网络。需要让系统应用直接访问集群地址时选 **VPN**，只访问指定 TCP 或 UDP 服务时选 **端口转发**。[升级集群](serve.md#升级集群) · [从源码构建](develop/testing.md#网络客户端) · [独立运行节点](serve.md)
 
 ## 安装与权限
 

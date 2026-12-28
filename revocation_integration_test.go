@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/internal/testutil"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -133,7 +134,7 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	go func() { reloaded <- target.ReloadCertificates(t.Context(), invalid) }()
 	session := gateway.preferredSession(target.id, false)
 	require.NotNil(t, session)
-	pong, err := session.request(t.Context(), opPing, []byte("during reload"), 32)
+	pong, err := session.request(t.Context(), protocol.Op_PING, protocol.Raw("during reload"), 32)
 	require.NoError(t, err)
 	require.Equal(t, "during reload", string(pong))
 	require.Error(t, <-reloaded)
@@ -153,7 +154,7 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	published := target.localIntroduction(target.policy.Load())
 	intro, err := session.restoreIntroduction(published.wire.forSession(outbound))
 	require.NoError(t, err)
-	require.Equal(t, published.record, intro)
+	require.Equal(t, published.record, intro.DER)
 	_, _, ok := gateway.learnIntroduction(t.Context(), intro, nil)
 	require.True(t, ok)
 	release := make(chan struct{})

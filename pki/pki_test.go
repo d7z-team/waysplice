@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/limits"
 
 	"github.com/stretchr/testify/require"
 )
@@ -87,7 +88,11 @@ func TestIssuanceAndCMS(t *testing.T) {
 			sig, err := SignLookup(signer, sha256.Sum256(body))
 			require.NoError(t, err)
 			require.LessOrEqual(t, len(sig), MaxSignatureSize(signer.Public()))
-			require.ErrorIs(t, CheckObjectSize("team", "introduction", body, crt, len(wire)-1), ErrDocumentTooLarge)
+			err = CheckObjectSize("team", "introduction", body, crt, len(body)-1)
+			require.ErrorIs(t, err, ErrDocumentTooLarge)
+			var size *limits.Error
+			require.ErrorAs(t, err, &size)
+			require.GreaterOrEqual(t, size.Actual, len(wire))
 			_, err = VerifyGrant(chain, roots, cluster, peer, now)
 			require.NoError(t, err)
 			_, _, err = VerifyObjectSignature(wire, "other", "introduction")
@@ -124,13 +129,13 @@ func TestIssuanceAndCMS(t *testing.T) {
 				if name != "Ed25519" {
 					return
 				}
-				compact, err := cms.Forward(wire, root)
+				compact, err := (cms.Object{DER: wire}).Forward(root)
 				require.NoError(t, err)
 				require.True(t, bytes.Contains(compact, inter.Raw))
 				require.False(t, bytes.Contains(compact, root.Raw))
 				restored, err := cms.Restore(compact, root, nil, nil)
 				require.NoError(t, err)
-				require.Equal(t, wire, restored)
+				require.Equal(t, wire, restored.DER)
 				_, _, err = VerifyObjectSignature(append(wire, 0), "team", "introduction")
 				require.Error(t, err)
 

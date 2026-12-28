@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"slices"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/protocol"
 )
 
 const (
@@ -15,6 +17,32 @@ const (
 
 	maxCircuitNodes = 16
 )
+
+func appendPath(b []byte, path []PeerID) []byte {
+	b = slices.Grow(b, len(path)*len(PeerID{}))
+	for i := range path {
+		b = append(b, path[i][:]...)
+	}
+	return b
+}
+
+func parsePath(b []byte) []PeerID {
+	const width = len(PeerID{})
+	if len(b) == 0 || len(b)%width != 0 || len(b) > maxCircuitNodes*width {
+		return nil
+	}
+	// A forwarded lookup appends the local hop before contacting neighbors.
+	count := len(b) / width
+	path := make([]PeerID, count, count+1)
+	for i := range path {
+		id := PeerID(b[i*width:])
+		if id == (PeerID{}) || slices.Contains(path[:i], id) {
+			return nil
+		}
+		path[i] = id
+	}
+	return path
+}
 
 // DefaultMaxCircuits is the node-wide limit for concurrent relay circuits.
 const DefaultMaxCircuits = 512
@@ -229,7 +257,7 @@ func (n *Node) circuitAllowedLocked(path []PeerID) bool {
 	return true
 }
 
-func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID) (net.Conn, error) {
+func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID, request *protocol.Circuit) (net.Conn, error) {
 	n := l.n
 	s := n.preferredSession(next, true)
 	if s == nil {
@@ -267,11 +295,7 @@ func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID) (net.Conn, 
 	}
 	l.ends = append(l.ends, c)
 	n.mu.Unlock()
-	if _, err = c.Write([]byte{opCircuit}); err != nil {
-		return nil, err
-	}
-	b := appendPath(make([]byte, 0, 1+len(l.path)*len(PeerID{})), l.path)
-	if err = writeFrame(c, b); err != nil {
+	if err = protocol.WriteFrame(c, protocol.Op_CIRCUIT, request); err != nil {
 		return nil, err
 	}
 	var ack [1]byte
@@ -297,7 +321,7 @@ func (n *Node) startCircuit(parent context.Context, path []PeerID, trial bool) e
 	unlink := context.AfterFunc(parent, cancel)
 	defer unlink()
 	stop := context.AfterFunc(ctx, l.close)
-	c, err := l.openNextLeg(ctx, path[1])
+	c, err := l.openNextLeg(ctx, path[1], &protocol.Circuit{Path: appendPath(nil, path)})
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
@@ -322,8 +346,12 @@ func (l *circuitLease) attachEndpoint(ctx context.Context, c net.Conn, out bool)
 }
 
 func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
-	path, rest := parsePath(b)
-	if len(path) < 3 || len(rest) != 0 {
+	var request protocol.Circuit
+	if request.UnmarshalVT(b) != nil {
+		return false
+	}
+	path := parsePath(request.Path)
+	if len(path) < 3 {
 		return false
 	}
 	pos := slices.Index(path, n.id)
@@ -341,7 +369,7 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 		deadline, _ := ctx.Deadline()
 		err := c.SetDeadline(deadline)
 		if err == nil {
-			next, err = l.openNextLeg(ctx, path[pos+1])
+			next, err = l.openNextLeg(ctx, path[pos+1], &request)
 		}
 		cancel()
 		if err != nil {
@@ -352,7 +380,7 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 		l.ready = true
 		n.mu.Unlock()
 	}
-	if _, err := c.Write([]byte{circuitReady}); err != nil {
+	if err := protocol.WriteExact(c, []byte{circuitReady}); err != nil {
 		l.close()
 		return true
 	}
@@ -396,7 +424,7 @@ func (l *circuitLease) forward(dst, src net.Conn, direction relayDirection) {
 			}
 			n.mu.Unlock()
 			if permit {
-				_, err = dst.Write(data[:size])
+				err = protocol.WriteExact(dst, data[:size])
 			}
 			n.shaper.finishWrite(direction.from)
 			<-window.slots

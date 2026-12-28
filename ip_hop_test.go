@@ -11,6 +11,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -158,21 +159,21 @@ func TestCircuitProbeBindingAndPathSwitch(t *testing.T) {
 	require.NotNil(t, s)
 	require.Equal(t, []PeerID{a.ID(), relay.ID(), b.ID()}, s.path)
 
-	var req [circuitProbeSize]byte
-	req[8] = 1
-	rand.Read(req[9:])
-	response, err := s.lease.probeLeg(ctx, 0, req[:])
+	req := protocol.CircuitProbe{Hop: 1, Nonce: make([]byte, probeNonceSize)}
+	rand.Read(req.Nonce)
+	response, err := s.lease.probeLeg(ctx, 0, req)
 	require.NoError(t, err)
 	policy := a.policy.Load()
 	require.False(t, bytes.Contains(response, f.ca.Raw))
 	require.True(t, bytes.Contains(response, relay.cred.Load().Grant[0]))
-	signer, _, err := s.verifyCircuitProbe(ctx, policy, req[:], response)
+	signer, _, err := s.verifyCircuitProbe(ctx, policy, req, response)
 	require.NoError(t, err)
 	require.Equal(t, relay.ID(), signer.ID)
 
 	bad := req
-	bad[9] ^= 1
-	_, _, err = s.verifyCircuitProbe(ctx, policy, bad[:], response)
+	bad.Nonce = bytes.Clone(req.Nonce)
+	bad.Nonce[0] ^= 1
+	_, _, err = s.verifyCircuitProbe(ctx, policy, bad, response)
 	require.ErrorIs(t, err, ErrPathPolicy)
 	for _, test := range []struct {
 		node *Node
@@ -181,20 +182,20 @@ func TestCircuitProbeBindingAndPathSwitch(t *testing.T) {
 		{b, s.path},
 		{relay, []PeerID{b.ID(), relay.ID(), a.ID()}},
 	} {
-		signed, err := pki.SignObject(policy.cluster.Network(), "circuit-probe", probeChallenge(req[:], test.path), test.node.cred.Load().cmsSigner)
+		signed, err := pki.SignObject(policy.cluster.Network(), "circuit-probe", probeChallenge(req, test.path), test.node.cred.Load().cmsSigner)
 		require.NoError(t, err)
-		wire, err := cms.Forward(signed, f.ca)
+		wire, err := (cms.Object{DER: signed}).Forward(f.ca)
 		require.NoError(t, err)
-		_, _, err = s.verifyCircuitProbe(ctx, policy, req[:], wire)
+		_, _, err = s.verifyCircuitProbe(ctx, policy, req, wire)
 		require.ErrorIs(t, err, ErrPathPolicy)
 	}
 	bad = req
-	bad[7] ^= 1
-	_, err = s.lease.legs[0].request(ctx, opCircuitProbe, bad[:], pki.MaxDocument)
+	bad.StreamId = circuitStreamID(s.lease.ends[0]) ^ 1
+	_, err = s.lease.legs[0].request(ctx, protocol.Op_CIRCUIT_PROBE, &bad, pki.MaxDocument)
 	require.Error(t, err)
 	bad = req
-	bad[8] = 2
-	_, err = s.lease.probeLeg(ctx, 0, bad[:])
+	bad.Hop = 2
+	_, err = s.lease.probeLeg(ctx, 0, bad)
 	require.Error(t, err)
 
 	results := make(chan TransmitResult, 3)

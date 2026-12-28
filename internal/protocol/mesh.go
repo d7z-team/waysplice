@@ -1,9 +1,7 @@
-// Package protocol defines the fixed identifiers shared by mesh transports and PKI.
+// Package protocol defines mesh messages, framing and protocol identifiers.
 package protocol
 
 const (
-	MaxControlFrame = 64 << 10
-
 	name    = "waysplice-mesh"
 	version = "1"
 

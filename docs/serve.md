@@ -10,6 +10,12 @@
 
 下文 YAML 均为配置片段。按节点角色合并到 `node.yml`，相同的顶层键只写一次。任播和网关通告须在签发时取得[相应授权](cli.md#角色参数组合)。
 
+## 升级集群
+
+切换到 [Protobuf 控制协议](develop/mesh.md#传输与帧格式)时，在同一维护窗口升级所有节点，包括中继、图形客户端和嵌入式应用。新旧节点无法完成集群授权交换，直连和中继都会受影响。
+
+可沿用现有证书和 ALPN。CLI 部署先用新版 [`waysplice run --check`](cli.md#run) 预检。升级后在[客户端](client.md#连接状态)查看连接路径，Linux 和 macOS 服务可用 [`waysplice paths`](#核对路由与路径) 确认建链。
+
 ## 安装 Linux 服务
 
 按目标架构选择 DEB、RPM、Arch Linux 或 Alpine Linux 的 APK 包，核对 `SHA256SUMS` 后用系统包管理器安装。[从源码打包](develop/testing.md#cli-构建与打包)

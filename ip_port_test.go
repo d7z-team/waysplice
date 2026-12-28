@@ -8,6 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,10 +121,10 @@ func TestChaosStalledSubmissionFailover(t *testing.T) {
 		require.Equal(t, 1, port.Stats().Queued)
 		read := func(conn net.Conn, seq byte) {
 			t.Helper()
-			frame := make([]byte, frameHeaderSize+len(pkt))
+			frame := make([]byte, protocol.HeaderSize+len(pkt))
 			_, err := io.ReadFull(conn, frame)
 			require.NoError(t, err)
-			require.Equal(t, seq, frame[frameHeaderSize+20])
+			require.Equal(t, seq, frame[protocol.HeaderSize+20])
 			synctest.Wait()
 		}
 		read(firstReader, 1)

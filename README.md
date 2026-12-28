@@ -13,6 +13,8 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 
 ## Installation
 
+When moving to the Protobuf control protocol, [upgrade all cluster members together](docs/serve.md#升级集群), including clients and relays.
+
 - [Network client](docs/client.md#安装与权限) · [Build from source](docs/develop/testing.md#网络客户端)
 - Standalone node on [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) or [Windows](docs/serve.md#windows-原生-tun) · [Build the CLI](docs/develop/testing.md#cli-构建与打包)
 - For the development API, run `go get gopkg.d7z.net/waysplice@master` in your application module. Replace `master` with a commit hash to match a specific revision.

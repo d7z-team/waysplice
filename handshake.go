@@ -5,8 +5,8 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"time"
@@ -16,8 +16,6 @@ import (
 )
 
 type credentialContextKey struct{}
-
-const grantHeaderBytes = 2 + len(InstanceID{})
 
 func handshakeUsages(outgoing bool) (local, remote x509.ExtKeyUsage) {
 	if outgoing {
@@ -139,18 +137,15 @@ func (s *session) writeGrant(ctx context.Context, w io.Writer, local *credential
 		close(done)
 		n.mu.Unlock()
 	}()
-	grant := local.Grant[:len(local.Grant)-1]
-	size := grantHeaderBytes
-	for _, der := range grant {
-		size += len(der)
+	grant := protocol.SessionGrant{
+		MaxIpSize: uint32(n.o.MaxIPSize),
+		Instance:  n.instance[:],
+		ChainDer:  local.Grant[0],
 	}
-	body := make([]byte, grantHeaderBytes, size)
-	binary.BigEndian.PutUint16(body, uint16(n.o.MaxIPSize))
-	copy(body[2:], n.instance[:])
-	for _, der := range grant {
-		body = append(body, der...)
+	if len(local.Grant) > 2 {
+		grant.ChainDer = slices.Concat(local.Grant[:len(local.Grant)-1]...)
 	}
-	return writeFrame(w, body)
+	return protocol.WriteFrame(w, 0, &grant)
 }
 
 // Both roles confirm the pinned cluster on this TLS connection before exchanging grants.
@@ -171,7 +166,7 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 	}
 	tx, rx := tags[:32], tags[32:]
 	if s.outgoing {
-		if _, err = c.Write(tx); err != nil {
+		if err = protocol.WriteExact(c, tx); err != nil {
 			return err
 		}
 	} else {
@@ -188,25 +183,32 @@ func (s *session) exchangeGrants(ctx context.Context, c io.ReadWriter, local *cr
 		if err := s.writeGrant(ctx, c, local); err != nil {
 			return err
 		}
-	} else if _, err = c.Write(tx); err != nil {
+	} else if err = protocol.WriteExact(c, tx); err != nil {
 		return err
+	}
+	body, err := protocol.ReadFrame(c, protocol.MaxControlFrame)
+	if err != nil {
+		return fmt.Errorf("read session grant: %w", err)
+	}
+	var grant protocol.SessionGrant
+	if err := grant.UnmarshalVT(body); err != nil {
+		return fmt.Errorf("decode session grant (check peer protocol): %w", err)
 	}
 	clusterCA := s.n.o.Auth.ClusterCA
-	body, err := readFrame(c, maxControlFrame-len(clusterCA.Raw))
+	if size := len(grant.ChainDer) + len(clusterCA.Raw); size > maxGrantChain {
+		return &SizeError{Object: "grant chain", Actual: size, Limit: maxGrantChain}
+	}
+	if len(grant.Instance) != len(s.instance) || len(grant.ChainDer) == 0 || grant.MaxIpSize < MinMTU || grant.MaxIpSize > MaxIPPacketSize {
+		return errors.New("invalid session grant parameters")
+	}
+	s.remoteIPLimit = int(grant.MaxIpSize)
+	s.instance = InstanceID(grant.Instance)
+	if s.instance == (InstanceID{}) {
+		return errors.New("missing session instance")
+	}
+	s.remoteGrant, err = x509.ParseCertificates(grant.ChainDer)
 	if err != nil {
-		return err
-	}
-	if len(body) <= grantHeaderBytes {
-		return errors.New("missing session grant")
-	}
-	s.remoteIPLimit = int(binary.BigEndian.Uint16(body))
-	copy(s.instance[:], body[2:grantHeaderBytes])
-	if s.remoteIPLimit < MinMTU || s.instance == (InstanceID{}) {
-		return errors.New("invalid session parameters")
-	}
-	s.remoteGrant, err = x509.ParseCertificates(body[grantHeaderBytes:])
-	if err != nil {
-		return err
+		return fmt.Errorf("parse session grant certificates: %w", err)
 	}
 	if slices.ContainsFunc(s.remoteGrant, clusterCA.Equal) || slices.ContainsFunc(s.state.PeerCertificates, clusterCA.Equal) {
 		return errors.New("unexpected cluster CA in session credentials")

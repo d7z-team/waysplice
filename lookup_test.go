@@ -15,6 +15,8 @@ import (
 	"time"
 	"weak"
 
+	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 
 	"github.com/stretchr/testify/require"
@@ -66,9 +68,10 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	intro := x.localIntroduction(x.policy.Load())
 	q, err := x.newQuery(&intro, query{Target: &owner.id})
 	require.NoError(t, err)
-	q.Budget = forwarder.o.DialTimeout
-	q.Origin = q.local.direct
-	body := q.frame()
+	q.wire.BudgetNanos = int64(forwarder.o.DialTimeout)
+	q.wire.Origin = q.local.direct
+	body, err := q.wire.MarshalVT()
+	require.NoError(t, err)
 	var reply bytes.Buffer
 	forwarder.handleLookup(s, &reply, body)
 	require.False(t, forwarder.usable(s))
@@ -159,7 +162,7 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 	f.opts[1].Transport.AdvertiseEndpoints = []Endpoint{additional, static[0]}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-	_, _, ok := a.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok := a.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
 	require.True(t, ok)
 	a.mu.Lock()
 	eps := a.endpointsLocked(b.id)
@@ -169,6 +172,23 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 	for _, ep := range []Endpoint{static[0], additional} {
 		require.Equal(t, 1, f.sockets[0].count(ep.Address))
 	}
+}
+
+func TestIntroductionOwnsDecodedEndpoints(t *testing.T) {
+	instance := InstanceID{1}
+	body, err := (&protocol.Introduction{
+		Instance: instance[:],
+		Endpoints: []*protocol.Endpoint{{
+			Network: protocol.Endpoint_UDP, Ip: netip.MustParseAddr("fe80::1").AsSlice(), Zone: "mesh-lan", Port: 4242,
+		}},
+	}).MarshalVT()
+	require.NoError(t, err)
+	intro, err := parseIntroduction(body, &topologyView{}, pki.Identity{})
+	require.NoError(t, err)
+	clear(body)
+	require.Equal(t, instance, intro.Instance)
+	require.Len(t, intro.Endpoints, 1)
+	require.Equal(t, "[fe80::1%mesh-lan]:4242", intro.Endpoints[0].Address.String())
 }
 
 func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
@@ -181,7 +201,7 @@ func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
 		intro := peer.localIntroduction(peer.policy.Load()).introduction
 		intro.Endpoints = []Endpoint{ep}
 		intro.Expires = time.Now().Add(introductionLifetime).UTC()
-		record, err := peer.signIntroduction(intro, peer.cred.Load().cmsSigner)
+		record, err := intro.encodeCMS(peer.Cluster().Network(), peer.cred.Load().cmsSigner, true)
 		require.NoError(t, err)
 		_, _, accepted := n.learnIntroduction(t.Context(), record, nil)
 		require.True(t, accepted)
@@ -196,6 +216,18 @@ func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
 	require.NoError(t, n.SetPeerPathPolicy(b.id, Auto))
 	require.True(t, n.endpointAllowed(shared.Network, shared.Address, false))
 	require.False(t, n.endpointAllowed(moved.Network, moved.Address, false))
+}
+
+// Let both registration probes finish before injecting an observation.
+func waitForInitialHello(t *testing.T, a, b *Node) {
+	t.Helper()
+	for _, n := range []*Node{a, b} {
+		require.Eventually(t, func() bool {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			return n.probes.active == 0
+		}, 2*time.Second, time.Millisecond)
+	}
 }
 
 func TestHiddenIntroduction(t *testing.T) {
@@ -223,19 +255,23 @@ func TestHiddenIntroduction(t *testing.T) {
 		return ok && p.Transport == "udp" && p.Endpoint.IsValid()
 	}, time.Second, time.Millisecond)
 	// Report a NAT mapping on the actual QUIC adjacency and inspect H's signed reply.
+	waitForInitialHello(t, relay, h)
 	s := relay.preferredSession(target, true)
-	raw, err := s.request(t.Context(), opHello, (advert{Observed: netip.MustParseAddrPort("198.51.100.8:45001")}).frame(), maxControlFrame)
+	report := relay.newHello(s)
+	report.Observed = netip.MustParseAddrPort("198.51.100.8:45001")
+	report.Seen = 0
+	raw, err := s.request(t.Context(), protocol.Op_HELLO, report.message(), protocol.MaxControlFrame)
 	require.NoError(t, err)
-	hello, ok := parseAdvert(raw)
+	response, ok := parseHello(raw)
 	require.True(t, ok)
 	h.mu.Lock()
 	observations := len(h.observations)
 	h.mu.Unlock()
 	require.Zero(t, observations)
 
-	record, err := s.restoreIntroduction(hello.Record)
+	record, err := s.restoreIntroduction(response.Record)
 	require.NoError(t, err)
-	require.Less(t, len(hello.Record), len(record)-len(f.ca.Raw))
+	require.Less(t, len(response.Record), len(record.DER)-len(f.ca.Raw))
 	_, intro, err := relay.verifyIntroduction(t.Context(), relay.policy.Load(), record, nil)
 	require.NoError(t, err)
 	require.Empty(t, intro.Endpoints)
@@ -244,7 +280,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	relay.mu.Lock()
 	origin := relay.introductions.byPeer[target].record
 	relay.mu.Unlock()
-	require.Equal(t, record, origin)
+	require.Equal(t, record.DER, origin)
 	_, err = visitor.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[1])
 	require.NoError(t, err)
 	// The live query reaches H via the relay. Its signed reply must not be
@@ -254,13 +290,13 @@ func TestHiddenIntroduction(t *testing.T) {
 	visitor.mu.Lock()
 	answer := visitor.introductions.byPeer[target].record
 	visitor.mu.Unlock()
-	require.Equal(t, record, answer)
+	require.Equal(t, record.DER, answer)
 
 	// An older, still-valid public introduction may arrive after H restarts
 	// with private endpoints. The relay must keep the newer signed record.
 	intro.Endpoints = f.cfg.Members[0].Endpoints
 	intro.Expires = intro.Expires.Add(-time.Second)
-	older, err := h.signIntroduction(intro.introduction, h.cred.Load().cmsSigner)
+	older, err := intro.encodeCMS(h.Cluster().Network(), h.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
 	_, _, accepted := relay.learnIntroduction(t.Context(), older, nil)
 	require.True(t, accepted)
@@ -315,7 +351,7 @@ func TestNATObservationExpiry(t *testing.T) {
 	require.Equal(t, []Endpoint{{"udp", mapping}}, endpoints)
 }
 
-func TestAdvertRetainsUsableNATMapping(t *testing.T) {
+func TestHelloRetainsUsableNATMapping(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
 	mapping := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:45001")}
 	route := netip.MustParsePrefix("172.30.0.0/24")
@@ -345,11 +381,13 @@ func TestAdvertRetainsUsableNATMapping(t *testing.T) {
 	f.opts[1].MaintenanceInterval = time.Hour
 	f.startDiscovery(1, -1)
 	observer, target := f.nodes[0], f.nodes[1]
+	waitForInitialHello(t, observer, target)
 	s := observer.preferredSession(target.ID(), true)
 	require.NotNil(t, s)
 	for _, port := range []uint16{mapping.Address.Port(), mapping.Address.Port() + 1} {
-		report := (advert{Observed: netip.AddrPortFrom(mapping.Address.Addr(), port)}).frame()
-		_, err := s.request(t.Context(), opHello, report, maxControlFrame)
+		report := observer.newHello(s)
+		report.Observed = netip.AddrPortFrom(mapping.Address.Addr(), port)
+		_, err := s.request(t.Context(), protocol.Op_HELLO, report.message(), protocol.MaxControlFrame)
 		require.NoError(t, err)
 	}
 	matches, err := observer.RefreshIP(t.Context(), route.Addr().Next())
@@ -362,7 +400,7 @@ func TestAdvertRetainsUsableNATMapping(t *testing.T) {
 	require.Equal(t, []Endpoint{configured}, matches[0].Endpoints)
 }
 
-func TestNATObservationOrder(t *testing.T) {
+func TestChaosNATObservationOrder(t *testing.T) {
 	f := newFixture(t, "udp", "udp", "udp")
 	for i := range f.opts {
 		f.opts[i].MaintenanceInterval = time.Hour
@@ -393,13 +431,20 @@ func TestNATObservationOrder(t *testing.T) {
 	first := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:45001")}
 	second := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::2]:45002")}
 	current := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::3]:45003")}
-	n.receiveAdvert(older, advert{Observed: first.Address})
-	n.receiveAdvert(other, advert{Observed: second.Address})
-	n.receiveAdvert(newer, advert{Observed: current.Address})
+	n.receiveHello(older, hello{Sequence: 500, Observed: first.Address})
+	n.receiveHello(other, hello{Sequence: 100, Observed: second.Address})
+	n.receiveHello(newer, hello{Sequence: 102, Seen: 77, Observed: current.Address})
 	intro := n.localIntroduction(n.policy.Load())
 	require.Equal(t, []Endpoint{current, second}, intro.Endpoints)
-	n.receiveAdvert(older, advert{Observed: first.Address})
-	n.receiveAdvert(other, advert{Observed: second.Address})
+	n.receiveHello(older, hello{Sequence: 501, Observed: first.Address})
+	for _, seq := range []uint64{101, 99, 102, 100} {
+		n.receiveHello(newer, hello{Sequence: seq, Seen: 33, Observed: first.Address})
+	}
+	n.mu.Lock()
+	confirmed := newer.acknowledgedIntro
+	n.mu.Unlock()
+	require.EqualValues(t, 77, confirmed)
+	n.receiveHello(other, hello{Sequence: 101, Observed: second.Address})
 	require.Equal(t, intro.record, n.localIntroduction(n.policy.Load()).record)
 	newer.close()
 	require.Eventually(t, func() bool {
@@ -502,7 +547,7 @@ func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	intro := g.localIntroduction(g.policy.Load()).introduction
 	require.Equal(t, []netip.Prefix{narrow}, intro.RoutedPrefixes)
 	intro.RoutedPrefixes = []netip.Prefix{wide}
-	validSignature, err := g.signIntroduction(intro, g.cred.Load().cmsSigner)
+	validSignature, err := intro.encodeCMS(g.Cluster().Network(), g.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
 	_, _, accepted := a.learnIntroduction(t.Context(), validSignature, &query{IP: netip.MustParseAddr("172.30.8.1")})
 	require.False(t, accepted)
@@ -510,6 +555,29 @@ func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	got, err := a.ResolveIP(t.Context(), netip.MustParseAddr("172.30.9.1"))
 	require.NoError(t, err)
 	require.Equal(t, narrow, got[0].Prefix)
+}
+
+func TestLookupReplyAfterRouteWithdrawal(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	route := netip.MustParsePrefix("172.30.0.0/24")
+	f.cfg.Members[1].RoutedPrefixes = []netip.Prefix{route}
+	f.opts[1].Auth.Certificates = f.issue(f.ips[1], pki.Scope{RoutedPrefixes: []netip.Prefix{route}})
+	f.startDiscovery()
+	visitor, gateway := f.nodes[0], f.nodes[1]
+	older := gateway.localIntroduction(gateway.policy.Load())
+	member := f.cfg.Members[1].Clone()
+	member.RoutedPrefixes = nil
+	require.NoError(t, gateway.ApplyTopology(t.Context(), Topology{Network: f.cfg.Network, Members: []Member{member}}))
+	current := gateway.localIntroduction(gateway.policy.Load())
+	_, _, ok := visitor.learnIntroduction(t.Context(), cms.Object{DER: current.record}, nil)
+	require.True(t, ok)
+
+	// A delayed answer cannot satisfy a query for a withdrawn route.
+	_, _, ok = visitor.learnIntroduction(t.Context(), cms.Object{DER: older.record}, &query{IP: route.Addr().Next()})
+	require.False(t, ok)
+	_, latest, ok := visitor.learnIntroduction(t.Context(), cms.Object{DER: older.record}, &query{IP: member.IPv4})
+	require.True(t, ok)
+	require.Equal(t, current.record, latest.record)
 }
 
 func TestConcurrentResolveCancellation(t *testing.T) {
@@ -584,7 +652,7 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	member := &f.cfg.Members[0]
 	grant := netip.MustParsePrefix("172.16.0.0/16")
 	wide := f.issue(member.IPv4, pki.Scope{RoutedPrefixes: []netip.Prefix{grant}})
-	routes := make([]netip.Prefix, 5000)
+	routes := make([]netip.Prefix, 7000)
 	for i := range routes {
 		routes[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{172, 16, byte(i >> 8), byte(i)}), 32)
 	}
@@ -616,10 +684,10 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	// Fill the record up to the last host route that fits, leaving room for
 	// several observations. The exact count depends on the actual certificate.
 	base := n.localIntroduction(n.policy.Load()).introduction
-	base.Expires = time.Unix(base.Expires.Unix(), 999999999).UTC()
 	end := sort.Search(len(routes), func(i int) bool {
 		base.RoutedPrefixes = routes[:i+1]
-		return errors.Is(n.checkIntroductionSize(n.policy.Load(), n.cred.Load().cmsSigner, base), pki.ErrDocumentTooLarge)
+		_, err := base.encodeCMS(n.Cluster().Network(), n.cred.Load().cmsSigner, false)
+		return errors.Is(err, pki.ErrDocumentTooLarge)
 	})
 	require.Greater(t, end, 10)
 	member.RoutedPrefixes = routes[:end-4]
@@ -633,7 +701,7 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	}
 	n.mu.Unlock()
 	local := n.localIntroduction(n.policy.Load())
-	_, intro, err := n.verifyIntroduction(t.Context(), n.policy.Load(), local.record, nil)
+	_, intro, err := n.verifyIntroduction(t.Context(), n.policy.Load(), cms.Object{DER: local.record}, nil)
 	require.NoError(t, err)
 	require.Greater(t, len(intro.Endpoints), len(member.Endpoints))
 	require.Less(t, len(intro.Endpoints), len(local.candidates))
@@ -641,7 +709,7 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	require.Equal(t, local.candidates[:len(intro.Endpoints)], intro.Endpoints)
 	require.Equal(t, member.RoutedPrefixes, intro.RoutedPrefixes)
 	intro.Endpoints = local.candidates[:len(intro.Endpoints)+1]
-	_, err = n.signIntroduction(intro.introduction, n.cred.Load().cmsSigner)
+	_, err = intro.encodeCMS(n.Cluster().Network(), n.cred.Load().cmsSigner, true)
 	require.ErrorIs(t, err, pki.ErrDocumentTooLarge)
 	for _, dst := range []netip.Addr{member.IPv6, member.RoutedPrefixes[len(member.RoutedPrefixes)-1].Addr()} {
 		matches, err := n.ResolveIP(t.Context(), dst)
@@ -658,10 +726,10 @@ func TestColdPrimaryDiscovery(t *testing.T) {
 	hub := f.nodes[1]
 	now := time.Now()
 	for i := range maxRecentQueries / 2 {
-		require.True(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [16]byte{byte(i), byte(i >> 8)}}, now))
+		require.True(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [queryIDSize]byte{byte(i), byte(i >> 8)}}, now))
 	}
-	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [16]byte{0xff, 0xff}}, now))
-	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), [16]byte{}}, now))
+	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [queryIDSize]byte{0xff, 0xff}}, now))
+	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), [queryIDSize]byte{}}, now))
 	dst := server.Addresses().IPv4
 	_, known := client.LookupPeer(dst)
 	require.False(t, known)
@@ -747,42 +815,106 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	q, err := origin.newQuery(&intro, query{IP: owner.Addresses().IPv4})
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
-	q.Budget = time.Second
+	q.wire.Visited = appendPath(nil, q.Visited)
+	q.wire.BudgetNanos = int64(time.Second)
 	record := intro.record
 	digest := q.digest(origin.clusterFingerprint, record)
 	message := append([]byte("waysplice-mesh/1 lookup\x00"), digest[:]...)
-	require.NoError(t, origin.cred.Load().cmsSigner.Leaf.CheckSignature(x509.PureEd25519, message, q.Signature))
-	ask := func(q query) []byte {
+	require.NoError(t, origin.cred.Load().cmsSigner.Leaf.CheckSignature(x509.PureEd25519, message, q.wire.Signature))
+	ask := func(w protocol.Lookup) []byte {
+		body, err := w.MarshalVT()
+		require.NoError(t, err)
 		var out bytes.Buffer
-		owner.handleLookup(leg, &out, q.frame())
+		owner.handleLookup(leg, &out, body)
 		return out.Bytes()
 	}
-	for _, change := range []func(*query){
-		func(r *query) { r.ID = [16]byte{} },
-		func(r *query) { r.IP = owner.Addresses().IPv6 },
-		func(r *query) { r.IP = netip.Addr{}; r.Target = &owner.id },
-		func(r *query) { r.Expires-- },
-		func(r *query) { r.Signature = nil },
-		func(r *query) { r.Origin = q.local.direct },
-		func(r *query) { r.Visited = []PeerID{hop.ID()} },
-		func(r *query) { r.Visited = append(r.Visited, hop.ID()) },
-		func(r *query) {
-			r.Origin = hop.localIntroduction(hop.policy.Load()).wire.forward
-			r.Visited = []PeerID{hop.ID()}
+	for _, change := range []func(*protocol.Query){
+		func(r *protocol.Query) { r.Id[0] ^= 1 },
+		func(r *protocol.Query) { r.Kind = protocol.Query_IPV6; r.Target = owner.Addresses().IPv6.AsSlice() },
+		func(r *protocol.Query) { r.Kind = protocol.Query_PEER; r.Target = owner.id[:] },
+		func(r *protocol.Query) { r.Expires-- },
+	} {
+		var target protocol.Query
+		require.NoError(t, target.UnmarshalVT(q.wire.Query))
+		change(&target)
+		w := *q.wire
+		w.Query, err = target.MarshalVT()
+		require.NoError(t, err)
+		require.Empty(t, ask(w))
+	}
+	for _, change := range []func(*protocol.Lookup){
+		func(w *protocol.Lookup) { w.Signature = nil },
+		func(w *protocol.Lookup) { w.Query = append(bytes.Clone(w.Query), 0x88, 0x01, 42) },
+		func(w *protocol.Lookup) { w.Origin = q.local.direct },
+		func(w *protocol.Lookup) { w.Visited = hop.id[:] },
+		func(w *protocol.Lookup) { w.Visited = appendPath(nil, []PeerID{origin.id, hop.id, hop.id}) },
+		func(w *protocol.Lookup) {
+			w.Origin = hop.localIntroduction(hop.policy.Load()).wire.forward
+			w.Visited = hop.id[:]
 		},
 	} {
-		modified := q
-		change(&modified)
-		require.Empty(t, ask(modified))
+		w := *q.wire
+		change(&w)
+		require.Empty(t, ask(w))
 	}
 	for _, duration := range []time.Duration{-time.Second, 2*lookupLifetime - introductionRefreshLead} {
+		var target protocol.Query
+		require.NoError(t, target.UnmarshalVT(q.wire.Query))
+		target.Expires = time.Now().Add(duration).UnixNano()
 		stale := q
-		stale.Expires = time.Now().Add(duration).UnixNano()
-		stale.Signature, err = pki.SignLookup(origin.cred.Load().Node.PrivateKey.(crypto.Signer), stale.digest(origin.clusterFingerprint, record))
+		w := *q.wire
+		stale.wire = &w
+		w.Query, err = target.MarshalVT()
 		require.NoError(t, err)
-		require.Empty(t, ask(stale))
+		w.Signature, err = pki.SignLookup(origin.cred.Load().Node.PrivateKey.(crypto.Signer), stale.digest(origin.clusterFingerprint, record))
+		require.NoError(t, err)
+		require.Empty(t, ask(w))
 	}
-	require.NotEmpty(t, ask(q))
-	q.Budget /= 2
-	require.Empty(t, ask(q))
+	require.NotEmpty(t, ask(*q.wire))
+	q.wire.BudgetNanos /= 2
+	require.Empty(t, ask(*q.wire))
+}
+
+func TestForwardedLookupPreservesSignedFields(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp", "tcp", "tcp", "tcp")
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+		f.opts[i].DialTimeout = 3 * time.Second
+	}
+	// The first relay fans out to a second relay and a dead end.
+	f.startDiscovery(1, 2, 3, -1, 1)
+	origin, relay, target := f.nodes[0], f.nodes[1], f.nodes[3]
+	s := origin.preferredSession(relay.ID(), true)
+	require.NotNil(t, s)
+	cred := origin.cred.Load()
+	intro := origin.localIntroduction(origin.policy.Load())
+	intro.Expires = intro.Expires.Add(time.Second)
+	body, err := intro.marshalBody()
+	require.NoError(t, err)
+	// Leading unknown fields would change position on re-encoding.
+	unknown := []byte{0x88, 0x01, 42}
+	intro.record, err = pki.SignObject(origin.Cluster().Network(), "introduction", append(bytes.Clone(unknown), body...), cred.cmsSigner)
+	require.NoError(t, err)
+	intro.wire, err = origin.introductionEncodings(cms.Object{DER: intro.record}, cred)
+	require.NoError(t, err)
+	q, err := origin.newQuery(&intro, query{Target: &target.id})
+	require.NoError(t, err)
+	q.wire.Query = append(bytes.Clone(unknown), q.wire.Query...)
+	q.wire.Signature, err = pki.SignLookup(cred.cmsSigner.PrivateKey.(crypto.Signer), q.digest(origin.clusterFingerprint, intro.record))
+	require.NoError(t, err)
+	q.wire.Origin = intro.wire.forSession(s)
+	q.wire.BudgetNanos = int64(2 * time.Second)
+	response, err := s.request(t.Context(), protocol.Op_LOOKUP, q.wire, protocol.MaxControlFrame)
+	require.NoError(t, err)
+	var reply protocol.LookupReply
+	require.NoError(t, reply.UnmarshalVT(response))
+	record, err := s.restoreIntroduction(reply.Record)
+	require.NoError(t, err)
+	id, _, ok := origin.learnIntroduction(t.Context(), record, &q)
+	require.True(t, ok)
+	require.Equal(t, target.id, id)
+	target.mu.Lock()
+	cached := target.introductions.byPeer[origin.id]
+	target.mu.Unlock()
+	require.Equal(t, intro.record, cached.record)
 }
