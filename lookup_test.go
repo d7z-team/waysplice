@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"testing"
@@ -63,7 +64,7 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	s := forwarder.preferredSession(requester, false)
 	require.NotNil(t, s)
 	intro := x.localIntroduction(x.policy.Load())
-	q, err := x.newQuery(&intro, netip.Addr{}, &owner.id, false)
+	q, err := x.newQuery(&intro, query{Target: &owner.id})
 	require.NoError(t, err)
 	q.Budget = forwarder.o.DialTimeout
 	q.Origin = q.local.direct
@@ -158,13 +159,13 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 	f.opts[1].Transport.AdvertiseEndpoints = []Endpoint{additional, static[0]}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-	_, ok := a.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok := a.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
 	require.True(t, ok)
 	a.mu.Lock()
 	eps := a.endpointsLocked(b.id)
 	a.mu.Unlock()
 	require.Equal(t, []Endpoint{static[1], static[0], additional}, eps)
-	a.punch(b.id)
+	a.punch(b.id, eps)
 	for _, ep := range []Endpoint{static[0], additional} {
 		require.Equal(t, 1, f.sockets[0].count(ep.Address))
 	}
@@ -179,9 +180,10 @@ func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
 		t.Helper()
 		intro := peer.localIntroduction(peer.policy.Load()).introduction
 		intro.Endpoints = []Endpoint{ep}
+		intro.Expires = time.Now().Add(introductionLifetime).UTC()
 		record, err := peer.signIntroduction(intro, peer.cred.Load().cmsSigner)
 		require.NoError(t, err)
-		_, accepted := n.learnIntroduction(t.Context(), record, nil)
+		_, _, accepted := n.learnIntroduction(t.Context(), record, nil)
 		require.True(t, accepted)
 	}
 	require.NoError(t, n.SetPeerPathPolicy(a.id, RelayOnly))
@@ -260,7 +262,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	intro.Expires = intro.Expires.Add(-time.Second)
 	older, err := h.signIntroduction(intro.introduction, h.cred.Load().cmsSigner)
 	require.NoError(t, err)
-	_, accepted := relay.learnIntroduction(t.Context(), older, nil)
+	_, _, accepted := relay.learnIntroduction(t.Context(), older, nil)
 	require.True(t, accepted)
 
 	// An offline H can only be discovered from the relay's cached signature.
@@ -295,9 +297,9 @@ func TestNATObservationExpiry(t *testing.T) {
 	reporter := f.cfg.Members[1].ID
 	live := observer{reporter, true}
 	mapping := netip.MustParseAddrPort("[2001:db8::1]:45001")
-	n.observations[live] = observation{mapping, time.Now().Add(time.Minute)}
+	n.observations[live] = observation{endpoint: mapping, expires: time.Now().Add(time.Minute)}
 	stale := observer{reporter, false}
-	expired := observation{netip.MustParseAddrPort("192.0.2.2:45002"), time.Now().Add(-time.Second)}
+	expired := observation{endpoint: netip.MustParseAddrPort("192.0.2.2:45002"), expires: time.Now().Add(-time.Second)}
 	n.observations[stale] = expired
 
 	endpoints, _, err := n.introductionEndpoints(n.policy.Load(), true)
@@ -358,6 +360,51 @@ func TestAdvertRetainsUsableNATMapping(t *testing.T) {
 	matches, err = observer.RefreshIP(t.Context(), route.Addr().Next())
 	require.NoError(t, err)
 	require.Equal(t, []Endpoint{configured}, matches[0].Endpoints)
+}
+
+func TestNATObservationOrder(t *testing.T) {
+	f := newFixture(t, "udp", "udp", "udp")
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+	}
+	f.opts[0].Transport.AllowAdvertiseEndpoint = func(c EndpointCandidate) bool {
+		return c.Source == EndpointFromObservation && c.Endpoint.Address.Addr().Is6()
+	}
+	f.start()
+	n, b, c := f.nodes[0], f.nodes[1], f.nodes[2]
+	require.NoError(t, n.ConnectPeerID(t.Context(), b.id))
+	require.NoError(t, n.ConnectPeerID(t.Context(), c.id))
+	older, other := waitForSession(t, n, b.id), waitForSession(t, n, c.id)
+	_, err := b.ConnectEndpoint(t.Context(), f.cfg.Members[0].Endpoints[0])
+	require.NoError(t, err)
+	var newer *session
+	require.Eventually(t, func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for _, path := range n.peers[b.id].sessions {
+			if path != older {
+				newer = path
+				return true
+			}
+		}
+		return false
+	}, time.Second, time.Millisecond)
+
+	first := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:45001")}
+	second := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::2]:45002")}
+	current := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::3]:45003")}
+	n.receiveAdvert(older, advert{Observed: first.Address})
+	n.receiveAdvert(other, advert{Observed: second.Address})
+	n.receiveAdvert(newer, advert{Observed: current.Address})
+	intro := n.localIntroduction(n.policy.Load())
+	require.Equal(t, []Endpoint{current, second}, intro.Endpoints)
+	n.receiveAdvert(older, advert{Observed: first.Address})
+	n.receiveAdvert(other, advert{Observed: second.Address})
+	require.Equal(t, intro.record, n.localIntroduction(n.policy.Load()).record)
+	newer.close()
+	require.Eventually(t, func() bool {
+		return slices.Equal(n.localIntroduction(n.policy.Load()).Endpoints, []Endpoint{second, current})
+	}, time.Second, time.Millisecond)
 }
 
 func TestDownstreamDiscoveryAcrossBranches(t *testing.T) {
@@ -457,7 +504,7 @@ func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	intro.RoutedPrefixes = []netip.Prefix{wide}
 	validSignature, err := g.signIntroduction(intro, g.cred.Load().cmsSigner)
 	require.NoError(t, err)
-	_, accepted := a.learnIntroduction(t.Context(), validSignature, &query{IP: netip.MustParseAddr("172.30.8.1")})
+	_, _, accepted := a.learnIntroduction(t.Context(), validSignature, &query{IP: netip.MustParseAddr("172.30.8.1")})
 	require.False(t, accepted)
 	require.NoError(t, a.ConnectPeer(t.Context(), f.ips[1]))
 	got, err := a.ResolveIP(t.Context(), netip.MustParseAddr("172.30.9.1"))
@@ -697,7 +744,7 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	leg := owner.preferredSession(hop.ID(), true)
 	require.NotNil(t, leg)
 	intro := origin.localIntroduction(origin.policy.Load())
-	q, err := origin.newQuery(&intro, owner.Addresses().IPv4, nil, false)
+	q, err := origin.newQuery(&intro, query{IP: owner.Addresses().IPv4})
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
 	q.Budget = time.Second

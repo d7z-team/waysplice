@@ -131,6 +131,24 @@ func TestChaosStalledSubmissionFailover(t *testing.T) {
 		read(secondReader, 4)
 		require.EqualValues(t, 5, port.Stats().SentPackets)
 		require.Empty(t, port.stalled)
+
+		// If only the data stream stalls, Ping stays healthy. The timed-out
+		// submission must not be replayed or discard the rest of the queue.
+		require.True(t, a.pingSession(second, a.o.DialTimeout))
+		send(6, 7, 8, 9)
+		require.Equal(t, 3, port.Stats().Queued)
+		require.True(t, a.pingSession(first, a.o.DialTimeout))
+		advanceProbes(a.o.DialTimeout)
+		require.Same(t, second, a.preferredSession(b.id, false))
+		read(secondReader, 7)
+		read(secondReader, 8)
+		read(secondReader, 9)
+		require.EqualValues(t, 1, port.Stats().RejectedOutbound)
+		require.True(t, a.pingSession(first, a.o.DialTimeout))
+		next, ok = a.PreferredPath(b.id)
+		require.True(t, ok)
+		require.Equal(t, "failover", next.SwitchReason)
+		require.Equal(t, time.Now(), next.LastSwitch)
 	})
 }
 

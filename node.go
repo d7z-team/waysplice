@@ -76,6 +76,7 @@ type Node struct {
 	introductions          introductionIndex
 	attempts               map[PeerID]*peerAttempt
 	directDials            map[endpointDialKey]*endpointAttempt
+	rendezvousCalls        map[PeerID]*rendezvousCall
 	observations           map[observer]observation
 	deniedUDP              map[netip.AddrPort]deniedEndpoint
 	resolutions            map[netip.Addr]*ipResolution
@@ -185,6 +186,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		firewall:          filter,
 		attempts:          make(map[PeerID]*peerAttempt),
 		directDials:       make(map[endpointDialKey]*endpointAttempt),
+		rendezvousCalls:   make(map[PeerID]*rendezvousCall),
 		deniedUDP:         make(map[netip.AddrPort]deniedEndpoint),
 		shaper:            fairShaper{weights: o.RelayWeights},
 		relay:             RelayStatus{InboundCircuits: make(map[PeerID]int)},

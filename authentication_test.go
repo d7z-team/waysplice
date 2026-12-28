@@ -27,53 +27,56 @@ import (
 )
 
 func TestIntroductionAfterSignerReload(t *testing.T) {
-	f := newFixture(t, "", "")
-	f.start()
-	sender, receiver := f.nodes[0], f.nodes[1]
-	original := sender.cred.Load()
-	to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
-	from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
-	first := sender.advert(to)
-	require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
-	restored, err := from.restoreIntroduction(first.Record)
-	require.NoError(t, err)
-	initial := sender.localIntroduction(sender.policy.Load())
-	require.Equal(t, initial.record, restored)
-	receiver.receiveAdvert(from, first)
-	ack := receiver.advert(from)
-	require.Equal(t, initial.Expires.UnixNano(), ack.Seen)
+	// Multiple reloads can share one clock tick. Each new record needs a distinct acknowledgement.
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.start()
+		sender, receiver := f.nodes[0], f.nodes[1]
+		original := sender.cred.Load()
+		to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
+		from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
+		first := sender.advert(to)
+		require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
+		restored, err := from.restoreIntroduction(first.Record)
+		require.NoError(t, err)
+		initial := sender.localIntroduction(sender.policy.Load())
+		require.Equal(t, initial.record, restored)
+		receiver.receiveAdvert(from, first)
+		ack := receiver.advert(from)
+		require.Equal(t, initial.Expires.UnixNano(), ack.Seen)
 
-	set := f.opts[0].Auth.Certificates
-	reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
-	for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
-		to.acknowledgedIntro.Store(ack.Seen)
-		ad := sender.advert(to)
-		require.Empty(t, ad.Record)
-		require.NoError(t, sender.ReloadCertificates(t.Context(), next))
-		ad = sender.advert(to)
-		require.True(t, bytes.Contains(ad.Record, next.Node.Certificate[0]))
-		require.True(t, bytes.Contains(ad.Record, next.Grant[0]))
-		require.False(t, bytes.Contains(ad.Record, f.ca.Raw))
-		record, err := from.restoreIntroduction(ad.Record)
+		set := f.opts[0].Auth.Certificates
+		reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
+		for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
+			to.acknowledgedIntro.Store(ack.Seen)
+			ad := sender.advert(to)
+			require.Empty(t, ad.Record)
+			require.NoError(t, sender.ReloadCertificates(t.Context(), next))
+			ad = sender.advert(to)
+			require.True(t, bytes.Contains(ad.Record, next.Node.Certificate[0]))
+			require.True(t, bytes.Contains(ad.Record, next.Grant[0]))
+			require.False(t, bytes.Contains(ad.Record, f.ca.Raw))
+			record, err := from.restoreIntroduction(ad.Record)
+			require.NoError(t, err)
+			local := sender.localIntroduction(sender.policy.Load())
+			require.Equal(t, local.record, record)
+			peer, _, ok := receiver.learnIntroduction(t.Context(), record, nil)
+			require.True(t, ok)
+			require.Equal(t, sender.id, peer)
+			ack = receiver.advert(from)
+			require.Equal(t, local.Expires.UnixNano(), ack.Seen)
+			wrong, err := from.restoreIntroduction(local.wire.direct)
+			require.NoError(t, err)
+			_, _, accepted := receiver.learnIntroduction(t.Context(), wrong, nil)
+			require.False(t, accepted)
+		}
+		require.NoError(t, sender.ReloadCertificates(t.Context(), set))
+		again := sender.advert(to)
+		require.False(t, bytes.Contains(again.Record, set.Grant[0]))
+		record, err := from.restoreIntroduction(again.Record)
 		require.NoError(t, err)
-		local := sender.localIntroduction(sender.policy.Load())
-		require.Equal(t, local.record, record)
-		peer, ok := receiver.learnIntroduction(t.Context(), record, nil)
-		require.True(t, ok)
-		require.Equal(t, sender.id, peer)
-		ack = receiver.advert(from)
-		require.Equal(t, local.Expires.UnixNano(), ack.Seen)
-		wrong, err := from.restoreIntroduction(local.wire.direct)
-		require.NoError(t, err)
-		_, accepted := receiver.learnIntroduction(t.Context(), wrong, nil)
-		require.False(t, accepted)
-	}
-	require.NoError(t, sender.ReloadCertificates(t.Context(), set))
-	again := sender.advert(to)
-	require.False(t, bytes.Contains(again.Record, set.Grant[0]))
-	record, err := from.restoreIntroduction(again.Record)
-	require.NoError(t, err)
-	require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, record)
+		require.Equal(t, sender.localIntroduction(sender.policy.Load()).record, record)
+	})
 }
 
 // Model an outgoing handshake after TLS has authenticated the remote node.

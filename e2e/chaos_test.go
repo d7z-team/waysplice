@@ -399,6 +399,7 @@ func TestChaosCanaryAfterNATRebind(t *testing.T) {
 	l.connect(mobile, observer, "udp")
 	l.connect(fixed, observer, "udp")
 	require.NoError(t, fixed.node.SetPeerPathPolicy(mobile.node.ID(), waysplice.RelayOnly))
+	require.NoError(t, mobile.node.SetPeerPathPolicy(fixed.node.ID(), waysplice.RelayOnly))
 	l.connect(fixed, mobile, "relay")
 	mobileStack := l.business(mobile)
 	c, d := tcpPair(t, l.business(fixed), mobileStack, mobile.ip.String(), ipv4.ProtocolNumber)
@@ -428,6 +429,7 @@ func TestChaosCanaryAfterNATRebind(t *testing.T) {
 	g.bindings[0].port++
 	g.install(t, l.net)
 	next := netip.AddrPortFrom(g.public.Addr(), g.bindings[0].port)
+	require.NoError(t, mobile.node.SetPeerPathPolicy(fixed.node.ID(), waysplice.Auto))
 	up, down := tcpPair(t, mobileStack, l.business(observer), observer.ip.String(), ipv4.ProtocolNumber)
 	roundTrip(t, up, down)
 	// The next healthy canary is at least five seconds away.
@@ -444,8 +446,8 @@ func TestChaosCanaryAfterNATRebind(t *testing.T) {
 	receipt(t, c, d, 1)
 }
 
-func TestChaosRelayTransportRecovery(t *testing.T) {
-	extended(t)
+func relayChain(t *testing.T) (*lab, *host, *host, *host, *host) {
+	t.Helper()
 	l := newLab(t)
 	a := l.host("wan", "192.0.2.1", "", "tcp", true)
 	left := l.host("wan", "192.0.2.2", "", "both", true)
@@ -463,11 +465,103 @@ func TestChaosRelayTransportRecovery(t *testing.T) {
 	l.start()
 	l.connect(a, left, "tcp")
 	l.connect(b, right, "tcp")
+	waitPath(t, right, b, "tcp")
+	return l, a, left, right, b
+}
+
+func TestChaosRelayInteriorUpgrade(t *testing.T) {
+	extended(t)
+	l, a, left, right, b := relayChain(t)
+	links := l.top.Members[right.index].Endpoints
+	require.NoError(t, left.node.ConnectPeerEndpoint(t.Context(), right.node.ID(), links[1]))
+	waitPath(t, right, left, "tcp")
+	initial := l.connect(a, b, "relay")
+	require.Len(t, initial.Circuit, 4)
+	client, server := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+	require.Eventually(t, func() bool {
+		p, ok := b.node.PreferredPath(a.node.ID())
+		return ok && p.RTT > 0
+	}, 2*time.Second, 20*time.Millisecond)
+
+	// The first hops at both endpoints stay on TCP throughout the upgrade.
+	from, to := l.top.Members[left.index].Endpoints[0].Address.Addr(), links[0].Address.Addr()
+	var tcp, udp atomic.Int64
+	l.net.disturb(func(d datagram) disturbance {
+		if d.from.Addr() == from && d.to.Addr() == to || d.from.Addr() == to && d.to.Addr() == from {
+			if d.protocol == 6 {
+				if d.size >= 1000 {
+					tcp.Add(1)
+				}
+				return disturbance{delay: 25 * time.Millisecond}
+			}
+			if d.protocol == 17 && d.size >= 1000 {
+				udp.Add(1)
+			}
+		}
+		return disturbance{}
+	})
+	require.NoError(t, left.node.ConnectPeerEndpoint(t.Context(), right.node.ID(), links[0]))
+	waitPath(t, left, right, "udp")
+	waitPath(t, right, left, "udp")
+	receipt(t, client, server, 1)
+	require.Positive(t, tcp.Load())
+	require.Eventually(t, func() bool {
+		p, ok := a.node.PreferredPath(b.node.ID())
+		return ok && p.SwitchReason == "quality" && slices.Equal(p.Circuit, initial.Circuit) &&
+			left.node.RelayStatus().TransitCircuits == 1 && right.node.RelayStatus().TransitCircuits == 1
+	}, 12*time.Second, 25*time.Millisecond)
+	tcp.Store(0)
+	udp.Store(0)
+	receipt(t, client, server, 2)
+	receipt(t, server, client, 3)
+	require.Positive(t, udp.Load())
+	require.Zero(t, tcp.Load())
+}
+
+func TestChaosRelayAlternative(t *testing.T) {
+	extended(t)
+	l := newLab(t)
+	a := l.host("wan", "192.0.2.1", "", "udp", true)
+	old := l.host("wan", "192.0.2.2", "", "udp", true)
+	next := l.host("wan", "192.0.2.3", "", "udp", true)
+	b := l.host("wan", "192.0.2.4", "", "udp", true)
+	l.top.Automatic = true
+	l.top.Members[old.index].Transit = true
+	l.top.Members[next.index].Transit = true
+	a.options.PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{b.ip: waysplice.RelayOnly}
+	b.options.PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{a.ip: waysplice.RelayOnly}
+	slow := l.top.Members[old.index].Endpoints[0].Address
+	l.net.disturb(func(d datagram) disturbance {
+		if d.from == slow || d.to == slow {
+			return disturbance{delay: 10 * time.Millisecond}
+		}
+		return disturbance{}
+	})
+	l.start()
+	l.connect(a, old, "udp")
+	l.connect(b, old, "udp")
+	require.Equal(t, old.node.ID(), l.connect(a, b, "relay").Circuit[1])
+	client, server := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+	l.connect(a, next, "udp")
+	l.connect(b, next, "udp")
+	require.Eventually(t, func() bool {
+		p, ok := a.node.PreferredPath(b.node.ID())
+		return ok && p.SwitchReason == "quality" && len(p.Circuit) == 3 && p.Circuit[1] == next.node.ID() &&
+			old.node.RelayStatus().TransitCircuits == 0
+	}, 12*time.Second, 25*time.Millisecond)
+	receipt(t, client, server, 1)
+	require.Equal(t, 1, next.node.RelayStatus().TransitCircuits)
+}
+
+func TestChaosRelayTransportRecovery(t *testing.T) {
+	extended(t)
+	l, a, left, right, b := relayChain(t)
 	l.connect(left, right, "udp")
 	links := l.top.Members[right.index].Endpoints
 	require.NoError(t, left.node.ConnectPeerEndpoint(t.Context(), right.node.ID(), links[1]))
 	waitPath(t, right, left, "udp")
-	waitPath(t, right, b, "tcp")
 	initial := l.connect(a, b, "relay")
 	require.Len(t, initial.Circuit, 4)
 	client, server := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)

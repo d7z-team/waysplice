@@ -1,0 +1,241 @@
+package waysplice
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+)
+
+const directRetryDelay = 30 * time.Second
+
+func (paths *peerPaths) endpointsChanged(now time.Time) {
+	paths.lastPathChange = now
+	paths.directRetryAfter = time.Time{}
+	paths.nextEndpoint = 0
+}
+
+func (n *Node) endpointsLocked(peer PeerID) []Endpoint {
+	var learned []Endpoint
+	if a := n.introductions.byPeer[peer]; time.Now().Before(a.authorizedUntil) {
+		learned = a.Endpoints
+	}
+	return n.contactEndpoints(peer, learned)
+}
+
+func (n *Node) contactEndpoints(peer PeerID, learned []Endpoint) []Endpoint {
+	eps := slices.Concat(n.policy.Load().members[peer].Endpoints, learned)
+	seen := make(map[Endpoint]bool, len(eps))
+	return slices.DeleteFunc(eps, func(ep Endpoint) bool {
+		if seen[ep] {
+			return true
+		}
+		seen[ep] = true
+		return false
+	})
+}
+
+// Prefer UDP, then a different transport and address family. Preserve the
+// relative order of the remaining candidates.
+func prioritizeDialCandidates(eps []Endpoint) {
+	if len(eps) < 2 {
+		return
+	}
+	if first := slices.IndexFunc(eps, func(ep Endpoint) bool { return ep.Network == "udp" }); first > 0 {
+		ep := eps[first]
+		copy(eps[1:], eps[:first])
+		eps[0] = ep
+	}
+	backup, best := 1, 0
+	for i, ep := range eps[1:] {
+		score := 0
+		if ep.Network != eps[0].Network {
+			score += 2
+		}
+		if ep.Address.Addr().Is6() != eps[0].Address.Addr().Is6() {
+			score++
+		}
+		if score > best {
+			backup, best = i+1, score
+		}
+	}
+	ep := eps[backup]
+	copy(eps[2:], eps[1:backup])
+	eps[1] = ep
+}
+
+// EndpointDialNeeded reports whether to redial a configured physical contact.
+// Pass the last identity authenticated at that address. Existing outgoing paths
+// in the same family and transport take precedence when all slots are in use.
+func (n *Node) EndpointDialNeeded(peer PeerID, ep Endpoint) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	matched, outgoing := n.directEndpointLocked(peer, ep, true)
+	return matched == nil && outgoing < maxDirectPerFamily
+}
+
+// directEndpointLocked returns a reusable connection, or the number of usable
+// outgoing alternatives in the same transport and address family.
+func (n *Node) directEndpointLocked(peer PeerID, ep Endpoint, outgoingOnly bool) (*session, int) {
+	match := func(paths *peerPaths) (*session, int) {
+		outgoing := 0
+		for _, s := range paths.sessions {
+			if s.kind != ep.Network || s.closed.Load() || !n.sessionAllowedLocked(s) {
+				continue
+			}
+			remote := s.contactEndpoint()
+			// A physical endpoint dial authenticates a server. An inbound QUIC
+			// path authenticated the remote client and can serve a known peer.
+			if remote == ep.Address && (s.outgoing || !outgoingOnly && s.q != nil) {
+				return s, 0
+			}
+			if s.outgoing && remote.Addr().BitLen() == ep.Address.Addr().BitLen() {
+				outgoing++
+			}
+		}
+		return nil, outgoing
+	}
+	if peer != (PeerID{}) {
+		if paths := n.peers[peer]; paths != nil {
+			return match(paths)
+		}
+	} else {
+		for _, paths := range n.peers {
+			if s, _ := match(paths); s != nil {
+				return s, 0
+			}
+		}
+	}
+	return nil, 0
+}
+
+// A healthy inbound TCP connection covers the sole listener at that IP.
+// Multiple listeners in a family can represent distinct paths.
+func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) []Endpoint {
+	listeners := make(map[int]int)
+	for _, ep := range eps {
+		if ep.Network == "tcp" {
+			listeners[ep.Address.Addr().BitLen()]++
+		}
+	}
+	var candidates []Endpoint
+	for _, ep := range eps {
+		ip := ep.Address.Addr()
+		if ep.Network == "udp" && n.transports[ip.Is6()] == nil {
+			continue
+		}
+		matched, outgoing := n.directEndpointLocked(peer, ep, false)
+		if matched != nil || !failed && outgoing >= maxDirectPerFamily {
+			continue
+		}
+		if ep.Network == "tcp" && listeners[ip.BitLen()] == 1 && slices.ContainsFunc(n.peers[peer].sessions, func(s *session) bool {
+			return s.kind == "tcp" && !s.outgoing && s.endpoint.Addr() == ip &&
+				s.failures == 0 && !s.closed.Load() && n.sessionAllowedLocked(s)
+		}) {
+			continue
+		}
+		candidates = append(candidates, ep)
+	}
+	return candidates
+}
+
+func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
+	n.mu.Lock()
+	paths := n.peers[peer]
+	now := time.Now()
+	if paths == nil || !n.peerPathModeLocked(peer).allowsDirect() {
+		n.mu.Unlock()
+		return
+	}
+	recovering := paths.cancelRecovery != nil
+	cooling := !recovering && now.Before(paths.directRetryAfter)
+	if reverse && (recovering || slices.ContainsFunc(paths.sessions, func(s *session) bool {
+		return s.q != nil && s.failures == 0 && !s.closed.Load() && n.sessionAllowedLocked(s)
+	})) {
+		n.mu.Unlock()
+		return
+	}
+	direct := n.preferredSessionLocked(paths, true, nil)
+	failed := direct != nil && direct.failures > 0
+	known := now.Before(n.introductions.byPeer[peer].authorizedUntil)
+	eps := n.endpointsLocked(peer)
+	candidates := n.probeCandidatesLocked(peer, eps, failed)
+	start := paths.nextEndpoint
+	n.mu.Unlock()
+
+	for i := range candidates {
+		index := (start + i) % len(candidates)
+		// Denied candidates can leave the last actual failure short of the end.
+		if index == 0 && cooling {
+			return
+		}
+		ep := candidates[index]
+		if reverse && ep.Network != "udp" {
+			continue
+		}
+		_, err := n.dialEndpoint(ctx, peer, ep, false)
+		if err == errOutboundEndpointDenied {
+			continue
+		}
+		if err == nil || errors.Is(err, ErrPathPolicy) || ctx.Err() != nil {
+			return
+		}
+		if !reverse && ep.Network == "udp" && n.retryUDPAfterRendezvous(ctx, peer, ep, eps) {
+			return
+		}
+		n.mu.Lock()
+		if !recovering && ctx.Err() == nil && !paths.lastPathChange.After(now) {
+			paths.nextEndpoint = (index + 1) % len(candidates)
+			if !reverse || len(candidates) == 1 {
+				paths.directRetryAfter = time.Now().Add(directRetryDelay)
+			}
+		}
+		n.mu.Unlock()
+		return
+	}
+	if reverse {
+		return
+	}
+	if recovering && failed {
+		ep := Endpoint{direct.kind, direct.contactEndpoint()}
+		if direct.q != nil {
+			n.retryUDPAfterRendezvous(ctx, peer, ep, eps)
+		} else if direct.outgoing {
+			_, _ = n.dialEndpoint(ctx, peer, ep, false)
+		}
+	} else if direct == nil && len(candidates) == 0 && (!known || recovering) {
+		_, _ = n.dialDirect(ctx, peer)
+	}
+}
+
+// Prefer a newly learned NAT mapping. The failed endpoint may also work once
+// both peers have opened their UDP filters.
+func (n *Node) retryUDPAfterRendezvous(ctx context.Context, peer PeerID, failed Endpoint, previous []Endpoint) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	round := n.rendezvous(ctx, peer)
+	var retry Endpoint
+	n.mu.Lock()
+	if paths := n.peers[peer]; paths != nil && paths.cancelRecovery != nil {
+		retry = failed
+	}
+	n.mu.Unlock()
+	for _, ep := range round.endpoints {
+		if n.outboundUDP(ep) == nil {
+			continue
+		}
+		if !slices.Contains(previous, ep) {
+			retry = ep
+			break
+		}
+		if ep == failed {
+			retry = ep
+		}
+	}
+	if !retry.Valid() {
+		return false
+	}
+	_, err := n.dialEndpoint(ctx, peer, retry, false)
+	return err == nil
+}

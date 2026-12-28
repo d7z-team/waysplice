@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-// A peer dial wakes waiters on registration and on completion. Node.mu guards both fields.
+// Node.mu guards the attempt. Registration and completion both wake waiters.
 type peerAttempt struct {
 	changed chan struct{}
+	cancel  context.CancelFunc
 	err     error
 }
 
@@ -153,16 +154,23 @@ func (n *Node) startDialLocked(peer PeerID, reserved chan struct{}) *peerAttempt
 		}
 		return a
 	}
-	a := &peerAttempt{changed: make(chan struct{})}
+	ctx, cancel := context.WithCancel(n.ctx)
+	endpoints := n.introductions.byPeer[peer].Endpoints
+	a := &peerAttempt{changed: make(chan struct{}), cancel: cancel}
 	n.attempts[peer] = a
 	n.wg.Go(func() {
-		err := n.establishPath(peer)
+		defer cancel()
+		err := n.establishPath(ctx, peer)
 		n.mu.Lock()
 		defer n.mu.Unlock()
+		// A registered path can be withdrawn before the shared dial returns.
+		if ctx.Err() != nil && n.ctx.Err() == nil {
+			err = nil
+		}
 		a.err = err
 		if err != nil && n.preferredSessionLocked(n.peers[peer], false, nil) == nil {
 			n.lastConnectError = err.Error()
-			if n.policy.Load().automatic {
+			if n.policy.Load().automatic && slices.Equal(endpoints, n.introductions.byPeer[peer].Endpoints) {
 				n.introductions.setRetry(peer, time.Now().Add(n.o.DialTimeout))
 			}
 		}
@@ -176,146 +184,153 @@ func (n *Node) startDialLocked(peer PeerID, reserved chan struct{}) *peerAttempt
 	return a
 }
 
-func (n *Node) establishPath(peer PeerID) error {
-	n.mu.Lock()
-	mode := n.peerPathModeLocked(peer)
-	n.mu.Unlock()
-	var directErr, relayErr error
-	if mode.allowsDirect() {
-		_, directErr = n.dialDirect(n.ctx, peer)
-		if directErr == nil {
-			return nil
-		}
-		n.mu.Lock()
-		mode = n.peerPathModeLocked(peer)
-		connected := n.preferredSessionLocked(n.peers[peer], false, nil) != nil
-		n.mu.Unlock()
-		if connected {
-			return nil
-		}
-	}
+func (n *Node) establishPath(ctx context.Context, peer PeerID) error {
+	_, mode := n.PeerPathPolicy(peer)
 	if mode == Blocked {
 		return ErrPathPolicy
 	}
-	if mode.allowsRelay() {
-		relayErr = n.dialRelay(n.ctx, peer, maxCircuitAttempts)
-		if relayErr == nil || n.preferredSession(peer, false) != nil {
-			return nil
+	if !mode.allowsDirect() {
+		if err := n.dialRelay(ctx, peer, maxCircuitAttempts); err != nil {
+			return errors.Join(ErrPeerUnavailable, err)
 		}
+		return nil
+	}
+
+	// A failed relay search must still leave the direct candidates a chance.
+	direct := make(chan error, 1)
+	go func() {
+		_, err := n.dialDirect(ctx, peer)
+		direct <- err
+	}()
+	timer := time.NewTimer(n.o.DialTimeout)
+	defer timer.Stop()
+	var directErr, relayErr error
+	select {
+	case directErr = <-direct:
+		direct = nil
+	case <-timer.C:
+	}
+	_, mode = n.PeerPathPolicy(peer)
+	if ctx.Err() == nil && mode.allowsRelay() && n.preferredSession(peer, false) == nil {
+		relayErr = n.dialRelay(ctx, peer, maxCircuitAttempts)
+	}
+	if direct != nil {
+		directErr = <-direct
+	}
+	if directErr == nil || n.preferredSession(peer, false) != nil {
+		return nil
+	}
+	if mode == Blocked {
+		return ErrPathPolicy
 	}
 	return errors.Join(ErrPeerUnavailable, directErr, relayErr)
 }
 
 func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
-	var last error
-	var round rendezvousResult
-	tried := make(map[Endpoint]bool)
-	for pass := range 2 {
-		if pass == 1 {
-			round = n.rendezvous(ctx, peer)
-		}
-		n.mu.Lock()
-		mode := n.peerPathModeLocked(peer)
-		eps := n.endpointsLocked(peer)
-		n.mu.Unlock()
-		if !mode.allowsDirect() {
-			return nil, ErrPathPolicy
-		}
+	n.mu.Lock()
+	pending := n.endpointsLocked(peer)
+	n.mu.Unlock()
+	prioritizeDialCandidates(pending)
+	punchable := slices.ContainsFunc(pending, func(ep Endpoint) bool {
+		return ep.Network == "udp" && n.transports[ep.Address.Addr().Is6()] != nil
+	})
+	var workers sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
+	defer workers.Wait()
+	defer cancel()
 
-		var udp, tcp []Endpoint
-		for _, e := range eps {
-			// A live rendezvous can open the UDP filters for an earlier candidate.
-			if tried[e] && (e.Network != "udp" || !round.answered) {
-				continue
-			}
-			tried[e] = true
-			if e.Network == "udp" {
-				udp = append(udp, e)
-			} else {
-				tcp = append(tcp, e)
-			}
-		}
-		if len(udp)+len(tcp) > 0 {
-			var s *session
-			s, last = n.dialCandidates(ctx, peer, udp, tcp, round)
-			if s != nil {
-				return s, nil
-			}
-		}
+	type outcome struct {
+		ep          Endpoint
+		path        *session
+		err         error
+		beforePunch bool
+	}
+	results := make(chan outcome, 2)
+	inFlight := 0
+	tried := make(map[Endpoint]bool)
+	var rendezvous <-chan rendezvousResult
+	var round rendezvousResult
+	queries := 0
+	startRendezvous := func() {
+		ch := make(chan rendezvousResult, 1)
+		rendezvous = ch
+		queries++
+		workers.Go(func() { ch <- n.rendezvous(ctx, peer) })
+	}
+	// Leave room for handshake retransmissions after both NAT filters open.
+	timer := time.NewTimer(min(250*time.Millisecond, n.o.DialTimeout/4))
+	defer timer.Stop()
+	slots := 1
+	var last error
+	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if s := n.preferredSession(peer, true); s != nil {
-			return s, nil
+		n.mu.Lock()
+		path := n.preferredSessionLocked(n.peers[peer], true, nil)
+		mode := n.peerPathModeLocked(peer)
+		n.mu.Unlock()
+		if path != nil && (inFlight == 0 || path.outgoing) {
+			return path, nil
 		}
-	}
-	return nil, errors.Join(ErrPeerUnavailable, last)
-}
-
-// Each transport tries its endpoints in order. Start TCP when UDP exhausts its
-// list or when the first UDP handshake is still pending after a short delay.
-func (n *Node) dialCandidates(ctx context.Context, peer PeerID, udp, tcp []Endpoint, round rendezvousResult) (*session, error) {
-	var refresh sync.WaitGroup
-	defer refresh.Wait()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	dial := func(endpoints []Endpoint) (*session, error) {
-		canRefresh := round.answered
-		var last error
-		for _, ep := range endpoints {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			// A Hello can reveal our mapping while the first query or a LAN
-			// dial is in flight. Give the peer one more chance to punch it.
-			if canRefresh && n.needsRendezvousRefresh(peer, ep, round.advertised) {
-				canRefresh = false
-				refresh.Go(func() { n.rendezvous(ctx, peer) })
-			}
-			s, err := n.dialEndpoint(ctx, peer, ep, false)
-			if err != nil {
-				s = n.preferredSession(peer, true)
-			}
-			if s != nil {
-				cancel()
-				return s, nil
-			}
-			last = err
+		if !mode.allowsDirect() {
+			return nil, ErrPathPolicy
 		}
-		return nil, last
-	}
-	if len(udp) == 0 {
-		return dial(tcp)
-	}
-	if len(tcp) == 0 {
-		return dial(udp)
-	}
-
-	udpDone := make(chan struct{})
-	var backup *session
-	var backupErr error
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		timer := time.NewTimer(min(250*time.Millisecond, n.o.DialTimeout/2))
-		defer timer.Stop()
+		if queries == 1 && round.answered && n.needsRendezvousRefresh(peer, round) {
+			startRendezvous()
+		}
+		for path == nil && inFlight < slots && len(pending) > 0 {
+			ep := pending[0]
+			pending = pending[1:]
+			tried[ep] = true
+			inFlight++
+			beforePunch := !round.answered
+			workers.Go(func() {
+				s, err := n.dialEndpoint(ctx, peer, ep, false)
+				results <- outcome{ep, s, err, beforePunch}
+			})
+		}
+		if inFlight == 0 && rendezvous == nil {
+			if queries > 0 {
+				return nil, errors.Join(ErrPeerUnavailable, last)
+			}
+			startRendezvous()
+		}
 		select {
 		case <-ctx.Done():
-			return
-		case <-udpDone:
+			return nil, ctx.Err()
 		case <-timer.C:
+			slots = cap(results)
+			if queries == 0 && punchable {
+				startRendezvous()
+			}
+		case result := <-results:
+			inFlight--
+			if result.path != nil {
+				return result.path, nil
+			}
+			last = result.err
+			if result.ep.Network != "udp" || !result.beforePunch || errors.Is(result.err, ErrPathPolicy) {
+				continue
+			}
+			// The NAT filter can open after QUIC's last retransmission. Give
+			// that endpoint one post-punch attempt, behind fresh candidates.
+			if !round.answered {
+				delete(tried, result.ep)
+			} else if timeout, ok := errors.AsType[net.Error](result.err); ok && timeout.Timeout() && slices.Contains(round.endpoints, result.ep) {
+				pending = append(pending, result.ep)
+			}
+		case reply := <-rendezvous:
+			rendezvous = nil
+			if !reply.answered {
+				continue
+			}
+			round = reply
+			pending = slices.Clone(round.endpoints)
+			prioritizeDialCandidates(pending)
+			pending = slices.DeleteFunc(pending, func(ep Endpoint) bool { return tried[ep] })
 		}
-		backup, backupErr = dial(tcp)
-	})
-	s, err := dial(udp)
-	close(udpDone)
-	wg.Wait()
-	if s != nil {
-		return s, nil
 	}
-	if backup != nil {
-		return backup, nil
-	}
-	return nil, errors.Join(err, backupErr)
 }
 
 func (n *Node) allowOutbound(e Endpoint) bool {
@@ -341,15 +356,15 @@ func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOw
 			n.mu.Unlock()
 			return nil, errors.New("invalid physical endpoint")
 		}
-		if !allowed {
+		if !allowed || !n.endpointAllowedLocked(e.Network, e.Address, false) {
 			n.mu.Unlock()
 			return nil, errOutboundEndpointDenied
 		}
-		if (!byEndpoint && !n.peerPathModeLocked(peer).allowsDirect()) || !n.endpointAllowedLocked(e.Network, e.Address, false) {
+		if !byEndpoint && !n.peerPathModeLocked(peer).allowsDirect() {
 			n.mu.Unlock()
 			return nil, ErrPathPolicy
 		}
-		if s, _ := n.directEndpointLocked(peer, e, byEndpoint); s != nil {
+		if s, _ := n.directEndpointLocked(peer, e, byEndpoint); s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
 			n.mu.Unlock()
 			return s, nil
 		}

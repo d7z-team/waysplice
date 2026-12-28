@@ -175,18 +175,18 @@ func TestInstanceRestartAndSignedIntroductions(t *testing.T) {
 		require.Len(t, rows, 1)
 		return rows[0]
 	}
-	_, ok := client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), record, nil)
 	require.True(t, ok)
 	first := discovered()
 	require.NotEmpty(t, first.Advertised)
 	endpoint := first.Advertised[0]
 	first.Advertised[0] = Endpoint{}
 	require.Equal(t, endpoint, discovered().Advertised[0])
-	_, ok = client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), record, nil)
 	require.True(t, ok)
 	require.Equal(t, first.LastSeen, discovered().LastSeen)
 	require.NoError(t, client.ConnectPeerID(t.Context(), a.id))
-	_, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
 	require.False(t, ok)
 	require.True(t, slices.ContainsFunc(client.InspectIP(a.Addresses().IPv4), func(o IPObservation) bool {
 		return o.Source == "introduction" && o.Instance == b.instance && o.Decision == "instance mismatch"
@@ -198,9 +198,9 @@ func TestInstanceRestartAndSignedIntroductions(t *testing.T) {
 	require.Eventually(t, func() bool { _, ok := client.PreferredPath(a.id); return !ok }, time.Second, time.Millisecond)
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.NoError(t, err)
-	_, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
 	require.True(t, ok)
-	_, ok = client.learnIntroduction(t.Context(), record, nil)
+	_, _, ok = client.learnIntroduction(t.Context(), record, nil)
 	require.False(t, ok)
 	require.Equal(t, b.instance, client.Paths()[0].Instance)
 }
@@ -261,7 +261,7 @@ func TestInspectAddressClaims(t *testing.T) {
 	client, b := f.nodes[0], f.nodes[2]
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.Error(t, err)
-	_, ok := client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), b.localIntroduction(b.policy.Load()).record, nil)
 	require.False(t, ok)
 	for _, ip := range []netip.Addr{addr.IPv4, addr.IPv6} {
 		obs := client.InspectIP(ip)
@@ -359,4 +359,36 @@ func TestConcurrentInstanceAdmission(t *testing.T) {
 	_, err = client.ConnectEndpoint(t.Context(), f.cfg.Members[refused[1]].Endpoints[0])
 	require.NoError(t, err)
 	require.Equal(t, keep.instance, client.Paths()[0].Instance)
+}
+
+func TestChaosRestartWithClockSkew(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
+	f.cfg.Members[3] = f.cfg.Members[2]
+	f.opts[3].Auth.Certificates = f.opts[2].Auth.Certificates
+	f.opts[3].Transport.HideEndpoints = true
+	f.startDiscovery(1, -1, 1)
+	client, hub, current, previous := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+	old := previous.localIntroduction(previous.policy.Load()).introduction
+	old.Expires = old.Expires.Add(4 * time.Second)
+	record, err := previous.signIntroduction(old, previous.cred.Load().cmsSigner)
+	require.NoError(t, err)
+	require.NoError(t, previous.Close())
+	_, _, ok := client.learnIntroduction(t.Context(), record, nil)
+	require.True(t, ok)
+
+	round := client.rendezvous(t.Context(), current.id)
+	require.True(t, round.answered)
+	require.Contains(t, round.endpoints, f.cfg.Members[2].Endpoints[0])
+	client.mu.Lock()
+	cached := client.introductions.byPeer[current.id]
+	client.mu.Unlock()
+	require.Equal(t, old.Instance, cached.Instance)
+	require.Empty(t, cached.Endpoints)
+
+	require.NoError(t, client.ConnectPeerID(t.Context(), current.id))
+	require.Equal(t, current.instance, waitForSession(t, client, current.id).instance)
+	_, _, accepted := client.learnIntroduction(t.Context(), record, nil)
+	require.False(t, accepted)
+	require.NoError(t, hub.Close())
+	require.Equal(t, current.instance, waitForSession(t, client, current.id).instance)
 }

@@ -17,12 +17,16 @@ type peerPaths struct {
 	lastSwitch         time.Time
 	switchReason       string
 	cancelRecovery     context.CancelFunc
-	replacement        relayReplacement
+	cancelAlternate    context.CancelFunc
 	lastAlternateProbe time.Time
-	lastPathChange     time.Time
-	nextEndpoint       int
-	nextRelayTrial     time.Time
-	lastTrialHop       PeerID
+
+	lastPathChange   time.Time
+	directRetryAfter time.Time
+	nextEndpoint     int
+
+	replacement    relayReplacement
+	lastRelayTrial time.Time
+	lastTrialHop   PeerID
 }
 
 func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) {
@@ -36,6 +40,7 @@ func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) 
 		paths.lastSwitch, paths.switchReason = now, reason
 	}
 	paths.active = next
+	paths.comparison = pathComparison{}
 }
 
 // Match only sessions of the same transport and direction. An admitted
@@ -49,7 +54,13 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session)
 			continue
 		}
 		previous := old.contactEndpoint()
-		if s.kind == "relay" || s.outgoing && previous == remote {
+		if s.kind == "relay" {
+			return old, nil
+		}
+		if s.outgoing && previous == remote {
+			if old.failures > 0 && paths.cancelRecovery != nil {
+				return nil, old
+			}
 			return old, nil
 		}
 		if previous.Addr().BitLen() != remote.Addr().BitLen() {
@@ -79,17 +90,16 @@ func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failove
 	if replaced != nil {
 		n.removeSessionLocked(replaced)
 	}
-	if previous == nil {
-		paths.active = s
-	} else {
-		paths.selectPath(n.preferredSessionLocked(paths, false, nil), s.registeredAt, "new path")
-	}
+	pair := n.pathCandidatesLocked(paths, false, nil)
+	paths.selectPath(pair.preferred(paths.active), s.registeredAt, "new path")
 	failover = previous != nil && previous.failures > 0 && paths.active == s
-	if paths.cancelRecovery != nil {
+	if paths.cancelRecovery != nil && paths.active != nil && paths.active.failures == 0 {
 		paths.cancelRecovery()
+	}
+	if s.outgoing && s.lease != nil && previous != nil && previous.lease != nil {
 		// Different routes in an explicit topology are independent backups.
-		if failover && s.outgoing && s.lease != nil && previous.lease != nil && s.sharesBinding(previous) &&
-			(n.policy.Load().automatic || slices.Equal(previous.path, s.path)) {
+		recovered := failover && s.sharesBinding(previous) && (n.policy.Load().automatic || slices.Equal(previous.path, s.path))
+		if s.lease.trial || recovered {
 			paths.replacement = relayReplacement{old: previous, next: s}
 		}
 	}
@@ -105,16 +115,25 @@ func (n *Node) removeSessionLocked(s *session) {
 		paths.sessions = slices.Delete(paths.sessions, i, i+1)
 		n.sessionCount--
 		if s.lease == nil && s.closed.Load() {
-			paths.lastPathChange = time.Now()
+			paths.endpointsChanged(time.Now())
+		}
+		if s.q != nil {
+			for _, ipv6 := range []bool{false, true} {
+				key := observer{s.peer, ipv6}
+				if old, ok := n.observations[key]; ok && old.registered.Equal(s.registeredAt) {
+					old.registered = time.Time{}
+					n.observations[key] = old
+				}
+			}
 		}
 	}
 	if paths.active == s {
-		paths.selectPath(n.preferredSessionLocked(paths, false, nil), time.Now(), "path removed")
+		paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(nil), time.Now(), "path removed")
 	}
 	if paths.replacement.old == s || paths.replacement.next == s {
 		paths.replacement = relayReplacement{}
 	}
-	if paths.comparison.direct == s || paths.comparison.relay == s {
+	if paths.comparison.candidate == s {
 		paths.comparison = pathComparison{}
 	}
 	if len(paths.sessions) == 0 {
@@ -166,12 +185,15 @@ func (s *session) healthCost() time.Duration {
 }
 
 // The TCP penalty ranks direct paths only. Relay comparisons use healthCost.
-func (s *session) transportCost() time.Duration {
-	cost := s.healthCost()
+func (s *session) transportPenalty() time.Duration {
 	if s.kind == "tcp" {
-		cost += 25 * time.Millisecond
+		return 25 * time.Millisecond
 	}
-	return cost
+	return 0
+}
+
+func (s *session) pathCost() time.Duration {
+	return s.healthCost() + s.transportPenalty()
 }
 
 // Only paths with the same grants and remote instance share firewall return traffic.
@@ -179,7 +201,11 @@ func (s *session) sharesBinding(other *session) bool {
 	return s.firewallPeer.Binding == other.firewallPeer.Binding
 }
 
-func (s *session) outranks(other, active *session) bool {
+func (s *session) healthy() bool {
+	return s != nil && s.failures == 0 && s.ipRetryAfter.IsZero()
+}
+
+func (s *session) outranks(other, active, candidate *session) bool {
 	if other == nil {
 		return true
 	}
@@ -187,22 +213,24 @@ func (s *session) outranks(other, active *session) bool {
 		return s.failures < other.failures
 	}
 	if active != nil && active.failures == 0 {
-		if matches := s.sharesBinding(active); matches != other.sharesBinding(active) {
-			return matches
+		if same := s.sharesBinding(active); same != other.sharesBinding(active) {
+			return same
 		}
+	}
+	if s.ipRetryAfter.IsZero() != other.ipRetryAfter.IsZero() {
+		return s.ipRetryAfter.IsZero()
 	}
 	if (s.rtt == 0) != (other.rtt == 0) {
 		return s.rtt != 0
 	}
-	cost, best := s.transportCost(), other.transportCost()
-	switch active {
-	case s:
-		return cost <= best+best/5
-	case other:
-		return cost+cost/5 < best
-	default:
-		return cost < best
+	// Nearly equal alternatives must not keep restarting a probe comparison.
+	if s == candidate {
+		return !other.improvesOn(s)
 	}
+	if other == candidate {
+		return s.improvesOn(other)
+	}
+	return s.pathCost() < other.pathCost()
 }
 
 func (n *Node) preferredSession(peer PeerID, directOnly bool) *session {
@@ -215,7 +243,14 @@ func (n *Node) preferredSessionLocked(paths *peerPaths, directOnly bool, packet 
 	if paths == nil {
 		return nil
 	}
-	return n.pathCandidatesLocked(paths, directOnly, packet).preferred(paths.active)
+	// Only probe rounds commit quality changes. A per-packet grant or an
+	// unavailable path can still require an immediate alternative.
+	if s := paths.active; s != nil && (!directOnly || s.lease == nil) && !s.closed.Load() &&
+		s.failures == 0 && n.sessionAllowedLocked(s) &&
+		(packet == nil || packet.authorizedOn(n, s.localIdentity, s.remoteIdentity)) {
+		return s
+	}
+	return n.pathCandidatesLocked(paths, directOnly, packet).preferred(nil)
 }
 
 type pathPair struct {
@@ -223,26 +258,42 @@ type pathPair struct {
 	preferDirect  bool
 }
 
+// New paths, probe failures and policy changes take effect without waiting
+// for quality samples. An IP write failure does not invalidate control traffic.
 func (pair pathPair) preferred(active *session) *session {
-	switch {
-	case pair.direct == nil:
-		return pair.relay
-	case pair.relay == nil || pair.direct.failures < pair.relay.failures:
-		return pair.direct
-	case pair.relay.failures < pair.direct.failures:
-		return pair.relay
-	case active == nil || active.kind != "relay" || pair.preferDirect && pair.direct.sharesBinding(pair.relay):
-		return pair.direct
-	default:
-		return pair.relay
+	direct, relay := pair.direct, pair.relay
+	if active == nil || active.failures > 0 {
+		switch {
+		case direct == nil:
+			return relay
+		case relay == nil:
+			return direct
+		case relay.failures < direct.failures || relay.healthy() && !direct.healthy():
+			return relay
+		default:
+			return direct
+		}
 	}
+	if !active.ipRetryAfter.IsZero() {
+		for _, s := range []*session{direct, relay} {
+			if s.healthy() && s.sharesBinding(active) {
+				return s
+			}
+		}
+	}
+	if pair.preferDirect && active.kind == "relay" && direct.healthy() && direct.sharesBinding(active) {
+		return direct
+	}
+	return active
 }
 
 func (n *Node) pathCandidatesLocked(paths *peerPaths, directOnly bool, packet *innerPacket) pathPair {
 	var pair pathPair
-	active := paths.active
+	active, candidate := paths.active, paths.comparison.candidate
 	if directOnly {
-		active = nil
+		active, candidate = nil, nil
+	} else if !active.healthy() || packet != nil {
+		candidate = nil
 	}
 	for _, s := range paths.sessions {
 		// Circuit authorization itself performs direct-only lookups.
@@ -256,7 +307,7 @@ func (n *Node) pathCandidatesLocked(paths *peerPaths, directOnly bool, packet *i
 		if s.kind == "relay" {
 			best = &pair.relay
 		}
-		if s.outranks(*best, active) {
+		if s.outranks(*best, active, candidate) {
 			*best = s
 		}
 	}
@@ -273,115 +324,101 @@ const (
 )
 
 type pathComparison struct {
-	pathPair
-	directRTT, relayRTT                         time.Duration
-	switchRounds, slowRelayRounds, stableRounds int
+	candidate                                  *session
+	currentRTT, candidateRTT                   time.Duration
+	switchRounds, recoveryRounds, stableRounds int
 }
 
-func relayMargin(direct time.Duration) time.Duration {
-	return max(5*time.Millisecond, direct/5)
+func pathMargin(cost time.Duration) time.Duration {
+	return max(5*time.Millisecond, cost/5)
 }
 
-// Pair only probes completed while the same two paths were candidates.
-// Extra samples from one side replace its pending sample.
+func significantGain(current, candidate time.Duration) bool {
+	return current-candidate >= pathMargin(current)
+}
+
+func (s *session) improvesOn(current *session) bool {
+	return significantGain(current.pathCost(), s.pathCost())
+}
+
+// Prefer a clear improvement within the active transport family before
+// comparing direct and relayed paths. TCP's bias applies only to direct legs.
+func (pair pathPair) challenger(active *session) *session {
+	same, other := pair.direct, pair.relay
+	if active.kind == "relay" {
+		same, other = other, same
+	}
+	if same != nil && same != active && same.improvesOn(active) {
+		return same
+	}
+	if pair.preferDirect {
+		return nil
+	}
+	return other
+}
+
+// Pair only fresh probes of the same two paths. Extra samples from one side
+// replace its pending sample rather than counting a previous reply twice.
 func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.Duration, now time.Time) {
-	c := &paths.comparison
-	direct, relay := pair.direct, pair.relay
 	paths.selectPath(pair.preferred(paths.active), now, "quality")
-	if direct == nil || relay == nil || direct.failures != 0 || relay.failures != 0 ||
-		pair.preferDirect || !direct.sharesBinding(relay) {
+	active := paths.active
+	c := &paths.comparison
+	if active == nil || active.failures != 0 {
 		*c = pathComparison{}
 		return
 	}
-	if c.pathPair != pair {
-		*c = pathComparison{pathPair: pair}
+	next := pair.challenger(active)
+	if !next.healthy() || !next.sharesBinding(active) {
+		*c = pathComparison{}
+		return
+	}
+	if c.candidate != next {
+		*c = pathComparison{candidate: next}
 	}
 	switch measured {
-	case direct:
-		c.directRTT = rtt
-	case relay:
-		c.relayRTT = rtt
+	case active:
+		c.currentRTT = rtt
+	case next:
+		c.candidateRTT = rtt
 	}
-	if c.directRTT == 0 || c.relayRTT == 0 {
+	if c.currentRTT == 0 || c.candidateRTT == 0 {
 		return
 	}
 
-	// A single spike can move the smoothed cost for several rounds.
-	rttGain, rttMargin := c.directRTT-c.relayRTT, relayMargin(c.directRTT)
-	c.directRTT, c.relayRTT = 0, 0
-	directCost := direct.healthCost()
-	costGain, costMargin := directCost-relay.healthCost(), relayMargin(directCost)
-	winner := relay
-	switchPath := rttGain >= rttMargin && costGain >= costMargin
-	if paths.active == relay {
-		winner = direct
-		switchPath = rttGain <= rttMargin/2 && costGain <= costMargin/2
+	// A spike can affect smoothed costs for several rounds. Require both the
+	// latest sample and the smoothed cost to support a quality switch.
+	current, candidate := c.currentRTT, c.candidateRTT
+	c.currentRTT, c.candidateRTT = 0, 0
+	cost, nextCost := active.healthCost(), next.healthCost()
+	returnDirect := active.kind == "relay" && next.kind != "relay"
+	returnUDP := active.kind == "tcp" && next.kind == "udp"
+	// Only a sustained gain before transport penalties can end a hold-down early.
+	if (returnDirect || returnUDP) && significantGain(current, candidate) && significantGain(cost, nextCost) {
+		c.recoveryRounds++
+	} else {
+		c.recoveryRounds = 0
 	}
-	if !switchPath {
-		c.switchRounds, c.slowRelayRounds = 0, 0
+	if active.kind != "relay" && next.kind != "relay" {
+		a, b := active.transportPenalty(), next.transportPenalty()
+		current, candidate = current+a, candidate+b
+		cost, nextCost = cost+a, nextCost+b
+	}
+	clearGain := significantGain(current, candidate) && significantGain(cost, nextCost)
+	// A nearly equal direct path can take over once the hold-down expires.
+	nearTie := returnDirect && candidate-current <= pathMargin(candidate)/2 && nextCost-cost <= pathMargin(nextCost)/2
+	if !clearGain && !nearTie {
+		c.switchRounds = 0
 		c.stableRounds++
 		return
 	}
 	c.stableRounds = 0
 	c.switchRounds++
-	// Only a consistently slower relay can interrupt the hold-down.
-	if winner == direct && rttGain <= -rttMargin && costGain <= -costMargin {
-		c.slowRelayRounds++
-	} else {
-		c.slowRelayRounds = 0
-	}
 	holding := now.Sub(paths.lastQualitySwitch) < pathHoldDown
-	if c.switchRounds < pathDecisionRounds || holding && c.slowRelayRounds < pathDecisionRounds {
+	if c.switchRounds < pathDecisionRounds || holding && c.recoveryRounds < pathDecisionRounds {
 		return
 	}
-	paths.selectPath(winner, now, "quality")
+	paths.selectPath(next, now, "quality")
 	paths.lastQualitySwitch = now
-	*c = pathComparison{}
-}
-
-// EndpointDialNeeded reports whether to redial a configured physical contact.
-// Pass the last identity authenticated at that address. Existing outgoing paths
-// in the same family and transport take precedence when all slots are in use.
-func (n *Node) EndpointDialNeeded(peer PeerID, ep Endpoint) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	matched, outgoing := n.directEndpointLocked(peer, ep, true)
-	return matched == nil && outgoing < maxDirectPerFamily
-}
-
-// directEndpointLocked returns a reusable connection, or the number of usable
-// outgoing alternatives in the same transport and address family.
-func (n *Node) directEndpointLocked(peer PeerID, ep Endpoint, outgoingOnly bool) (*session, int) {
-	match := func(paths *peerPaths) (*session, int) {
-		outgoing := 0
-		for _, s := range paths.sessions {
-			if s.kind != ep.Network || s.closed.Load() || !n.sessionAllowedLocked(s) {
-				continue
-			}
-			remote := s.contactEndpoint()
-			// A physical endpoint dial authenticates a server. An inbound QUIC
-			// path authenticated the remote client and can serve a known peer.
-			if remote == ep.Address && (s.outgoing || !outgoingOnly && s.q != nil) {
-				return s, 0
-			}
-			if s.outgoing && remote.Addr().BitLen() == ep.Address.Addr().BitLen() {
-				outgoing++
-			}
-		}
-		return nil, outgoing
-	}
-	if peer != (PeerID{}) {
-		if paths := n.peers[peer]; paths != nil {
-			return match(paths)
-		}
-	} else {
-		for _, paths := range n.peers {
-			if s, _ := match(paths); s != nil {
-				return s, 0
-			}
-		}
-	}
-	return nil, 0
 }
 
 // Return the first neighbor to reconsider when a dial slot becomes available.

@@ -3,7 +3,6 @@ package waysplice
 import (
 	"context"
 	"crypto/rand"
-	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -67,6 +66,12 @@ func (paths *peerPaths) hasRecentIPTraffic(now time.Time) bool {
 func (s *session) recordIPTrafficLocked(now time.Time) {
 	n := s.n
 	resume := n.probes.automatic && now.Sub(s.lastIPTraffic) >= pathIdleAfter && n.peers[s.peer].idle(now)
+	if s.lease != nil && !s.outgoing && s.lastIPTraffic.IsZero() && !n.o.Transport.HideEndpoints && len(n.transports) != 0 {
+		paths := n.peers[s.peer]
+		if paths.active == s && !paths.lastAlternateProbe.After(s.registeredAt) && n.peerPathModeLocked(s.peer).allowsDirect() {
+			n.scheduleAlternateLocked(s, now, reverseUDP)
+		}
+	}
 	s.lastIPTraffic = now
 	if s.lease != nil {
 		s.lease.recordForwardLocked(now)
@@ -96,7 +101,7 @@ func (n *Node) scanProbes() {
 		n.probes.endpoints = intro.Endpoints
 		now := time.Now()
 		for _, paths := range n.peers {
-			paths.lastPathChange = now
+			paths.endpointsChanged(now)
 		}
 	}
 	n.probes.rescan = true
@@ -212,20 +217,68 @@ func (n *Node) runProbe(work scheduledProbe) {
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if healthy && work.ping && n.usableLocked(s) {
-		paths := n.peers[s.peer]
-		now := time.Now()
-		elapsed := now.Sub(paths.lastAlternateProbe)
-		// Compare by division so long configured intervals cannot overflow.
-		due := elapsed >= 5*time.Second && elapsed/5 >= n.o.Probe.Interval
-		if due && paths.cancelRecovery == nil && !paths.idle(now) && n.tryTaskLocked(n.alternateProbeSlots, func() { n.probeAlternatePaths(s.peer) }) {
-			paths.lastAlternateProbe = now
-		}
-	}
 	n.probes.active--
 	s.probing = false
 	n.probes.rescan = n.probes.rescan || s.confirmProbe || s.lastProbe.IsZero()
 	n.dispatchProbesLocked()
+
+	if !healthy || !work.ping || !n.usableLocked(s) {
+		return
+	}
+	paths := n.peers[s.peer]
+	now := time.Now()
+	elapsed := now.Sub(paths.lastAlternateProbe)
+	// Compare by division so long configured intervals cannot overflow.
+	if elapsed < 5*time.Second || elapsed/5 < n.o.Probe.Interval {
+		return
+	}
+	idle := paths.idle(now)
+	transit := !paths.hasRecentIPTraffic(now) && slices.ContainsFunc(paths.sessions, func(leg *session) bool {
+		return now.Sub(leg.lastCircuitTraffic) < pathIdleAfter
+	})
+	if transit {
+		// Transit traffic alone only warrants checking for a missing direct backup.
+		if len(paths.sessions) == 1 && (!idle || elapsed >= pathIdleAfter) {
+			n.scheduleAlternateLocked(s, now, alternateDirect)
+		}
+		return
+	}
+	if !idle {
+		n.scheduleAlternateLocked(s, now, alternatePaths)
+	}
+}
+
+type alternateProbe uint8
+
+const (
+	alternatePaths alternateProbe = iota
+	alternateDirect
+	reverseUDP
+)
+
+func (n *Node) scheduleAlternateLocked(s *session, now time.Time, probe alternateProbe) {
+	paths := n.peers[s.peer]
+	if paths.cancelRecovery != nil || paths.cancelAlternate != nil || n.attempts[s.peer] != nil ||
+		len(n.alternateProbeSlots) >= cap(n.alternateProbeSlots)-1 {
+		return
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	if n.tryTaskLocked(n.alternateProbeSlots, func() {
+		defer cancel()
+		if probe == alternatePaths {
+			n.probeAlternatePaths(ctx, s.peer)
+		} else {
+			n.probeDirect(ctx, s.peer, probe == reverseUDP)
+		}
+		n.mu.Lock()
+		paths.cancelAlternate = nil
+		n.mu.Unlock()
+	}) {
+		paths.cancelAlternate = cancel
+		paths.lastAlternateProbe = now
+	} else {
+		cancel()
+	}
 }
 
 func (n *Node) pingSession(s *session, timeout time.Duration) bool {
@@ -248,30 +301,12 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		return false
 	}
 	now := time.Now()
-	if sent > s.sent {
-		var loss float64
-		if lost > s.lost {
-			loss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
-		}
-		s.loss = (s.loss + loss) / 2
-	}
-	s.sent, s.lost = sent, lost
 	wasFailing := s.failures > 0
-	if err != nil || !slices.Equal(b, nonce[:]) {
-		s.failures++
-	} else {
-		s.failures = 0
-		s.lastProbeSuccess = now
-		if s.rtt != 0 {
-			s.jitter = (3*s.jitter + (rtt - s.rtt).Abs()) / 4
-			s.rtt = (3*s.rtt + rtt) / 4
-		} else {
-			s.rtt = rtt
-		}
-		if c, ok := n.conflicts[s.peer]; ok && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
-			c.confirmedAt = now
-			n.conflicts[s.peer] = c
-		}
+	success := err == nil && slices.Equal(b, nonce[:])
+	s.updateProbeStats(now, rtt, sent, lost, success)
+	if c, ok := n.conflicts[s.peer]; ok && success && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
+		c.confirmedAt = now
+		n.conflicts[s.peer] = c
 	}
 	paths := n.peers[s.peer]
 	if len(paths.sessions) > 1 {
@@ -280,7 +315,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	failures := s.failures
 	if failures > 0 {
 		n.startRecoveryLocked(paths, now)
-	} else if paths.cancelRecovery != nil {
+	} else if paths.cancelRecovery != nil && paths.active != nil && paths.active.failures == 0 {
 		paths.cancelRecovery()
 	}
 	port := n.port
@@ -292,6 +327,45 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		s.close()
 	}
 	return failures == 0
+}
+
+func (s *session) updateProbeStats(now time.Time, rtt time.Duration, sent, lost uint64, success bool) {
+	if sent > s.sent {
+		var loss float64
+		if lost > s.lost {
+			loss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
+		}
+		s.loss = (s.loss + loss) / 2
+	}
+	s.sent, s.lost = sent, lost
+	if !success {
+		s.failures++
+		if s.lease != nil {
+			s.lease.slowRounds = 0
+		}
+		return
+	}
+	s.failures = 0
+	s.lastProbeSuccess = now
+	if !s.ipRetryAfter.IsZero() && !now.Before(s.ipRetryAfter) {
+		s.ipRetryAfter = time.Time{}
+	}
+	if s.rtt != 0 {
+		s.jitter = (3*s.jitter + (rtt - s.rtt).Abs()) / 4
+		s.rtt = (3*s.rtt + rtt) / 4
+	} else {
+		s.rtt = rtt
+	}
+	if l := s.lease; l != nil && !s.outgoing {
+		if l.baseline == 0 || s.rtt < l.baseline {
+			l.baseline = s.rtt
+		}
+		if rtt-l.baseline >= pathMargin(l.baseline) {
+			l.slowRounds++
+		} else {
+			l.slowRounds = 0
+		}
+	}
 }
 
 // Recovery has its own budget. A slow physical dial or rendezvous must not
@@ -315,12 +389,12 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 		return
 	}
 	ctx, cancel := context.WithCancel(failed.ctx)
-	recoverPaths := func() {
+	if !n.tryTaskLocked(n.alternateProbeSlots, func() {
 		var wg sync.WaitGroup
 		if direct && relay {
-			wg.Go(func() { n.probeDirect(ctx, peer) })
+			wg.Go(func() { n.probeDirect(ctx, peer, false) })
 		} else if direct {
-			n.probeDirect(ctx, peer)
+			n.probeDirect(ctx, peer, false)
 		}
 		if relay && failed.lease != nil && !failed.outgoing {
 			// Give the intermediate nodes one round to switch transports.
@@ -337,115 +411,32 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 		n.mu.Lock()
 		paths.cancelRecovery = nil
 		n.mu.Unlock()
-	}
-	if !n.tryTaskLocked(n.alternateProbeSlots, recoverPaths) {
+	}) {
 		cancel()
 		return
+	}
+	if paths.cancelAlternate != nil {
+		paths.cancelAlternate()
 	}
 	paths.cancelRecovery = cancel
 	paths.lastAlternateProbe = now
 }
 
-func (n *Node) probeAlternatePaths(peer PeerID) {
-	n.probeDirect(n.ctx, peer)
-	n.mu.Lock()
-	trial, fallback := n.alternateRelayLocked(peer, time.Now())
-	n.mu.Unlock()
-	if trial != nil {
-		_ = n.startCircuit(n.ctx, trial, true)
-	} else if fallback {
-		_ = n.dialRelay(n.ctx, peer, 1)
-	}
-}
-
-func (n *Node) probeDirect(ctx context.Context, peer PeerID) {
-	n.mu.Lock()
-	paths := n.peers[peer]
-	if paths == nil || !n.peerPathModeLocked(peer).allowsDirect() {
-		n.mu.Unlock()
-		return
-	}
-	start := paths.nextEndpoint
-	eps := n.endpointsLocked(peer)
-	direct := n.preferredSessionLocked(paths, true, nil)
-	failed := direct != nil && direct.failures > 0
-	recovering := paths.cancelRecovery != nil
-	n.mu.Unlock()
-
-	// A healthy inbound TCP connection covers the sole listener at that IP,
-	// even when UDP is preferred. Multiple listeners can be distinct paths.
-	tcpListeners := make(map[int]int)
-	for _, ep := range eps {
-		if ep.Network == "tcp" {
-			tcpListeners[ep.Address.Addr().BitLen()]++
-		}
-	}
-	var denied bool
-	for i := range eps {
-		index := (start + i) % len(eps)
-		ep := eps[index]
-		ip := ep.Address.Addr()
-		if ep.Network == "udp" && n.transports[ip.Is6()] == nil {
-			continue
-		}
-		n.mu.Lock()
-		matched, outgoing := n.directEndpointLocked(peer, ep, false)
-		covered := matched != nil || !failed && outgoing >= maxDirectPerFamily
-		if !covered && ep.Network == "tcp" && tcpListeners[ip.BitLen()] == 1 {
-			covered = slices.ContainsFunc(paths.sessions, func(s *session) bool {
-				return s.kind == "tcp" && !s.outgoing && s.endpoint.Addr() == ip &&
-					s.failures == 0 && !s.closed.Load() && n.sessionAllowedLocked(s)
-			})
-		}
-		if covered {
-			n.mu.Unlock()
-			continue
-		}
-		paths.nextEndpoint = (index + 1) % len(eps)
-		n.mu.Unlock()
-		_, err := n.dialEndpoint(ctx, peer, ep, false)
-		if err == errOutboundEndpointDenied {
-			denied = true
-			continue
-		}
-		if ep.Network == "udp" && err != nil && !errors.Is(err, ErrPathPolicy) {
-			n.retryUDPAfterRendezvous(ctx, peer, ep, eps)
-		}
-		return
-	}
-	if denied {
-		return
-	}
-	if direct == nil {
-		_, _ = n.dialDirect(ctx, peer)
-	} else if recovering && failed && direct.q != nil {
-		n.retryUDPAfterRendezvous(ctx, peer, Endpoint{"udp", direct.contactEndpoint()}, eps)
-	}
-}
-
-// Prefer a newly learned NAT mapping. The failed endpoint may also work once
-// both peers have opened their UDP filters.
-func (n *Node) retryUDPAfterRendezvous(ctx context.Context, peer PeerID, failed Endpoint, previous []Endpoint) {
-	if ctx.Err() != nil || !n.rendezvous(ctx, peer).answered {
+func (n *Node) probeAlternatePaths(ctx context.Context, peer PeerID) {
+	n.probeDirect(ctx, peer, false)
+	if ctx.Err() != nil {
 		return
 	}
 	n.mu.Lock()
-	updated := n.endpointsLocked(peer)
+	plan := n.alternateRelayLocked(peer, time.Now())
 	n.mu.Unlock()
-	var retry Endpoint
-	for _, ep := range updated {
-		if n.outboundUDP(ep) == nil {
-			continue
-		}
-		if !slices.Contains(previous, ep) {
-			retry = ep
-			break
-		}
-		if ep == failed {
-			retry = ep
-		}
+	if plan.via != (PeerID{}) {
+		reply, _ := n.lookupTarget(ctx, query{Target: &peer, Route: true, via: plan.via})
+		plan.path = reply.path
 	}
-	if retry.Valid() {
-		_, _ = n.dialEndpoint(ctx, peer, retry, false)
+	if plan.path != nil {
+		_ = n.startCircuit(ctx, plan.path, true)
+	} else if plan.backup {
+		_ = n.dialRelay(ctx, peer, 1)
 	}
 }

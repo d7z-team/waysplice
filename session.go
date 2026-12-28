@@ -109,6 +109,7 @@ type session struct {
 
 	// Node.mu protects path activity, probe scheduling and measurements.
 	lastIPTraffic        time.Time
+	ipRetryAfter         time.Time
 	lastCircuitTraffic   time.Time // A direct leg also carries opaque traffic for other peers.
 	lastProbe, lastHello time.Time
 	lastProbeSuccess     time.Time
@@ -365,12 +366,20 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 		close(n.pathRegistered)
 		n.pathRegistered = nil
 	}
+	var cancelDial context.CancelFunc
 	if a := n.attempts[s.peer]; a != nil {
+		if s.outgoing {
+			a.cancel()
+		} else {
+			// In crossed dials both sides can accept before either finishes
+			// dialing. Wait for the peer's first stream before canceling ours.
+			cancelDial = a.cancel
+		}
 		close(a.changed)
 		a.changed = make(chan struct{})
 	}
 	// Publish the session and register its readers before Close can wait for them.
-	n.wg.Go(func() { n.serveSession(s) })
+	n.wg.Go(func() { n.serveSession(s, cancelDial) })
 	if s.q != nil {
 		n.wg.Go(func() {
 			for {
@@ -398,13 +407,25 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	return s, nil
 }
 
-func (n *Node) serveSession(s *session) {
+func (n *Node) serveSession(s *session, cancelDial context.CancelFunc) {
 	slots := make(chan struct{}, maxSessionStreams)
 	defer func() {
 		s.close()
 		n.mu.Lock()
+		paths := n.peers[s.peer]
 		n.removeSessionLocked(s)
 		_, held := n.conflicts[s.peer]
+		// A multiplexer's open timeout can close the last path along with
+		// its recovery context. Only recent IP traffic earns a new node-owned
+		// attempt. A replacement starts without traffic, so it cannot loop.
+		if paths != nil && len(paths.sessions) == 0 && (s.failures > 0 || s.probing) &&
+			time.Since(s.lastIPTraffic) < pathIdleAfter && !held && n.attempts[s.peer] == nil && n.ready(n.policy.Load()) {
+			select {
+			case n.alternateProbeSlots <- struct{}{}:
+				n.startDialLocked(s.peer, n.alternateProbeSlots)
+			default:
+			}
+		}
 		port := n.port
 		n.mu.Unlock()
 		if held && port != nil {
@@ -425,6 +446,10 @@ func (n *Node) serveSession(s *session) {
 		}
 		if err != nil {
 			return
+		}
+		if cancelDial != nil {
+			cancelDial()
+			cancelDial = nil
 		}
 		if !n.tryTask(slots, func() { n.handleStream(s, c) }) {
 			c.Close()

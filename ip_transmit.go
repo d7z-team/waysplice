@@ -106,7 +106,9 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 				s != nil && errors.Is(err, ErrPathPolicy):
 				// The next packet may use a different address or path.
 			case cause == nil && p.queues[peer] == q:
-				p.discardQueueLocked(peer, err)
+				if s == nil || !n.recoverIPWrite(s) {
+					p.discardQueueLocked(peer, err)
+				}
 			}
 		}
 		p.mu.Unlock()
@@ -125,6 +127,26 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 		}
 		packet.release()
 	}
+}
+
+// A stream can stall while independent Ping requests still succeed. Leave
+// the committed packet behind and let the next packet reopen the stream once
+// or use a healthy path with the same firewall binding.
+func (n *Node) recoverIPWrite(s *session) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.usableLocked(s) {
+		return true
+	}
+	now := time.Now()
+	reopen := !now.Before(s.ipRetryAfter)
+	s.ipRetryAfter = now.Add(pathHoldDown)
+	paths := n.peers[s.peer]
+	if paths.active == s {
+		pair := n.pathCandidatesLocked(paths, false, nil)
+		paths.selectPath(pair.preferred(s), now, "failover")
+	}
+	return reopen || paths.active != s && paths.active.healthy() && paths.active.sharesBinding(s)
 }
 
 // transmitIP keeps the selected end-to-end peer through dialing and shaping.
@@ -207,11 +229,7 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 		return s, ErrFirewallDenied
 	}
 	if submitting {
-		now := time.Now()
-		s.recordIPTrafficLocked(now)
-		if s == preferred {
-			paths.selectPath(s, now, "quality")
-		}
+		s.recordIPTrafficLocked(time.Now())
 	}
 	return s, nil
 }

@@ -42,9 +42,9 @@ type Options struct {
 	// MaintenanceInterval controls neighbor retries, expiry cleanup and the
 	// active interval for automatic probes. Zero selects two seconds.
 	MaintenanceInterval time.Duration
-	// DialTimeout is the base timeout for dialing, handshakes, control exchanges
-	// and transport writes. Circuit setup budgets one timeout per remaining hop.
-	// Zero selects four seconds.
+	// DialTimeout bounds individual dials, handshakes, control exchanges and
+	// stream writes. Connecting a peer can span multiple attempts and circuit
+	// hops. Zero selects four seconds.
 	DialTimeout time.Duration
 	// MaxInboundHandshakes limits concurrent inbound direct session setup across
 	// both address families. TCP reserves a slot before TLS, QUIC after TLS.
@@ -151,11 +151,10 @@ type TransportOptions struct {
 	// all destinations allowed by path policy. Existing sessions keep their paths.
 	// Both endpoint callbacks may run concurrently and should return promptly.
 	AllowOutboundEndpoint func(Endpoint) bool
-	// HideEndpoints omits all physical endpoints from this node's signed introductions,
-	// including AdvertiseEndpoints, local topology entries, listeners and NAT mappings.
-	// Incoming rendezvous requests receive the signed record without a UDP punch.
-	// Direct neighbors still see the connection address. Use Member.Restricted
-	// and Member.Links to limit which members may connect directly.
+	// HideEndpoints omits physical endpoints from signed introductions and
+	// suppresses UDP punches in response to rendezvous requests and reverse
+	// UDP dials on incoming circuits. The node can still initiate direct
+	// connections, which expose its address to the neighbor.
 	HideEndpoints bool
 }
 

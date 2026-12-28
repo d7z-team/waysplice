@@ -34,13 +34,13 @@
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
-| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址和 [NAT 映射](serve.md#排查-nat-直连)。 |
-| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
+| `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。 |
+| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点。收到会合请求时跳过 UDP 打洞，收到中继首包时跳过反向 UDP 试拨。本机仍可主动直连，直连邻居能看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | Linux [物理出口网卡](serve.md#物理出口与断线恢复)。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
-| `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时，也是单次探活的超时上限。健康路径按往返时间和抖动缩短等待。 |
+| `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。探活可按往返时间和抖动缩短等待。多次尝试或多跳建链的总耗时可超过此值。 |
 | `probe.interval` | 自动 | 省略或写 `0s` 时，活跃路径的目标探测间隔为 2 秒，稳定空闲 1 分钟后延长至 10 秒。指定正时长可固定间隔，如 `2s`。 |
 | `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭路径，成功后重新计数。已有健康备线时，首次失败即可切换。填 `0` 使用默认值。 |
 
@@ -255,11 +255,14 @@ path_policy:
     fd13::9: direct-only
 ```
 
-任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。两者冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
+任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 与 `relay-only` 冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
 
-`auto` 和 `prefer-direct` 在直连故障时都可切到中继。直连健康时，`prefer-direct` 优先直连，`auto` 可为近期有业务的成员试用中继，占用[电路额度](#连接与带宽上限)。
+- `auto` 在直连和中继之间择优，可为近期有业务的成员试用中继。
+- `prefer-direct` 优先使用健康直连。与 `auto` 一样，直连失败或等待达到 `dial_timeout` 时可尝试中继。
+- `direct-only` 只允许 UDP 或 TCP 直连。
+- `relay-only` 只允许经中继到达目标，具体电路自动选择。两端仍须允许直连各自的相邻中继。
 
-`auto` 结合端到端往返时间、抖动和丢包评估路径。只有中继持续占优且能沿用[连接状态](#连接跟踪)时，才主动从健康直连切到中继。短时波动会被过滤，故障切换无需等待多轮比较。[验证选路](serve.md#自动发现与中继)
+按质量[换路](serve.md#自动发现与中继)须能沿用[连接状态](#连接跟踪)，并经连续三轮探测确认。节点综合端到端往返时间、抖动和可用的丢包统计，质量接近时倾向直连。换路后通常保持 30 秒，持续明显改善时可提前从中继切回直连或从 TCP 直连切回 UDP。故障时可立即改用备线。试用期间新旧电路都占用[电路额度](#连接与带宽上限)。
 
 ## 吊销
 

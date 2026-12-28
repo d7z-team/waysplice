@@ -98,7 +98,7 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 | 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
 | 没有直连邻居 | 从 `listeners` 核对实际监听端口，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
 | 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
-| 建立中继电路失败 | 在中继上检查 `relay.Draining`。`relay.RejectedCapacity` 和 `relay.RejectedPeerLimit` 增长时核对[总量和邻居额度](serve-config.md#连接与带宽上限)。 |
+| 建立中继电路失败 | 在中继上检查 `relay.Draining`，对照[电路上限](serve-config.md#连接与带宽上限)核对总占用 `node.Circuits` 和各直连邻居占用 `relay.InboundCircuits`。自动选路可跳过已满的中继，此时拒绝计数不会增加。 |
 
 已有路径但业务不通时，对比一次请求前后各节点的计数。
 
@@ -153,7 +153,7 @@ sudo waysplice status --socket "$sock" --json
 
 ## 自动发现与中继
 
-在主动加入的一侧配置一个或多个可信入口。入口须监听相应的传输协议。静态入口断线后会自动重拨，其他成员按需建链。
+在主动加入的一侧配置可信入口。入口须监听相应的协议和端口。节点自动重拨断开的静态入口，按需连接其他成员。
 
 ```yaml
 static_peers:
@@ -161,18 +161,20 @@ static_peers:
   - tcp://[2001:db8::10]:443
 ```
 
-入口在 TLS 身份认证与集群标记核对后即可接收本机授权，完成双方授权校验后才成为邻居。只填写可信的物理端点，尤其要核对 TCP 透传隧道的实际出口。[双节点示例](quickstart.md)
+入口通过 TLS 身份认证与集群标记核对后即可接收本机授权，双方授权校验通过后才成为邻居。使用 TCP 透传时，须核对隧道的实际出口。[双节点示例](quickstart.md)
 
-A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H 发现 B，再尝试直连。两端经 UDP 连接 H 时，H 可分别报告它看到的源地址和端口，供双方通过签名介绍交换并打洞。
+A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。两端用 UDP 连接 H 时，可交换 H 看到的源地址和端口，尝试同时打洞。
 
-要让 H 提供中继，在 H 上设置 `relay: true`，已运行的节点须[重启](serve-config.md#配置生效范围)。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
+要让 H 提供中继，在 H 上设置 `relay: true` 并[重启](serve-config.md#配置生效范围)。多跳路径上的每个中继都须允许中转并与相邻节点建立认证直连。
 
-若 A 和 B 必须经中继，两端对彼此设置 [`relay-only`](serve-config.md#路径策略)，保留各自到 H 的直连。
+默认先尝试直连，未及时连通时可先走中继。B 收到首个中继业务包后也可反向尝试 UDP 直连。若 A 和 B 必须经中继互访，对彼此设置 [`relay-only`](serve-config.md#路径策略)，保留各自到相邻中继的直连。
 
-两端独立选路。在 A 上用 B 的主地址执行 `waysplice paths 10.13.0.8 --json`，查看 `Active` 为真的路径。
+两端独立选路。假设 B 的主地址为 `10.13.0.8`，在 A 上执行 `waysplice paths 10.13.0.8 --json`，查看 `Active` 为真的路径。
 
 - `Transport` 为 `udp` 或 `tcp` 时，`Endpoint` 是直连对端。
-- `Transport` 为 `relay` 时，`Circuit` 按本机、中继、对端列出成员 ID。`FirstHop.Endpoint` 是电路绑定的第一段连接的远端地址，可能与当前到同一中继的首选端点不同。
+- `Transport` 为 `relay` 时，`Circuit` 依次列出本机、各中继和对端的成员 ID。`FirstHop.Transport` 和 `FirstHop.Endpoint` 只描述该电路实际使用的第一段连接。后续各段的传输须在相应中继上排查。
+
+已有电路的各段连接固定。节点可试用另一条电路，即使中继顺序相同，底层传输也可能不同。换路时可能短暂乱序。只要对端实例与双方授权不变，换路会保留有效的[连接跟踪](serve-config.md#连接跟踪)记录，内层 TCP 通常能继续使用。[更换网关](addressing.md#自动选路)时，原网关的 NAT 状态无法随之迁移。
 
 ### 排查卡顿与空闲断线
 
@@ -180,9 +182,9 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 | 现象 | 如何判断 |
 | --- | --- |
-| 空闲后首包卡住 | 核对每条路径的最近探测成功时间 `LastProbeSuccess` 和连续失败次数 `Failures`。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
-| 业务中途停顿 | 在首选路径（`Active` 为真）查看 `LastSwitch` 和 `SwitchReason`。`failover` 表示故障切换，`quality` 表示按质量改选。重建电路后中继顺序可能相同。多条路径同时失败时检查共用链路。 |
-| 路径恢复后仍慢 | 首选路径的 `PeerQueued` 统计该成员的等待包，不含在途包。换路会接手队列。已提交的包由业务协议负责重传，队列排空后可继续检查 TCP 重传和网关出口。 |
+| 空闲后首包卡住 | 查连续失败次数 `Failures` 和最近探测成功时间 `LastProbeSuccess`，首次成功前省略时间。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
+| 业务中途停顿 | 查首选路径的 `LastSwitch` 和 `SwitchReason`。`quality` 表示按质量改选，`failover` 表示故障切换。即使探测正常，数据流写入超时也可能触发换路。多条路径同时失败时检查共用链路。 |
+| 路径恢复后仍慢 | 首选路径的 `PeerQueued` 只统计该成员尚未出队的包。新路径接手队列，已提交的包由上层协议负责重传。队列排空后检查 TCP 重传和网关出口。 |
 | 探测正常但空闲连接断开 | 核对[防火墙连接跟踪](serve-config.md#连接跟踪)和[端口转发超时](serve-config.md#端口转发)。多网关或任播场景还要检查[流绑定](addressing.md#自动选路)是否过期。 |
 
 ### 排查 NAT 直连
@@ -190,9 +192,13 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 在 H 上用 [`waysplice lookup 成员主地址 --json`](cli.md#节点诊断) 分别检查 A 和 B。对照 `observations` 中同一 `Peer`、同一 `Instance` 的两类记录。
 
 - `Source=session`、`Decision=accepted`、`Transport=udp` 的 `Endpoint` 是 H 看到的 UDP 源地址和端口。
-- `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员最近签名通告的候选端点。通告可能晚于建链到达。
+- `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员签名通告的候选端点。通告可能晚于建链到达，候选地址也可能仅对部分节点可达。
 
-若持续缺少公网映射，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。一分钟未收到更新的映射会从新介绍中省略。若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。
+多个成员可共用一个公网 IP。按成员身份核对映射端口，每个成员需要独立的凭据和集群主地址。
+
+- 缺少公网端点时，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。节点生成新通告时会忽略一分钟未更新的观测。实际 NAT 映射的有效期由网关决定。
+- 同一局域网内无法通过公网地址互访时，可监听具体的局域网地址，或在 `transport.advertise.udp` 中通告可达的内网地址和端口。
+- 若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。保留可用的中继路径。
 
 ### 跟踪物理路径与集群中继
 

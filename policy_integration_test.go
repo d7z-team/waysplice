@@ -110,12 +110,12 @@ func TestRoleCredentialsAndObjectAuthorization(t *testing.T) {
 	s := y.preferredSession(x.ID(), false)
 	require.Equal(t, creds.Node.Certificate[0], s.state.PeerCertificates[0].Raw)
 	record := x.localIntroduction(x.policy.Load()).record
-	_, accepted := y.learnIntroduction(t.Context(), record, nil)
+	_, _, accepted := y.learnIntroduction(t.Context(), record, nil)
 	require.True(t, accepted)
 	deny.Store(true)
 	require.NoError(t, y.Revalidate(t.Context()))
 	require.Nil(t, y.preferredSession(x.ID(), false))
-	_, accepted = y.learnIntroduction(t.Context(), record, nil)
+	_, _, accepted = y.learnIntroduction(t.Context(), record, nil)
 	require.False(t, accepted)
 	wrong := creds
 	wrong.Grant = f.opts[1].Auth.Certificates.Grant
@@ -471,4 +471,47 @@ func TestGrantReductionRebuildsSession(t *testing.T) {
 	require.NotNil(t, s)
 	require.False(t, s.remoteIdentity.AllowsRoute(routes[0]))
 	require.Equal(t, grantLeaf(t, restricted).SerialNumber, s.remoteGrant[0].SerialNumber)
+}
+
+func TestSharedAddressAdmission(t *testing.T) {
+	t.Run("tcp", func(t *testing.T) {
+		f := newFixture(t, "tcp", "tcp", "tcp")
+		f.opts[0].Topology = Topology{Members: f.cfg.Members[:2]}
+		f.start()
+		server, blocked, allowed := f.nodes[0], f.nodes[1], f.nodes[2]
+		require.NoError(t, server.SetPeerPathPolicy(blocked.id, RelayOnly))
+		require.Error(t, blocked.ConnectPeerID(t.Context(), server.id))
+		require.NoError(t, allowed.ConnectPeerID(t.Context(), server.id))
+		require.True(t, server.pingSession(waitForSession(t, server, allowed.id), time.Second))
+	})
+	t.Run("udp", func(t *testing.T) {
+		f := newFixture(t, "udp", "udp", "udp")
+		f.startDiscovery(1, -1)
+		n, owner, other := f.nodes[0], f.nodes[1], f.nodes[2]
+		ep := f.cfg.Members[1].Endpoints[0]
+		publish := func(source *Node, value introduction) {
+			t.Helper()
+			record, err := source.signIntroduction(value, source.cred.Load().cmsSigner)
+			require.NoError(t, err)
+			_, _, ok := n.learnIntroduction(t.Context(), record, nil)
+			require.True(t, ok)
+		}
+		original := owner.localIntroduction(owner.policy.Load()).introduction
+		publish(owner, original)
+		alias := other.localIntroduction(other.policy.Load()).introduction
+		alias.Endpoints = []Endpoint{ep}
+		require.NoError(t, n.SetPeerPathPolicy(other.id, RelayOnly))
+		publish(other, alias)
+		require.True(t, n.pingSession(waitForSession(t, n, owner.id), time.Second))
+
+		require.NoError(t, n.SetPeerPathPolicy(owner.id, RelayOnly))
+		require.NoError(t, n.SetPeerPathPolicy(other.id, Auto))
+		require.False(t, n.endpointAllowed("udp", ep.Address, false))
+		original.Endpoints = nil
+		publish(owner, original)
+		require.False(t, n.endpointAllowed("udp", ep.Address, false), "an equal expiry cannot withdraw the original claim")
+		original.Expires = time.Now().Add(introductionLifetime + time.Second).UTC()
+		publish(owner, original)
+		require.True(t, n.endpointAllowed("udp", ep.Address, false))
+	})
 }

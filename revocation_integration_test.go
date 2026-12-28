@@ -154,7 +154,7 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	intro, err := session.restoreIntroduction(published.wire.forSession(outbound))
 	require.NoError(t, err)
 	require.Equal(t, published.record, intro)
-	_, ok := gateway.learnIntroduction(t.Context(), intro, nil)
+	_, _, ok := gateway.learnIntroduction(t.Context(), intro, nil)
 	require.True(t, ok)
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })

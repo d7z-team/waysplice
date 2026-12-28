@@ -73,12 +73,25 @@ type circuitLease struct {
 	transit bool
 	trial   bool // Only the initiating endpoint retires an exploratory circuit.
 	ready   bool // Both transit legs are established, protected by n.mu.
+
+	// Only the receiving endpoint monitors sustained end-to-end degradation.
+	lastReview time.Time
+	baseline   time.Duration
+	slowRounds int
 }
 
 func (l *circuitLease) recordForwardLocked(now time.Time) {
 	for _, leg := range l.legs {
 		leg.lastCircuitTraffic = now
 	}
+}
+
+func (n *Node) inboundAtLimitLocked(peer PeerID) bool {
+	limit, ok := n.o.InboundCircuitLimits.ByPeer[peer]
+	if !ok {
+		limit = n.o.InboundCircuitLimits.Default
+	}
+	return limit > 0 && n.relay.InboundCircuits[peer] >= limit
 }
 
 func (l *circuitLease) reserve() bool {
@@ -91,11 +104,20 @@ func (l *circuitLease) reserve() bool {
 	}
 	if l.trial {
 		target := l.path[len(l.path)-1]
-		if n.peerPathModeLocked(target) != Auto || n.preferredSessionLocked(n.peers[target], true, nil) == nil {
+		paths := n.peers[target]
+		if !n.canTrialRelayLocked(paths, time.Now()) {
+			return false
+		}
+		active := paths.active
+		if active.lease == nil && n.peerPathModeLocked(target) != Auto || active.lease != nil && active.outgoing {
 			return false
 		}
 		for other := range n.circuits {
-			if !other.transit && (other.path[0] == target || other.path[len(other.path)-1] == target) {
+			if other == active.lease || other.transit || other.path[0] != target && other.path[len(other.path)-1] != target {
+				continue
+			}
+			// A distinct explicit route is a permanent backup.
+			if active.lease == nil || n.policy.Load().automatic || other.trial || slices.Equal(other.path, l.path) {
 				return false
 			}
 		}
@@ -109,11 +131,7 @@ func (l *circuitLease) reserve() bool {
 		return false
 	}
 	if l.inbound != (PeerID{}) {
-		limit, ok := n.o.InboundCircuitLimits.ByPeer[l.inbound]
-		if !ok {
-			limit = n.o.InboundCircuitLimits.Default
-		}
-		if limit > 0 && n.relay.InboundCircuits[l.inbound] >= limit {
+		if n.inboundAtLimitLocked(l.inbound) {
 			n.relay.RejectedPeerLimit++
 			return false
 		}

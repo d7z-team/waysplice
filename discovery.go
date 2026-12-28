@@ -18,9 +18,11 @@ type observer struct {
 	peer PeerID
 	ipv6 bool
 }
+
 type observation struct {
-	endpoint netip.AddrPort
-	expires  time.Time
+	endpoint         netip.AddrPort
+	changed, expires time.Time
+	registered       time.Time
 }
 
 func (n *Node) advert(s *session) advert {
@@ -58,26 +60,10 @@ func (n *Node) exchangeAdvert(s *session) {
 	}
 	n.mu.Lock()
 	if s.reportedEndpoint.IsValid() && a.Observed != s.reportedEndpoint && n.usableLocked(s) {
-		n.peers[s.peer].lastPathChange = time.Now()
+		n.peers[s.peer].endpointsChanged(time.Now())
 	}
 	s.reportedEndpoint = a.Observed
 	n.mu.Unlock()
-}
-
-func (n *Node) endpointsLocked(peer PeerID) []Endpoint {
-	var learned []Endpoint
-	if a := n.introductions.byPeer[peer]; time.Now().Before(a.authorizedUntil) {
-		learned = a.Endpoints
-	}
-	eps := slices.Concat(n.policy.Load().members[peer].Endpoints, learned)
-	seen := make(map[Endpoint]bool, len(eps))
-	return slices.DeleteFunc(eps, func(ep Endpoint) bool {
-		if seen[ep] {
-			return true
-		}
-		seen[ep] = true
-		return false
-	})
 }
 
 func (n *Node) receiveAdvert(s *session, a advert) {
@@ -92,41 +78,80 @@ func (n *Node) receiveAdvert(s *session, a advert) {
 			n.learnIntroduction(n.ctx, record, nil)
 		}
 	}
-	if !n.o.Transport.HideEndpoints && s.q != nil && n.mayAdvertise(p, EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}) {
-		n.mu.Lock()
-		if p == n.policy.Load() && n.usableLocked(s) {
-			n.observations[observer{s.peer, a.Observed.Addr().Is6()}] = observation{a.Observed, time.Now().Add(time.Minute)}
-		}
-		n.mu.Unlock()
+	if n.o.Transport.HideEndpoints || s.q == nil || !n.mayAdvertise(p, EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}) {
+		return
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p != n.policy.Load() || !n.usableLocked(s) || s.failures > 0 {
+		return
+	}
+	key := observer{s.peer, a.Observed.Addr().Is6()}
+	mapping := n.observations[key]
+	now := time.Now()
+	if now.Before(mapping.expires) && s.registeredAt.Before(mapping.registered) {
+		return
+	}
+	if mapping.endpoint != a.Observed || !now.Before(mapping.expires) {
+		mapping.endpoint, mapping.changed = a.Observed, now
+	}
+	mapping.registered, mapping.expires = s.registeredAt, now.Add(introductionLifetime)
+	n.observations[key] = mapping
 }
 
 type rendezvousResult struct {
-	answered   bool
-	advertised []Endpoint
+	answered              bool
+	advertised, endpoints []Endpoint
+}
+
+type rendezvousCall struct {
+	done   chan struct{}
+	result rendezvousResult
 }
 
 func (n *Node) rendezvous(ctx context.Context, target PeerID) rendezvousResult {
-	if _, mode := n.PeerPathPolicy(target); !mode.allowsDirect() {
+	n.mu.Lock()
+	if ctx.Err() != nil || !n.peerPathModeLocked(target).allowsDirect() || len(n.peers) == 0 {
+		n.mu.Unlock()
 		return rendezvousResult{}
 	}
-	search, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
-	defer cancel()
-	answers, advertised := n.runLookup(search, netip.Addr{}, &target, nil)
-	if !answers[target] || ctx.Err() != nil {
-		return rendezvousResult{}
+	if call := n.rendezvousCalls[target]; call != nil {
+		n.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.result
+		case <-ctx.Done():
+			return rendezvousResult{}
+		}
 	}
-	n.punch(target)
-	return rendezvousResult{answered: true, advertised: advertised}
+	call := &rendezvousCall{done: make(chan struct{})}
+	n.rendezvousCalls[target] = call
+	n.mu.Unlock()
+
+	reply, advertised := n.lookupTarget(ctx, query{Target: &target})
+	if reply.record != nil && ctx.Err() == nil {
+		eps := n.punch(target, reply.endpoints)
+		call.result = rendezvousResult{answered: true, advertised: advertised, endpoints: eps}
+	}
+	n.mu.Lock()
+	delete(n.rendezvousCalls, target)
+	close(call.done)
+	n.mu.Unlock()
+	return call.result
 }
 
-func (n *Node) needsRendezvousRefresh(peer PeerID, candidate Endpoint, advertised []Endpoint) bool {
-	if candidate.Network != "udp" || n.o.Transport.HideEndpoints {
+func (n *Node) needsRendezvousRefresh(peer PeerID, round rendezvousResult) bool {
+	if n.o.Transport.HideEndpoints || len(n.transports) == 0 {
 		return false
 	}
 	for _, ep := range n.localIntroduction(n.policy.Load()).Endpoints {
-		if ep.Network == "udp" && !slices.Contains(advertised, ep) {
-			return n.outboundUDP(candidate) != nil && n.preferredSession(peer, true) == nil
+		if ep.Network != "udp" || slices.Contains(round.advertised, ep) {
+			continue
+		}
+		for _, candidate := range round.endpoints {
+			if candidate.Address.Addr().Is6() == ep.Address.Addr().Is6() && n.outboundUDP(candidate) != nil {
+				return n.preferredSession(peer, true) == nil
+			}
 		}
 	}
 	return false
@@ -141,17 +166,15 @@ func (n *Node) outboundUDP(ep Endpoint) *udpTransport {
 	return transport
 }
 
-func (n *Node) punch(peer PeerID) {
-	n.mu.Lock()
-	mode := n.peerPathModeLocked(peer)
-	eps := n.endpointsLocked(peer)
-	n.mu.Unlock()
-	if !mode.allowsDirect() {
-		return
+func (n *Node) punch(peer PeerID, learned []Endpoint) []Endpoint {
+	if _, mode := n.PeerPathPolicy(peer); !mode.allowsDirect() {
+		return nil
 	}
+	eps := n.contactEndpoints(peer, learned)
 	for _, ep := range eps {
 		if transport := n.outboundUDP(ep); transport != nil {
 			_, _ = transport.WriteTo([]byte{0}, net.UDPAddrFromAddrPort(ep.Address))
 		}
 	}
+	return eps
 }

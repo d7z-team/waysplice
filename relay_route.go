@@ -2,14 +2,11 @@ package waysplice
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
-	"net/netip"
 	"slices"
 	"sync"
-	"time"
 )
 
 const (
@@ -157,127 +154,6 @@ func (p *topologyView) relayDistances(source, target PeerID) map[PeerID]int {
 	return distance
 }
 
-const (
-	relayTrialInterval = time.Minute
-	relayIdleTimeout   = 10 * time.Minute
-)
-
-// Keep outage recovery independent of the rate limit on speculative circuits.
-func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerID, fallback bool) {
-	paths := n.peers[target]
-	mode := n.peerPathModeLocked(target)
-	if paths == nil || paths.cancelRecovery != nil || !mode.allowsRelay() {
-		return nil, false
-	}
-	pair := n.pathCandidatesLocked(paths, false, nil)
-	direct, relay := pair.direct, pair.relay
-	automatic := n.policy.Load().automatic
-	if direct == nil || direct.failures > 0 {
-		if relay == nil {
-			return nil, true
-		}
-		// Explicit topologies can maintain a second independent circuit.
-		backup := !automatic && !slices.ContainsFunc(paths.sessions, func(s *session) bool {
-			return s != relay && s.kind == "relay" && !s.closed.Load() && n.sessionAllowedLocked(s)
-		})
-		return nil, backup
-	}
-
-	// Both endpoints observe IP traffic. Elect one initiator for the
-	// bidirectional circuit, then rotate first hops after failed trials.
-	margin := relayMargin(direct.rtt)
-	if mode != Auto || relay != nil || comparePeer(n.id, target) >= 0 || direct.rtt <= margin ||
-		now.Before(paths.nextRelayTrial) || n.sessionCount >= n.o.MaxSessions {
-		return nil, false
-	}
-	if !paths.hasRecentIPTraffic(now) {
-		return nil, false
-	}
-
-	// Resume after the last peer in the current RTT order, wrapping to the fastest.
-	paths.nextRelayTrial = now.Add(relayTrialInterval)
-	previous := n.preferredSessionLocked(n.peers[paths.lastTrialHop], true, nil)
-	compare := func(a, b *session) int {
-		return cmp.Or(cmp.Compare(a.rtt, b.rtt), comparePeer(a.peer, b.peer))
-	}
-	var fastest, next *session
-	for via, neighbor := range n.peers {
-		if via == target {
-			continue
-		}
-		first := n.preferredSessionLocked(neighbor, true, nil)
-		if first == nil || first.failures > 0 || first.rtt == 0 || direct.rtt-first.rtt < margin {
-			continue
-		}
-		if !automatic && !n.circuitAllowedLocked([]PeerID{n.id, via, target}) {
-			continue
-		}
-		if fastest == nil || compare(first, fastest) < 0 {
-			fastest = first
-		}
-		if previous != nil && compare(first, previous) > 0 && (next == nil || compare(first, next) < 0) {
-			next = first
-		}
-	}
-	next = cmp.Or(next, fastest)
-	if next == nil {
-		return nil, false
-	}
-	paths.lastTrialHop = next.peer
-	return []PeerID{n.id, next.peer, target}, false
-}
-
-type relayReplacement struct {
-	old, next *session
-}
-
-func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bool {
-	if s.lease == nil {
-		return false
-	}
-	idle := now.Sub(s.ipIdleSince())
-	// Only the initiator retires a replacement or its predecessor. Let both
-	// directions converge and require a fresh Ping on the surviving circuit.
-	if pair := paths.replacement; pair.next != nil {
-		keep, retire := pair.next, pair.old
-		if paths.active == pair.old {
-			keep, retire = pair.old, pair.next
-		}
-		if s == retire && idle >= n.o.Probe.Interval && now.Sub(pair.next.registeredAt) >= n.o.Probe.Interval &&
-			keep.failures == 0 && !keep.lastProbeSuccess.Before(pair.next.registeredAt) && n.usableLocked(keep) {
-			return true
-		}
-	}
-	if !s.lease.trial {
-		return false
-	}
-	used := paths.active == s || !s.lastIPTraffic.IsZero()
-	if idle/5 < n.o.Probe.Interval || used && idle < relayIdleTimeout {
-		return false
-	}
-	direct := n.pathCandidatesLocked(paths, false, nil).direct
-	if direct == nil || direct.rtt == 0 || direct.failures > 0 {
-		return false
-	}
-	if used {
-		if !s.sharesBinding(direct) {
-			return false
-		}
-		// After idle retirement the next burst can try the fastest hop again.
-		paths.nextRelayTrial = time.Time{}
-		paths.lastTrialHop = PeerID{}
-		return true
-	}
-	if idle < pathHoldDown {
-		c := &paths.comparison
-		if c.direct != direct || c.relay != s || c.stableRounds < pathDecisionRounds {
-			return false
-		}
-	}
-	paths.nextRelayTrial = now.Add(relayTrialInterval)
-	return true
-}
-
 func (n *Node) canDialCircuit(path []PeerID) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -309,14 +185,24 @@ func (n *Node) dialRelay(ctx context.Context, target PeerID, attempts int) error
 	}
 	n.mu.Unlock()
 	if p.automatic {
-		search, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
-		var path []PeerID
-		n.runLookup(search, netip.Addr{}, &target, func(reply lookupReply) bool { path = reply.path; return false })
-		cancel()
-		if !n.canDialCircuit(path) {
-			return ErrPeerUnavailable
+		var skip PeerID
+		var last error
+		for range 2 {
+			reply, _ := n.lookupTarget(ctx, query{Target: &target, Route: true, skip: skip})
+			path := reply.path
+			if len(path) < 3 {
+				break
+			}
+			if n.canDialCircuit(path) {
+				last = n.startCircuit(ctx, path, false)
+				if last == nil {
+					return nil
+				}
+			}
+			// A fresh query can reach the same target through another first hop.
+			skip = path[1]
 		}
-		return n.startCircuit(ctx, path, false)
+		return errors.Join(ErrPeerUnavailable, last)
 	}
 	distance := p.relayDistances(n.id, target)
 	if distance == nil {

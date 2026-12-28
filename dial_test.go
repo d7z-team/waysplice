@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -85,6 +86,101 @@ func TestConnectPeerAfterSuccessfulPathIsWithdrawn(t *testing.T) {
 			require.ErrorIs(t, <-done, refused)
 		}
 		require.EqualValues(t, 1, dials.Load())
+	})
+}
+
+type delayedAdmissionConn struct {
+	net.Conn
+	ready <-chan struct{}
+}
+
+func (c delayedAdmissionConn) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		<-c.ready
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func TestCrossedPeerDials(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		var started sync.WaitGroup
+		started.Add(2)
+		ready := make(chan struct{})
+		accepted := make(chan error, 2)
+		for i := range f.opts {
+			f.cfg.Members[i].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+			f.opts[i].Transport.DialTCP = func(context.Context, string, string) (net.Conn, error) {
+				started.Done()
+				started.Wait()
+				a, b := net.Pipe()
+				remote := f.nodes[1-i]
+				go func() {
+					_, err := remote.attachTLS(remote.ctx, b, f.nodes[i].id, nil, false, nil, netip.AddrPort{})
+					accepted <- err
+				}()
+				return delayedAdmissionConn{a, ready}, nil
+			}
+		}
+		f.start()
+		done := make(chan error, 2)
+		for i, n := range f.nodes {
+			go func() { done <- n.ConnectPeerID(t.Context(), f.nodes[1-i].id) }()
+		}
+		// Hold both outgoing handshakes past the staggered dial timer.
+		advanceProbes(f.opts[0].DialTimeout / 4)
+		for range 2 {
+			require.NoError(t, <-accepted)
+		}
+		close(ready)
+		synctest.Wait()
+		for range 2 {
+			require.NoError(t, <-done)
+		}
+		for i, n := range f.nodes {
+			s := n.preferredSession(f.nodes[1-i].id, false)
+			require.NotNil(t, s)
+			require.True(t, n.pingSession(s, time.Second))
+		}
+	})
+}
+
+func TestRelayStartsWhileDirectCandidatesRemain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		for port := uint16(4242); port < 4246; port++ {
+			ep := Endpoint{"tcp", netip.AddrPortFrom(netip.MustParseAddr("192.0.2.3"), port)}
+			f.cfg.Members[2].Endpoints = append(f.cfg.Members[2].Endpoints, ep)
+		}
+		f.opts[0].DialTimeout = time.Second
+		var active atomic.Int32
+		f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			active.Add(1)
+			defer active.Add(-1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		f.start()
+		a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
+		connectPipe(t, a, relay)
+		connectPipe(t, relay, b)
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() { done <- a.ConnectPeerID(t.Context(), b.id) }()
+		synctest.Wait()
+		require.EqualValues(t, 1, active.Load())
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 2, active.Load())
+		require.NoError(t, <-done)
+		require.Equal(t, time.Second, time.Since(start))
+		synctest.Wait()
+		require.Zero(t, active.Load())
+		path, ok := a.PreferredPath(b.id)
+		require.True(t, ok)
+		require.Equal(t, []PeerID{a.id, relay.id, b.id}, path.Circuit)
 	})
 }
 
@@ -243,7 +339,7 @@ func TestOutboundEndpointPolicyWithRelay(t *testing.T) {
 	before := len(b.queries)
 	b.mu.Unlock()
 	allowTCP.Store(true)
-	a.probeAlternatePaths(b.ID())
+	a.probeAlternatePaths(t.Context(), b.ID())
 	b.mu.Lock()
 	after := len(b.queries)
 	b.mu.Unlock()

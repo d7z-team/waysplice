@@ -86,7 +86,7 @@ return service.Check(ctx, "", opts)
 
 1. `waysplice.New(ctx, opts)` 成功后节点接管传入的套接字和监听器，失败时由宿主关闭。创建成功即安排 `defer node.Close()`。
 2. 要接收首包，在 `Start` 前配置[入站规则](#按分组放行)并调用 `OpenIPPort`。启动后才能建链、向邻居查询和写包。[运行状态](#运行状态)分别报告启动、本机授权和路径。
-3. 单次拨号使用独立超时。取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
+3. 取消父 context 会关闭已启动的节点。在收发和认证回调外调用 `Close` 等待后台任务退出。
 
 [双节点示例](../examples/quickstart/main.go)可加 `-hybrid` 要求双方使用 `X25519MLKEM768`。
 
@@ -122,7 +122,7 @@ opts.Firewall = cfg
 
 ### 只通告指定物理端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址、有效的 NAT 映射。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -175,9 +175,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 只有 `ConnectEndpoint` 可用 `Auth.TrustedEndpoints` 单独批准物理入口。其他直拨须通过 `Auth.TrustedEntrypoints`、拓扑成员或有效签名介绍批准身份。入口通过 TLS 身份和集群标记核对后才能接收本机授权，完成双方授权后才登记会话。
 
-拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。并发拨号可共享尝试，各调用方独立取消等待。连接成功表示本机已有获准路径。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
+拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。`ConnectPeer` 和 `ConnectPeerID` 等到本机有获准路径即可返回，任一端均可发起连接。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
 
-向成员主地址发包也会触发建链。物理入口用首次连接返回的 ID 和 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
+向成员主地址发包也会触发建链。维护物理入口时，将该端点上次认证返回的 ID 传给 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
 ### 按地址发现成员和下游网关
 
@@ -193,10 +193,12 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 `Topology.Validate` 和 `ApplyTopology` 会报告重复主地址和双方 `PeerID`。运行中在观察节点调用 [`InspectIP(ip)`](../inspect.go)，按[公钥、实例和证书指纹](pki.md#身份标识)区分两种情况。
 
-- 不同 `PeerID` 声明同一主地址时，核对地址分配和实际证书。签名介绍的 `LastSeen` 仅表示收到介绍的时间。
-- 同一 `PeerID` 出现多个实例时，先停掉错误副本。核对正确设备的 `ControlStatus().Instance`，在观察节点调用 `ResolveInstanceConflict(peer, keep)`。选择只在本机内存中生效，恢复后用 `PreferredPath(peer)` 确认。
+- 不同 `PeerID` 声明同一主地址时，核对地址分配和实际证书。
+- 同一 `PeerID` 出现多个实例时，先区分缓存和活跃会话。签名介绍的 `LastSeen` 是本机采纳该版本的时间，重发不会刷新。新实例须通过会话认证，单凭介绍无法替换活跃实例。
 
 写入返回 `ErrInstanceConflict` 时，查看 `InstanceConflicts()`，其中也包括已失去路径的冲突。`EvidenceTruncated` 表示证据不全，须人工复核。若私钥泄露，按公钥[撤权并复核](#热加载与宿主授权)，再换钥。
+
+确认重复运行后，停掉错误副本。核对正确设备的 `ControlStatus().Instance`，在观察节点调用 `ResolveInstanceConflict(peer, keep)`。选择只在本机内存中生效，恢复后用 `PreferredPath(peer)` 确认。
 
 ## 选择直连或中继
 
@@ -209,6 +211,8 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 - `PreferredPath(peerID)` 读取当前首选路径，`Paths()` 返回所有已建路径并用 `Active` 标记首选。直连看 `Endpoint`，中继首段看 [`FirstHop`](../examples/relay/main.go)。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
+
+`Options.DialTimeout` 限制单次拨号、握手、控制交换和流写入。一次建链可包含多次尝试。用 `ctx` 限制调用方的等待时间，取消等待后节点仍可完成已开始的共享拨号。
 
 `Options.MaintenanceInterval` 控制邻居重连和过期清理，也决定[自动探活](serve-config.md#外层传输与探活)时活跃路径的探测间隔。将 `Probe.Interval` 设为正值可[固定探测间隔](../examples/relay/main.go)。
 
@@ -246,7 +250,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 
-故障切换时，新路径接手排队的包，旧路径的提交回调可能稍后到达。提交成功只表示传输层已接收，远端交付用业务回执确认。
+故障切换时，新路径接手排队的包，旧路径的回调可能更晚到达。已提交的包不会在新路径重发。提交成功只表示传输层已接收，远端交付用业务回执确认。
 
 `ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。已提交的包无法撤回，等待地址发现的包仍会继续解析。
 

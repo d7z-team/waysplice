@@ -13,7 +13,8 @@ import (
 )
 
 // PathMode limits which paths the local node may use for a peer.
-// Auto compares end-to-end probes. PreferDirect uses relays for recovery.
+// Auto compares end-to-end probes. PreferDirect favors healthy direct
+// connections while allowing relay fallback.
 // Member.Transit controls relaying for others.
 type PathMode uint8
 
@@ -258,6 +259,14 @@ func (n *Node) peerPathPolicyLocked(peer PeerID) (configured, effective PathMode
 
 func (n *Node) enforcePathPolicy() {
 	n.prunePaths()
+	n.mu.Lock()
+	for _, paths := range n.peers {
+		if paths.active != nil && paths.active.lease != nil {
+			pair := n.pathCandidatesLocked(paths, false, nil)
+			paths.selectPath(pair.preferred(paths.active), time.Now(), "policy")
+		}
+	}
+	n.mu.Unlock()
 	n.udpWrites.Lock()
 	//nolint:staticcheck // This barrier waits for UDP writes admitted under the previous policy.
 	n.udpWrites.Unlock()
@@ -296,7 +305,8 @@ func (n *Node) prunePaths() {
 				continue
 			}
 			if s.q != nil && !s.transportAllowedLocked() {
-				n.deniedUDP[addrPort(s.q.RemoteAddr())] = deniedEndpoint{s.peer, s.remoteIdentity.Addresses, now.Add(time.Minute)}
+				ep := s.remoteEndpoint()
+				n.deniedUDP[ep] = deniedEndpoint{s.peer, s.remoteIdentity.Addresses, now.Add(introductionLifetime)}
 			}
 			n.removeSessionLocked(s)
 			dead = append(dead, s)
@@ -362,18 +372,14 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 	if !ep.IsValid() {
 		return false
 	}
-	if network == "udp" {
-		if entry, ok := n.deniedUDP[ep]; ok && time.Now().Before(entry.expires) {
-			_, mode := n.peerPathModesLocked(entry.peer, entry.addresses)
-			if !mode.allowsDirect() {
-				return false
-			}
-		}
-	}
 	p := n.policy.Load()
 	restricted := !n.memberOf(p) || p.members[n.id].Restricted
 	tcpAccept := in && network == "tcp"
 	if tcpAccept {
+		// An ephemeral TCP source port cannot identify a listener behind the same NAT.
+		if !restricted {
+			return true
+		}
 		ep = netip.AddrPortFrom(ep.Addr(), 0)
 	}
 	key := Endpoint{Network: network, Address: ep}
@@ -389,17 +395,37 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 			allowed = true
 		}
 	}
-	if allowed || denied {
-		return allowed && (tcpAccept || !denied)
+	if tcpAccept {
+		return allowed
 	}
-	if restricted {
+	if denied || restricted && !allowed {
 		return false
 	}
-	for a, until := range n.introductions.byEndpoint[key] {
-		mode := n.peerPathModeLocked(a)
-		if time.Now().Before(until) && !mode.allowsDirect() {
-			return false
+	now := time.Now()
+	if network == "udp" {
+		if entry, ok := n.deniedUDP[ep]; ok && now.Before(entry.expires) {
+			_, mode := n.peerPathModesLocked(entry.peer, entry.addresses)
+			denied = !mode.allowsDirect()
 		}
 	}
-	return true
+	if !allowed {
+		for a, until := range n.introductions.byEndpoint[key] {
+			if now.Before(until) && !n.peerPathModeLocked(a).allowsDirect() {
+				denied = true
+				break
+			}
+		}
+	}
+	if !denied || network != "udp" {
+		return !denied
+	}
+	// A signed address claim is not exclusive ownership of an existing QUIC path.
+	for _, paths := range n.peers {
+		for _, s := range paths.sessions {
+			if s.q != nil && !s.closed.Load() && s.remoteEndpoint() == ep && n.sessionAllowedLocked(s) {
+				return true
+			}
+		}
+	}
+	return false
 }

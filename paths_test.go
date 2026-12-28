@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,6 +132,40 @@ func TestRelayCongestionAndCooldown(t *testing.T) {
 	require.Same(t, r, paths.active)
 }
 
+func TestUDPRecoveryDuringHoldDown(t *testing.T) {
+	f := newFixture(t, "", "")
+	f.start()
+	n, peer := f.nodes[0], f.nodes[1].id
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	now := time.Now()
+	until := now.Add(time.Minute)
+	tcp := &session{n: n, peer: peer, kind: "tcp", rtt: 100 * time.Millisecond, until: until}
+	udp := &session{n: n, peer: peer, kind: "udp", rtt: 95 * time.Millisecond, until: until}
+	other := &session{n: n, peer: peer, kind: "udp", rtt: 96 * time.Millisecond, until: until}
+	paths := peerPaths{sessions: []*session{tcp, udp, other}, active: tcp, lastQualitySwitch: now}
+	round := func() {
+		now = now.Add(time.Second)
+		pair := n.pathCandidatesLocked(&paths, false, nil)
+		for _, path := range paths.sessions {
+			paths.recordProbe(pair, path, path.rtt, now)
+		}
+	}
+	// TCP's transport penalty alone must not interrupt the hold-down.
+	for range 3 {
+		round()
+	}
+	// Two recovered QUIC paths trade places by less than the switch margin.
+	udp.rtt, other.rtt = 2*time.Millisecond, 3*time.Millisecond
+	round()
+	udp.rtt, other.rtt = other.rtt, udp.rtt
+	round()
+	require.Same(t, tcp, paths.active)
+	udp.rtt, other.rtt = other.rtt, udp.rtt
+	round()
+	require.Same(t, udp, paths.active)
+}
+
 func TestRelayTrialLifecycle(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
 	for _, via := range []int{1, 2} {
@@ -158,36 +193,36 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	direct.rtt = 100 * time.Millisecond
 	paths := a.peers[c.id]
 	a.mu.Unlock()
-	a.probeAlternatePaths(c.id)
+	a.probeAlternatePaths(t.Context(), c.id)
 	require.Zero(t, a.ControlStatus().Circuits)
 	require.NoError(t, fast.SetTransitDraining(true))
 	a.mu.Lock()
-	direct.lastIPTraffic = time.Now()
+	now := time.Now()
+	direct.lastIPTraffic = now
 	direct.rtt = 6 * time.Millisecond
-	trial, fallback := a.alternateRelayLocked(c.id, direct.lastIPTraffic)
-	backoff := paths.nextRelayTrial
+	trial := a.alternateRelayLocked(c.id, now)
 	direct.rtt = 100 * time.Millisecond
-	paths.nextRelayTrial = time.Time{}
+	retry := a.alternateRelayLocked(c.id, now.Add(time.Second))
+	paths.lastRelayTrial = time.Time{}
 	a.mu.Unlock()
-	require.Empty(t, trial)
-	require.False(t, fallback)
-	require.True(t, backoff.After(time.Now()))
+	require.Zero(t, trial)
+	require.Zero(t, retry)
 	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: PreferDirect}))
-	a.probeAlternatePaths(c.id)
+	a.probeAlternatePaths(t.Context(), c.id)
 	require.Zero(t, fast.RelayStatus().RejectedDraining)
 	require.NoError(t, a.ApplyPathPolicy(PathPolicy{}))
-	a.probeAlternatePaths(c.id)
+	a.probeAlternatePaths(t.Context(), c.id)
 	require.EqualValues(t, 1, fast.RelayStatus().RejectedDraining)
-	a.probeAlternatePaths(c.id)
+	a.probeAlternatePaths(t.Context(), c.id)
 	require.Zero(t, a.ControlStatus().Circuits)
 	require.EqualValues(t, 1, fast.RelayStatus().RejectedDraining)
 
 	// A change in latency order must not select the same draining peer twice.
 	a.mu.Lock()
 	a.preferredSessionLocked(a.peers[fast.id], true, nil).rtt = 20 * time.Millisecond
-	paths.nextRelayTrial = time.Time{}
+	paths.lastRelayTrial = time.Time{}
 	a.mu.Unlock()
-	a.probeAlternatePaths(c.id)
+	a.probeAlternatePaths(t.Context(), c.id)
 	require.Equal(t, 1, slow.RelayStatus().TransitCircuits)
 	require.Same(t, direct, a.preferredSession(c.id, false))
 	a.mu.Lock()
@@ -203,9 +238,7 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	a.mu.Unlock()
 	a.prunePaths()
 	require.Same(t, relay, a.preferredSession(c.id, false))
-	a.mu.Lock()
-	direct.failures = 0
-	a.mu.Unlock()
+	require.True(t, a.pingSession(direct, time.Second))
 	a.prunePaths()
 	require.Zero(t, a.ControlStatus().Circuits)
 	require.Same(t, direct, a.preferredSession(c.id, false))
@@ -229,13 +262,14 @@ func TestRelayTrialRetirement(t *testing.T) {
 	}
 	pair := pathPair{direct: direct, relay: relay}
 	at := start.Add(5 * a.o.Probe.Interval)
+	direct.lastProbeSuccess = at
 	for range 3 {
 		require.False(t, a.retireRelayLocked(paths, relay, at))
 		paths.recordProbe(pair, direct, direct.rtt, at)
 		paths.recordProbe(pair, relay, relay.rtt, at)
 	}
 	require.True(t, a.retireRelayLocked(paths, relay, at))
-	require.True(t, paths.nextRelayTrial.After(at))
+	require.Equal(t, at, paths.lastRelayTrial)
 
 	// Either endpoint can win the comparison and start using the circuit.
 	idle := start.Add(10 * time.Minute)
@@ -244,11 +278,13 @@ func TestRelayTrialRetirement(t *testing.T) {
 	paths.active = direct
 	relay.lastIPTraffic = start
 	require.False(t, a.retireRelayLocked(paths, relay, idle.Add(-time.Second)))
+	require.False(t, a.retireRelayLocked(paths, relay, idle))
+	direct.lastProbeSuccess = idle
 	relay.firewallPeer.Binding[0] ^= 1
 	require.False(t, a.retireRelayLocked(paths, relay, idle))
 	relay.firewallPeer = direct.firewallPeer
 	require.True(t, a.retireRelayLocked(paths, relay, idle))
-	require.True(t, paths.nextRelayTrial.IsZero())
+	require.True(t, paths.lastRelayTrial.IsZero())
 }
 
 func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
@@ -310,23 +346,274 @@ func TestChaosRelayFirstHopChange(t *testing.T) {
 	a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
 	ctx := t.Context()
 	require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
-	require.NoError(t, a.ConnectPeerID(ctx, b.ID()))
+	require.NoError(t, b.SetPeerPathPolicy(a.ID(), RelayOnly))
+	require.NoError(t, a.ConnectPeerID(ctx, relay.ID()))
+	waitForSession(t, relay, a.id)
+	require.NoError(t, b.ConnectPeerID(ctx, a.ID()))
+	in := waitForSession(t, a, b.id)
+	require.True(t, a.pingSession(in, time.Second))
 	tcp := a.preferredSession(relay.ID(), true)
 	require.NotNil(t, tcp)
 	require.Equal(t, "tcp", tcp.kind)
 	// A new preferred path to the relay cannot migrate the existing stream.
 	require.NoError(t, a.ConnectPeerEndpoint(ctx, relay.ID(), udp))
+	a.mu.Lock()
+	legs := slices.Clone(a.peers[relay.id].sessions)
+	a.mu.Unlock()
+	for range 4 {
+		for _, s := range legs {
+			require.True(t, a.pingSession(s, time.Second))
+		}
+	}
 	direct, ok := a.PreferredPath(relay.ID())
 	require.True(t, ok)
 	require.Equal(t, "udp", direct.Transport)
 	path, ok := a.PreferredPath(b.ID())
 	require.True(t, ok)
 	require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "tcp", Endpoint: tcp.remoteEndpoint()}, path.FirstHop)
+	a.mu.Lock()
+	in.recordIPTrafficLocked(time.Now())
+	a.mu.Unlock()
+	a.probeAlternatePaths(ctx, b.id)
+	require.Equal(t, 2, relay.RelayStatus().TransitCircuits)
+	require.Same(t, in, a.preferredSession(b.id, false))
 	tcp.close()
-	require.Eventually(t, func() bool { _, ok := a.PreferredPath(b.ID()); return !ok }, time.Second, time.Millisecond)
-	require.NoError(t, a.ConnectPeerID(ctx, b.ID()))
-	next, ok := a.PreferredPath(b.ID())
-	require.True(t, ok)
-	require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "udp", Endpoint: udp.Address}, next.FirstHop)
+	require.Eventually(t, func() bool {
+		next, ok := a.PreferredPath(b.ID())
+		return ok && next.FirstHop != nil && next.FirstHop.Transport == "udp" && next.FirstHop.Endpoint == udp.Address
+	}, time.Second, time.Millisecond)
 	require.Equal(t, "tcp", path.FirstHop.Transport)
+}
+
+func TestRecoveryReplacesFailedContact(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			f := newFixture(t, network, network)
+			for i := range f.opts {
+				f.opts[i].MaintenanceInterval = time.Hour
+			}
+			f.start()
+			a, b := f.nodes[0], f.nodes[1]
+			require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+			old := waitForSession(t, a, b.id)
+			a.mu.Lock()
+			old.recordIPTrafficLocked(time.Now())
+			a.mu.Unlock()
+			require.False(t, a.pingSession(old, 0))
+			require.Eventually(t, func() bool {
+				current := a.preferredSession(b.id, true)
+				return current != nil && current != old && old.closed.Load()
+			}, 3*time.Second, 10*time.Millisecond)
+			next := a.preferredSession(b.id, true)
+			require.Equal(t, old.contactEndpoint(), next.contactEndpoint())
+			require.True(t, a.pingSession(next, time.Second))
+		})
+	}
+}
+
+func TestTransitBackupMaintenance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		f.cfg.Members[2].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.5:4242")}}
+		for i := range f.opts {
+			f.opts[i].MaintenanceInterval = DefaultMaintenanceInterval
+		}
+		var dials int
+		f.opts[1].Transport.DialTCP = func(context.Context, string, string) (net.Conn, error) {
+			dials++
+			return nil, net.ErrClosed
+		}
+		f.start()
+		a, hub, b := f.nodes[0], f.nodes[1], f.nodes[2]
+		connectPipe(t, a, hub)
+		connectPipe(t, hub, b)
+		require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+		require.NoError(t, b.SetPeerPathPolicy(a.id, RelayOnly))
+		require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+		var delivered int
+		_, err := b.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) { delivered++ }})
+		require.NoError(t, err)
+		port, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+		require.NoError(t, err)
+		pkt := testIPv4(f.ips[0], f.ips[2], "live")
+		send := func() {
+			for range 30 {
+				require.NoError(t, port.WriteIP(b.id, pkt))
+				advanceProbes(2 * time.Second)
+			}
+		}
+		send()
+		first := dials
+		send()
+		require.Equal(t, first+1, dials)
+		require.Equal(t, 60, delivered)
+		require.Equal(t, 1, hub.RelayStatus().TransitCircuits)
+		connectPipe(t, b, hub)
+		advanceProbes(2 * time.Minute)
+		require.Equal(t, first+1, dials)
+	})
+}
+
+func TestRelayReviewAndRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		f.cfg.Members[2].Transit = true
+		for i := range f.opts {
+			f.opts[i].MaintenanceInterval = time.Hour
+			f.opts[i].Probe.Interval = 2 * time.Second
+		}
+		f.start()
+		a, left, right, b := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+		connectPipe(t, a, left)
+		connectPipe(t, left, right)
+		connectPipe(t, right, b)
+		require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+		require.NoError(t, b.SetPeerPathPolicy(a.id, RelayOnly))
+		require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+		synctest.Wait()
+		in := b.preferredSession(a.id, false)
+		require.NotNil(t, in)
+		in.rtt = 50 * time.Millisecond
+		now := time.Now()
+		in.lastIPTraffic = now
+		review := func(at time.Time) relayPlan {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.alternateRelayLocked(a.id, at)
+		}
+		require.Zero(t, review(now))
+
+		// A new session to the same neighbor during cooldown gets a fresh trial.
+		connectPipe(t, b, left)
+		synctest.Wait()
+		first := b.preferredSession(left.id, true)
+		first.rtt = 5 * time.Millisecond
+		require.Equal(t, left.id, review(now).via)
+		advanceProbes(time.Second)
+		first.close()
+		synctest.Wait()
+		connectPipe(t, b, left)
+		synctest.Wait()
+		b.preferredSession(left.id, true).rtt = 5 * time.Millisecond
+		require.Zero(t, review(time.Now()))
+		in.lastIPTraffic = time.Now()
+		require.Equal(t, left.id, review(now.Add(time.Minute)).via)
+
+		later := now.Add(11 * time.Minute)
+		require.Zero(t, review(later))
+		in.lastIPTraffic = later
+		plan := review(later)
+		require.Equal(t, in.path, plan.path)
+		require.Zero(t, review(later.Add(time.Second)))
+
+		// Refusing admission on a draining hop must leave the working circuit intact.
+		require.NoError(t, right.SetTransitDraining(true))
+		require.Error(t, b.startCircuit(t.Context(), plan.path, true))
+		synctest.Wait()
+		require.Same(t, in, b.preferredSession(a.id, false))
+		require.True(t, b.pingSession(in, time.Second))
+		require.NoError(t, right.SetTransitDraining(false))
+		in.lastIPTraffic = time.Now()
+		require.NoError(t, b.startCircuit(t.Context(), plan.path, true))
+		synctest.Wait()
+		require.Equal(t, 2, left.RelayStatus().TransitCircuits)
+		require.ErrorIs(t, b.startCircuit(t.Context(), plan.path, true), ErrPathPolicy)
+		advanceProbes(pathHoldDown)
+		b.prunePaths()
+		synctest.Wait()
+		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
+		require.Same(t, in, b.preferredSession(a.id, false))
+
+		// Once a fresh direct path has taken over, the original automatic
+		// circuit no longer needs to hold a reservation indefinitely.
+		require.NoError(t, a.SetPeerPathPolicy(b.id, PreferDirect))
+		require.NoError(t, b.SetPeerPathPolicy(a.id, PreferDirect))
+		connectPipe(t, a, b)
+		synctest.Wait()
+		direct := a.preferredSession(b.id, true)
+		require.Same(t, direct, a.preferredSession(b.id, false))
+		out := a.peers[b.id].sessions[0]
+		out.lastIPTraffic = time.Now().Add(-relayIdleTimeout)
+		a.prunePaths()
+		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
+		require.True(t, a.pingSession(direct, time.Second))
+		a.prunePaths()
+		synctest.Wait()
+		require.Zero(t, left.RelayStatus().TransitCircuits)
+		require.Same(t, direct, a.preferredSession(b.id, false))
+	})
+}
+
+func TestRelayQualityRequiresSustainedGain(t *testing.T) {
+	old := &session{kind: "relay", rtt: 100 * time.Millisecond}
+	next := &session{kind: "relay", rtt: 79 * time.Millisecond}
+	paths := peerPaths{active: old}
+	at := time.Now()
+	round := func(sample time.Duration) {
+		at = at.Add(time.Second)
+		pair := pathPair{relay: next}
+		paths.recordProbe(pair, old, old.rtt, at)
+		paths.recordProbe(pair, next, sample, at)
+	}
+	for range 4 {
+		round(79 * time.Millisecond)
+		round(81 * time.Millisecond)
+	}
+	require.Same(t, old, paths.active)
+	for range 3 {
+		round(79 * time.Millisecond)
+	}
+	require.Same(t, next, paths.active)
+	old.rtt = 20 * time.Millisecond
+	old, next = next, old
+	for range 3 {
+		round(next.rtt)
+	}
+	require.Same(t, old, paths.active)
+	old.failures++
+	paths.recordProbe(pathPair{relay: next}, old, 0, at)
+	require.Same(t, next, paths.active)
+	require.Equal(t, "failover", paths.switchReason)
+}
+
+func TestChaosLastPathClosesDuringRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.cfg.Members[1].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.2:4242")}}
+		var calls int
+		f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			calls++
+			if calls == 1 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			client, server := net.Pipe()
+			go func() {
+				b := f.nodes[1]
+				_, _ = b.attachTLS(b.ctx, server, f.nodes[0].id, nil, false, nil, netip.AddrPort{})
+			}()
+			return client, nil
+		}
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		synctest.Wait()
+		old := a.preferredSession(b.id, false)
+		old.lastIPTraffic = time.Now()
+		require.False(t, a.pingSession(old, 0))
+		synctest.Wait()
+		require.Equal(t, 1, calls)
+		old.close()
+		synctest.Wait()
+		fresh := a.preferredSession(b.id, false)
+		require.NotNil(t, fresh)
+		require.True(t, a.pingSession(fresh, time.Second))
+		require.Equal(t, 2, calls)
+		require.Empty(t, a.alternateProbeSlots)
+		require.Empty(t, a.attempts)
+	})
 }

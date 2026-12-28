@@ -196,12 +196,11 @@ var (
 	natPublicB = netip.MustParseAddrPort("192.0.2.2:45002")
 )
 
-func (l *lab) natPeers(filter natFilter, dependent bool) (a, b, observer *host) {
+func (l *lab) natPeers(filter natFilter, dependentA, dependentB bool) (a, b, observer *host) {
 	l.t.Helper()
-	ga := edge("a", "10.1.0.1/24", "192.0.2.1/24", "10.1.0.2:4242", natPublicA.Port(), filter)
-	gb := edge("b", "10.2.0.1/24", "192.0.2.2/24", "10.2.0.2:4242", natPublicB.Port(), filter)
-	for _, g := range []*gateway{&ga, &gb} {
+	install := func(g gateway, dependent bool) {
 		if dependent {
+			g.filter = portFilter
 			mapping := g.bindings[0]
 			mapping.port += 1000
 			mapping.remote = netip.MustParseAddrPort("192.0.2.50:4242")
@@ -209,6 +208,8 @@ func (l *lab) natPeers(filter natFilter, dependent bool) (a, b, observer *host) 
 		}
 		g.install(l.t, l.net)
 	}
+	install(edge("a", "10.1.0.1/24", "192.0.2.1/24", "10.1.0.2:4242", natPublicA.Port(), filter), dependentA)
+	install(edge("b", "10.2.0.1/24", "192.0.2.2/24", "10.2.0.2:4242", natPublicB.Port(), filter), dependentB)
 	a = l.host("a", "10.1.0.2", "10.1.0.1", "udp", false)
 	b = l.host("b", "10.2.0.2", "10.2.0.1", "udp", false)
 	observer = l.host("wan", "192.0.2.50", "", "udp", true)
@@ -238,10 +239,10 @@ func (l *lab) connectObserver(observer *host, clients ...*host) {
 }
 
 // Check the first selected path before a background probe can replace it.
-func (l *lab) checkNATConnection(a, b, observer *host, transport string) {
+func (l *lab) checkNATConnection(a, b, observer *host, transport string, timeout time.Duration) {
 	t := l.t
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	require.NoError(t, a.node.ConnectPeer(ctx, b.ip))
 	path, ok := a.node.PreferredPath(b.node.ID())
@@ -259,20 +260,25 @@ func (l *lab) checkNATConnection(a, b, observer *host, transport string) {
 
 func TestNATPaths(t *testing.T) {
 	for _, tc := range []struct {
-		name                  string
-		filter                natFilter
-		configured, dependent bool
+		name      string
+		filter    natFilter
+		timeout   time.Duration
+		delay     time.Duration
+		dependent bool
 	}{
 		{name: "open", filter: openFilter},
 		{name: "address", filter: addressFilter},
 		{name: "port", filter: portFilter},
-		{name: "configured-port", filter: portFilter, configured: true},
+		{name: "configured-port", filter: portFilter, timeout: waysplice.DefaultDialTimeout},
+		{name: "short-budget", filter: portFilter, timeout: 600 * time.Millisecond},
+		{name: "late-punch", filter: portFilter, timeout: 600 * time.Millisecond, delay: 40 * time.Millisecond},
 		{name: "destination-specific", filter: portFilter, dependent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newLab(t)
-			a, b, observer := l.natPeers(tc.filter, tc.dependent)
-			if tc.configured {
+			a, b, observer := l.natPeers(tc.filter, tc.dependent, tc.dependent)
+			if tc.timeout > 0 {
+				a.options.DialTimeout = tc.timeout
 				l.top.Members[a.index].Endpoints = []waysplice.Endpoint{{Network: "udp", Address: natPublicA}}
 				l.top.Members[b.index].Endpoints = []waysplice.Endpoint{{Network: "udp", Address: natPublicB}}
 			}
@@ -281,7 +287,19 @@ func TestNATPaths(t *testing.T) {
 			require.NoError(t, b.node.SetPeerPathPolicy(a.node.ID(), waysplice.DirectOnly))
 			l.connectObserver(observer, a, b)
 			if !tc.dependent {
-				l.checkNATConnection(a, b, observer, "udp")
+				timeout := 10 * time.Second
+				if tc.delay > 0 {
+					l.net.disturb(func(d datagram) disturbance {
+						if d.segment == "wan" {
+							return disturbance{delay: tc.delay}
+						}
+						return disturbance{}
+					})
+				} else if tc.timeout > 0 {
+					// Rendezvous should precede the first UDP timeout.
+					timeout = min(tc.timeout, 2*time.Second)
+				}
+				l.checkNATConnection(a, b, observer, "udp", timeout)
 				require.Equal(t, 1, l.net.punches(flow{"wan", natPublicA, natPublicB, 17}))
 				require.Equal(t, 1, l.net.punches(flow{"wan", natPublicB, natPublicA, 17}))
 				return
@@ -296,7 +314,7 @@ func TestNATPaths(t *testing.T) {
 			require.Positive(t, l.net.punches(flow{"wan", natPublicB, netip.MustParseAddrPort("192.0.2.1:46001"), 17}))
 			require.NoError(t, a.node.SetPeerPathPolicy(b.node.ID(), waysplice.Auto))
 			require.NoError(t, b.node.SetPeerPathPolicy(a.node.ID(), waysplice.Auto))
-			l.checkNATConnection(a, b, observer, "relay")
+			l.checkNATConnection(a, b, observer, "relay", 10*time.Second)
 		})
 	}
 }
@@ -317,7 +335,7 @@ func TestNATMappingDuringDial(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := newLab(t)
-			a, b, observer := l.natPeers(tc.filter, false)
+			a, b, observer := l.natPeers(tc.filter, false, false)
 			var withheld atomic.Bool
 			a.options.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool {
 				return c.Source != waysplice.EndpointFromObservation || !withheld.Load()
@@ -351,7 +369,7 @@ func TestNATMappingDuringDial(t *testing.T) {
 				withheld.Store(true)
 			}
 			l.connectObserver(observer, b)
-			l.checkNATConnection(a, b, observer, tc.transport)
+			l.checkNATConnection(a, b, observer, tc.transport, 10*time.Second)
 			require.Equal(t, tc.wantRounds, l.net.punches(flow{"b", privateB, privateA, 17}))
 			require.Equal(t, tc.wantRounds-1, l.net.punches(flow{"wan", natPublicB, natPublicA, 17}))
 		})
@@ -421,6 +439,48 @@ func TestGatewayLayouts(t *testing.T) {
 			}
 			c, d := tcpPair(t, l.business(a), l.business(b), "fd42::2", ipv6.ProtocolNumber)
 			roundTrip(t, c, d)
+		})
+	}
+}
+
+func TestNATReverseDialAfterRelay(t *testing.T) {
+	l := newLab(t)
+	a, b, h := l.natPeers(addressFilter, false, true)
+	l.top.Automatic = true
+	for _, x := range []*host{a, b} {
+		x.options.Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool { return c.Source == waysplice.EndpointFromObservation }
+	}
+	l.start()
+	l.connectObserver(h, a, b)
+	l.connect(a, b, "relay")
+	// Only the accepting peer can initiate a working handshake. Its source
+	// port towards A differs from the one visible at H.
+	c, d := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)
+	roundTrip(t, c, d)
+	require.Eventually(t, func() bool {
+		p, ok := a.node.PreferredPath(b.node.ID())
+		return ok && p.Transport == "udp" && p.Endpoint == natPublicB
+	}, 3*time.Second, 10*time.Millisecond)
+	roundTrip(t, c, d)
+}
+
+func TestDualStackDialWithSilentIPv4(t *testing.T) {
+	for _, network := range []string{"udp", "tcp", "both"} {
+		t.Run(network, func(t *testing.T) {
+			l := newLab(t)
+			a := l.host("wan", "192.0.2.1", "", network, true)
+			b := l.host("wan", "192.0.2.2", "", network, true)
+			l.addUnderlay(a, "wan6", "2001:db8::1", "", network, true)
+			l.addUnderlay(b, "wan6", "2001:db8::2", "", network, true)
+			a.options.DialTimeout = waysplice.DefaultDialTimeout
+			l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.segment == "wan"} })
+			l.start()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			require.NoError(t, a.node.ConnectPeer(ctx, b.ip))
+			path, ok := a.node.PreferredPath(b.node.ID())
+			require.True(t, ok)
+			require.Equal(t, netip.MustParseAddrPort("[2001:db8::2]:4242"), path.Endpoint)
 		})
 	}
 }

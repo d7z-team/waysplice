@@ -410,19 +410,15 @@ func TestConnectPeerAcceptsInboundDuringDial(t *testing.T) {
 	vip := netip.MustParseAddr("10.13.0.200")
 	f.cfg.Members[1].AnycastIPs = []netip.Addr{vip}
 	f.opts[1].Auth.Certificates = f.issue(f.ips[1], pki.Scope{AnycastIPs: []netip.Addr{vip}})
-	started, release := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{})
 	var calls atomic.Int32
 	f.opts[0].DialTimeout = 10 * time.Second
 	f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		if calls.Add(1) == 1 {
 			close(started)
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-release:
-			return nil, errors.New("outbound route unavailable")
-		}
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
@@ -462,8 +458,6 @@ func TestConnectPeerAcceptsInboundDuringDial(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	require.EqualValues(t, 1, calls.Load())
-	require.Len(t, a.sharedAddressDialSlots, 1)
-	close(release)
 	require.Eventually(t, func() bool { return len(a.sharedAddressDialSlots) == 0 }, time.Second, time.Millisecond)
 }
 
@@ -521,7 +515,7 @@ func TestRelayOnlyEnforcesUnderlayPolicy(t *testing.T) {
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
 	require.Error(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
-	a.punch(b.ID())
+	a.punch(b.ID(), nil)
 	require.Zero(t, tcpDials.Load())
 	require.Zero(t, f.sockets[0].count(f.cfg.Members[1].Endpoints[0].Address))
 }

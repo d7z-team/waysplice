@@ -3,10 +3,12 @@ package waysplice
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
@@ -388,7 +390,7 @@ func TestChaosPinnedGatewayWithdrawal(t *testing.T) {
 	cfg.Members[0].RoutedPrefixes = nil
 	require.NoError(t, gateway.ApplyTopology(t.Context(), cfg))
 	// Deliver the signed withdrawal before the periodic exchange is due.
-	_, ok := client.learnIntroduction(t.Context(), gateway.localIntroduction(gateway.policy.Load()).record, nil)
+	_, _, ok := client.learnIntroduction(t.Context(), gateway.localIntroduction(gateway.policy.Load()).record, nil)
 	require.True(t, ok)
 	send(PeerID{})
 	cfg.Members[0].RoutedPrefixes = []netip.Prefix{exit}
@@ -411,4 +413,145 @@ func TestImportedRouteValidation(t *testing.T) {
 	}
 	cfg.AcceptRoutes = ImportedRoutes{{Prefix: prefix}, {Prefix: prefix, Via: netip.MustParseAddr("fd42::24")}}
 	require.ErrorContains(t, cfg.Validate(f.cluster, self.ID), "duplicate route")
+}
+
+func TestAutomaticRelayCapacity(t *testing.T) {
+	for _, limit := range []string{"total", "neighbor"} {
+		t.Run(limit, func(t *testing.T) {
+			f := newFixture(t, "", "", "", "", "")
+			f.cfg.Automatic = true
+			f.cfg.Members[1].Transit = true
+			f.cfg.Members[2].Transit = true
+			if limit == "total" {
+				f.opts[1].MaxCircuits = 1
+			} else {
+				f.opts[1].InboundCircuitLimits.ByPeer = map[PeerID]int{f.cfg.Members[0].ID: 1}
+			}
+			f.start()
+			a, full, spare, b, busy := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3], f.nodes[4]
+			connectPipe(t, a, full)
+			connectPipe(t, busy, full)
+			connectPipe(t, b, full)
+			require.NoError(t, a.SetPeerPathPolicy(busy.id, RelayOnly))
+			require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+			require.NoError(t, a.ConnectPeerID(t.Context(), busy.id))
+			require.ErrorIs(t, a.ConnectPeerID(t.Context(), b.id), ErrPeerUnavailable)
+			status := full.RelayStatus()
+			require.Equal(t, 1, status.TransitCircuits)
+			require.Zero(t, status.RejectedCapacity)
+			require.Zero(t, status.RejectedPeerLimit)
+			connectPipe(t, a, spare)
+			connectPipe(t, b, spare)
+			require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+			path, ok := a.PreferredPath(b.id)
+			require.True(t, ok)
+			require.Equal(t, []PeerID{a.id, spare.id, b.id}, path.Circuit)
+		})
+	}
+}
+
+func TestChaosAutomaticRelayAdmissionChange(t *testing.T) {
+	f := newFixture(t, "", "", "", "")
+	f.cfg.Automatic = true
+	f.cfg.Members[1].Transit = true
+	f.cfg.Members[2].Transit = true
+	target := f.cfg.Members[3].ID
+	var swapped atomic.Bool
+	// Withdraw the first route after its signed response, before reservation.
+	f.opts[0].Auth.CheckChain = func(_ context.Context, c ChainCheck) (time.Time, error) {
+		if c.Member == target && !c.Local && swapped.CompareAndSwap(false, true) {
+			if err := f.nodes[1].SetTransitDraining(true); err != nil {
+				return time.Time{}, err
+			}
+			return time.Time{}, f.nodes[2].SetTransitDraining(false)
+		}
+		return time.Time{}, nil
+	}
+	f.start()
+	a, first, second, b := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+	require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+	require.NoError(t, second.SetTransitDraining(true))
+	for _, relay := range []*Node{first, second} {
+		connectPipe(t, a, relay)
+		connectPipe(t, b, relay)
+	}
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+	path, ok := a.PreferredPath(b.id)
+	require.True(t, ok)
+	require.Equal(t, []PeerID{a.id, second.id, b.id}, path.Circuit)
+	require.EqualValues(t, 1, first.RelayStatus().RejectedDraining)
+}
+
+func TestRelayRendezvousAndDirectRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		for i := range f.opts {
+			f.opts[i].MaintenanceInterval = time.Hour
+		}
+		var gate chan struct{}
+		f.opts[2].Auth.CheckChain = func(_ context.Context, c ChainCheck) (time.Time, error) {
+			if gate != nil && c.Member == f.cfg.Members[0].ID {
+				<-gate
+			}
+			return time.Time{}, nil
+		}
+		denied := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.3:443")}
+		f.opts[0].Transport.AllowOutboundEndpoint = func(ep Endpoint) bool { return ep != denied }
+		var contacts []string
+		f.opts[0].Transport.DialTCP = func(_ context.Context, _, addr string) (net.Conn, error) {
+			contacts = append(contacts, addr)
+			return nil, errors.New("unavailable")
+		}
+		f.start()
+		a, h, b := f.nodes[0], f.nodes[1], f.nodes[2]
+		connectPipe(t, a, h)
+		connectPipe(t, b, h)
+		require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+		require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+		require.NoError(t, a.SetPeerPathPolicy(b.id, Auto))
+		synctest.Wait()
+		before := len(h.queries)
+		targetQueries := len(b.queries)
+		a.probeAlternatePaths(t.Context(), b.id)
+		require.Len(t, b.queries, targetQueries)
+		gate = make(chan struct{})
+		answers := make(chan rendezvousResult, 2)
+		for range cap(answers) {
+			go func() { answers <- a.rendezvous(t.Context(), b.id) }()
+			synctest.Wait()
+		}
+		close(gate)
+		for range cap(answers) {
+			require.True(t, (<-answers).answered)
+		}
+		synctest.Wait()
+		require.Len(t, b.queries, targetQueries+1)
+		require.Len(t, h.queries, before)
+
+		value := b.localIntroduction(b.policy.Load()).introduction
+		publish := func(address string) {
+			t.Helper()
+			value.Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort(address)}, denied}
+			value.Expires = time.Now().Add(introductionLifetime).UTC()
+			record, err := b.signIntroduction(value, b.cred.Load().cmsSigner)
+			require.NoError(t, err)
+			_, _, ok := a.learnIntroduction(t.Context(), record, nil)
+			require.True(t, ok)
+		}
+		time.Sleep(time.Second)
+		publish("192.0.2.1:443")
+		a.probeAlternatePaths(t.Context(), b.id)
+		time.Sleep(10 * time.Second)
+		publish("192.0.2.1:443")
+		a.probeAlternatePaths(t.Context(), b.id)
+		require.Len(t, contacts, 1)
+		time.Sleep(20 * time.Second)
+		a.probeAlternatePaths(t.Context(), b.id)
+		time.Sleep(time.Second)
+		publish("192.0.2.2:443")
+		a.probeAlternatePaths(t.Context(), b.id)
+		require.Equal(t, []string{"192.0.2.1:443", "192.0.2.1:443", "192.0.2.2:443"}, contacts)
+	})
 }

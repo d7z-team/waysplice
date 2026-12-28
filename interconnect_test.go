@@ -192,7 +192,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 	require.True(t, deadline.Equal(shorter))
 	require.Equal(t, peer.id, owner)
 	cutoff.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
-	_, ok := hub.learnIntroduction(t.Context(), peer.localIntroduction(peer.policy.Load()).record, nil)
+	_, _, ok := hub.learnIntroduction(t.Context(), peer.localIntroduction(peer.policy.Load()).record, nil)
 	require.True(t, ok)
 	require.Eventually(t, func() bool {
 		hub.prunePaths()
@@ -235,7 +235,7 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 		}
 	}()
 	primary := a.preferredSession(b.id, false)
-	a.probeAlternatePaths(b.id)
+	a.probeAlternatePaths(t.Context(), b.id)
 	a.mu.Lock()
 	sessions := slices.Clone(a.peers[b.id].sessions)
 	a.mu.Unlock()
@@ -266,13 +266,23 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 			return netip.AddrPort{}
 		}
 	}
+	round := func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		paths := a.peers[b.id]
+		for _, path := range sessions {
+			paths.recordProbe(a.pathCandidatesLocked(paths, false, nil), path, path.rtt, time.Now())
+		}
+	}
 	setRTTs(10, 11)
 	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
 	require.Equal(t, ep.Address, send(vip))
 
-	// Only the new grant covers the VIP. Its lower RTT must not move
-	// other traffic to a different firewall binding.
+	// A grant specific to the VIP must not displace unrelated flows.
 	setRTTs(100, 10)
+	for range 3 {
+		round()
+	}
 	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
 	primary.close()
 	require.Equal(t, ep.Address, send(b.Addresses().IPv4))
@@ -280,10 +290,9 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	require.NoError(t, err)
 	sessions[0] = primary
 	setRTTs(10, 100)
-	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
-
-	// The backup temporarily scores best while the application checks connectivity.
-	setRTTs(100, 10)
+	for range 2 {
+		round()
+	}
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
 	status := a.Paths()
 	require.Len(t, status, 2)
@@ -292,11 +301,14 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	path, ok := a.PreferredPath(b.id)
 	require.True(t, ok)
 	require.Equal(t, status[0], path)
-	require.Equal(t, 1280, a.RecommendedMTU(b.id, true, 1280))
-	setRTTs(11, 10)
+	require.Equal(t, ep.Address, send(b.Addresses().IPv4))
+	round()
 	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
 	setRTTs(100, 10)
-	require.Equal(t, ep.Address, send(b.Addresses().IPv4))
+	for range 3 {
+		round()
+	}
+	require.Equal(t, primary.endpoint, send(b.Addresses().IPv4))
 	require.False(t, a.EndpointDialNeeded(b.id, Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.1:443")}))
 	sessions[1].close()
 	require.True(t, a.EndpointDialNeeded(b.id, ep))
@@ -320,7 +332,7 @@ func TestInboundTCPCanaryAndExplicitDial(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return len(b.Paths()) == 2 }, time.Second, time.Millisecond)
 	require.Equal(t, "udp", b.preferredSession(a.id, true).kind)
-	b.probeAlternatePaths(a.id)
+	b.probeAlternatePaths(t.Context(), a.id)
 	require.Len(t, b.Paths(), 2)
 	id, err := b.ConnectEndpoint(t.Context(), f.cfg.Members[0].Endpoints[1])
 	require.NoError(t, err)

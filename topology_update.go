@@ -136,7 +136,7 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	n.applyConflictClaimsLocked(p, conflicts)
 	for peer, paths := range n.peers {
 		if next != nil && !slices.Equal(old.members[peer].Endpoints, next.members[peer].Endpoints) {
-			paths.lastPathChange = time.Now()
+			paths.endpointsChanged(time.Now())
 		}
 		for _, s := range paths.sessions {
 			s.until = deadlines[s]
