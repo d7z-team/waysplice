@@ -5,13 +5,13 @@
 | 组件 | 职责 |
 | --- | --- |
 | [pki](../../pki) | 签发和验证节点身份与集群授权。 |
-| [Node](../../node.go) | 按 [Mesh 协议](mesh.md)认证和发现成员，[选择直连或中继](../../paths.go)，提供[路径快照](../../status.go)。 |
-| [IPPort](../../ip_port.go) | 收发 IP 包，[按流选择网关或任播成员](../../automatic.go)，发送时逐包核对授权。 |
+| [Node](../../node.go) | 按 [Mesh 协议](mesh.md)认证和发现成员，负责[探活与恢复](../../probe.go)、[路径选择](../../paths.go)和[中继建链](../../relay_route.go)。 |
+| [IPPort](../../ip_port.go) | [按流选择网关或任播成员](../../automatic.go)，按成员排队。[发送](../../ip_transmit.go)时处理路径切换并逐包核对授权。 |
 | [firewall](../../firewall) | 过滤本机与下游 IP 流量，维护[连接状态](../serve-config.md#连接跟踪)。 |
 | [service](../../service) | 管理物理出口、静态入口、IP 接口和[端口映射](../../portmap)，提供[本机 HTTP 接口](../../service/management.go)。 |
 | [localapi](../../service/localapi) | 定义管理接口的数据类型，提供 Unix 套接字客户端。 |
 
-[诊断命令](../../cmd/internal/diagnostics)负责筛选和展示结果。[物理路径跟踪](../../service/traceroute.go)由服务沿当前连接的物理出口探测，集群内的[中继跳数](mesh.md#中继电路)由节点处理。
+[诊断命令](../../cmd/internal/diagnostics)筛选和展示[节点快照](../../status.go)。[物理路径跟踪](../../service/traceroute.go)由服务沿当前连接的物理出口探测，集群内的[中继跳数](mesh.md#中继电路)由节点处理。
 
 ## 网络客户端
 

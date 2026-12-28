@@ -10,11 +10,11 @@ import (
 
 // Only the final outgoing unicast path consumes hops. A probe runs outside
 // the peer's send queue so one unresponsive relay cannot stall later traffic.
-func (p *IPPort) applyRelayHops(ctx context.Context, s *session, packet *outboundPacket) error {
-	b := packet.payload()
-	hops := byte(len(s.path) - 2)
+func (p *IPPort) applyRelayHops(ctx context.Context, tx *ipSubmission) error {
+	b := tx.payload()
+	hops := byte(len(tx.session.path) - 2)
 	ttl := b[7]
-	if packet.source.Is4() {
+	if tx.source.Is4() {
 		ttl = b[8]
 		if ttl > hops {
 			// RFC 1624: the changed word contains TTL and protocol.
@@ -28,13 +28,15 @@ func (p *IPPort) applyRelayHops(ctx context.Context, s *session, packet *outboun
 		b[7] -= hops
 		return nil
 	}
-	if err := s.checkIPSubmission(ctx, packet, false); err != nil {
+	if err := tx.check(ctx, false); err != nil {
 		return err
 	}
-	if ttl != 0 && mayReportExpiry(b) && s.n.circuitProbeRate.Allow() {
+	n := p.node
+	if ttl != 0 && mayReportExpiry(b) && n.circuitProbeRate.Allow() {
 		// The probe may still quote the packet after the send queue advances.
-		if s.n.tryTask(s.n.circuitProbeSlots, func() { p.probeExpiredPacket(s, packet, int(ttl)) }) {
-			packet.pooled = false
+		probe := *tx
+		if n.tryTask(n.circuitProbeSlots, func() { p.probeExpiredPacket(probe, int(ttl)) }) {
+			tx.pooled = false
 		}
 	}
 	return ErrHopLimitExceeded

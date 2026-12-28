@@ -1,12 +1,12 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。下表用于单独复现场景。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。用 `make chaos` 覆盖整组故障，单独复现时按场景选择。
 
 | 场景 | 命令 |
 | --- | --- |
 | 重放故障，将 7 换为日志中的种子 | `go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7` |
 | NAT 穿透与重绑定 | `go test -race -count=1 -run NAT ./e2e -args -extended` |
-| 移动切网、中继切换、撤权与换证 | `go test -race -count=1 -run '^TestChaos' ./e2e -args -extended` |
+| 中继换证、多跳传输切换与分区恢复 | `go test -race -count=1 -run '^TestChaosRelay' ./e2e -args -extended` |
 | 共享端口 | `go test -race -count=1 ./e2e -args -extended -portshare` |
 | 中继电路容量 | `go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity` |
 | 多节点中继 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |
@@ -35,7 +35,7 @@ GOWORK="$work/go.work" make race
 
 | 目标 | 构建环境 |
 | --- | --- |
-| `make client-linux` | Ubuntu 安装 `build-essential pkg-config libgl1-mesa-dev xorg-dev libwayland-dev libxkbcommon-dev`。 |
+| `make client-linux` | C 编译器、`pkg-config` 和 [CI 中的图形开发库](../../.github/workflows/test.yml)。 |
 | [`make client-macos`](../../client/macos.sh) | Go 1.27.5 及以上、`zip`。macOS 需 Xcode 命令行工具。Linux 需 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain` 的 `zcc-darwin-arm64`、`zcc-darwin-amd64`。 |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64，按 [Gradle 配置](../../client/android/build.gradle.kts)安装 SDK，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。参考环境为 JDK 21、Gradle 9.2.1 和 NDK 29。 |

@@ -200,17 +200,17 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 选择直连或中继
 
-`Options.PathPolicy` 控制到目标成员的[连接方式](serve-config.md#路径策略)。`Auto` 按端到端探测结果切换，`PreferDirect` 在直连故障时允许中继，`DirectOnly` 限定直连，`RelayOnly` 限定中继。使用中继时仍须允许直连相邻的中继节点。
+[`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认使用 `Auto`。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
 
 中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
 - `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
-- `PreferredPath(peerID)` 与 `Paths()` 中的 `Active` 标记都表示当前首选路径。直连端点见 `Endpoint`，中继电路绑定的第一段连接见 [`FirstHop`](../examples/relay/main.go)。实际提交路径见 [`ObserveTransmit`](#ip-收发与网关)。
+- `PreferredPath(peerID)` 读取当前首选路径，`Paths()` 返回所有已建路径并用 `Active` 标记首选。直连看 `Endpoint`，中继首段看 [`FirstHop`](../examples/relay/main.go)。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
 
-`Options.MaintenanceInterval` 控制拓扑邻居重连和过期清理，默认 2 秒。`Probe.Interval` 为零时沿用该间隔，稳定空闲一分钟后将探测间隔提高到至少 10 秒。设为正值可[单独固定探测间隔](../examples/relay/main.go)。[NAT 与空闲超时](serve-config.md#外层传输与探活)
+`Options.MaintenanceInterval` 控制邻居重连和过期清理，也决定[自动探活](serve-config.md#外层传输与探活)时活跃路径的探测间隔。将 `Probe.Interval` 设为正值可[固定探测间隔](../examples/relay/main.go)。
 
 建链返回 `ErrQueueFull` 时，对照 `len(node.Paths())` 和 `MaxSessions` 检查[会话容量](serve-config.md#连接与带宽上限)。入站握手受 `MaxInboundHandshakes` 限制，超限次数见 `ControlStatus().RejectedInboundHandshakes`。
 
@@ -240,13 +240,15 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
-| 排队 | `port.Stats().Queued` 包括等待地址发现的包，不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
+| 排队 | 首选路径的 `PeerQueued` 统计该成员的队列。`port.Stats().Queued` 汇总所有成员队列和等待地址发现的包。两者均不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
 | 提交 | `ObserveTransmit` 报告发现或转入成员队列时的失败，以及出队后的提交结果。未确定成员时 `Peer` 为零。超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
 | 过滤 | 发送时被拒绝会通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 分别统计本机入站、出站拒绝数，`FirewallForward` 合计下游两个方向的拒绝数。 |
 
 直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 
-`ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。等待地址发现的包仍会继续解析。提交成功只表示传输层已接收，无法撤回。远端交付用业务回执确认。
+故障切换时，新路径接手排队的包，旧路径的提交回调可能稍后到达。提交成功只表示传输层已接收，远端交付用业务回执确认。
+
+`ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。已提交的包无法撤回，等待地址发现的包仍会继续解析。
 
 原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口用 `CountRelayHops: true` 启用。耗尽时 `ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证和 `InboundPolicy` 后，`Deliver` 收到以该中继为来源的 ICMP 超时报文。[跟踪集群中继](serve.md#跟踪物理路径与集群中继)
 

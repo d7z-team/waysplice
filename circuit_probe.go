@@ -132,11 +132,12 @@ func (s *session) verifyCircuitProbe(ctx context.Context, policy *topologyView, 
 	return identity, until, nil
 }
 
-func (p *IPPort) probeExpiredPacket(s *session, packet *outboundPacket, hop int) {
+func (p *IPPort) probeExpiredPacket(tx ipSubmission, hop int) {
+	s := tx.session
 	n := s.n
 	ctx, cancel := context.WithTimeout(s.lease.ctx, n.o.DialTimeout)
 	defer cancel()
-	if s.checkIPSubmission(ctx, packet, false) != nil {
+	if tx.check(ctx, false) != nil {
 		return
 	}
 	var request [circuitProbeSize]byte
@@ -152,7 +153,7 @@ func (p *IPPort) probeExpiredPacket(s *session, packet *outboundPacket, hop int)
 		return
 	}
 	src := identity.IPv4
-	if packet.source.Is6() {
+	if tx.source.Is6() {
 		src = identity.IPv6
 	}
 	allowed := func() bool {
@@ -161,15 +162,15 @@ func (p *IPPort) probeExpiredPacket(s *session, packet *outboundPacket, hop int)
 		_, mode := n.peerPathModesLocked(identity.ID, identity.Addresses)
 		return ctx.Err() == nil && n.port == p && n.ready(policy) && !n.reviewing.Load() &&
 			time.Now().Before(until) && mode != Blocked && !n.addressConflictLocked(identity) &&
-			n.usableLocked(s) && packet.authorizedOn(n, s.localIdentity, s.remoteIdentity) &&
-			s.allowsOutboundLocked(packet, false)
+			n.usableLocked(s) && tx.authorizedOn(n, s.localIdentity, s.remoteIdentity) &&
+			tx.firewallAllowsLocked(false)
 	}
 	if !allowed() {
 		return
 	}
 	// The host can withdraw the path or detach this port during its callback.
-	if filter := n.o.InboundPolicy; filter != nil && (!filter(identity.ID, src, packet.source) || !allowed()) {
+	if filter := n.o.InboundPolicy; filter != nil && (!filter(identity.ID, src, tx.source) || !allowed()) {
 		return
 	}
-	p.opts.Deliver(identity.ID, packet.timeExceeded(src, hop))
+	p.opts.Deliver(identity.ID, tx.timeExceeded(src, hop))
 }

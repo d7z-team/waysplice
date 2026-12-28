@@ -141,7 +141,7 @@ func TestRelaySearchAfterLastCandidate(t *testing.T) {
 	f.start()
 	a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
 	require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
-	require.Error(t, a.dialRelay(b.id, 1))
+	require.Error(t, a.dialRelay(t.Context(), b.id, 1))
 	require.NoError(t, relay.ApplyTopology(t.Context(), f.cfg))
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
 	path, ok := a.PreferredPath(b.id)
@@ -222,6 +222,7 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
 	reissued := f.issue(b.Addresses().IPv4, pki.Scope{AnycastIPs: []netip.Addr{vip}})
+	waitForSession(t, b, a.id)
 	require.NoError(t, b.ReloadCertificates(t.Context(), reissued))
 	// A second physical listener forwards authenticated connections to the same node.
 	go func() {
@@ -332,10 +333,17 @@ func advanceProbes(d time.Duration) {
 	synctest.Wait()
 }
 
-func lastProbeReply(s *session) time.Time {
-	s.n.mu.Lock()
-	defer s.n.mu.Unlock()
-	return s.lastAlive
+func TestPingTimeout(t *testing.T) {
+	s := &session{}
+	require.Equal(t, DefaultDialTimeout, s.pingTimeout(DefaultDialTimeout, false))
+	s.rtt = 20 * time.Millisecond
+	require.Equal(t, time.Second, s.pingTimeout(DefaultDialTimeout, false))
+	require.Equal(t, 500*time.Millisecond, s.pingTimeout(500*time.Millisecond, false))
+	s.rtt, s.jitter = 340*time.Millisecond, 110*time.Millisecond
+	require.Equal(t, 1800*time.Millisecond, s.pingTimeout(DefaultDialTimeout, false))
+	require.Equal(t, DefaultDialTimeout, s.pingTimeout(DefaultDialTimeout, true))
+	s.failures = 1
+	require.Equal(t, DefaultDialTimeout, s.pingTimeout(DefaultDialTimeout, false))
 }
 
 func TestIdlePathMaintenance(t *testing.T) {
@@ -352,26 +360,26 @@ func TestIdlePathMaintenance(t *testing.T) {
 		connectPipe(t, a, b)
 		synctest.Wait()
 		out := a.preferredSession(b.id, true)
-		in := b.preferredSession(a.id, true)
+		require.Zero(t, a.Paths()[0].LastProbeSuccess)
 
 		// A missing acknowledgement should not resend the signed record on every ping.
 		out.acknowledgedIntro.Store(0)
 		advanceProbes(4 * time.Second)
-		require.Equal(t, time.Now(), lastProbeReply(out))
+		require.Equal(t, time.Now(), a.Paths()[0].LastProbeSuccess)
 		require.Zero(t, out.acknowledgedIntro.Load())
 		advanceProbes(2 * time.Second)
 		require.Positive(t, out.acknowledgedIntro.Load())
 
 		advanceProbes(62 * time.Second)
-		last := lastProbeReply(out)
+		last := a.Paths()[0].LastProbeSuccess
 		failures := a.ControlStatus().DialFailures
 		require.Positive(t, failures)
 		advanceProbes(7 * time.Second)
-		require.Equal(t, last, lastProbeReply(out))
-		fixed := lastProbeReply(in)
+		require.Equal(t, last, a.Paths()[0].LastProbeSuccess)
+		fixed := b.Paths()[0].LastProbeSuccess
 		advanceProbes(3 * time.Second)
-		require.Equal(t, 3*time.Second, lastProbeReply(in).Sub(fixed))
-		require.Equal(t, 10*time.Second, lastProbeReply(out).Sub(last))
+		require.Equal(t, 3*time.Second, b.Paths()[0].LastProbeSuccess.Sub(fixed))
+		require.Equal(t, 10*time.Second, a.Paths()[0].LastProbeSuccess.Sub(last))
 		require.Equal(t, failures, a.ControlStatus().DialFailures)
 
 		// Inbound IP traffic resumes both probing and backup discovery.
@@ -379,9 +387,12 @@ func TestIdlePathMaintenance(t *testing.T) {
 		require.NoError(t, err)
 		port, err := b.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
 		require.NoError(t, err)
+		advanceProbes(3*time.Second + time.Millisecond)
+		fixed = b.Paths()[0].LastProbeSuccess
 		require.NoError(t, port.WriteIP(a.id, testIPv4(f.ips[1], f.ips[0], "resume")))
-		advanceProbes(2 * time.Second)
-		require.Equal(t, time.Now(), lastProbeReply(out))
+		synctest.Wait()
+		require.Equal(t, fixed, b.Paths()[0].LastProbeSuccess)
+		require.Equal(t, time.Now(), a.Paths()[0].LastProbeSuccess)
 		require.Greater(t, a.ControlStatus().DialFailures, failures)
 	})
 }
@@ -415,9 +426,9 @@ func TestChaosIdleIntroductionChanges(t *testing.T) {
 		matches := a.ipMatches(f.ips[1], nil)
 		require.Len(t, matches, 1)
 		require.True(t, matches[0].ValidUntil.After(first.Expires))
-		path := b.preferredSession(a.id, true)
-		require.NotNil(t, path)
-		require.Equal(t, path.registeredAt, lastProbeReply(path))
+		path, ok := b.PreferredPath(a.id)
+		require.True(t, ok)
+		require.Zero(t, path.LastProbeSuccess)
 
 		advanceProbes(30 * time.Second)
 		target := route.Addr().Next()
@@ -462,20 +473,14 @@ func TestMaintenanceProbesWholeHub(t *testing.T) {
 	}
 	since := time.Now()
 	require.Eventually(t, func() bool {
-		hub.mu.Lock()
-		defer hub.mu.Unlock()
-		if len(hub.peers) != len(f.nodes)-1 {
-			return false
-		}
-		oldest := time.Now()
-		for _, paths := range hub.peers {
-			alive := paths.sessions[0].lastAlive
-			if alive.Before(oldest) {
-				oldest = alive
+		paths := hub.Paths()
+		for i := range paths {
+			last := paths[i].LastProbeSuccess
+			if !last.After(since) || time.Since(last) >= 2*interval {
+				return false
 			}
 		}
-		// Sixteen replies fit in two ticks even with a delayed maintenance pass.
-		return oldest.After(since) && time.Since(oldest) < 2*interval
+		return len(paths) == len(f.nodes)-1
 	}, 5*time.Second, 10*time.Millisecond)
 }
 

@@ -444,6 +444,56 @@ func TestChaosCanaryAfterNATRebind(t *testing.T) {
 	receipt(t, c, d, 1)
 }
 
+func TestChaosRelayTransportRecovery(t *testing.T) {
+	extended(t)
+	l := newLab(t)
+	a := l.host("wan", "192.0.2.1", "", "tcp", true)
+	left := l.host("wan", "192.0.2.2", "", "both", true)
+	right := l.host("wan", "192.0.2.3", "", "both", true)
+	b := l.host("wan", "192.0.2.4", "", "tcp", true)
+	l.top.Automatic = true
+	l.top.Members[left.index].Transit = true
+	l.top.Members[right.index].Transit = true
+	a.options.PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{b.ip: waysplice.RelayOnly}
+	b.options.PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{a.ip: waysplice.RelayOnly}
+	for _, h := range l.hosts {
+		h.options.DialTimeout = time.Second
+		h.options.Probe = waysplice.ProbeOptions{Interval: 250 * time.Millisecond, FailureThreshold: 8}
+	}
+	l.start()
+	l.connect(a, left, "tcp")
+	l.connect(b, right, "tcp")
+	l.connect(left, right, "udp")
+	links := l.top.Members[right.index].Endpoints
+	require.NoError(t, left.node.ConnectPeerEndpoint(t.Context(), right.node.ID(), links[1]))
+	waitPath(t, right, left, "udp")
+	waitPath(t, right, b, "tcp")
+	initial := l.connect(a, b, "relay")
+	require.Len(t, initial.Circuit, 4)
+	client, server := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+
+	// A one-way black hole leaves the old circuit open on its original stream.
+	l.net.disturb(func(d datagram) disturbance {
+		return disturbance{drop: d.protocol == 17 && d.to == links[0].Address}
+	})
+	waitPath(t, left, right, "tcp")
+	require.Eventually(t, func() bool {
+		path, ok := a.node.PreferredPath(b.node.ID())
+		return ok && path.SwitchReason == "failover" && slices.Equal(path.Circuit, initial.Circuit) && !path.LastProbeSuccess.IsZero()
+	}, 5*time.Second, 25*time.Millisecond)
+	require.True(t, slices.ContainsFunc(left.node.Paths(), func(p waysplice.PathStatus) bool {
+		return p.Peer == right.node.ID() && p.Transport == "udp" && p.Failures > 0
+	}))
+	receipt(t, server, client, 1)
+	l.net.disturb(nil)
+	waitPath(t, left, right, "udp")
+	require.Eventually(t, func() bool {
+		return left.node.RelayStatus().TransitCircuits == 1 && right.node.RelayStatus().TransitCircuits == 1
+	}, 5*time.Second, 25*time.Millisecond)
+	receipt(t, client, server, 2)
+}
+
 func TestChaosRelayPartition(t *testing.T) {
 	extended(t)
 	l := newLab(t)

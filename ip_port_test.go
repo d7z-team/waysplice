@@ -1,6 +1,8 @@
 package waysplice
 
 import (
+	"io"
+	"net"
 	"net/netip"
 	"testing"
 	"testing/synctest"
@@ -54,6 +56,81 @@ func TestPeerQueuesDuringDial(t *testing.T) {
 		require.Equal(t, stats.PeerQueueDrops, stats.RejectedOutbound)
 		require.Equal(t, maxPeerQueue, port.ClearPending(selected))
 		require.NoError(t, write(spare))
+	})
+}
+
+func TestChaosStalledSubmissionFailover(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		connectPipe(t, b, a)
+		synctest.Wait()
+		stall := func(s *session) net.Conn {
+			if s.ipStream != nil {
+				s.ipStream.Close()
+			}
+			writer, reader := net.Pipe()
+			t.Cleanup(func() {
+				writer.Close()
+				reader.Close()
+			})
+			s.ipStream = writer
+			return reader
+		}
+		var received []byte
+		_, err := b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, pkt []byte) {
+			received = append(received, pkt[20])
+		}})
+		require.NoError(t, err)
+		port, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+		require.NoError(t, err)
+		pkt := testIPv4(f.ips[0], f.ips[1], "\x00")
+		send := func(seq ...byte) {
+			t.Helper()
+			for _, i := range seq {
+				pkt[20] = i
+				require.NoError(t, port.WriteIP(b.id, pkt))
+			}
+			synctest.Wait()
+		}
+		first := a.preferredSession(b.id, false)
+		firstReader := stall(first)
+		send(1, 2, 3)
+		require.Equal(t, 2, a.Paths()[0].PeerQueued)
+		require.False(t, a.pingSession(first, 0))
+		synctest.Wait()
+		next, ok := a.PreferredPath(b.id)
+		require.True(t, ok)
+		require.Equal(t, "failover", next.SwitchReason)
+		require.Equal(t, time.Now(), next.LastSwitch)
+		require.Zero(t, next.PeerQueued)
+		require.Equal(t, []byte{2, 3}, received)
+
+		// The second path stalls before the first write returns. Only one
+		// outstanding write may be left behind at a time.
+		second := a.preferredSession(b.id, false)
+		secondReader := stall(second)
+		send(4, 5)
+		require.True(t, a.pingSession(first, a.o.DialTimeout))
+		require.False(t, a.pingSession(second, 0))
+		synctest.Wait()
+		require.Equal(t, 1, port.Stats().Queued)
+		read := func(conn net.Conn, seq byte) {
+			t.Helper()
+			frame := make([]byte, frameHeaderSize+len(pkt))
+			_, err := io.ReadFull(conn, frame)
+			require.NoError(t, err)
+			require.Equal(t, seq, frame[frameHeaderSize+20])
+			synctest.Wait()
+		}
+		read(firstReader, 1)
+		require.Zero(t, port.Stats().Queued)
+		read(firstReader, 5)
+		read(secondReader, 4)
+		require.EqualValues(t, 5, port.Stats().SentPackets)
+		require.Empty(t, port.stalled)
 	})
 }
 

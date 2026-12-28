@@ -52,7 +52,7 @@ func (s *session) observation(decision string) IPObservation {
 	o := w.observation(s.peer, sessionSource, decision)
 	o.Circuit = s.path
 	o.Transport, o.Endpoint = s.kind, s.remoteEndpoint()
-	o.FirstSeen, o.LastSeen = s.registeredAt, s.lastAlive
+	o.FirstSeen, o.LastSeen = s.registeredAt, cmp.Or(s.lastProbeSuccess, s.registeredAt)
 	return o
 }
 

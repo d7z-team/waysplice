@@ -1,7 +1,11 @@
 package waysplice
 
 import (
+	"context"
+	"net"
+	"net/netip"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -30,18 +34,13 @@ func TestRelaySelectionMargins(t *testing.T) {
 			}
 			paths := peerPaths{active: initial}
 			now := time.Now()
-			initial.lastAlive = now.Add(-time.Second)
-			candidate.registeredAt = now
 			for range 3 {
+				paths.recordProbe(pair, candidate, candidate.rtt, now)
+				require.Same(t, initial, paths.active)
+				paths.recordProbe(pair, initial, initial.rtt, now)
 				now = now.Add(time.Second)
-				candidate.lastAlive = now
-				paths.recordProbe(pair, candidate, candidate.rtt)
-				require.Same(t, initial, pair.preferred(paths.active))
-				now = now.Add(time.Second)
-				initial.lastAlive = now
-				paths.recordProbe(pair, initial, initial.rtt)
 			}
-			require.Equal(t, tc.wantRelay, pair.preferred(paths.active) == r)
+			require.Equal(t, tc.wantRelay, paths.active == r)
 		})
 	}
 }
@@ -54,8 +53,7 @@ func TestRelaySelectionFreshnessAndRecovery(t *testing.T) {
 	at := time.Now()
 	sample := func(s *session, ms int) {
 		at = at.Add(time.Second)
-		s.lastAlive = at
-		p.recordProbe(pair, s, time.Duration(ms)*time.Millisecond)
+		p.recordProbe(pair, s, time.Duration(ms)*time.Millisecond, at)
 	}
 
 	sample(r, 15)
@@ -95,13 +93,13 @@ func TestRelaySelectionFreshnessAndRecovery(t *testing.T) {
 	require.Same(t, d, pair.preferred(p.active))
 
 	d.failures++
-	p.recordProbe(pair, d, 0)
+	p.recordProbe(pair, d, 0, at)
 	require.Same(t, r, pair.preferred(p.active))
 	d.failures = 0
 	sample(d, 12)
 	require.Same(t, r, pair.preferred(p.active))
 	r.failures++
-	p.recordProbe(pair, r, 0)
+	p.recordProbe(pair, r, 0, at)
 	require.Same(t, d, pair.preferred(p.active))
 }
 
@@ -110,12 +108,11 @@ func TestRelayCongestionAndCooldown(t *testing.T) {
 	r := &session{kind: "relay", rtt: 150 * time.Millisecond}
 	pair := pathPair{direct: d, relay: r}
 	now := time.Now()
-	paths := peerPaths{active: r, switchedAt: now}
+	paths := peerPaths{active: r, lastQualitySwitch: now}
 	round := func(relayRTT time.Duration) {
 		now = now.Add(time.Second)
-		d.lastAlive, r.lastAlive = now, now
-		paths.recordProbe(pair, d, d.rtt)
-		paths.recordProbe(pair, r, relayRTT)
+		paths.recordProbe(pair, d, d.rtt, now)
+		paths.recordProbe(pair, r, relayRTT, now)
 	}
 	round(r.rtt)
 	round(90 * time.Millisecond)
@@ -197,7 +194,7 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	relay := a.pathCandidatesLocked(paths, false, nil).relay
 	a.mu.Unlock()
 	require.NotNil(t, relay)
-	require.ErrorIs(t, a.startCircuit(relay.path, true), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(t.Context(), relay.path, true), ErrPathPolicy)
 	a.prunePaths()
 	require.Equal(t, 1, a.ControlStatus().Circuits)
 	a.mu.Lock()
@@ -233,56 +230,69 @@ func TestRelayTrialRetirement(t *testing.T) {
 	pair := pathPair{direct: direct, relay: relay}
 	at := start.Add(5 * a.o.Probe.Interval)
 	for range 3 {
-		require.False(t, a.retireTrialLocked(paths, relay, at))
-		paths.recordProbe(pair, direct, direct.rtt)
-		paths.recordProbe(pair, relay, relay.rtt)
+		require.False(t, a.retireRelayLocked(paths, relay, at))
+		paths.recordProbe(pair, direct, direct.rtt, at)
+		paths.recordProbe(pair, relay, relay.rtt, at)
 	}
-	require.True(t, a.retireTrialLocked(paths, relay, at))
+	require.True(t, a.retireRelayLocked(paths, relay, at))
 	require.True(t, paths.nextRelayTrial.After(at))
 
 	// Either endpoint can win the comparison and start using the circuit.
 	idle := start.Add(10 * time.Minute)
 	paths.active = relay
-	require.False(t, a.retireTrialLocked(paths, relay, idle.Add(-time.Second)))
+	require.False(t, a.retireRelayLocked(paths, relay, idle.Add(-time.Second)))
 	paths.active = direct
-	relay.recordIPTrafficLocked(start)
-	require.False(t, a.retireTrialLocked(paths, relay, idle.Add(-time.Second)))
+	relay.lastIPTraffic = start
+	require.False(t, a.retireRelayLocked(paths, relay, idle.Add(-time.Second)))
 	relay.firewallPeer.Binding[0] ^= 1
-	require.False(t, a.retireTrialLocked(paths, relay, idle))
+	require.False(t, a.retireRelayLocked(paths, relay, idle))
 	relay.firewallPeer = direct.firewallPeer
-	require.True(t, a.retireTrialLocked(paths, relay, idle))
+	require.True(t, a.retireRelayLocked(paths, relay, idle))
 	require.True(t, paths.nextRelayTrial.IsZero())
 }
 
-func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {
-	f := newFixture(t, "tcp", "tcp", "tcp")
-	f.cfg.Automatic = true
-	f.cfg.Members[1].Transit = true
-	for i := range f.opts {
-		f.opts[i].MaintenanceInterval = time.Hour
-	}
-	f.start()
-	a, b, c := f.nodes[0], f.nodes[1], f.nodes[2]
-	require.NoError(t, a.ConnectPeerID(t.Context(), c.id))
-	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
-	require.NoError(t, b.ConnectPeerID(t.Context(), c.id))
-	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: PreferDirect}))
-	direct := a.preferredSession(c.id, true)
-	require.NotNil(t, direct)
-	a.mu.Lock()
-	direct.failures = 1
-	a.mu.Unlock()
-	a.probeAlternatePaths(c.id)
-	path, ok := a.PreferredPath(c.id)
-	require.True(t, ok)
-	require.Equal(t, []PeerID{a.id, b.id, c.id}, path.Circuit)
-	require.Same(t, direct, a.preferredSession(c.id, true))
-	a.mu.Lock()
-	paths := a.peers[c.id]
-	paths.active = a.pathCandidatesLocked(paths, false, nil).relay
-	direct.failures = 0
-	a.mu.Unlock()
-	require.Same(t, direct, a.preferredSession(c.id, false))
+func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		f.cfg.Members[2].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.3:4242")}}
+		f.opts[0].PathPolicy.Default = PreferDirect
+		f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		f.start()
+		a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
+		connectPipe(t, a, b)
+		connectPipe(t, a, relay)
+		connectPipe(t, relay, b)
+		synctest.Wait()
+		direct := a.preferredSession(b.id, true)
+		a.mu.Lock()
+		direct.recordIPTrafficLocked(time.Now())
+		a.probes.active = maxPathProbes
+		a.mu.Unlock()
+		// No virtual time elapses while the fallback wins and cancels the dial.
+		require.False(t, a.pingSession(direct, 0))
+		synctest.Wait()
+		path, ok := a.PreferredPath(b.id)
+		require.True(t, ok)
+		require.Equal(t, []PeerID{a.id, relay.id, b.id}, path.Circuit)
+		require.Empty(t, a.alternateProbeSlots)
+		require.Empty(t, a.directDials)
+		// Once slots free up, validate the replacement without waiting for a tick.
+		a.mu.Lock()
+		a.probes.active = 0
+		a.dispatchProbesLocked()
+		a.mu.Unlock()
+		synctest.Wait()
+		path, ok = a.PreferredPath(b.id)
+		require.True(t, ok)
+		require.Equal(t, time.Now(), path.LastProbeSuccess)
+		require.True(t, a.pingSession(direct, a.o.DialTimeout))
+		require.Same(t, direct, a.preferredSession(b.id, false))
+	})
 }
 
 func TestChaosRelayFirstHopChange(t *testing.T) {

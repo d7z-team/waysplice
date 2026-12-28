@@ -292,7 +292,7 @@ func (n *Node) prunePaths() {
 		var authorized bool
 		for _, s := range slices.Backward(paths.sessions) {
 			authorized = authorized || now.Before(s.until)
-			if n.sessionAllowedLocked(s) && !n.retireTrialLocked(paths, s, now) {
+			if n.sessionAllowedLocked(s) && !n.retireRelayLocked(paths, s, now) {
 				continue
 			}
 			if s.q != nil && !s.transportAllowedLocked() {

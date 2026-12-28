@@ -78,6 +78,7 @@ func TestLiveCertificateExpiry(t *testing.T) {
 	o.Auth.Certificates.Grant[0] = der
 	f.start()
 	require.NoError(t, f.nodes[0].ConnectPeer(t.Context(), f.ips[1]))
+	waitForSession(t, f.nodes[1], f.nodes[0].id)
 	fresh := f.issue(f.ips[1], pki.Scope{})
 	require.NoError(t, f.nodes[1].ReloadCertificates(t.Context(), fresh))
 	require.Eventually(t, func() bool { return len(f.nodes[0].Paths()) == 0 && len(f.nodes[1].Paths()) == 0 }, 4*time.Second, 20*time.Millisecond)
@@ -417,7 +418,9 @@ func TestGatewaySessionCertificateCeiling(t *testing.T) {
 	denied := testIPv4(aIP, netip.MustParseAddr("192.0.3.1"), "outside certificate")
 	good := testIPv4(aIP, netip.MustParseAddr("192.0.2.1"), "within certificate")
 	wide := f.issue(bIP, pki.Scope{RoutedPrefixes: f.cfg.Members[1].RoutedPrefixes})
+	original := waitForSession(t, b, a.id)
 	require.NoError(t, b.ReloadCertificates(t.Context(), wide))
+	require.Same(t, original, b.preferredSession(a.id, false))
 	require.NoError(t, out.WriteIP(id, denied))
 	require.NoError(t, out.WriteIP(id, good))
 	select {
@@ -456,8 +459,7 @@ func TestGrantReductionRebuildsSession(t *testing.T) {
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
 	require.NoError(t, a.ConnectPeer(t.Context(), ip))
-	require.Eventually(t, func() bool { return b.preferredSession(a.id, false) != nil }, time.Second, time.Millisecond)
-	existing := b.preferredSession(a.id, false)
+	existing := waitForSession(t, b, a.id)
 	require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(ip, pki.Scope{RoutedPrefixes: routes})))
 	require.Same(t, existing, b.preferredSession(a.id, false))
 	restricted := f.issue(ip, pki.Scope{})

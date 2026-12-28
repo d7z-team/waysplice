@@ -1,6 +1,7 @@
 package waysplice
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,12 +13,29 @@ type peerPaths struct {
 	sessions           []*session
 	active             *session
 	comparison         pathComparison
-	switchedAt         time.Time
+	lastQualitySwitch  time.Time
+	lastSwitch         time.Time
+	switchReason       string
+	cancelRecovery     context.CancelFunc
+	replacement        relayReplacement
 	lastAlternateProbe time.Time
 	lastPathChange     time.Time
 	nextEndpoint       int
 	nextRelayTrial     time.Time
 	lastTrialHop       PeerID
+}
+
+func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) {
+	if next == paths.active {
+		return
+	}
+	if paths.active != nil && next != nil {
+		if paths.active.failures > 0 && next.failures == 0 {
+			reason = "failover"
+		}
+		paths.lastSwitch, paths.switchReason = now, reason
+	}
+	paths.active = next
 }
 
 // Match only sessions of the same transport and direction. An admitted
@@ -52,6 +70,32 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session)
 	return nil, nil
 }
 
+// Publish the new session before removing the old one so the peer keeps its
+// selection history and instance binding while a full family rotates.
+func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failover bool) {
+	previous := paths.active
+	paths.sessions = append(paths.sessions, s)
+	n.sessionCount++
+	if replaced != nil {
+		n.removeSessionLocked(replaced)
+	}
+	if previous == nil {
+		paths.active = s
+	} else {
+		paths.selectPath(n.preferredSessionLocked(paths, false, nil), s.registeredAt, "new path")
+	}
+	failover = previous != nil && previous.failures > 0 && paths.active == s
+	if paths.cancelRecovery != nil {
+		paths.cancelRecovery()
+		// Different routes in an explicit topology are independent backups.
+		if failover && s.outgoing && s.lease != nil && previous.lease != nil && s.sharesBinding(previous) &&
+			(n.policy.Load().automatic || slices.Equal(previous.path, s.path)) {
+			paths.replacement = relayReplacement{old: previous, next: s}
+		}
+	}
+	return failover
+}
+
 func (n *Node) removeSessionLocked(s *session) {
 	paths := n.peers[s.peer]
 	if paths == nil {
@@ -65,10 +109,10 @@ func (n *Node) removeSessionLocked(s *session) {
 		}
 	}
 	if paths.active == s {
-		paths.active = nil
-		if len(paths.sessions) == 1 {
-			paths.active = paths.sessions[0]
-		}
+		paths.selectPath(n.preferredSessionLocked(paths, false, nil), time.Now(), "path removed")
+	}
+	if paths.replacement.old == s || paths.replacement.next == s {
+		paths.replacement = relayReplacement{}
 	}
 	if paths.comparison.direct == s || paths.comparison.relay == s {
 		paths.comparison = pathComparison{}
@@ -240,13 +284,13 @@ func relayMargin(direct time.Duration) time.Duration {
 
 // Pair only probes completed while the same two paths were candidates.
 // Extra samples from one side replace its pending sample.
-func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.Duration) {
+func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.Duration, now time.Time) {
 	c := &paths.comparison
 	direct, relay := pair.direct, pair.relay
+	paths.selectPath(pair.preferred(paths.active), now, "quality")
 	if direct == nil || relay == nil || direct.failures != 0 || relay.failures != 0 ||
 		pair.preferDirect || !direct.sharesBinding(relay) {
 		*c = pathComparison{}
-		paths.active = pair.preferred(paths.active)
 		return
 	}
 	if c.pathPair != pair {
@@ -269,7 +313,7 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	costGain, costMargin := directCost-relay.healthCost(), relayMargin(directCost)
 	winner := relay
 	switchPath := rttGain >= rttMargin && costGain >= costMargin
-	if pair.preferred(paths.active) == relay {
+	if paths.active == relay {
 		winner = direct
 		switchPath = rttGain <= rttMargin/2 && costGain <= costMargin/2
 	}
@@ -286,12 +330,12 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	} else {
 		c.slowRelayRounds = 0
 	}
-	holding := measured.lastAlive.Sub(paths.switchedAt) < pathHoldDown
+	holding := now.Sub(paths.lastQualitySwitch) < pathHoldDown
 	if c.switchRounds < pathDecisionRounds || holding && c.slowRelayRounds < pathDecisionRounds {
 		return
 	}
-	paths.active = winner
-	paths.switchedAt = measured.lastAlive
+	paths.selectPath(winner, now, "quality")
+	paths.lastQualitySwitch = now
 	*c = pathComparison{}
 }
 

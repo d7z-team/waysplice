@@ -166,7 +166,7 @@ const (
 func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerID, fallback bool) {
 	paths := n.peers[target]
 	mode := n.peerPathModeLocked(target)
-	if paths == nil || !mode.allowsRelay() {
+	if paths == nil || paths.cancelRecovery != nil || !mode.allowsRelay() {
 		return nil, false
 	}
 	pair := n.pathCandidatesLocked(paths, false, nil)
@@ -190,9 +190,7 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 		now.Before(paths.nextRelayTrial) || n.sessionCount >= n.o.MaxSessions {
 		return nil, false
 	}
-	if !slices.ContainsFunc(paths.sessions, func(s *session) bool {
-		return now.Sub(s.lastIPTraffic) < pathIdleAfter
-	}) {
+	if !paths.hasRecentIPTraffic(now) {
 		return nil, false
 	}
 
@@ -229,13 +227,30 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) (trial []PeerI
 	return []PeerID{n.id, next.peer, target}, false
 }
 
-// Allow time to compare both directions and retain a trial carrying return
-// traffic, even when the local endpoint still prefers the direct path.
-func (n *Node) retireTrialLocked(paths *peerPaths, s *session, now time.Time) bool {
-	if s.lease == nil || !s.lease.trial {
+type relayReplacement struct {
+	old, next *session
+}
+
+func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bool {
+	if s.lease == nil {
 		return false
 	}
 	idle := now.Sub(s.ipIdleSince())
+	// Only the initiator retires a replacement or its predecessor. Let both
+	// directions converge and require a fresh Ping on the surviving circuit.
+	if pair := paths.replacement; pair.next != nil {
+		keep, retire := pair.next, pair.old
+		if paths.active == pair.old {
+			keep, retire = pair.old, pair.next
+		}
+		if s == retire && idle >= n.o.Probe.Interval && now.Sub(pair.next.registeredAt) >= n.o.Probe.Interval &&
+			keep.failures == 0 && !keep.lastProbeSuccess.Before(pair.next.registeredAt) && n.usableLocked(keep) {
+			return true
+		}
+	}
+	if !s.lease.trial {
+		return false
+	}
 	used := paths.active == s || !s.lastIPTraffic.IsZero()
 	if idle/5 < n.o.Probe.Interval || used && idle < relayIdleTimeout {
 		return false
@@ -263,7 +278,29 @@ func (n *Node) retireTrialLocked(paths *peerPaths, s *session, now time.Time) bo
 	return true
 }
 
-func (n *Node) dialRelay(target PeerID, attempts int) error {
+func (n *Node) canDialCircuit(path []PeerID) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.circuitAllowedLocked(path) {
+		return false
+	}
+	paths := n.peers[path[len(path)-1]]
+	if paths == nil {
+		return true
+	}
+	for _, s := range paths.sessions {
+		if !slices.Equal(s.path, path) || s.closed.Load() || !n.sessionAllowedLocked(s) {
+			continue
+		}
+		// Only a reverse circuit can replace a live stream on the same route.
+		if s.outgoing || s.failures == 0 || paths.cancelRecovery == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *Node) dialRelay(ctx context.Context, target PeerID, attempts int) error {
 	n.mu.Lock()
 	p := n.policy.Load()
 	if !n.memberOf(p) || !n.peerPathModeLocked(target).allowsRelay() {
@@ -272,14 +309,14 @@ func (n *Node) dialRelay(target PeerID, attempts int) error {
 	}
 	n.mu.Unlock()
 	if p.automatic {
-		ctx, cancel := context.WithTimeout(n.ctx, n.o.DialTimeout)
-		defer cancel()
+		search, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
 		var path []PeerID
-		n.runLookup(ctx, netip.Addr{}, &target, func(reply lookupReply) bool { path = reply.path; return false })
-		if len(path) < 3 {
+		n.runLookup(search, netip.Addr{}, &target, func(reply lookupReply) bool { path = reply.path; return false })
+		cancel()
+		if !n.canDialCircuit(path) {
 			return ErrPeerUnavailable
 		}
-		return n.startCircuit(path, false)
+		return n.startCircuit(ctx, path, false)
 	}
 	distance := p.relayDistances(n.id, target)
 	if distance == nil {
@@ -299,7 +336,7 @@ func (n *Node) dialRelay(target PeerID, attempts int) error {
 	work := maxSearchEdges
 	var last error
 	for attempts > 0 && work > 0 {
-		if err := n.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		path := cursor.next(p, n.id, target, distance, &work)
@@ -316,18 +353,11 @@ func (n *Node) dialRelay(target PeerID, attempts int) error {
 			break
 		}
 		resumed = false
-		n.mu.Lock()
-		paths := n.peers[target]
-		allowed := n.circuitAllowedLocked(path)
-		established := paths != nil && slices.ContainsFunc(paths.sessions, func(s *session) bool {
-			return slices.Equal(s.path, path) && !s.closed.Load() && n.sessionAllowedLocked(s)
-		})
-		n.mu.Unlock()
-		if !allowed || established {
+		if !n.canDialCircuit(path) {
 			continue
 		}
 		attempts--
-		last = n.startCircuit(path, false)
+		last = n.startCircuit(ctx, path, false)
 		if last == nil {
 			n.mu.Lock()
 			if n.routeCursors[target] == cursor {

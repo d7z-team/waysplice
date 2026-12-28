@@ -212,6 +212,18 @@ func (f *fixture) start() {
 	}
 }
 
+// ConnectPeer can return before the other end finishes admission. A policy
+// review on that end could reject the handshake instead of reviewing the path.
+func waitForSession(t *testing.T, n *Node, peer PeerID) *session {
+	t.Helper()
+	var s *session
+	require.Eventually(t, func() bool {
+		s = n.preferredSession(peer, false)
+		return s != nil
+	}, time.Second, time.Millisecond)
+	return s
+}
+
 func connectPipe(t *testing.T, a, b *Node) {
 	t.Helper()
 	left, right := net.Pipe()
@@ -529,7 +541,7 @@ func TestParallelCircuitFailover(t *testing.T) {
 	s := a.preferredSession(b.id, false)
 	require.NotNil(t, s)
 	path := slices.Clone(s.path)
-	require.ErrorIs(t, a.startCircuit(path, false), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(t.Context(), path, false), ErrPathPolicy)
 	require.NoError(t, a.SetPeerPathPolicy(path[1], Blocked))
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
 	next := a.preferredSession(b.id, false)

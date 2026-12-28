@@ -266,14 +266,23 @@ func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID) (net.Conn, 
 	return c, nil
 }
 
-func (n *Node) startCircuit(path []PeerID, trial bool) error {
+func (n *Node) startCircuit(parent context.Context, path []PeerID, trial bool) error {
+	if err := parent.Err(); err != nil {
+		return err
+	}
 	l := &circuitLease{n: n, path: path, trial: trial}
 	if len(path) == 0 || path[0] != n.id || !l.reserve() {
 		return ErrPathPolicy
 	}
 	ctx, cancel := context.WithTimeout(l.ctx, n.o.DialTimeout*time.Duration(len(path)))
 	defer cancel()
+	unlink := context.AfterFunc(parent, cancel)
+	defer unlink()
+	stop := context.AfterFunc(ctx, l.close)
 	c, err := l.openNextLeg(ctx, path[1])
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		l.close()
 		return err

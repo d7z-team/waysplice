@@ -41,6 +41,12 @@ type PathStatus struct {
 	// RTT and Jitter are smoothed end-to-end measurements, zero until the first successful probe.
 	RTT, Jitter time.Duration
 	Failures    int
+	// LastProbeSuccess is zero until the first authenticated Ping reply.
+	LastProbeSuccess time.Time `json:",omitzero"`
+	// Only the preferred path reports the last switch and queue depth for this peer.
+	LastSwitch   time.Time `json:",omitzero"`
+	SwitchReason string    `json:",omitempty"`
+	PeerQueued   int       // Excludes in-flight submissions.
 	// RemoteIPLimit is the peer's authenticated receive ceiling for complete IP packets.
 	RemoteIPLimit int
 	// DatagramSize is the current directional QUIC payload budget in bytes.
@@ -69,7 +75,17 @@ func (n *Node) Paths() []PathStatus {
 			out = append(out, s.pathStatusLocked(active == s))
 		}
 	}
+	port := n.port
 	n.mu.Unlock()
+	if port != nil {
+		port.mu.Lock()
+		for i := range out {
+			if q := port.queues[out[i].Peer]; out[i].Active && q != nil {
+				out[i].PeerQueued = len(q.packets)
+			}
+		}
+		port.mu.Unlock()
+	}
 	slices.SortFunc(out, func(a, b PathStatus) int {
 		if c := comparePeer(a.Peer, b.Peer); c != 0 {
 			return c
@@ -110,12 +126,22 @@ func (n *Node) PathCounts() (neighbors, direct, relayed int) {
 // On a direct path Peer is the next hop. On a relay path Circuit[1] is the next hop.
 func (n *Node) PreferredPath(peer PeerID) (PathStatus, bool) {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	s := n.preferredSessionLocked(n.peers[peer], false, nil)
 	if s == nil {
+		n.mu.Unlock()
 		return PathStatus{}, false
 	}
-	return s.pathStatusLocked(true), true
+	out := s.pathStatusLocked(true)
+	port := n.port
+	n.mu.Unlock()
+	if port != nil {
+		port.mu.Lock()
+		if q := port.queues[peer]; q != nil {
+			out.PeerQueued = len(q.packets)
+		}
+		port.mu.Unlock()
+	}
+	return out, true
 }
 
 type pathSerials struct {
@@ -138,12 +164,16 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		Peer:      s.peer, Instance: s.instance, Active: active,
 		Groups:    slices.Clone(s.remoteIdentity.Groups),
 		Transport: s.kind, Endpoint: s.remoteEndpoint(), Circuit: slices.Clone(s.path),
-		RTT: s.rtt, Jitter: s.jitter, Failures: s.failures,
+		RTT: s.rtt, Jitter: s.jitter, Failures: s.failures, LastProbeSuccess: s.lastProbeSuccess,
 		RemoteIPLimit: s.remoteIPLimit, DatagramSize: s.budget.Load(), StreamFallbacks: s.overflow.Load(),
 		ALPN: s.state.NegotiatedProtocol, TLSGroup: s.state.CurveID, TLSVersion: s.state.Version,
 		AuthorizedUntil: s.until, GrantExpires: s.remoteGrant[0].NotAfter,
 		NodeSerial: s.serials.node, LocalNodeSerial: s.serials.localNode,
 		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
+	}
+	if active {
+		paths := s.n.peers[s.peer]
+		st.LastSwitch, st.SwitchReason = paths.lastSwitch, paths.switchReason
 	}
 	if s.lease != nil {
 		leg := s.lease.legs[0]

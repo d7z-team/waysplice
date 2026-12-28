@@ -103,7 +103,7 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 已有路径但业务不通时，对比一次请求前后各节点的计数。
 
 - 防火墙拒绝看 `node.Firewall`。发起端看 `dropped_outbound`，服务端看 `dropped_inbound`，网关看 `dropped_forward`。文本中的 `outbound=allow (default)` 表示默认允许出站，`outbound=0` 表示拒绝新出站。[核对规则](serve-config.md#防火墙)
-- `traffic.Queued` 是等待发送或发现的包数。`PeerQueueDrops` 增长时检查路径和[限速](serve-config.md#连接与带宽上限)，`DiscoveryQueueDrops` 增长时检查入口和目的地址通告。两者计入 `traffic.RejectedOutbound`。
+- `traffic.Queued` 汇总等待发送或地址发现的包。`traffic.PeerQueueDrops` 增长时检查[成员路径](#排查卡顿与空闲断线)和[限速](serve-config.md#连接与带宽上限)，`traffic.DiscoveryQueueDrops` 增长时检查入口和地址通告。两者计入 `traffic.RejectedOutbound`。
 - quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)来自外层套接字，仅凭该提示无法判断是否丢包。
 
 ### 核对路由与路径
@@ -117,17 +117,17 @@ waysplice paths 10.13.0.3
 ```
 
 1. 在 `routes` 中确认 `Accept` 覆盖目的地址。导入默认路由时，`Exit` 中的 `advertised` 是符合条件的网关数，`established` 是其中已有可用路径的数量。
-2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有网关时，检查网关通告和 [`via` 限制](addressing.md#自动选路)。出现 `blocked` 时核对[双栈策略](serve-config.md#路径策略)。
-3. 用 `paths` 查看该网关的首选和备用路径。若没有路径，先发起一次业务请求再查。
+2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有网关时，检查通告和 [`via` 限制](addressing.md#自动选路)。出现 `blocked` 时核对[双栈策略](serve-config.md#路径策略)。
+3. 用网关的主地址查 `paths`。若没有路径，先发起一次业务请求再查。多个网关可用时，`lookup` 只给出候选，已有连接可能绑定其他网关。
 
-给 `lookup` 加 `--json` 后，按目标类型 `kind` 查看主地址归属 `owner`、VIP 候选 `candidates` 或下游路由 `route` 和网关 `gateway`。不同流可能选中不同成员。已建首选路径见 `preferred_path`。`path_policy` 区分配置策略 `configured` 和已知成员的生效策略 `effective`。
+使用 `--json` 时，`routes` 的导入规则见 `accept`，默认出口计数见 `exits[].Advertised` 和 `exits[].Established`。`lookup` 按目标类型 `kind` 返回主地址归属 `owner`、VIP 候选 `candidates` 或下游路由 `route` 和候选网关 `gateway`。首选路径见 `preferred_path`，路径策略见 `path_policy`。
 
 ### Unix HTTP API
 
 | 方法和路径 | 含义 |
 | --- | --- |
 | `GET /status` | [节点状态](#读取状态)和实际转发端口。 |
-| `GET /paths` | 全部已建路径，包括备用路径。`Active` 标记[首选路径](#自动发现与中继)，`Failures` 为连续探测失败次数。 |
+| `GET /paths` | 全部已建路径，包括备用路径。[切换和排队信息](#排查卡顿与空闲断线)取自各成员的首选路径。 |
 | `GET /routes` | 成员网段、已启用的 VIP、本机通告、导入规则和默认出口计数。 |
 | `GET /lookup?ip=10.13.0.8` | [地址归属与候选网关](#核对路由与路径)，含路径策略和本机观测 `observations`。 |
 | `POST /traceroute?ip=10.13.0.8` | [跟踪远端成员](#跟踪物理路径与集群中继)。首行 `path`，随后每跳一行 `hop`。流中出错时末行为 `error`。 |
@@ -167,19 +167,23 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 要让 H 提供中继，在 H 上设置 `relay: true`，已运行的节点须[重启](serve-config.md#配置生效范围)。多跳路径上的每个中继都需允许中转并与相邻节点建立认证连接。
 
-默认[路径策略](serve-config.md#路径策略)允许直连失败时经 H 中转，也可在有业务时切到持续更快的中继。若 A 和 B 必须经中继，两端对彼此设为 `relay-only`，保留各自到 H 的直连。
+若 A 和 B 必须经中继，两端对彼此设置 [`relay-only`](serve-config.md#路径策略)，保留各自到 H 的直连。
 
 两端独立选路。在 A 上用 B 的主地址执行 `waysplice paths 10.13.0.8 --json`，查看 `Active` 为真的路径。
 
 - `Transport` 为 `udp` 或 `tcp` 时，`Endpoint` 是直连对端。
 - `Transport` 为 `relay` 时，`Circuit` 按本机、中继、对端列出成员 ID。`FirstHop.Endpoint` 是电路绑定的第一段连接的远端地址，可能与当前到同一中继的首选端点不同。
 
-### 排查空闲断线
+### 排查卡顿与空闲断线
 
-路径稳定空闲后，节点继续探测已建路径，暂停尝试备用地址。恢复通信、端点变化或探测失败时会重新选路。可在发包前后对比两端的 `waysplice paths --all`。
+在两端运行 `waysplice paths 对端主地址 --json`，对比卡顿前后的变化。多个应用共用出口时，先查[到网关的路径](#核对路由与路径)。
 
-- 路径消失或 `Failures` 增长时，检查入口和 [NAT 映射](#排查-nat-直连)。若映射在两次探测间失效，可在 NAT 后的节点上缩短[探测间隔](serve-config.md#外层传输与探活)。
-- 路径正常但应用连接中断时，检查[端口转发超时](serve-config.md#端口转发)和[防火墙连接跟踪](serve-config.md#连接跟踪)。只有业务流量能延长这些期限。
+| 现象 | 如何判断 |
+| --- | --- |
+| 空闲后首包卡住 | 核对每条路径的最近探测成功时间 `LastProbeSuccess` 和连续失败次数 `Failures`。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
+| 业务中途停顿 | 在首选路径（`Active` 为真）查看 `LastSwitch` 和 `SwitchReason`。`failover` 表示故障切换，`quality` 表示按质量改选。重建电路后中继顺序可能相同。多条路径同时失败时检查共用链路。 |
+| 路径恢复后仍慢 | 首选路径的 `PeerQueued` 统计该成员的等待包，不含在途包。换路会接手队列。已提交的包由业务协议负责重传，队列排空后可继续检查 TCP 重传和网关出口。 |
+| 探测正常但空闲连接断开 | 核对[防火墙连接跟踪](serve-config.md#连接跟踪)和[端口转发超时](serve-config.md#端口转发)。多网关或任播场景还要检查[流绑定](addressing.md#自动选路)是否过期。 |
 
 ### 排查 NAT 直连
 

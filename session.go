@@ -111,7 +111,7 @@ type session struct {
 	lastIPTraffic        time.Time
 	lastCircuitTraffic   time.Time // A direct leg also carries opaque traffic for other peers.
 	lastProbe, lastHello time.Time
-	lastAlive            time.Time
+	lastProbeSuccess     time.Time
 	reportedEndpoint     netip.AddrPort // Remote UDP address reported in the last successful Hello.
 	probing              bool
 	confirmProbe         bool // An instance collision requires a fresh ping.
@@ -123,13 +123,6 @@ type session struct {
 
 func (s *session) ipIdleSince() time.Time {
 	return cmp.Or(s.lastIPTraffic, s.registeredAt)
-}
-
-func (s *session) recordIPTrafficLocked(now time.Time) {
-	s.lastIPTraffic = now
-	if s.lease != nil {
-		s.lease.recordForwardLocked(now)
-	}
 }
 
 func (s *session) remoteEndpoint() netip.AddrPort {
@@ -344,13 +337,12 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 		return nil, err
 	}
 	s.registeredAt = time.Now()
-	s.lastAlive = s.registeredAt
 	s.lastProbe = s.registeredAt
 	n.introductions.setRetry(s.peer, time.Time{})
 	paths := n.peers[s.peer]
 	firstPath := paths == nil
 	if firstPath {
-		paths = &peerPaths{active: s, lastAlternateProbe: s.registeredAt}
+		paths = &peerPaths{lastAlternateProbe: s.registeredAt}
 	}
 	reuse, replaced := paths.matchSessionLocked(s)
 	if reuse != nil {
@@ -367,9 +359,8 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	if firstPath {
 		n.peers[s.peer] = paths
 	}
-	n.sessionCount++
 	s.ctx, s.cancel = context.WithCancel(n.ctx)
-	paths.sessions = append(paths.sessions, s)
+	failover := n.addSessionLocked(paths, s, replaced)
 	if n.pathRegistered != nil {
 		close(n.pathRegistered)
 		n.pathRegistered = nil
@@ -377,9 +368,6 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	if a := n.attempts[s.peer]; a != nil {
 		close(a.changed)
 		a.changed = make(chan struct{})
-	}
-	if replaced != nil {
-		n.removeSessionLocked(replaced)
 	}
 	// Publish the session and register its readers before Close can wait for them.
 	n.wg.Go(func() { n.serveSession(s) })
@@ -394,11 +382,15 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 			}
 		})
 	}
-	n.requestProbeLocked(s)
+	n.requestProbeLocked(s, failover)
 	port := n.port
 	n.mu.Unlock()
-	if firstPath && port != nil {
-		port.syncInstanceQueue(s.peer)
+	if port != nil {
+		if firstPath {
+			port.syncInstanceQueue(s.peer)
+		} else if failover {
+			port.handoffQueue(s.peer)
+		}
 	}
 	if replaced != nil {
 		replaced.close()

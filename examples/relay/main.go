@@ -129,7 +129,10 @@ func run() error {
 		}
 		fmt.Printf("hop 1: %s\n", r.IPv6)
 	case <-ctx.Done():
-		return ctx.Err()
+		if current, ok := nodes[0].PreferredPath(b.ID); ok {
+			return fmt.Errorf("waiting for hop 1 (%d failed probes, %d packets queued for B): %w", current.Failures, current.PeerQueued, ctx.Err())
+		}
+		return fmt.Errorf("lost path to B: %w", ctx.Err())
 	}
 	port.Close()
 

@@ -90,7 +90,7 @@ waysplice config export -c node.yml --include-key --out portable.yml
 | 命令 | 用途 |
 | --- | --- |
 | `status` | 查看[本机状态](serve.md#读取状态)。加 `--verbose` 查看完整成员 ID、证书序列号、吊销、端口映射和累计计数。 |
-| `paths [成员主地址]` | 默认列出首选路径，`--all` 包含备用路径。指定 IPv4 或 IPv6 主地址时列出该成员的全部路径和质量详情。 |
+| `paths [成员主地址]` | 默认列出首选路径，`--all` 包含备用路径。指定 IPv4 或 IPv6 主地址可查看该成员的全部路径、[最近切换和排队情况](serve.md#排查卡顿与空闲断线)。 |
 | `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
 | `lookup IP` | 查主地址归属、VIP 候选或下游网关。加 `--verbose` 查看[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
 | `traceroute 成员主地址` | 跟踪到直连对端或第一中继的[物理跃点](serve.md#跟踪物理路径与集群中继)。目标须为远端成员的主地址。 |

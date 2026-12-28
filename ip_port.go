@@ -74,7 +74,8 @@ type IPPortOptions struct {
 	ResolveNextHop func(destination netip.Addr, packet []byte) (PeerID, error)
 	// ObserveTransmit reports each dequeued attempt and failures during discovery
 	// or handoff to a peer queue. Immediate write errors and bulk discards have
-	// no individual callback. Return promptly to unblock the queue.
+	// no individual callback. Results for one peer can arrive out of order
+	// during failover. Return promptly to unblock the queue.
 	ObserveTransmit func(TransmitResult)
 }
 
@@ -122,8 +123,9 @@ func (q *ipQueue) bindInstance(instance InstanceID) bool {
 
 type ipSubmission struct {
 	*outboundPacket
-	cancel context.CancelCauseFunc
-	path   *session // Selected under Node.mu, including while waiting for bandwidth.
+	cancel          context.CancelCauseFunc
+	session         *session         // Selected under Node.mu, including while waiting for bandwidth.
+	committedPolicy *firewall.Policy // Policy that already accounted for this packet.
 }
 
 // IPPort delivers complete IPv4 and IPv6 packets for one attachment.
@@ -134,6 +136,7 @@ type IPPort struct {
 	closed      bool
 	pending     map[netip.Addr]*pendingLookup
 	queues      map[PeerID]*ipQueue
+	stalled     map[PeerID]*ipQueue
 	flows       map[flowKey]flowBinding
 	flowSweep   time.Time
 	lookupUntil map[netip.Addr]time.Time

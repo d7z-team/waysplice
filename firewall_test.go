@@ -205,14 +205,15 @@ func TestFirewallPerMulticastRecipient(t *testing.T) {
 
 func TestFilteredDatagramFallback(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
+	f.opts[1].Probe.Interval = time.Hour
 	rule := []firewall.Rule{{Proto: "tcp", Peer: "any", Port: "443"}}
 	f.opts[0].Firewall = firewall.Config{Outbound: rule}
 	f.opts[1].Firewall = firewall.Config{Inbound: rule, Outbound: []firewall.Rule{}}
 	f.start()
 	client, server := f.nodes[0], f.nodes[1]
 	require.NoError(t, client.ConnectPeerID(t.Context(), server.ID()))
-	results := make(chan TransmitResult, 3)
-	got := make(chan []byte, 3)
+	results := make(chan TransmitResult, 2)
+	got := make(chan []byte, 1)
 	opts := IPPortOptions{
 		Deliver:         func(_ PeerID, b []byte) { got <- b },
 		ObserveTransmit: func(r TransmitResult) { results <- r },
@@ -226,19 +227,30 @@ func TestFilteredDatagramFallback(t *testing.T) {
 	binary.BigEndian.PutUint16(syn[20:], 9090)
 	binary.BigEndian.PutUint16(syn[22:], 80)
 	require.NoError(t, out.WriteIP(server.ID(), syn))
-	binary.BigEndian.PutUint16(syn[22:], 443)
-	require.NoError(t, out.WriteIP(server.ID(), syn))
-	require.Eventually(t, func() bool { return len(results) == 2 && len(got) == 1 }, 3*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return len(results) == 1 }, time.Second, time.Millisecond)
 	require.ErrorIs(t, (<-results).Err, ErrFirewallDenied)
-	require.NoError(t, (<-results).Err)
-	require.Equal(t, syn, <-got)
+	binary.BigEndian.PutUint16(syn[22:], 443)
+	openFlow := func() {
+		t.Helper()
+		require.NoError(t, out.WriteIP(server.ID(), syn))
+		require.Eventually(t, func() bool { return len(results) == 1 && len(got) == 1 }, 3*time.Second, time.Millisecond)
+		require.NoError(t, (<-results).Err)
+		require.Equal(t, syn, <-got)
+	}
 
-	// A reset must consume its return allowance only once, on the fallback stream.
 	rst := testIPv4(f.ips[1], f.ips[0], string(make([]byte, 4096)))
 	rst[9], rst[32], rst[33] = 6, 5<<4, 4
 	binary.BigEndian.PutUint16(rst[20:], 443)
 	binary.BigEndian.PutUint16(rst[22:], 9090)
-	require.NoError(t, in.WriteIP(client.ID(), rst))
+	openFlow()
+	s := server.preferredSession(client.ID(), true)
+	reset := func() {
+		t.Helper()
+		// Force a QUIC size rejection after the reset consumes its return allowance.
+		s.budget.Store(int64(len(rst)))
+		require.NoError(t, in.WriteIP(client.ID(), rst))
+	}
+	reset()
 	require.Eventually(t, func() bool { return len(results) == 1 && len(got) == 1 }, 3*time.Second, time.Millisecond)
 	require.NoError(t, (<-results).Err)
 	require.Equal(t, rst, <-got)
@@ -247,4 +259,17 @@ func TestFilteredDatagramFallback(t *testing.T) {
 	path, ok := server.PreferredPath(client.ID())
 	require.True(t, ok)
 	require.Positive(t, path.StreamFallbacks)
+
+	// Replace the policy between QUIC's rejection and the stream write.
+	openFlow()
+	func() {
+		s.ipStreamMu.Lock()
+		defer s.ipStreamMu.Unlock()
+		reset()
+		require.Eventually(t, func() bool { return s.overflow.Load() > path.StreamFallbacks }, time.Second, time.Millisecond)
+		require.NoError(t, server.ApplyFirewall(firewall.Config{Outbound: []firewall.Rule{}}))
+	}()
+	require.Eventually(t, func() bool { return len(results) == 1 }, time.Second, time.Millisecond)
+	require.ErrorIs(t, (<-results).Err, ErrFirewallDenied)
+	require.EqualValues(t, 1, in.Stats().SentPackets)
 }

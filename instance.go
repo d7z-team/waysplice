@@ -152,7 +152,7 @@ func (n *Node) admitSessionLocked(s *session) error {
 		n.conflicts[s.peer] = c
 		recorded = true
 		incumbent.confirmProbe = true
-		n.requestProbeLocked(incumbent)
+		n.requestProbeLocked(incumbent, false)
 	}
 	if recorded {
 		if !c.selected && c.addClaim(s.handshakeClaim()) {

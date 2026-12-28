@@ -89,6 +89,14 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 
 	first := selected[0]
 	fmt.Fprintf(&b, "Peer: %s\nIPv4: %s  IPv6: %s\n", first.Peer, first.Addresses.IPv4, first.Addresses.IPv6)
+	if first.Active {
+		fmt.Fprintf(&b, "Queued packets: %d\n", first.PeerQueued)
+		if !first.LastSwitch.IsZero() {
+			fmt.Fprintf(&b, "Last path switch: %s (%s)\n", timestamp(first.LastSwitch), first.SwitchReason)
+		}
+	} else {
+		b.WriteString("No preferred path.\n")
+	}
 	for _, p := range selected {
 		fmt.Fprintf(&b, "\n%s  %s  %s\n", pathState(p), p.Transport, pathTarget(p, ip, names))
 		if hop := p.FirstHop; hop != nil {
@@ -96,6 +104,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)
 		}
 		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), p.Failures, p.RemoteIPLimit)
+		fmt.Fprintf(&b, "Last successful probe: %s\n", timestamp(p.LastProbeSuccess))
 		fmt.Fprintf(&b, "Instance: %s\n", p.Instance)
 		if len(p.Groups) > 0 {
 			fmt.Fprintf(&b, "Groups: %s\n", strings.Join(p.Groups, ","))

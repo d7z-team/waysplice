@@ -198,7 +198,7 @@ func (n *Node) establishPath(peer PeerID) error {
 		return ErrPathPolicy
 	}
 	if mode.allowsRelay() {
-		relayErr = n.dialRelay(peer, maxCircuitAttempts)
+		relayErr = n.dialRelay(n.ctx, peer, maxCircuitAttempts)
 		if relayErr == nil || n.preferredSession(peer, false) != nil {
 			return nil
 		}
