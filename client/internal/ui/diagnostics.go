@@ -29,27 +29,11 @@ func (c *client) translateLabel(v string) string {
 	return v
 }
 
-func selectedGateway(d *localapi.Destination) netip.Addr {
-	if d.Route != nil && d.Route.Via.IsValid() {
-		return d.Route.Via
-	}
-	if d.Path != nil && d.Path.Addresses.IPv4.IsValid() {
-		return d.Path.Addresses.IPv4
-	}
-	for _, observation := range d.Observations {
-		if observation.Peer == *d.Gateway && observation.Addresses.IPv4.IsValid() {
-			return observation.Addresses.IPv4
-		}
-	}
-	return netip.Addr{}
-}
-
-func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
-	d := s.Destination
+func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 	kind := c.T("kind." + d.Kind)
 	var conclusion string
 	switch {
-	case d.IP == s.Addresses.IPv4 || d.IP == s.Addresses.IPv6:
+	case d.Local:
 		conclusion = c.T("lookup.local")
 	case d.PathPolicy != nil && d.PathPolicy.Effective == "blocked":
 		conclusion = c.T("lookup.blocked")
@@ -80,7 +64,7 @@ func (c *client) destinationView(s localapi.Snapshot) fyne.CanvasObject {
 	if d.Gateway != nil {
 		ids = append(ids, kvRow(c.T("lookup.selected"), monoText(d.Gateway.String())))
 		gateway := bodyText(c.T("label.selected"))
-		if addr := selectedGateway(d); addr.IsValid() {
+		if addr := d.GatewayAddress(); addr.IsValid() {
 			gateway = monoText(addr.String())
 		}
 		view.Add(kvRow(c.T("lookup.selected"), gateway))
@@ -162,11 +146,11 @@ func (c *client) lookup(id string, initial netip.Addr) {
 			switch {
 			case err != nil:
 				state.SetText(c.T("error.lookup") + " · " + c.Explain(err))
-			case r.Snapshot.Destination == nil:
+			case r.Destination == nil:
 				state.SetText(c.T("state.recovering"))
 			default:
 				state.Hide()
-				result.Add(c.destinationView(r.Snapshot))
+				result.Add(c.destinationView(r.Destination))
 			}
 		})
 	}

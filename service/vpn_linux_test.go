@@ -66,7 +66,7 @@ func TestNativeVPNPolicy(t *testing.T) {
 		}
 		s, err := Start(t.Context(), "", opts)
 		require.NoError(t, err)
-		status, err := s.Status(t.Context(), netip.Addr{})
+		status, err := s.Status(t.Context())
 		require.NoError(t, err)
 		require.Len(t, status.Exits, 2)
 		require.Contains(t, ip("route", "get", "198.51.100.1"), "dev waysplice0")

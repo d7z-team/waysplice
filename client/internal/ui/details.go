@@ -155,14 +155,17 @@ func (c *client) pathRoute(p *waysplice.PathStatus, addresses map[waysplice.Peer
 	if len(p.Circuit) < 3 {
 		return "", nil
 	}
-	if addresses == nil {
+	if addresses == nil && len(p.Circuit) > 3 {
 		addresses = pathAddresses(c.update.Result.Paths)
 	}
 	hops := make([]string, 0, len(p.Circuit)-2)
 	for i := 1; i < len(p.Circuit)-1; i++ {
-		peer := p.Circuit[i]
+		addr := addresses[p.Circuit[i]]
+		if i == 1 && p.FirstHop != nil {
+			addr = p.FirstHop.Addresses.IPv4
+		}
 		var name string
-		if addr := addresses[peer]; addr.IsValid() {
+		if addr.IsValid() {
 			name = addr.String()
 		} else {
 			name = c.T("paths.relay", i)

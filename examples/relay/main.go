@@ -84,7 +84,7 @@ func run() error {
 		return fmt.Errorf("connect A to B through R: %w", err)
 	}
 	path, ok := nodes[0].PreferredPath(nodes[2].ID())
-	if !ok || !slices.Equal(path.Circuit, circuit) {
+	if !ok || !slices.Equal(path.Circuit, circuit) || path.FirstHop == nil {
 		return fmt.Errorf("unexpected path to B: %v", path)
 	}
 	next := path.Circuit[1]
@@ -96,7 +96,7 @@ func run() error {
 		return fmt.Errorf("unexpected introduction for R: %v", matches)
 	}
 	mode := options[0].PathPolicy.ModeFor(b.IPv4, b.IPv6)
-	fmt.Printf("active circuit (%s): A -> R -> B, next hop %s advertises no endpoints\n", mode, next)
+	fmt.Printf("active circuit (%s): A -> R -> B, first hop %s at %s://%s advertises no endpoints\n", mode, next, path.FirstHop.Transport, path.FirstHop.Endpoint)
 
 	if err := nodes[1].SetTransitDraining(true); err != nil {
 		return err

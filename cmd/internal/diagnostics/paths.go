@@ -1,0 +1,137 @@
+package diagnostics
+
+import (
+	"crypto/tls"
+	"fmt"
+	"net/netip"
+	"strings"
+	"text/tabwriter"
+
+	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service/localapi"
+)
+
+func selectPaths(paths []waysplice.PathStatus, member netip.Addr, all bool) []*waysplice.PathStatus {
+	selected := make([]*waysplice.PathStatus, 0)
+	for i := range paths {
+		p := &paths[i]
+		if member.IsValid() {
+			if member != p.Addresses.IPv4 && member != p.Addresses.IPv6 {
+				continue
+			}
+		} else if !all && !p.Active {
+			continue
+		}
+		selected = append(selected, p)
+	}
+	return selected
+}
+
+func memberAddress(pair pki.Addresses, ip netip.Addr) netip.Addr {
+	if ip.Is6() {
+		return pair.IPv6
+	}
+	return pair.IPv4
+}
+
+func pathState(p *waysplice.PathStatus) string {
+	if p.Active {
+		return "preferred"
+	}
+	return "standby"
+}
+
+func pathTarget(p *waysplice.PathStatus, ip netip.Addr, names map[waysplice.PeerID]netip.Addr) string {
+	if p.Transport != "relay" {
+		return p.Endpoint.String()
+	}
+	hops := make([]string, len(p.Circuit))
+	for i, peer := range p.Circuit {
+		switch {
+		case i == 0:
+			hops[i] = "local"
+		case i == len(p.Circuit)-1:
+			hops[i] = memberAddress(p.Addresses, ip).String()
+		case i == 1 && p.FirstHop != nil:
+			hops[i] = memberAddress(p.FirstHop.Addresses, ip).String()
+		case names[peer].IsValid():
+			hops[i] = names[peer].String()
+		default:
+			hops[i] = peer.String()[:12]
+		}
+	}
+	return strings.Join(hops, " -> ")
+}
+
+func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus, ip netip.Addr) string {
+	if len(selected) == 0 {
+		if ip.IsValid() {
+			return fmt.Sprintf("No established path to %s. Try waysplice lookup %s.\n", ip, ip)
+		}
+		return "No established paths.\n"
+	}
+	names := make(map[waysplice.PeerID]netip.Addr, len(paths))
+	for i := range paths {
+		p := &paths[i]
+		names[p.Peer] = memberAddress(p.Addresses, ip)
+	}
+	var b strings.Builder
+	if !ip.IsValid() {
+		table := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tJITTER\tFAILURES\tENDPOINT / CIRCUIT")
+		for _, p := range selected {
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", p.Addresses.IPv4, pathState(p), p.Transport, latency(p.RTT), latency(p.Jitter), p.Failures, pathTarget(p, ip, names))
+		}
+		_ = table.Flush()
+		return b.String()
+	}
+
+	first := selected[0]
+	fmt.Fprintf(&b, "Peer: %s\nIPv4: %s  IPv6: %s\n", first.Peer, first.Addresses.IPv4, first.Addresses.IPv6)
+	for _, p := range selected {
+		fmt.Fprintf(&b, "\n%s  %s  %s\n", pathState(p), p.Transport, pathTarget(p, ip, names))
+		if hop := p.FirstHop; hop != nil {
+			fmt.Fprintf(&b, "First relay: %s  %s://%s\n", memberAddress(hop.Addresses, ip), hop.Transport, hop.Endpoint)
+			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)
+		}
+		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), p.Failures, p.RemoteIPLimit)
+		fmt.Fprintf(&b, "Instance: %s\n", p.Instance)
+		if len(p.Groups) > 0 {
+			fmt.Fprintf(&b, "Groups: %s\n", strings.Join(p.Groups, ","))
+		}
+		fmt.Fprintf(&b, "%s  Group: %s  ALPN: %s\n", tls.VersionName(p.TLSVersion), p.TLSGroup, p.ALPN)
+		fmt.Fprintf(&b, "Node serial: %s  Grant serial: %s\n", p.NodeSerial, p.GrantSerial)
+		fmt.Fprintf(&b, "Authorized until: %s  Grant expires: %s\n", timestamp(p.AuthorizedUntil), timestamp(p.GrantExpires))
+		if p.Transport == "udp" {
+			fmt.Fprintf(&b, "QUIC: sent=%s received=%s lost=%d/%d cwnd=%d B datagram=%d B stream_fallbacks=%d\n",
+				byteSize(p.QUICBytesSent), byteSize(p.QUICBytesReceived), p.QUICPacketsLost, p.QUICPacketsSent, p.CongestionWindow, p.DatagramSize, p.StreamFallbacks)
+		}
+	}
+	return b.String()
+}
+
+func formatTrace(event localapi.TraceEvent, ip netip.Addr) string {
+	if p := event.Path; p != nil {
+		var b strings.Builder
+		fmt.Fprintf(&b, "Member: %s  Path: %s  End-to-end RTT: %s\n", ip, p.Transport, latency(p.RTT))
+		if hop := p.FirstHop; hop != nil {
+			fmt.Fprintf(&b, "Circuit: %s\nFirst relay: %s  Physical target: %s://%s\n", pathTarget(p, ip, nil), memberAddress(hop.Addresses, ip), hop.Transport, hop.Endpoint)
+		} else {
+			fmt.Fprintf(&b, "Physical target: %s://%s\n", p.Transport, p.Endpoint)
+		}
+		return b.String()
+	}
+	h := event.Hop
+	if h.Status == "timeout" {
+		return fmt.Sprintf("%2d  *\n", h.TTL)
+	}
+	var suffix string
+	switch h.Status {
+	case "reached":
+		suffix = "  reached"
+	case "unreachable":
+		suffix = fmt.Sprintf("  unreachable (code %d)", h.Code)
+	}
+	return fmt.Sprintf("%2d  %s  %s%s\n", h.TTL, h.Address, latency(h.RTT), suffix)
+}

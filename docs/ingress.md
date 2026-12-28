@@ -97,6 +97,6 @@ iifname "waysplice0" oifname "tun0" ip daddr 172.20.0.0/24 ct state established,
 
 | 现象 | 检查位置 |
 | --- | --- |
-| 成员收不到请求 | 在目标成员执行 [`waysplice status --ip 172.20.0.2 --json`](serve.md#读取状态)，核对接入网段的导入规则和候选网关。再检查接入网关的 `dropped_forward` 和目标成员的 `dropped_inbound`。 |
-| 成员可达，站点服务不通 | 在接入网关查询 `waysplice status --ip 172.30.0.10 --json`，核对站点通告。检查站点网关的转发规则、服务器监听端口和回程路由。 |
+| 成员收不到请求 | 在目标成员执行 [`waysplice lookup 172.20.0.2 --json`](serve.md#核对路由与路径)，核对导入规则和候选网关。再用 [`waysplice status --json`](serve.md#读取状态) 检查接入网关的 `dropped_forward` 和目标成员的 `dropped_inbound`。 |
+| 成员可达，站点服务不通 | 在接入网关执行 `waysplice lookup 172.30.0.10`，核对站点网关。检查站点网关的转发规则、服务器监听端口和回程路由。 |
 | 回包没有到达设备 | 在接入网关执行 `ip -4 route get 172.20.0.2 from 10.13.0.3 iif waysplice0`，确认回包走接入网络。 |

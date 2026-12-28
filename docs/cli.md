@@ -6,6 +6,10 @@
 waysplice run [flags]
 waysplice config export [flags]
 waysplice status [flags]
+waysplice paths [成员主地址] [flags]
+waysplice routes [flags]
+waysplice lookup IP [flags]
+waysplice traceroute 成员主地址 [flags]
 waysplice version
 waysplice completion <shell>
 waysplice pki <command> [flags]
@@ -79,21 +83,19 @@ waysplice config export -c node.yml --include-key --out portable.yml
 - [交付签发结果](pki.md#交付客户端配置)用 `signed.yml`。默认跳过节点私钥文件，由申请设备补齐私钥。
 - 迁移节点用 `--include-key`，保留私钥原有的加密状态。导出加密私钥时只检查格式，迁移后用 `waysplice run --check -c portable.yml` 解锁私钥、核对证书并校验部署。
 
-## status
+## 节点诊断
 
-在 Linux 和 macOS 上以服务用户查询[运行中的节点](serve.md#查询正在运行的节点)。
+在 Linux 和 macOS 上以服务用户执行。以下命令默认连接[本机管理套接字](serve.md#查询正在运行的节点)，自定义路径时传入 `--socket PATH`。只有 `traceroute` 会主动建链或探测。
 
-```sh
-waysplice status --ip fd13::2 --json
-```
+| 命令 | 用途 |
+| --- | --- |
+| `status` | 查看[本机状态](serve.md#读取状态)。加 `--verbose` 查看完整成员 ID、证书序列号、吊销、端口映射和累计计数。 |
+| `paths [成员主地址]` | 默认列出首选路径，`--all` 包含备用路径。指定 IPv4 或 IPv6 主地址时列出该成员的全部路径和质量详情。 |
+| `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
+| `lookup IP` | 查主地址归属、VIP 候选或下游网关。加 `--verbose` 查看[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
+| `traceroute 成员主地址` | 跟踪到直连对端或第一中继的[物理跃点](serve.md#跟踪物理路径与集群中继)。目标须为远端成员的主地址。 |
 
-| 参数 | 默认值 | 含义 |
-| --- | --- | --- |
-| `--socket PATH` | 当前构建的默认套接字 | 须与运行节点的[管理套接字路径](serve.md#查询正在运行的节点)一致。 |
-| `--ip IP` | 空 | 从本机快照查询主地址的成员与路径、VIP 的实例声明或下游地址的候选网关。查询不会触发探测。[排查 NAT 直连](serve.md#排查-nat-直连) |
-| `--json` | `false` | 输出 JSON 状态，默认输出可读文本。 |
-
-[状态解读与 JSON 字段](serve.md#读取状态) · [本机 HTTP 接口](serve.md#unix-http-api)
+`--json` 输出所选范围的完整数据，`--verbose` 只影响文本。`traceroute --json` 每行输出一个路径或跃点事件，错误写入标准错误。[核对路由与路径](serve.md#核对路由与路径) · [本机 HTTP 接口](serve.md#unix-http-api)
 
 ## version
 

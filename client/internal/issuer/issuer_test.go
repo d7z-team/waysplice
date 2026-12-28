@@ -158,7 +158,7 @@ func TestEnrollAndReplace(t *testing.T) {
 		defer func() { require.NoError(t, svc.Close()) }()
 		if i == 1 {
 			require.Eventually(t, func() bool {
-				status, e := svc.Status(t.Context(), netip.Addr{})
+				status, e := svc.Status(t.Context())
 				return e == nil && status.DirectNeighbors == 1
 			}, 12*time.Second, 30*time.Millisecond)
 		}

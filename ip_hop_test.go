@@ -34,6 +34,16 @@ func TestRelayHopLimits(t *testing.T) {
 	}
 	require.NoError(t, a.ConnectPeerID(t.Context(), b.ID()))
 	require.Eventually(t, func() bool { return b.preferredSession(a.ID(), false) != nil }, time.Second, time.Millisecond)
+	for _, edge := range []struct {
+		from, to, relay *Node
+		transport       string
+	}{{a, b, r1, "tcp"}, {b, a, r2, "udp"}} {
+		path, ok := edge.from.PreferredPath(edge.to.ID())
+		require.True(t, ok)
+		direct, ok := edge.from.PreferredPath(edge.relay.ID())
+		require.True(t, ok)
+		require.Equal(t, &RelayHop{Addresses: edge.relay.Addresses(), Transport: edge.transport, Endpoint: direct.Endpoint}, path.FirstHop)
+	}
 	require.NoError(t, r1.SetTransitDraining(true))
 	require.NoError(t, r2.SetTransitDraining(true))
 	type incoming struct {

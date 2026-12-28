@@ -109,10 +109,9 @@ func TestPathPolicyReload(t *testing.T) {
 	defer func() { require.NoError(t, svc.Close()) }()
 	pathPolicy := func() *localapi.PathPolicy {
 		t.Helper()
-		view, err := svc.Status(t.Context(), ip)
+		view, err := svc.Lookup(t.Context(), ip)
 		require.NoError(t, err)
-		require.NotNil(t, view.Destination)
-		return view.Destination.PathPolicy
+		return view.PathPolicy
 	}
 	require.Equal(t, &localapi.PathPolicy{Configured: "relay-only"}, pathPolicy())
 	for i, invalid := range []string{
@@ -253,7 +252,7 @@ forwards:
 	defer func() { require.NoError(t, svc.Close()) }()
 	_, err = os.Lstat(localapi.DefaultSocket())
 	require.ErrorIs(t, err, os.ErrNotExist)
-	before, err := svc.Status(t.Context(), netip.Addr{})
+	before, err := svc.Status(t.Context())
 	require.NoError(t, err)
 	require.Len(t, before.Forwards, 1)
 	require.NotZero(t, before.Forwards[0].Listen.Port())
@@ -291,7 +290,7 @@ forwards:
 		require.Equal(t, tc.failed, len(report.Failed) > 0, "reload: %+v", report)
 		require.Equal(t, tc.restart, report.Restart)
 		require.Equal(t, tc.applied, report.Applied)
-		after, err := svc.Status(t.Context(), netip.Addr{})
+		after, err := svc.Status(t.Context())
 		require.NoError(t, err)
 		require.True(t, after.Node.Ready)
 		require.Equal(t, before.Forwards, after.Forwards)
@@ -306,13 +305,13 @@ forwards:
 	// data, then let TCP retransmit over the same sockets after restoration.
 	report := reload(strings.Replace(original, allow, "firewall: {outbound: []}\n", 1))
 	require.Contains(t, report.Applied, "firewall")
-	blocked, err := svc.Status(t.Context(), netip.Addr{})
+	blocked, err := svc.Status(t.Context())
 	require.NoError(t, err)
 	require.Zero(t, blocked.Node.Firewall.ActiveFlows)
 	_, err = conn.Write([]byte("resume"))
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		status, err := svc.Status(t.Context(), netip.Addr{})
+		status, err := svc.Status(t.Context())
 		return err == nil && status.Node.Firewall.DroppedOutbound > 0
 	}, 3*time.Second, 10*time.Millisecond)
 	partial := strings.Replace(original, "groups: [Echo]", "groups: [null]", 1)
@@ -320,7 +319,7 @@ forwards:
 	report = reload(partial)
 	require.Equal(t, []string{"transport.listen"}, report.Restart)
 	require.Equal(t, []string{"firewall.outbound[0]: invalid group"}, report.Failed)
-	blocked, err = svc.Status(t.Context(), netip.Addr{})
+	blocked, err = svc.Status(t.Context())
 	require.NoError(t, err)
 	require.Zero(t, blocked.Node.Firewall.OutboundRules)
 	require.Equal(t, before.Forwards, blocked.Forwards)
@@ -356,7 +355,7 @@ func TestCredentialFilesReload(t *testing.T) {
 	defer func() { require.NoError(t, svc.Close()) }()
 	check := func(want string) {
 		t.Helper()
-		snapshot, err := svc.Status(t.Context(), netip.Addr{})
+		snapshot, err := svc.Status(t.Context())
 		require.NoError(t, err)
 		require.True(t, snapshot.Node.Ready)
 		require.Equal(t, want, snapshot.Node.NodeSerial)
@@ -426,7 +425,7 @@ func TestChaosRevocationExpiryAndRecovery(t *testing.T) {
 	defer func() { require.NoError(t, svc.Close()) }()
 	snapshot := func() localapi.Snapshot {
 		t.Helper()
-		status, err := svc.Status(t.Context(), netip.Addr{})
+		status, err := svc.Status(t.Context())
 		require.NoError(t, err)
 		return status
 	}

@@ -173,12 +173,9 @@ firewall:
 		output := startCLINode(t, exe, env, path, socketArgs...)
 		if management {
 			require.Eventually(t, func() bool {
-				s, err := client.Status(ctx, netip.Addr{})
+				s, err := client.Status(ctx)
 				return err == nil && s.Node.Ready && s.DirectNeighbors == 1
 			}, 6*time.Second, 10*time.Millisecond)
-			paths, err := client.Paths(ctx)
-			require.NoError(t, err)
-			require.NotEmpty(t, paths)
 			for _, drain := range []bool{true, false} {
 				status, err := client.SetRelayDraining(ctx, drain)
 				require.NoError(t, err)
@@ -188,20 +185,42 @@ firewall:
 			require.NoError(t, err)
 			require.Empty(t, report.Failed)
 			require.Contains(t, report.Unchanged, "credentials")
-			args := append([]string{"status", "--json", "--ip", h.IPv4.String()}, socketArgs...)
-			query := exec.CommandContext(ctx, exe, args...)
-			query.Env = env
-			out, err := query.Output()
-			require.NoError(t, err)
+			queryJSON := func(result any, args ...string) {
+				t.Helper()
+				args = append(args, "--json")
+				query := exec.CommandContext(ctx, exe, append(args, socketArgs...)...)
+				query.Env = env
+				out, err := query.Output()
+				require.NoError(t, err)
+				require.NoError(t, json.Unmarshal(out, result))
+			}
 			var view localapi.Snapshot
-			require.NoError(t, json.Unmarshal(out, &view))
+			queryJSON(&view, "status")
 			require.Equal(t, opts[i].Topology.Members[i].ID, view.Node.Peer)
-			require.NotNil(t, view.Destination)
-			require.NotNil(t, view.Destination.Owner)
-			require.Equal(t, h.ID, *view.Destination.Owner)
-			require.Equal(t, &localapi.PathPolicy{Configured: "direct-only", Effective: "direct-only"}, view.Destination.PathPolicy)
-			require.NotNil(t, view.Destination.Path)
-			require.Equal(t, "tcp", view.Destination.Path.Transport)
+
+			var dest localapi.Destination
+			queryJSON(&dest, "lookup", h.IPv4.String())
+			require.Equal(t, &h.ID, dest.Owner)
+			require.Equal(t, &localapi.PathPolicy{Configured: "direct-only", Effective: "direct-only"}, dest.PathPolicy)
+			require.NotNil(t, dest.Path)
+			require.Equal(t, "tcp", dest.Path.Transport)
+
+			var preferred []waysplice.PathStatus
+			queryJSON(&preferred, "paths")
+			require.Len(t, preferred, 1)
+			require.True(t, preferred[0].Active)
+			require.Equal(t, h.ID, preferred[0].Peer)
+			require.Equal(t, hubListener.Addr().String(), preferred[0].Endpoint.String())
+
+			var routes localapi.Routes
+			queryJSON(&routes, "routes")
+			require.Equal(t, []netip.Prefix{netip.MustParsePrefix("10.13.0.0/24"), netip.MustParsePrefix("fd13::/64")}, routes.Members)
+			if i == 1 {
+				require.Equal(t, b.AnycastIPs, routes.Anycast)
+				vip, err := client.Lookup(ctx, b.AnycastIPs[0])
+				require.NoError(t, err)
+				require.Equal(t, []waysplice.PeerID{b.ID}, vip.Candidates)
+			}
 			if i == 0 {
 				require.Len(t, view.Forwards, 2)
 				for _, f := range view.Forwards {

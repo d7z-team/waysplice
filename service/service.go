@@ -44,8 +44,8 @@ type Options struct {
 	// Each Read or Write transfers one IP datagram without a link header. Close
 	// must unblock concurrent I/O. The service owns the device on success.
 	OpenInterface func(context.Context, InterfaceConfig) (io.ReadWriteCloser, error)
-	// SocketControl runs before binding physical listeners or dialing physical TCP,
-	// CRL and OCSP endpoints, and their DNS servers. It is mutually exclusive with
+	// SocketControl configures physical listeners, ICMP probes, outbound TCP
+	// and revocation requests including DNS. It is mutually exclusive with
 	// transport.socket_mark and transport.interface. On macOS and Windows it
 	// replaces automatic uplink binding and change detection for native TUN.
 	SocketControl func(network, address string, conn syscall.RawConn) error

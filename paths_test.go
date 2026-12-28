@@ -284,3 +284,39 @@ func TestAutomaticRelayLookupWithDirectPath(t *testing.T) {
 	a.mu.Unlock()
 	require.Same(t, direct, a.preferredSession(c.id, false))
 }
+
+func TestChaosRelayFirstHopChange(t *testing.T) {
+	f := newFixture(t, "both", "both", "tcp")
+	f.link(0, 1)
+	f.link(1, 2)
+	f.cfg.Members[1].Transit = true
+	udp := f.cfg.Members[1].Endpoints[0]
+	f.cfg.Members[0].Endpoints = nil
+	f.cfg.Members[1].Endpoints = f.cfg.Members[1].Endpoints[1:]
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+	}
+	f.start()
+	a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
+	ctx := t.Context()
+	require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
+	require.NoError(t, a.ConnectPeerID(ctx, b.ID()))
+	tcp := a.preferredSession(relay.ID(), true)
+	require.NotNil(t, tcp)
+	require.Equal(t, "tcp", tcp.kind)
+	// A new preferred path to the relay cannot migrate the existing stream.
+	require.NoError(t, a.ConnectPeerEndpoint(ctx, relay.ID(), udp))
+	direct, ok := a.PreferredPath(relay.ID())
+	require.True(t, ok)
+	require.Equal(t, "udp", direct.Transport)
+	path, ok := a.PreferredPath(b.ID())
+	require.True(t, ok)
+	require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "tcp", Endpoint: tcp.remoteEndpoint()}, path.FirstHop)
+	tcp.close()
+	require.Eventually(t, func() bool { _, ok := a.PreferredPath(b.ID()); return !ok }, time.Second, time.Millisecond)
+	require.NoError(t, a.ConnectPeerID(ctx, b.ID()))
+	next, ok := a.PreferredPath(b.ID())
+	require.True(t, ok)
+	require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "udp", Endpoint: udp.Address}, next.FirstHop)
+	require.Equal(t, "tcp", path.FirstHop.Transport)
+}

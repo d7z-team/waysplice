@@ -44,7 +44,10 @@ GOWORK="$work/go.work" make race
 
 ## Linux 原生 TUN
 
-需要 sudo、`/dev/net/tun`、网络与挂载命名空间权限、iproute2 和 util-linux。[网关测试](../../e2e/linux/tun.sh)还需 ping、支持 UDP、ICMP 和 TCP 的 traceroute、OpenSSL 和 Python 3。[客户端测试](../../client/test-linux.sh)在 systemd-resolved、resolvectl 和 dbus-daemon 齐备时另测 DNS。
+需要 sudo、`/dev/net/tun`、网络与挂载命名空间权限、iproute2 和 util-linux。
+
+- [网关测试](../../e2e/linux/tun.sh)验证[物理跃点与集群中继](../serve.md#跟踪物理路径与集群中继)。需要 `CAP_NET_RAW`、ping、支持 UDP、ICMP 和 TCP 的 traceroute、OpenSSL 和 Python 3。
+- [客户端测试](../../client/test-linux.sh)在 systemd-resolved、resolvectl 和 dbus-daemon 齐备时另测 DNS。
 
 ```sh
 make build
@@ -54,7 +57,7 @@ bash client/test-linux.sh
 
 ## gVisor 网关
 
-[IPv4 网关](../addressing.md#网关转发检查)需应用 [TTL 补丁](../../patches/gvisor-ipv4-ttl.patch)。在宿主模块根目录执行，按需替换补丁路径。首条命令会重建 `vendor/`。
+在宿主模块根目录为 [IPv4 网关](../addressing.md#网关转发检查)应用 [TTL 补丁](../../patches/gvisor-ipv4-ttl.patch)。首条命令会重建 `vendor/`。
 
 ```sh
 go mod vendor

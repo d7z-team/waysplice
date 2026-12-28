@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/netip"
 	"os"
 	"path/filepath"
 
@@ -62,7 +61,7 @@ forwards:
 		return err
 	}
 	defer func() { result = errors.Join(result, svc.Close()) }()
-	status, err := svc.Status(ctx, netip.Addr{})
+	status, err := svc.Status(ctx)
 	if err != nil {
 		return err
 	}

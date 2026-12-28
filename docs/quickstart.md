@@ -129,6 +129,13 @@ curl --fail --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:28080
 hello
 ```
 
-若请求失败，先检查两个节点日志中的 `authorized=true` 和实际监听地址，再核对 Bob 的出站和 Alice 的入站是否都允许 TCP 8080。[排查丢包](serve.md#读取状态)
+若请求失败，先检查两个节点日志中的 `authorized=true` 和实际监听地址，再核对 Bob 的出站和 Alice 的入站是否都允许 TCP 8080。
+
+Linux 和 macOS 上若需[排查丢包](serve.md#读取状态)，重启 Bob 时在启动命令后加 `--socket "$PWD/bob/run/node.sock"`。在实验目录用同一路径查询。
+
+```sh
+waysplice status --socket "$PWD/bob/run/node.sock"
+waysplice paths fd13::1 --socket "$PWD/bob/run/node.sock"
+```
 
 在三个服务终端分别按 Ctrl+C 停止进程。本例的入口和监听地址只适用于同一台机器。跨设备部署时使用[可达的物理入口](serve.md#自动发现与中继)，在各设备上生成并保管私钥。[客户端申请与导入](client.md#导入与换证) · [节点换证](serve.md#在线重载)

@@ -80,9 +80,9 @@ sudo ./waysplice run -c node.yml
 
 ## 查询正在运行的节点
 
-Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。以启动节点的用户运行 [`waysplice status`](cli.md#status) 读取本机快照。无需管理接口时设置 [`management: false`](serve-config.md#凭据与服务)。
+Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。以启动节点的用户运行 [`waysplice status`](cli.md#节点诊断) 读取本机快照。无需管理接口时设置 [`management: false`](serve-config.md#凭据与服务)。
 
-从启动日志的 `management socket` 行确认路径。启用管理接口的每个实例须独占一个路径。自定义路径时，[启动](cli.md#run)和[查询](cli.md#status)使用相同的 `--socket`。
+从启动日志的 `management socket` 行确认路径。启用管理接口的每个实例须独占一个路径。自定义路径时，[启动](cli.md#run)和[查询](cli.md#节点诊断)使用相同的 `--socket`。
 
 - Linux 安装包默认使用 `/run/waysplice/waysplice.sock`，用 `sudo waysplice status` 查询。普通用户手动启动时，指定自己私有目录下的套接字或关闭管理接口。
 - 其他构建默认使用 `$XDG_RUNTIME_DIR/waysplice.sock`。若运行目录未设或非绝对路径，使用系统临时目录下的 `waysplice-<有效 UID>/waysplice.sock`。
@@ -91,43 +91,54 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 
 ### 读取状态
 
-下表字段对应 `status --json` 输出，区分大小写。加 [`--ip`](cli.md#status) 时才会返回 `destination`。
+先用 [`waysplice status`](cli.md#节点诊断) 检查本机。加 `--json` 可查看[完整状态](../service/localapi/api.go)，其中 `node.Peer` 标识成员，`node.Instance` 标识本次运行，`node.Groups` 列出授权分组。
 
-| 要确认的事情 | 字段与含义 |
+| 现象 | 检查项 |
 | --- | --- |
-| 物理监听 | `listeners` 列出已绑定的 `network` 和 `address`，含系统分配的端口。仅主动连接时省略。 |
-| 成员与运行实例 | `node.Peer` 标识公钥，`node.Instance` 标识本次运行。[身份标识](pki.md#身份标识) |
-| 本机凭据是否有效 | `node.Ready` 对应 `Credentials ready`。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。 |
-| 拒绝名单与吊销 | `denied_peers`、`denied_certificates` 为已加载的公钥和证书拒绝项数，`evidence` 列出已查询的 CRL 和 OCSP 来源。 |
-| 路径与邻居 | `direct_paths`、`relay_paths` 统计已建路径，包含备用和试用路径。`direct_neighbors` 按直连成员去重。 |
-| 分组与规则 | `node.Groups` 为本机分组，无组时省略。`node.Firewall` 下的 `inbound_rules`、`outbound_rules`、`forward_rules` 为规则数，`active_flows` 为跟踪流数。 |
-| 出站权限 | `node.Firewall.default_outbound` 为真时显示 `outbound=allow (default)`。`outbound=0` 表示显式空列表，拒绝新出站。 |
-| 排队 | `traffic.Queued` 是等待发送或发现的包数，不含在途包。 |
-| 默认出口 | `exits` 按默认路由列出通告该前缀的可选网关数 `Advertised` 和其中已有路径的网关数 `Established`。 |
-| 地址归属 | `destination.kind` 区分地址类型。主地址查 `owner`，任播地址查 `observations` 中的实例，下游地址查 `route` 和候选 `gateway`。[自动选路](addressing.md#自动选路)时不同流可能选中不同成员。 |
-| 成员或网关的路径 | `destination.preferred_path` 为已建首选路径，`Addresses` 和 `Groups` 来自对端握手授权。`destination.path_policy.configured` 表示配置策略，已知对端另有 `effective`。出现 `blocked` 时检查[双栈规则](serve-config.md#路径策略)和拓扑限制。 |
-| 中继能否维护停机 | `relay.Draining` 表示是否停止接纳新中转电路。`relay.TransitCircuits` 包括在建和已建的中转电路。 |
-| 电路容量 | `relay.RejectedCapacity` 和 `relay.RejectedPeerLimit` 分别统计本机因总量和单邻居额度拒绝的电路数。 |
+| 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
+| 没有直连邻居 | 从 `listeners` 核对实际监听端口，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
+| 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
+| 建立中继电路失败 | 在中继上检查 `relay.Draining`。`relay.RejectedCapacity` 和 `relay.RejectedPeerLimit` 增长时核对[总量和邻居额度](serve-config.md#连接与带宽上限)。 |
 
-已有路径时，分别查看两端在一次业务请求前后的计数变化。
+已有路径但业务不通时，对比一次请求前后各节点的计数。
 
-- `Dropped` 对应 `node.Firewall` 的拒绝计数。发起端看 `dropped_outbound`，服务端看 `dropped_inbound`，站点网关看 `dropped_forward`。按增长方向核对[放行规则](serve-config.md#防火墙)。
-- `Queue drops` 对应队列溢出，计入 `traffic.RejectedOutbound`。`traffic.PeerQueueDrops` 增长时检查路径和[限速](serve-config.md#连接与带宽上限)，`traffic.DiscoveryQueueDrops` 增长时检查入口和目的地址通告。
+- 防火墙拒绝看 `node.Firewall`。发起端看 `dropped_outbound`，服务端看 `dropped_inbound`，网关看 `dropped_forward`。文本中的 `outbound=allow (default)` 表示默认允许出站，`outbound=0` 表示拒绝新出站。[核对规则](serve-config.md#防火墙)
+- `traffic.Queued` 是等待发送或发现的包数。`PeerQueueDrops` 增长时检查路径和[限速](serve-config.md#连接与带宽上限)，`DiscoveryQueueDrops` 增长时检查入口和目的地址通告。两者计入 `traffic.RejectedOutbound`。
+- quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)来自外层套接字，仅凭该提示无法判断是否丢包。
 
-启动时 quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)涉及外层套接字。仅凭该提示无法判断是否丢包。上面的队列计数只反映节点内部的 IP 排队情况。
+### 核对路由与路径
+
+以经网关 `10.13.0.3` 访问[站点 LAN](#转发到站点-lan) 中的 `172.30.0.2` 为例。以下查询只读本机快照。
+
+```sh
+waysplice routes
+waysplice lookup 172.30.0.2
+waysplice paths 10.13.0.3
+```
+
+1. 在 `routes` 中确认 `Accept` 覆盖目的地址。导入默认路由时，`Exit` 中的 `advertised` 是符合条件的网关数，`established` 是其中已有可用路径的数量。
+2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有网关时，检查网关通告和 [`via` 限制](addressing.md#自动选路)。出现 `blocked` 时核对[双栈策略](serve-config.md#路径策略)。
+3. 用 `paths` 查看该网关的首选和备用路径。若没有路径，先发起一次业务请求再查。
+
+给 `lookup` 加 `--json` 后，按目标类型 `kind` 查看主地址归属 `owner`、VIP 候选 `candidates` 或下游路由 `route` 和网关 `gateway`。不同流可能选中不同成员。已建首选路径见 `preferred_path`。`path_policy` 区分配置策略 `configured` 和已知成员的生效策略 `effective`。
 
 ### Unix HTTP API
 
 | 方法和路径 | 含义 |
 | --- | --- |
-| `GET /status` | [节点状态](#读取状态)和实际转发端口。加 `?ip=10.13.0.8` 获取 `destination` 诊断结果。 |
-| `GET /paths` | 已建路径数组。`Active` 标记每个成员的[首选路径](#自动发现与中继)，`Failures` 为连续探测失败次数。`RTT`、`Jitter` 为平滑往返时间和抖动，单位为纳秒，首次探测成功前为零。 |
+| `GET /status` | [节点状态](#读取状态)和实际转发端口。 |
+| `GET /paths` | 全部已建路径，包括备用路径。`Active` 标记[首选路径](#自动发现与中继)，`Failures` 为连续探测失败次数。 |
+| `GET /routes` | 成员网段、已启用的 VIP、本机通告、导入规则和默认出口计数。 |
+| `GET /lookup?ip=10.13.0.8` | [地址归属与候选网关](#核对路由与路径)，含路径策略和本机观测 `observations`。 |
+| `POST /traceroute?ip=10.13.0.8` | [跟踪远端成员](#跟踪物理路径与集群中继)。首行 `path`，随后每跳一行 `hop`。流中出错时末行为 `error`。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
 | `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
 
-成功返回 HTTP 200 和 JSON。[状态与重载字段](../service/localapi/api.go) · [路径字段](../status.go) · [中继字段](../circuit.go)
+成功返回 HTTP 200。跟踪使用 `application/x-ndjson`，其余使用 `application/json`。[路径](../status.go)的 `RTT`、`Jitter` 和[跃点](../service/localapi/api.go)的 `rtt` 均以纳秒计。首次探测成功前，路径的两项测量值均为零。
 
-无效的 `ip` 或排空请求返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。`ip` 使用原生 IPv4 或 IPv6，省略区域标识。排空请求体上限为 1024 字节。
+`hop.status` 为 `hop`（中间跃点）、`timeout`（超时）、`reached`（到达）或 `unreachable`（不可达）。后两种结束跟踪。不可达时 `code` 为 ICMP 原因码，省略表示 0。
+
+`ip` 使用不带区域标识的原生 IPv4 或 IPv6，跟踪目标须为远端成员主地址。排空请求体上限为 1024 字节。参数无效返回 400，排空操作失败返回 409，其他管理操作不可用时返回 503。
 
 以下示例为 Linux 服务排空中继。其他部署用服务用户执行，将 `sock` 换为实际路径。等待 `relay.Draining` 为真且 `relay.TransitCircuits` 降到零后再停机。
 
@@ -158,29 +169,39 @@ A 和 B 可以各自只连接入口 H。A 访问 B 的主地址时，可经 H �
 
 默认[路径策略](serve-config.md#路径策略)允许直连失败时经 H 中转，也可在有业务时切到持续更快的中继。若 A 和 B 必须经中继，两端对彼此设为 `relay-only`，保留各自到 H 的直连。
 
-两端独立选路。验证时保持 A、B 间有业务流量，在 A 上用 B 的主地址执行 `waysplice status --ip 10.13.0.8 --json`。查询只读取快照。`destination.preferred_path.Transport` 为 `udp` 或 `tcp` 表示直连，为 `relay` 时按 `Circuit` 查看本机、中继和对端的成员 ID。
+两端独立选路。在 A 上用 B 的主地址执行 `waysplice paths 10.13.0.8 --json`，查看 `Active` 为真的路径。
+
+- `Transport` 为 `udp` 或 `tcp` 时，`Endpoint` 是直连对端。
+- `Transport` 为 `relay` 时，`Circuit` 按本机、中继、对端列出成员 ID。`FirstHop.Endpoint` 是电路绑定的第一段连接的远端地址，可能与当前到同一中继的首选端点不同。
 
 ### 排查空闲断线
 
-路径稳定空闲后，节点继续探测已建路径，暂停尝试备用地址。恢复通信、端点变化或探测失败时会重新选路。可在发包前后对比两端的 `destination.preferred_path`。
+路径稳定空闲后，节点继续探测已建路径，暂停尝试备用地址。恢复通信、端点变化或探测失败时会重新选路。可在发包前后对比两端的 `waysplice paths --all`。
 
 - 路径消失或 `Failures` 增长时，检查入口和 [NAT 映射](#排查-nat-直连)。若映射在两次探测间失效，可在 NAT 后的节点上缩短[探测间隔](serve-config.md#外层传输与探活)。
 - 路径正常但应用连接中断时，检查[端口转发超时](serve-config.md#端口转发)和[防火墙连接跟踪](serve-config.md#连接跟踪)。只有业务流量能延长这些期限。
 
 ### 排查 NAT 直连
 
-在 H 上用 [`status --ip 成员主地址 --json`](#查询正在运行的节点) 分别检查 A 和 B。对照 `destination.observations` 中同一 `Peer`、同一 `Instance` 的两类记录。
+在 H 上用 [`waysplice lookup 成员主地址 --json`](cli.md#节点诊断) 分别检查 A 和 B。对照 `observations` 中同一 `Peer`、同一 `Instance` 的两类记录。
 
 - `Source=session`、`Decision=accepted`、`Transport=udp` 的 `Endpoint` 是 H 看到的 UDP 源地址和端口。
 - `Source=introduction`、`Decision=discovered` 的 `Advertised` 是成员最近签名通告的候选端点。通告可能晚于建链到达。
 
 若持续缺少公网映射，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。一分钟未收到更新的映射会从新介绍中省略。若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。
 
-### 跟踪中继路径
+### 跟踪物理路径与集群中继
 
-原生 TUN 和宿主 VPN 接口默认让每个中继消耗一跳。在 Linux 上用 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` 查看中继的集群主地址。站点网关转发到 LAN 时，内核另计一跳。
+| 想确认的路径 | 命令 | 探测范围 |
+| --- | --- | --- |
+| 物理网络 | `waysplice traceroute 10.13.0.6` | 直连时到对端，经中继时到第一中继。 |
+| 集群内的中继顺序 | Linux 系统的 `traceroute -n 10.13.0.6` 或 `traceroute -6 -n fd13::6` | 经 TUN 或宿主 VPN 接口，显示沿途中继的集群主地址。 |
 
-发起端须允许探测包出站，目标端拒绝入站时末跳可能显示 `*`。中继通过电路应答，`interface.mode: none` 也可用，无需放行下游转发。耗时含控制请求往返和签名校验，限流、超时或电路切换也可能导致缺跳。
+跟踪**物理网络**时，服务按路径策略复用或建立认证连接，固定探测开始时的物理 IP，沿用服务的出口网卡和 socket mark。跟踪站点或 VIP 时，先用 [`lookup`](#核对路由与路径) 找到网关或候选成员的主地址。
+
+服务需要原始 ICMP 套接字权限（Linux 为 `CAP_NET_RAW`）。每跳发一个 ICMP Echo，等待 500 毫秒，最多 30 跳，含建链共限 20 秒。按 Ctrl+C 可停止。首行显示路径的端到端 RTT，尚无测量时显示 `-`。各跳 RTT 来自 ICMP 探测，`*` 表示超时。NAT、ICMP 过滤和多路径转发都可能影响结果。
+
+跟踪**集群中继**时，每个中继消耗一跳，站点网关转发到 LAN 时内核另计一跳。发起端须允许探测包出站，目标端拒绝入站时末跳可能显示 `*`。中继通过电路应答，`interface.mode: none` 也可用，无需放行下游转发。限流、超时或电路切换可能导致缺跳。
 
 ## 用户态端口映射
 

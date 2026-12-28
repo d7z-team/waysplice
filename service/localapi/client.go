@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -38,7 +40,7 @@ func DefaultSocket() string {
 // The zero value uses DefaultSocket. A Client is safe for concurrent use.
 type Client struct{ SocketPath string }
 
-func (c Client) request(ctx context.Context, method, resource, body string, result any) error {
+func (c Client) request(ctx context.Context, method, resource, body string, read func(*json.Decoder) error) error {
 	path := cmp.Or(c.SocketPath, DefaultSocket())
 	if err := localsocket.CheckDir(path, false); err != nil {
 		return fmt.Errorf("management %s: %w", path, err)
@@ -63,40 +65,66 @@ func (c Client) request(ctx context.Context, method, resource, body string, resu
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("management %s: %s: %s", path, resp.Status, strings.TrimSpace(string(msg)))
 	}
-	return json.NewDecoder(resp.Body).Decode(result)
+	return read(json.NewDecoder(resp.Body))
 }
 
-// Status returns node diagnostics, optionally including an IP destination.
-func (c Client) Status(ctx context.Context, ip netip.Addr) (Snapshot, error) {
-	path := "/status"
-	if ip.IsValid() {
-		if ip.Zone() != "" || ip.Is4In6() {
-			return Snapshot{}, fmt.Errorf("invalid mesh address %s", ip)
-		}
-		path += "?ip=" + ip.String()
-	}
-	var result Snapshot
-	err := c.request(ctx, http.MethodGet, path, "", &result)
+func requestJSON[T any](ctx context.Context, c Client, method, resource, body string) (T, error) {
+	var result T
+	err := c.request(ctx, method, resource, body, func(d *json.Decoder) error { return d.Decode(&result) })
 	return result, err
+}
+
+// Status returns local node diagnostics.
+func (c Client) Status(ctx context.Context) (Snapshot, error) {
+	return requestJSON[Snapshot](ctx, c, http.MethodGet, "/status", "")
 }
 
 // Paths lists established paths.
 func (c Client) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
-	var result []waysplice.PathStatus
-	err := c.request(ctx, http.MethodGet, "/paths", "", &result)
-	return result, err
+	return requestJSON[[]waysplice.PathStatus](ctx, c, http.MethodGet, "/paths", "")
+}
+
+// Routes returns local announcements, imports and default gateway availability.
+func (c Client) Routes(ctx context.Context) (Routes, error) {
+	return requestJSON[Routes](ctx, c, http.MethodGet, "/routes", "")
+}
+
+// Lookup queries local observations without initiating discovery.
+func (c Client) Lookup(ctx context.Context, ip netip.Addr) (*Destination, error) {
+	return requestJSON[*Destination](ctx, c, http.MethodGet, "/lookup?ip="+url.QueryEscape(ip.String()), "")
+}
+
+// Traceroute yields the authenticated path to a remote member's primary IP,
+// then physical hops to the peer or its first relay. It stops on cancellation
+// and returns errors from the service or yield directly.
+func (c Client) Traceroute(ctx context.Context, ip netip.Addr, yield func(TraceEvent) error) error {
+	return c.request(ctx, http.MethodPost, "/traceroute?ip="+url.QueryEscape(ip.String()), "", func(d *json.Decoder) error {
+		for {
+			var event TraceEvent
+			if err := d.Decode(&event); err == io.EOF {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if event.Error != "" {
+				return errors.New(event.Error)
+			}
+			if event.Path == nil && event.Hop == nil {
+				return errors.New("invalid traceroute event")
+			}
+			if err := yield(event); err != nil {
+				return err
+			}
+		}
+	})
 }
 
 // Reload requests a configuration reload. Check Report.Failed and Report.Restart even on success.
 func (c Client) Reload(ctx context.Context) (Report, error) {
-	var result Report
-	err := c.request(ctx, http.MethodPost, "/reload", "", &result)
-	return result, err
+	return requestJSON[Report](ctx, c, http.MethodPost, "/reload", "")
 }
 
 // SetRelayDraining controls admission of new transit circuits.
 func (c Client) SetRelayDraining(ctx context.Context, enabled bool) (waysplice.RelayStatus, error) {
-	var result waysplice.RelayStatus
-	err := c.request(ctx, http.MethodPut, "/relay/drain", `{"enabled":`+strconv.FormatBool(enabled)+"}", &result)
-	return result, err
+	return requestJSON[waysplice.RelayStatus](ctx, c, http.MethodPut, "/relay/drain", `{"enabled":`+strconv.FormatBool(enabled)+"}")
 }

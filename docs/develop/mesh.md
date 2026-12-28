@@ -1,12 +1,12 @@
 # Mesh v1 协议
 
-1.0.0 发布前统一使用 [Mesh v1](../../internal/protocol/mesh.go)。互联双方须使用相同的帧格式和 [ALPN](../portshare.md)。
+互联双方须使用相同的帧格式和 [ALPN](../portshare.md)。自定义 ALPN 只影响分流，[查询签名域和 TLS exporter 标签](../../internal/protocol/mesh.go)保持不变。
 
 ## TLS 与成员身份
 
-QUIC、TCP 和中继内层均用 TLS 1.3 双向认证，禁用会话票据。ClientHello 只提供一个 ALPN。自定义 ALPN 时，查询签名域和 exporter 标签保持不变。
+QUIC、TCP 和中继内层均用 TLS 1.3 双向认证，禁用会话票据。ClientHello 只提供一个 ALPN。
 
-[握手](../../handshake.go)用普通根验证身份链，按公钥确定 [PeerID](../pki.md#身份标识)。随后用绑定集群 CA 指纹的 TLS exporter 确认集群。发起端满足[披露条件](../integration.md#跨机器连接)后先发授权，响应端验证后回送。双方核对同钥绑定、地址和本机策略后登记会话。
+[握手](../../handshake.go)用普通根验证身份链，按公钥确定 [PeerID](../pki.md#身份标识)。双方再用绑定集群 CA 指纹的 TLS exporter 确认集群。满足[披露条件](../integration.md#跨机器连接)后，发起端先发授权，响应端验证后回送。双方须核对同钥绑定、地址和本机策略。
 
 ### 证书扩展编码
 

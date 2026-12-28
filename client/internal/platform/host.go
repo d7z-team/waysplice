@@ -41,10 +41,11 @@ func LiveUpdate(change profile.Change, r profile.Record) (Request, bool) {
 }
 
 type Result struct {
-	Snapshot   localapi.Snapshot
-	Paths      []waysplice.PathStatus
-	Error      *i18n.Problem
-	Recovering bool
+	Snapshot    localapi.Snapshot
+	Destination *localapi.Destination
+	Paths       []waysplice.PathStatus
+	Error       *i18n.Problem
+	Recovering  bool
 }
 
 // The host chooses the execution boundary before reading any client input.
@@ -229,7 +230,10 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 		return Result{}, err
 	}
 	var out Result
-	out.Snapshot, err = h.svc.Status(ctx, req.IP)
+	out.Snapshot, err = h.svc.Status(ctx)
+	if err == nil && req.IP.IsValid() {
+		out.Destination, err = h.svc.Lookup(ctx, req.IP)
+	}
 	if err == nil {
 		out.Paths, err = h.svc.Paths(ctx)
 	}

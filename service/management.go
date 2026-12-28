@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -72,11 +73,8 @@ func (s *Service) SetRelayDraining(ctx context.Context, enabled bool) (waysplice
 	return s.node.RelayStatus(), nil
 }
 
-// Status returns local observations. A zero address omits destination details.
-func (s *Service) Status(ctx context.Context, ip netip.Addr) (localapi.Snapshot, error) {
-	if ip.Is4In6() || ip.Zone() != "" {
-		return localapi.Snapshot{}, errors.New("expected a mesh IPv4 or IPv6 address")
-	}
+// Status returns local node diagnostics.
+func (s *Service) Status(ctx context.Context) (localapi.Snapshot, error) {
 	if err := s.checkManagementContext(ctx); err != nil {
 		return localapi.Snapshot{}, err
 	}
@@ -87,14 +85,36 @@ func (s *Service) Status(ctx context.Context, ip netip.Addr) (localapi.Snapshot,
 		Listeners: slices.Clone(s.config.listeners), Revocations: s.revocations(), Forwards: slices.Clone(s.forwards),
 	}
 	snapshot.DirectNeighbors, snapshot.DirectPaths, snapshot.RelayPaths = node.PathCounts()
-	if !ip.IsValid() {
-		return snapshot, nil
+	return snapshot, nil
+}
+
+// Routes returns the running configuration and current default gateway counts.
+func (s *Service) Routes(ctx context.Context) (localapi.Routes, error) {
+	if err := s.checkManagementContext(ctx); err != nil {
+		return localapi.Routes{}, err
 	}
+	v4, v6 := s.node.Cluster().MemberPrefixes()
+	return localapi.Routes{
+		Members: []netip.Prefix{v4, v6}, Anycast: s.node.LocalAnycastIPs(),
+		Advertise: slices.Clone(s.config.Routes.Advertise), Accept: slices.Clone(s.config.Routes.Accept),
+		Exits: s.node.DefaultRoutes(),
+	}, nil
+}
+
+var errInvalidIP = errors.New("expected a native IPv4 or IPv6 address without a zone")
+
+// Lookup inspects a destination without initiating discovery or opening a path.
+func (s *Service) Lookup(ctx context.Context, ip netip.Addr) (*localapi.Destination, error) {
+	if !ip.IsValid() || ip.Is4In6() || ip.Zone() != "" {
+		return nil, errInvalidIP
+	}
+	if err := s.checkManagementContext(ctx); err != nil {
+		return nil, err
+	}
+	node := s.node
 	d := &localapi.Destination{IP: ip, Observations: node.InspectIP(ip)}
-	snapshot.Destination = d
 	cluster := node.Cluster()
 	v4, _ := cluster.MemberPrefixes()
-	var peer waysplice.PeerID
 	switch {
 	case ip.IsMulticast():
 		d.Kind = "multicast"
@@ -102,26 +122,28 @@ func (s *Service) Status(ctx context.Context, ip netip.Addr) (localapi.Snapshot,
 		d.Kind = "broadcast"
 	case cluster.ValidAnycast(ip):
 		d.Kind = "anycast"
+		d.Candidates = node.AnycastMembers(ip)
 	case cluster.ValidPrimary(ip):
 		d.Kind = "primary"
 		id, configured, effective := node.PeerPathPolicyByIP(ip)
-		peer = id
 		if id != (waysplice.PeerID{}) {
 			d.Owner = &id
 		}
-		if id != node.ID() {
-			d.PathPolicy = pathPolicyStatus(id, configured, effective)
+		d.Local = id == node.ID()
+		if d.Local {
+			return d, nil
 		}
+		d.PathPolicy = pathPolicyStatus(id, configured, effective)
 	case cluster.Contains(ip) || ip.IsUnspecified() || ip.IsLoopback():
 		d.Kind = "reserved"
 	default:
 		d.Kind = "downstream"
 		rule, id := node.DownstreamGateway(ip)
-		if rule.Prefix.IsValid() {
-			d.Route = &rule
+		if !rule.Prefix.IsValid() {
+			return d, nil
 		}
+		d.Route = &rule
 		if id != (waysplice.PeerID{}) {
-			peer = id
 			d.Gateway = &id
 			configured, effective := node.PeerPathPolicy(id)
 			d.PathPolicy = pathPolicyStatus(id, configured, effective)
@@ -130,12 +152,12 @@ func (s *Service) Status(ctx context.Context, ip netip.Addr) (localapi.Snapshot,
 			d.PathPolicy = pathPolicyStatus(id, configured, effective)
 		}
 	}
-	if peer != (waysplice.PeerID{}) {
-		if p, ok := node.PreferredPath(peer); ok {
+	if peer := cmp.Or(d.Owner, d.Gateway); peer != nil {
+		if p, ok := node.PreferredPath(*peer); ok {
 			d.Path = &p
 		}
 	}
-	return snapshot, nil
+	return d, nil
 }
 
 func pathPolicyStatus(peer waysplice.PeerID, configured, effective waysplice.PathMode) *localapi.PathPolicy {
@@ -146,34 +168,38 @@ func pathPolicyStatus(peer waysplice.PeerID, configured, effective waysplice.Pat
 	return status
 }
 
+func writeManagementJSON(w http.ResponseWriter, v any, err error) {
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func managementHandler[T any](call func(context.Context) (T, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		v, err := call(r.Context())
+		writeManagementJSON(w, v, err)
+	}
+}
+
 func (s *Service) serveHTTP(l net.Listener) error {
 	mux := http.NewServeMux()
-	respond := func(w http.ResponseWriter, v any, err error) {
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+	mux.HandleFunc("GET /status", managementHandler(s.Status))
+	mux.HandleFunc("GET /paths", managementHandler(s.Paths))
+	mux.HandleFunc("GET /routes", managementHandler(s.Routes))
+	mux.HandleFunc("GET /lookup", func(w http.ResponseWriter, r *http.Request) {
+		ip, _ := netip.ParseAddr(r.URL.Query().Get("ip"))
+		v, err := s.Lookup(r.Context(), ip)
+		if errors.Is(err, errInvalidIP) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(v)
-	}
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		var ip netip.Addr
-		if raw := r.URL.Query().Get("ip"); raw != "" {
-			var err error
-			ip, err = netip.ParseAddr(raw)
-			if err != nil || ip.Is4In6() || ip.Zone() != "" {
-				http.Error(w, "expected a mesh IPv4 or IPv6 address", http.StatusBadRequest)
-				return
-			}
-		}
-		v, err := s.Status(r.Context(), ip)
-		respond(w, v, err)
+		writeManagementJSON(w, v, err)
 	})
-	mux.HandleFunc("GET /paths", func(w http.ResponseWriter, r *http.Request) { v, err := s.Paths(r.Context()); respond(w, v, err) })
-	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.Reload(r.Context())
-		respond(w, v, err)
-	})
+	mux.HandleFunc("POST /traceroute", s.serveTraceroute)
+	mux.HandleFunc("POST /reload", managementHandler(s.Reload))
 	mux.HandleFunc("PUT /relay/drain", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
 			Enabled *bool `json:"enabled"`
@@ -189,7 +215,7 @@ func (s *Service) serveHTTP(l net.Listener) error {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
-		respond(w, v, nil)
+		writeManagementJSON(w, v, nil)
 	})
 	srv := &http.Server{
 		Handler: mux, BaseContext: func(net.Listener) context.Context { return s.ctx },

@@ -86,7 +86,7 @@ publish root
 publish cluster
 wait_crl() {
   for attempt in {1..100}; do
-    ip netns exec a "$binary" status > status.log
+    ip netns exec a "$binary" status --verbose > status.log
     if grep -Eq "$1" status.log; then return; fi
     sleep .1
   done
@@ -242,18 +242,19 @@ ping_from() { ip netns exec "$1" ping -n -c 1 -W 3 "$2" >/dev/null; }
 start a
 apid=$nodepid
 wait_log a '^connect tcp://'
-ip netns exec a "$binary" status --ip 172.30.0.2 > status.log
-grep -Fxq 'Route: 172.30.0.0/24 via 10.13.0.3' status.log
-grep -q "^Discovered gateway: none$" status.log
+ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
+grep -Fxq 'Route: 172.30.0.0/24 via 10.13.0.3' lookup.log
+grep -Fxq 'Candidate gateway: waiting for advertisement' lookup.log
 for ns in site exit b; do start "$ns"; done
 wait_log a '^connected .* at tcp://192[.]0[.]2[.]3:4242$'
 wait_log b '^connected '
 ping_from a 172.30.0.2
-ip netns exec a "$binary" status --ip 172.30.0.2 > status.log
+ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
+grep -q '^Peer groups: site$' lookup.log
+grep -Eq '^Preferred path: (tcp|udp) ' lookup.log
+ip netns exec a "$binary" status > status.log
 grep -q '^Groups: a$' status.log
-grep -q '^Peer groups: site$' status.log
 grep -q '^Firewall: inbound=1 outbound=allow (default) forward=0' status.log
-grep -Eq '^Preferred path: (tcp|udp) ' status.log
 ping_from b 10.13.0.3
 ping_from a 10.13.0.3
 ping_from a 10.13.0.200
@@ -262,6 +263,20 @@ start relay
 wait_log relay '^connected '
 start target
 wait_log target '^connected '
+# The management trace uses the physical endpoint, even for an IPv6 overlay target.
+ip netns exec a "$binary" traceroute 10.13.0.3 --json > direct.log
+ip netns exec a "$binary" traceroute fd13::6 --json > relay-trace.log
+python3 - <<'PYTRACE'
+import json,pathlib
+for file,relayed in (("direct.log",False),("relay-trace.log",True)):
+    head,reply = map(json.loads,pathlib.Path(file).read_text().splitlines())
+    path,hop = head["path"],reply["hop"]
+    assert hop["ttl"] == 1 and hop["status"] == "reached" and hop["address"] == "192.0.2.3", hop
+    if relayed:
+        assert path["Transport"] == "relay" and path["Circuit"] == [pathlib.Path(n+".id").read_text().strip() for n in ("a","site","relay","target")], path
+        path = path["FirstHop"]
+    assert path["Addresses"]["ipv4"] == "10.13.0.3" and path["Endpoint"] == "192.0.2.3:4242", path
+PYTRACE
 ping_from a 10.13.0.6
 for family in 4 6; do
   prefix=10.13.0.

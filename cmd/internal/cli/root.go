@@ -5,9 +5,9 @@ import (
 	"fmt"
 
 	"gopkg.d7z.net/waysplice/cmd/internal/command"
+	"gopkg.d7z.net/waysplice/cmd/internal/diagnostics"
 	"gopkg.d7z.net/waysplice/cmd/internal/pki"
 	"gopkg.d7z.net/waysplice/cmd/internal/run"
-	"gopkg.d7z.net/waysplice/cmd/internal/status"
 
 	"github.com/spf13/cobra"
 )
@@ -23,7 +23,8 @@ func New(version string) *cobra.Command {
 		_, err := fmt.Fprintf(cmd.OutOrStdout(), "waysplice %s\n", version)
 		return err
 	}
-	root.AddCommand(run.NewCommand(), run.NewConfigCommand(), status.NewCommand(), pki.NewCommand(), versionCmd)
+	root.AddCommand(run.NewCommand(), run.NewConfigCommand(), pki.NewCommand(), versionCmd)
+	root.AddCommand(diagnostics.Commands()...)
 	root.InitDefaultHelpCmd()
 	root.InitDefaultVersionFlag()
 	return root

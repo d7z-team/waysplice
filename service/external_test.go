@@ -95,10 +95,10 @@ transport: {listen: {udp: ['127.0.0.1:0'], tcp: ['127.0.0.1:0']}}
 	require.Equal(t, netip.MustParsePrefix("10.13.0.1/24"), plan.IPv4)
 	require.Equal(t, netip.MustParsePrefix("fd13::1/64"), plan.IPv6)
 	require.Contains(t, plan.Routes, netip.MustParsePrefix("0.0.0.0/0"))
-	snapshot, err := svc.Status(ctx, netip.MustParseAddr("172.30.0.1"))
+	dest, err := svc.Lookup(ctx, netip.MustParseAddr("172.30.0.1"))
 	require.NoError(t, err)
-	require.Equal(t, &waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Via: netip.MustParseAddr("fd13::3")}, snapshot.Destination.Route)
-	require.Nil(t, snapshot.Destination.Gateway)
+	require.Equal(t, &waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("0.0.0.0/0"), Via: netip.MustParseAddr("fd13::3")}, dest.Route)
+	require.Nil(t, dest.Gateway)
 	require.Equal(t, a.AnycastIPs, plan.AnycastIPs)
 	require.EqualValues(t, 1400, plan.MTU)
 	require.Eventually(t, func() bool { paths, e := svc.Paths(ctx); return e == nil && len(paths) > 0 }, 5*time.Second, 10*time.Millisecond)
@@ -124,12 +124,16 @@ transport: {listen: {udp: ['127.0.0.1:0'], tcp: ['127.0.0.1:0']}}
 	require.NoError(t, err)
 	require.Equal(t, packet, reply)
 	require.Eventually(t, func() bool {
-		status, e := svc.Status(ctx, b.IPv6)
-		return e == nil && status.Traffic.SentBytes >= uint64(len(packet)) && status.Traffic.ReceivedBytes >= uint64(len(reply)) && status.Destination.Path != nil && status.Destination.Path.Addresses.IPv4 == b.IPv4
+		status, e := svc.Status(ctx)
+		return e == nil && status.Traffic.SentBytes >= uint64(len(packet)) && status.Traffic.ReceivedBytes >= uint64(len(reply))
 	}, time.Second, 10*time.Millisecond)
+	dest, err = svc.Lookup(ctx, b.IPv6)
+	require.NoError(t, err)
+	require.NotNil(t, dest.Path)
+	require.Equal(t, b.IPv4, dest.Path.Addresses.IPv4)
 	require.NoError(t, app.Close())
 	require.ErrorIs(t, svc.Wait(), io.EOF)
-	_, err = svc.Status(ctx, netip.Addr{})
+	_, err = svc.Status(ctx)
 	require.ErrorIs(t, err, io.EOF)
 
 	// Fail after acquisition and verify that startup closes the transferred

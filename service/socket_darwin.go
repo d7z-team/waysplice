@@ -26,7 +26,7 @@ func (c *config) bindUplinks(current [2]netlisten.Uplink) error {
 			return nil
 		}
 		family, level, option := 0, unix.IPPROTO_IP, unix.IP_BOUND_IF
-		if network == "tcp6" || network == "udp6" {
+		if network == "tcp6" || network == "udp6" || network == "ip6" {
 			family, level, option = 1, unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF
 		}
 		index := current[family].Index

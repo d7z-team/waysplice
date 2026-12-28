@@ -508,8 +508,7 @@ func labelText(root fyne.CanvasObject) string {
 func TestGatewayLookup(t *testing.T) {
 	c := editingClient(t)
 	d := &localapi.Destination{IP: netip.MustParseAddr("192.0.2.1"), Kind: "downstream"}
-	snap := localapi.Snapshot{Destination: d}
-	result := func() string { return labelText(c.destinationView(snap)) }
+	result := func() string { return labelText(c.destinationView(d)) }
 	require.Contains(t, result(), c.T("lookup.unmatched"))
 	d.Route = &waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("0.0.0.0/0")}
 	require.Contains(t, result(), c.T("lookup.waiting"))
@@ -517,19 +516,19 @@ func TestGatewayLookup(t *testing.T) {
 	d.PathPolicy = &localapi.PathPolicy{Configured: "direct-only", Effective: "blocked"}
 	require.Contains(t, result(), c.T("lookup.blocked"))
 	require.Contains(t, result(), c.T("label.direct-only")+" → "+c.T("label.blocked"))
-	d.Observations = []waysplice.IPObservation{{Peer: *d.Gateway}}
+	d.Observations = []waysplice.IPObservation{{Peer: *d.Gateway, Source: "introduction", Decision: "discovered"}}
 	d.Observations[0].Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	require.Contains(t, result(), "10.13.0.1")
 	d.PathPolicy = &localapi.PathPolicy{Configured: "auto", Effective: "relay-only"}
-	d.Path = &waysplice.PathStatus{Transport: "relay", Circuit: []waysplice.PeerID{{2}, {3}, {1}}}
+	d.Path = &waysplice.PathStatus{Transport: "relay", Circuit: []waysplice.PeerID{{2}, {3}, {1}}, FirstHop: &waysplice.RelayHop{}}
+	d.Path.FirstHop.Addresses.IPv4 = netip.MustParseAddr("10.13.0.3")
 	d.Path.Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	require.Contains(t, result(), d.Path.Addresses.IPv4.String())
 	require.Contains(t, result(), c.T("count.hops", 1))
-	require.Contains(t, result(), c.T("route.via", c.T("paths.relay", 1)))
+	require.Contains(t, result(), c.T("route.via", "10.13.0.3"))
 	d.Path = &waysplice.PathStatus{Transport: "udp", Endpoint: netip.MustParseAddrPort("192.0.2.2:4242")}
 	require.Contains(t, result(), c.T("paths.endpoint", d.Path.Endpoint.String()))
-	snap.Addresses.IPv4 = c.records[0].Info.Member.IPv4
-	snap.Destination = &localapi.Destination{IP: snap.Addresses.IPv4, Kind: "primary"}
+	d = &localapi.Destination{IP: c.records[0].Info.Member.IPv4, Kind: "primary", Local: true}
 	require.Contains(t, result(), c.T("lookup.local"))
 }
 
@@ -636,7 +635,7 @@ func TestLookupFollowsCurrentQuery(t *testing.T) {
 	first, second := <-c.commands, <-c.commands
 	for _, cmd := range []platform.Command{second, first} {
 		var result platform.Result
-		result.Snapshot.Destination = &localapi.Destination{IP: cmd.IP, Kind: "primary"}
+		result.Destination = &localapi.Destination{IP: cmd.IP, Kind: "primary"}
 		cmd.Reply(result, nil)
 	}
 	require.Contains(t, labelText(overlay), "10.13.0.6")

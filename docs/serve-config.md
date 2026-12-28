@@ -36,15 +36,17 @@
 | --- | --- | --- |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址和 [NAT 映射](serve.md#排查-nat-直连)。 |
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点，收到会合请求时跳过 UDP 打洞。本机仍可主动直连，对端可看到连接地址。限制直连用[路径策略](#路径策略)。 |
-| `transport.interface` | 空 | 仅 Linux 可指定物理网卡，绑定外层 TCP、UDP、OCSP、CRL 及其 DNS 请求。[物理出口与断线恢复](serve.md#物理出口与断线恢复) |
-| `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，同样用于吊销请求和相关 DNS 查询。[策略路由](serve.md#配置默认路由) |
+| `transport.interface` | 空 | Linux [物理出口网卡](serve.md#物理出口与断线恢复)。 |
+| `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
 | `transport.alpn` | `waysplice-mesh/1` | [Mesh v1](develop/mesh.md) 的 ALPN，留空采用默认值，自定义时为 1 至 255 字节。互联节点和共享端口分流器使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
 | `dial_timeout` | `4s` | 拨号、握手和控制交换的基础超时。 |
 | `probe.interval` | 自动 | 省略或写 `0s` 时，活跃路径的目标探测间隔为 2 秒，稳定空闲 1 分钟后延长至 10 秒。指定正时长可固定间隔，如 `2s`。 |
 | `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭该路径。探测成功后重新计数。填 `0` 使用默认值。 |
 
-间隔越长，发现静默故障越慢。使用 UDP 时，间隔应短于 NAT 映射期限和 QUIC 空闲超时（默认 30 秒）。[排查空闲断线](serve.md#排查空闲断线)
+网卡绑定和 fwmark 同时用于外层 TCP、UDP、[物理路径跟踪](serve.md#跟踪物理路径与集群中继)、吊销请求及其 DNS 查询。
+
+探测间隔越长，发现静默故障越慢。使用 UDP 时，间隔应短于 NAT 映射期限和 QUIC 空闲超时（默认 30 秒）。[排查空闲断线](serve.md#排查空闲断线)
 
 ### IP 接口与路由
 
@@ -253,7 +255,7 @@ path_policy:
     fd13::9: direct-only
 ```
 
-任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。两者冲突时该成员不可达，[查询结果](serve.md#读取状态)显示 `blocked`。
+任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 限定 UDP 或 TCP 直连，`relay-only` 限定中继电路。两者冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
 
 `auto` 和 `prefer-direct` 在直连失败时都可借用中继。直连健康时，`prefer-direct` 优先直连，`auto` 可为近期有 IP 流量的成员试用中继。
 

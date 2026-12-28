@@ -3,6 +3,7 @@ package localapi
 
 import (
 	"net/netip"
+	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/pki"
@@ -21,7 +22,15 @@ type Snapshot struct {
 	Relay           waysplice.RelayStatus   `json:"relay"`
 	Listeners       []waysplice.Endpoint    `json:"listeners,omitempty"`
 	Forwards        []ForwardStatus         `json:"forwards,omitempty"`
-	Destination     *Destination            `json:"destination,omitempty"`
+}
+
+// Routes describes the running node's route configuration and default gateways.
+type Routes struct {
+	Members   []netip.Prefix           `json:"members"`
+	Anycast   []netip.Addr             `json:"anycast,omitempty"`
+	Advertise []netip.Prefix           `json:"advertise,omitempty"`
+	Accept    waysplice.ImportedRoutes `json:"accept,omitempty"`
+	Exits     []waysplice.ExitStatus   `json:"exits,omitempty"`
 }
 
 // ForwardStatus describes one bound listener, including its assigned port.
@@ -37,12 +46,49 @@ type ForwardStatus struct {
 type Destination struct {
 	IP           netip.Addr                `json:"ip"`
 	Kind         string                    `json:"kind"`
+	Local        bool                      `json:"local,omitempty"`
+	Candidates   []waysplice.PeerID        `json:"candidates,omitempty"`
 	Route        *waysplice.ImportedRoute  `json:"route,omitempty"`
 	Gateway      *waysplice.PeerID         `json:"gateway,omitempty"`
 	Owner        *waysplice.PeerID         `json:"owner,omitempty"`
 	PathPolicy   *PathPolicy               `json:"path_policy,omitempty"`
 	Path         *waysplice.PathStatus     `json:"preferred_path,omitempty"`
 	Observations []waysplice.IPObservation `json:"observations"`
+}
+
+// GatewayAddress returns the candidate's primary address when known.
+func (d *Destination) GatewayAddress() netip.Addr {
+	if d.Gateway == nil {
+		return netip.Addr{}
+	}
+	if d.Route != nil && d.Route.Via.IsValid() {
+		return d.Route.Via
+	}
+	if d.Path != nil && d.Path.Addresses.IPv4.IsValid() {
+		return d.Path.Addresses.IPv4
+	}
+	for _, o := range d.Observations {
+		if o.Peer == *d.Gateway && o.Decision == "discovered" {
+			return o.Addresses.IPv4
+		}
+	}
+	return netip.Addr{}
+}
+
+// TraceEvent carries the initial authenticated path, one physical hop or a terminal error.
+type TraceEvent struct {
+	Path  *waysplice.PathStatus `json:"path,omitempty"`
+	Hop   *TraceHop             `json:"hop,omitempty"`
+	Error string                `json:"error,omitempty"`
+}
+
+// TraceHop records one ICMP probe. Status is hop, reached, unreachable or timeout.
+type TraceHop struct {
+	TTL     int           `json:"ttl"`
+	Status  string        `json:"status"`
+	Address netip.Addr    `json:"address,omitzero"`
+	RTT     time.Duration `json:"rtt,omitempty"`
+	Code    int           `json:"code,omitempty"`
 }
 
 // PathPolicy reports the configured mode and the effective mode for a known peer.

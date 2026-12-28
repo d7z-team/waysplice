@@ -149,7 +149,7 @@ ip -4 route get 10.13.0.17 from 192.0.2.200 iif wg0
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 客户端没有选中网关 | 用 [`waysplice status --ip 192.0.2.200 --json`](serve.md#读取状态) 查看路由，核对网关通告和客户端的 `via`。 |
+| 客户端没有选中网关 | 用 [`waysplice lookup 192.0.2.200 --json`](serve.md#核对路由与路径) 查看路由，核对网关通告和客户端的 `via`。 |
 | 网关收到流量但出口不对 | 用 `ip -4 rule` 检查优先级更高的规则，用 `nft list table ip ws_egress` 查看转发和丢包计数。 |
 | 只有去程，没有回包 | 检查实际出口的 NAT、回程路由、防火墙和反向路径过滤。走 WireGuard 时还要核对对端的 `AllowedIPs`。 |
 

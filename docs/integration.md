@@ -15,7 +15,7 @@ svc, err := service.Start(ctx, path, service.Options{Diagnostics: os.Stderr})
 if err != nil {
     return err
 }
-status, err := svc.Status(ctx, netip.Addr{})
+status, err := svc.Status(ctx)
 if err != nil {
     return errors.Join(err, svc.Close())
 }
@@ -23,12 +23,14 @@ log.Printf("peer=%s ready=%t", status.Node.Peer, status.Node.Ready)
 return svc.Wait()
 ```
 
-- `status.Listeners` 和 `status.Forwards` 给出实际绑定端口，`svc.Paths(ctx)` 列出已建路径。[状态解读](serve.md#读取状态)
+- `status.Listeners` 和 `status.Forwards` 给出实际绑定端口。`svc.Paths(ctx)`、`svc.Routes(ctx)` 和 `svc.Lookup(ctx, ip)` 分别读取[已建路径、路由和目标地址](serve.md#核对路由与路径)的本机快照。
 - `Close` 主动停止服务，`Wait` 等待退出。两者在清理完成后返回相同结果。需要异步等待时监听 `svc.Done()`。
 - 退出错误可能包含多个原因。先用 `errors.Is(err, service.ErrDeviceCleanup)` 检查清理失败。仅遇到 `service.ErrInterfaceUnavailable` 时，待物理网络可用后重新启动服务。
 - `Reload(ctx)` 的 `ctx` 只限制排队时间。重载开始后调用方等待完成，即使没有返回错误也要检查 `Failed` 和 `Restart`。[生效范围](serve-config.md#配置生效范围) · [重载结果](serve.md#在线重载)
 
-Linux 和 macOS 上，嵌入式服务默认关闭[本机管理接口](serve.md#unix-http-api)。`Options.DefaultManagement` 仅在文件部署省略 `management` 时生效。指定 `Options.SocketPath` 可直接开启接口，同一用户的 [`localapi.Client`](../service/localapi) 使用[同一绝对路径](serve.md#查询正在运行的节点)。
+Linux 和 macOS 上，嵌入式服务默认关闭[本机管理接口](serve.md#unix-http-api)。跨进程查询时，将 `service.Options.SocketPath` 和同一用户的 [`localapi.Client.SocketPath`](../service/localapi/client.go) 设为[同一绝对路径](serve.md#查询正在运行的节点)。`Options.DefaultManagement` 仅在文件部署省略 `management` 时生效。
+
+`client.Traceroute(ctx, ip, yield)` 以远端成员主地址为目标，服务按需建链。回调先收到 `Path`，再逐个收到 [`Hop`](serve.md#跟踪物理路径与集群中继)。取消 context 或让回调返回错误可停止跟踪。服务端的流内错误由 `Traceroute` 返回。
 
 ### 内存部署
 
@@ -74,7 +76,7 @@ return service.Check(ctx, "", opts)
 
 使用原生 TUN 时，可在 `ConfigureLink` 里追加 DNS 等设置。服务在释放设备前调用返回的清理函数，即使回调同时返回错误。
 
-用 `SocketControl` 让外层连接和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 时使用传入的拨号器保留这些策略。
+用 `SocketControl` 让外层连接、物理路径跟踪和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 时使用传入的拨号器保留这些策略。
 
 ## 从节点 API 接入
 
@@ -204,7 +206,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
 - `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
-- `PreferredPath(peerID)` 与 `Paths()` 中的 `Active` 标记都表示当前首选路径。发送时逐包核对地址授权，实际提交路径见 [`ObserveTransmit`](#ip-收发与网关)。
+- `PreferredPath(peerID)` 与 `Paths()` 中的 `Active` 标记都表示当前首选路径。直连端点见 `Endpoint`，中继电路绑定的第一段连接见 [`FirstHop`](../examples/relay/main.go)。实际提交路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
 
@@ -246,7 +248,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 `ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。等待地址发现的包仍会继续解析。提交成功只表示传输层已接收，无法撤回。远端交付用业务回执确认。
 
-原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口用 `CountRelayHops: true` 启用。耗尽时 `ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证和 `InboundPolicy` 后，`Deliver` 收到以该中继为来源的 ICMP 超时报文。[路由跟踪](serve.md#跟踪中继路径)
+原生 TUN 和 `service` 的宿主 VPN 接口按中继数扣减单播 TTL 或 Hop Limit。原始 IP 端口用 `CountRelayHops: true` 启用。耗尽时 `ObserveTransmit` 报告 `ErrHopLimitExceeded` 和实际电路。中继应答通过验证和 `InboundPolicy` 后，`Deliver` 收到以该中继为来源的 ICMP 超时报文。[跟踪集群中继](serve.md#跟踪物理路径与集群中继)
 
 ### 选择接入方式
 

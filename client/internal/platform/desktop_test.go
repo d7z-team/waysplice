@@ -161,10 +161,10 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return exchange(Request{}).Snapshot.Node.Ready }, 6*time.Second, 30*time.Millisecond)
 	status = exchange(Request{IP: netip.MustParseAddr("10.13.0.3")})
-	require.Equal(t, "primary", status.Snapshot.Destination.Kind)
+	require.Equal(t, "primary", status.Destination.Kind)
 	require.True(t, status.Snapshot.Relay.Enabled)
 	require.Len(t, status.Snapshot.Listeners, 1)
-	require.Equal(t, "prefer-direct", status.Snapshot.Destination.PathPolicy.Configured)
+	require.Equal(t, "prefer-direct", status.Destination.PathPolicy.Configured)
 	require.Equal(t, 1, status.Snapshot.Node.Firewall.OutboundRules)
 	status = exchange(Request{Firewall: &firewall.Config{Outbound: []firewall.Rule{}}})
 	require.Nil(t, status.Error)

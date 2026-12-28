@@ -57,7 +57,7 @@ func (l *lockedListener) Close() error {
 	return err
 }
 
-// Listen opens the local status listener at the specified absolute path.
+// Listen creates a private Unix socket that accepts only peers with the same effective UID.
 func Listen(path string) (_ net.Listener, result error) {
 	if err := CheckDir(path, true); err != nil {
 		return nil, err

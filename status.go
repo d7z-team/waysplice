@@ -35,6 +35,9 @@ type PathStatus struct {
 	Endpoint netip.AddrPort
 	// Circuit lists the local endpoint, intermediate relays and peer on a relayed path.
 	Circuit []PeerID
+	// FirstHop is the direct session carrying this circuit, even if another
+	// session to the same relay is now preferred.
+	FirstHop *RelayHop `json:",omitempty"`
 	// RTT and Jitter are smoothed end-to-end measurements, zero until the first successful probe.
 	RTT, Jitter time.Duration
 	Failures    int
@@ -47,6 +50,13 @@ type PathStatus struct {
 	CongestionWindow                 uint64
 	StreamFallbacks                  uint64
 	Active                           bool
+}
+
+// RelayHop identifies the adjacent relay and its observed physical endpoint.
+type RelayHop struct {
+	Addresses pki.Addresses
+	Transport string
+	Endpoint  netip.AddrPort
 }
 
 // Paths returns a snapshot ordered by peer, preferred path first, then transport.
@@ -134,6 +144,10 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		AuthorizedUntil: s.until, GrantExpires: s.remoteGrant[0].NotAfter,
 		NodeSerial: s.serials.node, LocalNodeSerial: s.serials.localNode,
 		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
+	}
+	if s.lease != nil {
+		leg := s.lease.legs[0]
+		st.FirstHop = &RelayHop{Addresses: leg.remoteIdentity.Addresses, Transport: leg.kind, Endpoint: leg.remoteEndpoint()}
 	}
 	if s.q != nil {
 		q := s.q.ConnectionStats()
