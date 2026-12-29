@@ -102,26 +102,27 @@ type session struct {
 	q                             *quic.Conn
 	mux                           *yamux.Session
 	closed                        atomic.Bool
+	streamsExhausted              atomic.Bool
 	ipStreamMu                    sync.Mutex
 	ipStream                      net.Conn
 	budget                        atomic.Int64
 	overflow                      atomic.Uint64
 
 	// Node.mu protects path activity, probe scheduling and measurements.
-	helloSent, helloReceived uint64
-	acknowledgedIntro        int64
-	lastIPTraffic            time.Time
-	ipRetryAfter             time.Time
-	lastCircuitTraffic       time.Time // A direct leg also carries opaque traffic for other peers.
-	lastProbe, lastHello     time.Time
-	lastProbeSuccess         time.Time
-	reportedEndpoint         netip.AddrPort // Remote UDP address reported in the last successful Hello.
-	probing                  bool
-	confirmProbe             bool // An instance collision requires a fresh ping.
-	rtt, jitter              time.Duration
-	failures                 int
-	loss                     float64
-	sent, lost               uint64
+	helloSent, helloReceived    uint64
+	sentRevision, ackedRevision uint64
+	lastIPTraffic               time.Time
+	ipRetryAfter                time.Time
+	lastCircuitTraffic          time.Time // A direct leg also carries opaque traffic for other peers.
+	lastProbe, lastHello        time.Time
+	lastProbeSuccess            time.Time
+	reportedEndpoint            netip.AddrPort // Remote UDP address reported in the last successful Hello.
+	probing                     bool
+	confirmProbe                bool // An instance collision requires a fresh ping.
+	rtt, jitter                 time.Duration
+	failures                    int
+	loss                        float64
+	sent, lost                  uint64
 }
 
 func (s *session) ipIdleSince() time.Time {
@@ -153,7 +154,27 @@ func (s *session) open(ctx context.Context) (net.Conn, error) {
 		}
 		return &qStream{Stream: st, q: s.q}, nil
 	}
-	return s.mux.OpenStream()
+	if s.streamsExhausted.Load() {
+		return nil, yamux.ErrStreamsExhausted
+	}
+	stream, err := s.mux.OpenStreamWithContext(ctx)
+	if err == nil {
+		return stream, nil
+	}
+	if err == yamux.ErrStreamsExhausted {
+		s.markStreamsExhausted()
+	}
+	return nil, err
+}
+
+func (s *session) markStreamsExhausted() {
+	n := s.n
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	// Reuse probe recovery so existing streams can drain on the old path.
+	if !s.streamsExhausted.Swap(true) && n.usableLocked(s) {
+		n.requestProbeLocked(s, true)
+	}
 }
 
 func (s *session) close() {
@@ -335,6 +356,10 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 		n.mu.Unlock()
 		return nil, ErrPathPolicy
 	}
+	if l := s.lease; l != nil && l.trial && !l.acceptTrialLocked(s) {
+		n.mu.Unlock()
+		return nil, ErrPathPolicy
+	}
 	if err := n.admitSessionLocked(s); err != nil {
 		n.mu.Unlock()
 		return nil, err
@@ -471,6 +496,12 @@ func (s *session) request(ctx context.Context, op protocol.Op, body protocol.Mes
 }
 
 func (s *session) openRequest(ctx context.Context, op protocol.Op, body protocol.Message) (net.Conn, error) {
+	deadline := s.n.exchangeDeadline(ctx)
+	if end, ok := ctx.Deadline(); !ok || deadline.Before(end) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	c, err := s.open(ctx)
 	if err != nil {
 		return nil, err
@@ -478,7 +509,7 @@ func (s *session) openRequest(ctx context.Context, op protocol.Op, body protocol
 	// Opening a stream may block while a policy update withdraws the session.
 	if !s.n.usable(s) {
 		err = ErrPathPolicy
-	} else if err = c.SetDeadline(s.n.exchangeDeadline(ctx)); err == nil {
+	} else if err = c.SetDeadline(deadline); err == nil {
 		err = protocol.WriteFrame(c, op, body)
 	}
 	if err != nil {

@@ -1,7 +1,6 @@
 package waysplice
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -28,9 +27,18 @@ const (
 	introductionClockSkew    = 5 * time.Second
 )
 
+type introductionVersion struct {
+	Instance InstanceID
+	Revision uint64
+}
+
+func (v introductionVersion) atLeast(other introductionVersion) bool {
+	return v.Instance == other.Instance && v.Revision >= other.Revision
+}
+
 type introduction struct {
-	pki.Addresses   // Derived from the verified grant.
-	Instance        InstanceID
+	pki.Addresses // Derived from the verified grant.
+	introductionVersion
 	Endpoints       []Endpoint
 	AnycastIPs      []netip.Addr
 	MulticastGroups []netip.Addr
@@ -38,25 +46,12 @@ type introduction struct {
 	Expires         time.Time
 }
 
-type learnedIntroduction struct {
-	introduction
-	record              []byte
-	retryAfter          time.Time // Route selection cooldown after failed path establishment.
-	authorizedUntil     time.Time
-	grantHash, nodeHash [sha256.Size]byte
-	firstSeen, lastSeen time.Time
-}
-
-func (intro *learnedIntroduction) active(mode PathMode, now time.Time) bool {
-	return mode != Blocked && now.Before(intro.authorizedUntil)
-}
-
 type cachedIntroduction struct {
 	introduction
 	record     []byte
 	wire       *introductionWire
 	policy     weak.Pointer[topologyView]
-	sampledAt  time.Time
+	sample     uint64
 	candidates []Endpoint // Includes observations omitted from the signed record for size.
 }
 
@@ -143,8 +138,11 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 	return endpoints, fixed, nil
 }
 
-func (n *Node) buildIntroduction(p *topologyView, id pki.Identity, endpoints []Endpoint, expires time.Time) introduction {
-	intro := introduction{Addresses: id.Addresses, Instance: n.instance, Endpoints: endpoints, Expires: expires.UTC()}
+func (n *Node) buildIntroduction(p *topologyView, id pki.Identity, endpoints []Endpoint, revision uint64, expires time.Time) introduction {
+	intro := introduction{
+		Addresses: id.Addresses, introductionVersion: introductionVersion{n.instance, revision},
+		Endpoints: endpoints, Expires: expires.UTC(),
+	}
 	if p.automatic {
 		local := p.members[n.id]
 		intro.AnycastIPs = local.authorizedVIPs(id)
@@ -179,13 +177,16 @@ type introductionWire struct {
 }
 
 func (c cachedIntroduction) signedBy(cred *credentials) bool {
-	// Each reload parses a fresh grant leaf, even for an identity-only change.
-	return c.wire != nil && c.wire.grants[0] == cred.cmsSigner.Leaf
+	return c.wire != nil && (c.wire.grants[0] == cred.cmsSigner.Leaf || c.wire.matchesChains(cred.nodeChain, cred.grantChain))
+}
+
+func (w *introductionWire) matchesChains(nodes, grants []*x509.Certificate) bool {
+	return slices.EqualFunc(w.nodes, nodes, (*x509.Certificate).Equal) &&
+		slices.EqualFunc(w.grants, grants, (*x509.Certificate).Equal)
 }
 
 func (w *introductionWire) forSession(s *session) []byte {
-	if slices.EqualFunc(w.nodes, s.localNode, (*x509.Certificate).Equal) &&
-		slices.EqualFunc(w.grants, s.localGrant, (*x509.Certificate).Equal) {
+	if w.matchesChains(s.localNode, s.localGrant) {
 		return w.direct
 	}
 	return w.forward
@@ -197,7 +198,7 @@ func (s *session) restoreIntroduction(wire []byte) (cms.Object, error) {
 
 func (i introduction) marshalBody() ([]byte, error) {
 	m := protocol.Introduction{
-		Instance: i.Instance[:], Expires: i.Expires.UnixNano(),
+		Instance: i.Instance[:], Revision: i.Revision, Expires: i.Expires.UnixNano(),
 		Endpoints: make([]*protocol.Endpoint, 0, len(i.Endpoints)),
 		Routes:    make([]*protocol.Prefix, 0, len(i.RoutedPrefixes)),
 	}
@@ -255,7 +256,7 @@ func (n *Node) localIntroduction(p *topologyView) cachedIntroduction {
 	if !n.ready(p) {
 		return cachedIntroduction{}
 	}
-	now := time.Now()
+	sample := n.introSample.Add(1)
 	endpoints, fixed, err := n.introductionEndpoints(p, true)
 	if err != nil {
 		return cachedIntroduction{}
@@ -266,25 +267,31 @@ func (n *Node) localIntroduction(p *topologyView) cachedIntroduction {
 		return cachedIntroduction{}
 	}
 	cache := &n.introCache
+	now := time.Now()
+	// Advertisement callbacks run outside the lock and can finish out of order.
+	if cache.sample > sample {
+		if !now.Before(cache.Expires) {
+			return cachedIntroduction{}
+		}
+		return *cache
+	}
 	cred := n.cred.Load()
 	signer := cred.cmsSigner
 	policy := weak.Make(p)
-	if cache.policy == policy && cache.signedBy(cred) {
-		// Advertisement callbacks run outside the lock and can finish out of order.
-		if cache.sampledAt.After(now) {
-			return *cache
-		}
-		if now.Add(introductionRefreshLead).Before(cache.Expires) && slices.Equal(endpoints, cache.candidates) {
-			cache.sampledAt = now
-			return *cache
-		}
-	}
-	// Hello acknowledges Expires, including multiple changes in one clock tick.
 	expires := now.Add(introductionLifetime)
-	if !expires.After(cache.Expires) && cache.Expires.Sub(expires) < introductionClockSkew {
-		expires = cache.Expires.Add(time.Nanosecond)
+	reusable := cache.signedBy(cred) && now.Add(introductionRefreshLead).Before(cache.Expires) &&
+		!cache.Expires.After(expires.Add(introductionClockSkew)) && slices.Equal(endpoints, cache.candidates)
+	if reusable && cache.policy == policy {
+		cache.sample = sample
+		return *cache
 	}
-	intro := n.buildIntroduction(p, cred.identity, endpoints, expires)
+	intro := n.buildIntroduction(p, cred.identity, endpoints, cache.Revision+1, expires)
+	// Policy reviews also replace the snapshot when our advertisement is unchanged.
+	if reusable && slices.Equal(intro.RoutedPrefixes, cache.RoutedPrefixes) &&
+		slices.Equal(intro.AnycastIPs, cache.AnycastIPs) && slices.Equal(intro.MulticastGroups, cache.MulticastGroups) {
+		cache.sample, cache.policy = sample, policy
+		return *cache
+	}
 	network := p.cluster.Network()
 	record, err := intro.encodeCMS(network, signer, true)
 	if errors.Is(err, pki.ErrDocumentTooLarge) && len(endpoints) > fixed {
@@ -305,7 +312,7 @@ func (n *Node) localIntroduction(p *topologyView) cachedIntroduction {
 	if err != nil {
 		return cachedIntroduction{}
 	}
-	*cache = cachedIntroduction{introduction: intro, record: record.DER, wire: wire, policy: policy, sampledAt: now, candidates: endpoints}
+	*cache = cachedIntroduction{introduction: intro, record: record.DER, wire: wire, policy: policy, sample: sample, candidates: endpoints}
 	return *cache
 }
 
@@ -315,10 +322,13 @@ func parseIntroduction(body []byte, p *topologyView, identity pki.Identity) (int
 	if err := m.UnmarshalVTUnsafe(body); err != nil {
 		return introduction{}, fmt.Errorf("decode introduction: %w", err)
 	}
-	if len(m.Instance) != len(InstanceID{}) || InstanceID(m.Instance) == (InstanceID{}) || len(m.Endpoints) > maxIntroductionEndpoints {
+	if len(m.Instance) != len(InstanceID{}) || InstanceID(m.Instance) == (InstanceID{}) || m.Revision == 0 || len(m.Endpoints) > maxIntroductionEndpoints {
 		return introduction{}, ErrPathPolicy
 	}
-	i := introduction{Addresses: identity.Addresses, Instance: InstanceID(m.Instance), Expires: time.Unix(0, m.Expires).UTC()}
+	i := introduction{
+		Addresses: identity.Addresses, introductionVersion: introductionVersion{InstanceID(m.Instance), m.Revision},
+		Expires: time.Unix(0, m.Expires).UTC(),
+	}
 	for _, ep := range m.Endpoints {
 		ip, ok := netip.AddrFromSlice(ep.Ip)
 		if !ok || ep.Port == 0 || ep.Port > 65535 || ep.Zone != "" && !ip.Is6() {
@@ -401,149 +411,8 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, object c
 		introduction:    intro,
 		record:          record,
 		authorizedUntil: earlierDeadline(intro.Expires, until),
-		grantHash:       sha256.Sum256(chain[0].Raw),
-		nodeHash:        sha256.Sum256(nodeLeaf.Raw),
+		signer:          introductionSigner{node: sha256.Sum256(nodeLeaf.Raw), grant: sha256.Sum256(chain[0].Raw)},
 		firstSeen:       now,
 		lastSeen:        now,
 	}, nil
-}
-
-func (n *Node) learnIntroduction(ctx context.Context, object cms.Object, reply *query) (PeerID, learnedIntroduction, bool) {
-	p := n.policy.Load()
-	identity, intro, err := n.verifyIntroduction(ctx, p, object, nil)
-	matches := func() bool {
-		return reply == nil || intro.match(*reply, identity.ID, p.cluster.Contains(reply.IP)).IsValid()
-	}
-	if err != nil || !matches() {
-		return identity.ID, learnedIntroduction{}, false
-	}
-	ok := n.cacheIntroduction(p, identity, &intro, reply != nil && reply.Target != nil)
-	// A newer cached record can withdraw a route advertised by a delayed reply.
-	if ok && !bytes.Equal(intro.record, object.DER) {
-		ok = matches()
-	}
-	return identity.ID, intro, ok
-}
-
-// A live lookup can carry a different run to the dialer without replacing the
-// cached binding. Only an authenticated session can settle that disagreement.
-func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *learnedIntroduction, live bool) bool {
-	peer := identity.ID
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.policy.Load() != p || n.peerPathOverrides[peer] == Blocked {
-		return false
-	}
-	bound := n.deliveryTargetLocked(peer).instance
-	if peer == n.id {
-		bound = n.instance
-	}
-	if n.addressConflictLocked(identity) {
-		n.recordObservationLocked(intro.observation(peer, "address conflict"), intro.RoutedPrefixes)
-		return false
-	}
-	if bound != (InstanceID{}) && bound != intro.Instance {
-		n.recordObservationLocked(intro.observation(peer, "instance mismatch"), intro.RoutedPrefixes)
-		return false
-	}
-	if peer == n.id {
-		return false
-	}
-	old := n.introductions.byPeer[peer]
-	if time.Now().Before(old.authorizedUntil) {
-		if old.Instance != intro.Instance {
-			n.recordObservationLocked(intro.observation(peer, "different signed instance"), intro.RoutedPrefixes)
-			return live
-		}
-		if old.Expires.After(intro.Expires) || old.Expires.Equal(intro.Expires) && !bytes.Equal(old.record, intro.record) {
-			*intro = old
-			return true
-		}
-	}
-	changed := !slices.Equal(old.Endpoints, intro.Endpoints)
-	if old.Instance == intro.Instance && old.grantHash == intro.grantHash && old.nodeHash == intro.nodeHash {
-		intro.firstSeen = old.firstSeen
-		if !changed {
-			intro.retryAfter = old.retryAfter
-		}
-		if bytes.Equal(old.record, intro.record) {
-			intro.lastSeen = old.lastSeen
-		}
-	}
-	if changed {
-		if paths := n.peers[peer]; paths != nil {
-			paths.endpointsChanged(intro.lastSeen)
-		}
-		for _, ep := range old.Endpoints {
-			if ep.Network == "udp" && n.deniedUDP[ep.Address].peer == peer && !slices.Contains(intro.Endpoints, ep) {
-				delete(n.deniedUDP, ep.Address)
-			}
-		}
-	}
-	n.introductions.store(peer, *intro)
-	return true
-}
-
-// All three indexes are protected by Node.mu. A physical endpoint may be
-// shared, while a certified primary address has only one current owner.
-type introductionIndex struct {
-	byPeer     map[PeerID]learnedIntroduction
-	byAddress  map[netip.Addr]PeerID
-	byEndpoint map[Endpoint]map[PeerID]time.Time
-}
-
-func (idx *introductionIndex) store(peer PeerID, intro learnedIntroduction) {
-	if old, ok := idx.byPeer[peer]; ok && (old.Addresses != intro.Addresses || !slices.Equal(old.Endpoints, intro.Endpoints)) {
-		idx.remove(peer, old)
-	}
-	idx.byPeer[peer] = intro
-	idx.byAddress[intro.IPv4] = peer
-	idx.byAddress[intro.IPv6] = peer
-	for _, ep := range intro.Endpoints {
-		if idx.byEndpoint[ep] == nil {
-			idx.byEndpoint[ep] = make(map[PeerID]time.Time)
-		}
-		idx.byEndpoint[ep][peer] = intro.authorizedUntil
-	}
-}
-
-func (idx *introductionIndex) setRetry(peer PeerID, retry time.Time) {
-	if intro, ok := idx.byPeer[peer]; ok && !intro.retryAfter.Equal(retry) {
-		intro.retryAfter = retry
-		idx.byPeer[peer] = intro
-	}
-}
-
-func (idx *introductionIndex) applyReview(checked map[PeerID]learnedIntroduction) {
-	for id, old := range idx.byPeer {
-		next, ok := checked[id]
-		if !ok || !bytes.Equal(old.record, next.record) ||
-			idx.byAddress[old.IPv4] != id || idx.byAddress[old.IPv6] != id {
-			idx.remove(id, old)
-			continue
-		}
-		old.authorizedUntil = next.authorizedUntil
-		idx.store(id, old)
-	}
-}
-
-func (idx *introductionIndex) reset() {
-	clear(idx.byPeer)
-	clear(idx.byAddress)
-	clear(idx.byEndpoint)
-}
-
-func (idx *introductionIndex) remove(peer PeerID, old learnedIntroduction) {
-	delete(idx.byPeer, peer)
-	for _, addr := range []netip.Addr{old.IPv4, old.IPv6} {
-		if idx.byAddress[addr] == peer {
-			delete(idx.byAddress, addr)
-		}
-	}
-	for _, e := range old.Endpoints {
-		delete(idx.byEndpoint[e], peer)
-		if len(idx.byEndpoint[e]) == 0 {
-			delete(idx.byEndpoint, e)
-		}
-	}
 }

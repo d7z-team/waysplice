@@ -27,7 +27,7 @@ type ipResolution struct {
 	cancel   context.CancelFunc
 	waiters  int
 	deadline time.Time
-	answered map[PeerID]bool
+	answered lookupVersions
 	err      error
 }
 
@@ -66,7 +66,7 @@ func (n *Node) ResolveIP(ctx context.Context, ip netip.Addr) ([]IPMatch, error) 
 // RefreshIP queries existing neighbors for a downstream address or automatic VIP even
 // when a cached route matches. It returns currently valid matches seen in the
 // bounded search, most specific first, including this node's own advertisement.
-// Neighbors may answer from their caches. Missing replies do not withdraw routes.
+// A newer signed record can withdraw a cached match. A missing reply cannot.
 func (n *Node) RefreshIP(ctx context.Context, ip netip.Addr) ([]IPMatch, error) {
 	return n.resolveIP(ctx, ip, true)
 }
@@ -105,7 +105,7 @@ func (n *Node) resolveIP(ctx context.Context, ip netip.Addr, refresh bool) ([]IP
 		if round == nil {
 			return nil, err
 		}
-		var peers map[PeerID]bool
+		var peers lookupVersions
 		if refresh {
 			peers = round.answered
 		}
@@ -123,7 +123,7 @@ func (n *Node) resolveIP(ctx context.Context, ip netip.Addr, refresh bool) ([]IP
 	}
 }
 
-func (n *Node) ipMatches(ip netip.Addr, peers map[PeerID]bool) []IPMatch {
+func (n *Node) ipMatches(ip netip.Addr, peers lookupVersions) []IPMatch {
 	answers := n.cachedAnswers(query{IP: ip}, peers)
 	out := make([]IPMatch, len(answers))
 	for i, answer := range answers {

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"weak"
 
@@ -21,6 +22,19 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func cacheSignedIntroduction(t *testing.T, n *Node, record cms.Object) bool {
+	p := n.policy.Load()
+	identity, intro, err := n.verifyIntroduction(t.Context(), p, record, nil)
+	return err == nil && n.cacheIntroduction(p, identity, &intro, false)
+}
+
+func publishIntroduction(t *testing.T, from, to *Node, value introduction) {
+	t.Helper()
+	record, err := value.encodeCMS(from.Cluster().Network(), from.cred.Load().cmsSigner, true)
+	require.NoError(t, err)
+	require.True(t, cacheSignedIntroduction(t, to, record))
+}
 
 func TestCachedIntroductionReleasesPreviousTopology(t *testing.T) {
 	f := newFixture(t, "tcp")
@@ -162,8 +176,7 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 	f.opts[1].Transport.AdvertiseEndpoints = []Endpoint{additional, static[0]}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-	_, _, ok := a.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, a, cms.Object{DER: b.localIntroduction(b.policy.Load()).record}))
 	a.mu.Lock()
 	eps := a.endpointsLocked(b.id)
 	a.mu.Unlock()
@@ -177,7 +190,7 @@ func TestRendezvousEndpointOrder(t *testing.T) {
 func TestIntroductionOwnsDecodedEndpoints(t *testing.T) {
 	instance := InstanceID{1}
 	body, err := (&protocol.Introduction{
-		Instance: instance[:],
+		Instance: instance[:], Revision: 1,
 		Endpoints: []*protocol.Endpoint{{
 			Network: protocol.Endpoint_UDP, Ip: netip.MustParseAddr("fe80::1").AsSlice(), Zone: "mesh-lan", Port: 4242,
 		}},
@@ -191,20 +204,125 @@ func TestIntroductionOwnsDecodedEndpoints(t *testing.T) {
 	require.Equal(t, "[fe80::1%mesh-lan]:4242", intro.Endpoints[0].Address.String())
 }
 
+func TestIntroductionSampleOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.cfg.Members[0].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+		var pause atomic.Bool
+		var resume chan struct{}
+		f.opts[0].Transport.AllowAdvertiseEndpoint = func(EndpointCandidate) bool {
+			if pause.CompareAndSwap(true, false) {
+				<-resume
+				return false
+			}
+			return true
+		}
+		f.start()
+		n, peer := f.nodes[0], f.nodes[1]
+		p := n.policy.Load()
+		initial := n.localIntroduction(p)
+		require.NotEmpty(t, initial.record)
+		for _, delay := range []time.Duration{0, introductionLifetime} {
+			resume = make(chan struct{})
+			pause.Store(true)
+			delayed := make(chan cachedIntroduction, 1)
+			go func() { delayed <- n.localIntroduction(p) }()
+			synctest.Wait()
+			// The newer sample reuses the record in the same clock tick.
+			require.Equal(t, initial.record, n.localIntroduction(p).record)
+			time.Sleep(delay)
+			close(resume)
+			got := <-delayed
+			if delay == 0 {
+				require.Equal(t, initial.record, got.record)
+			} else {
+				require.Empty(t, got.record)
+			}
+		}
+
+		// Interrupting a scan without changing endpoints preserves dial cooldown.
+		connectPipe(t, n, peer)
+		synctest.Wait()
+		n.scanProbes()
+		synctest.Wait()
+		paths := n.peers[peer.id]
+		until := time.Now().Add(directRetryDelay)
+		paths.directRetryAfter = until
+		resume = make(chan struct{})
+		pause.Store(true)
+		go n.scanProbes()
+		synctest.Wait()
+		require.NoError(t, n.Revalidate(t.Context()))
+		close(resume)
+		synctest.Wait()
+		n.scanProbes()
+		require.Equal(t, until, paths.directRetryAfter)
+	})
+}
+
+func TestIntroductionRevisionAndHelloBinding(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Members[1].Endpoints = []Endpoint{{"udp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+		f.startDiscovery()
+		n, peer, other := f.nodes[0], f.nodes[1], f.nodes[2]
+		s := &session{n: n, peer: peer.id, instance: peer.instance}
+		old := peer.localIntroduction(peer.policy.Load())
+		n.receiveHello(s, hello{Sequence: 1, Record: other.localIntroduction(other.policy.Load()).wire.forward})
+		require.Empty(t, n.ipMatches(f.ips[2], nil))
+		s.instance = other.instance
+		n.receiveHello(s, hello{Sequence: 2, Record: old.wire.forward})
+		require.Empty(t, n.ipMatches(f.ips[1], nil))
+		s.instance = peer.instance
+		n.receiveHello(s, hello{Sequence: 4, SeenRevision: 7, Record: old.wire.forward})
+		require.Equal(t, old.Revision, n.newHello(s).SeenRevision)
+
+		// The newer signature was generated after a clock rollback and
+		// arrived on an earlier stream than the last acknowledgement.
+		next := old.introduction
+		next.Endpoints = nil
+		next.Revision++
+		next.Expires = old.Expires.Add(-6 * time.Second)
+		current, err := next.encodeCMS(peer.Cluster().Network(), peer.cred.Load().cmsSigner, true)
+		require.NoError(t, err)
+		wire, err := current.Forward(f.ca)
+		require.NoError(t, err)
+		n.receiveHello(s, hello{Sequence: 3, SeenRevision: 2, Record: wire})
+		require.EqualValues(t, 7, s.ackedRevision)
+		require.Equal(t, next.Revision, n.newHello(s).SeenRevision)
+		require.NoError(t, n.ApplyTopology(t.Context(), f.opts[0].Topology))
+		n.receiveHello(s, hello{Sequence: 5, Record: old.wire.forward})
+		require.Equal(t, next.Revision, n.newHello(s).SeenRevision)
+		require.Empty(t, n.ipMatches(f.ips[1], nil)[0].Endpoints)
+
+		next.Endpoints = old.Endpoints
+		conflict, err := next.encodeCMS(peer.Cluster().Network(), peer.cred.Load().cmsSigner, true)
+		require.NoError(t, err)
+		require.False(t, cacheSignedIntroduction(t, n, conflict))
+		time.Sleep(55 * time.Second)
+		n.prunePaths()
+		require.Zero(t, n.newHello(s).SeenRevision)
+		n.receiveHello(s, hello{Sequence: 6, Record: old.wire.forward})
+		require.Empty(t, n.ipMatches(f.ips[1], nil))
+		time.Sleep(11 * time.Second)
+		n.prunePaths()
+		require.Empty(t, n.introductions.retired)
+	})
+}
+
 func TestSharedEndpointFollowsSignedIntroductions(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp")
 	f.startDiscovery()
 	n, a, b := f.nodes[0], f.nodes[1], f.nodes[2]
 	shared, moved := f.cfg.Members[1].Endpoints[0], f.cfg.Members[2].Endpoints[0]
+	var revision uint64
 	publish := func(peer *Node, ep Endpoint) {
 		t.Helper()
 		intro := peer.localIntroduction(peer.policy.Load()).introduction
 		intro.Endpoints = []Endpoint{ep}
-		intro.Expires = time.Now().Add(introductionLifetime).UTC()
-		record, err := intro.encodeCMS(peer.Cluster().Network(), peer.cred.Load().cmsSigner, true)
-		require.NoError(t, err)
-		_, _, accepted := n.learnIntroduction(t.Context(), record, nil)
-		require.True(t, accepted)
+		revision++
+		intro.Revision = revision
+		publishIntroduction(t, peer, n, intro)
 	}
 	require.NoError(t, n.SetPeerPathPolicy(a.id, RelayOnly))
 	require.NoError(t, n.SetPeerPathPolicy(b.id, RelayOnly))
@@ -259,7 +377,7 @@ func TestHiddenIntroduction(t *testing.T) {
 	s := relay.preferredSession(target, true)
 	report := relay.newHello(s)
 	report.Observed = netip.MustParseAddrPort("198.51.100.8:45001")
-	report.Seen = 0
+	report.SeenRevision = 0
 	raw, err := s.request(t.Context(), protocol.Op_HELLO, report.message(), protocol.MaxControlFrame)
 	require.NoError(t, err)
 	response, ok := parseHello(raw)
@@ -291,15 +409,6 @@ func TestHiddenIntroduction(t *testing.T) {
 	answer := visitor.introductions.byPeer[target].record
 	visitor.mu.Unlock()
 	require.Equal(t, record.DER, answer)
-
-	// An older, still-valid public introduction may arrive after H restarts
-	// with private endpoints. The relay must keep the newer signed record.
-	intro.Endpoints = f.cfg.Members[0].Endpoints
-	intro.Expires = intro.Expires.Add(-time.Second)
-	older, err := intro.encodeCMS(h.Cluster().Network(), h.cred.Load().cmsSigner, true)
-	require.NoError(t, err)
-	_, _, accepted := relay.learnIntroduction(t.Context(), older, nil)
-	require.True(t, accepted)
 
 	// An offline H can only be discovered from the relay's cached signature.
 	require.NoError(t, h.Close())
@@ -433,15 +542,15 @@ func TestChaosNATObservationOrder(t *testing.T) {
 	current := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::3]:45003")}
 	n.receiveHello(older, hello{Sequence: 500, Observed: first.Address})
 	n.receiveHello(other, hello{Sequence: 100, Observed: second.Address})
-	n.receiveHello(newer, hello{Sequence: 102, Seen: 77, Observed: current.Address})
+	n.receiveHello(newer, hello{Sequence: 102, SeenRevision: 77, Observed: current.Address})
 	intro := n.localIntroduction(n.policy.Load())
 	require.Equal(t, []Endpoint{current, second}, intro.Endpoints)
 	n.receiveHello(older, hello{Sequence: 501, Observed: first.Address})
 	for _, seq := range []uint64{101, 99, 102, 100} {
-		n.receiveHello(newer, hello{Sequence: seq, Seen: 33, Observed: first.Address})
+		n.receiveHello(newer, hello{Sequence: seq, SeenRevision: 33, Observed: first.Address})
 	}
 	n.mu.Lock()
-	confirmed := newer.acknowledgedIntro
+	confirmed := newer.ackedRevision
 	n.mu.Unlock()
 	require.EqualValues(t, 77, confirmed)
 	n.receiveHello(other, hello{Sequence: 101, Observed: second.Address})
@@ -536,6 +645,68 @@ func TestRefreshIPWithCachedDefault(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidPacketAddress)
 }
 
+func TestChaosMultiHopRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "", "", "")
+		wide := netip.MustParsePrefix("172.30.0.0/16")
+		site := netip.MustParsePrefix("172.30.1.0/24")
+		dst := site.Addr().Next()
+		vip := netip.MustParseAddr("fd42::c8")
+		f.cfg.Automatic = true
+		f.cfg.AcceptRoutes = ImportedRoutes{{Prefix: wide}}
+		gateway := &f.cfg.Members[3]
+		gateway.RoutedPrefixes = []netip.Prefix{wide}
+		for i := 3; i < len(f.opts); i++ {
+			m := &f.cfg.Members[i]
+			m.AnycastIPs = []netip.Addr{vip}
+			f.opts[i].Auth.Certificates = f.issue(m.IPv4, pki.Scope{AnycastIPs: m.AnycastIPs, RoutedPrefixes: m.RoutedPrefixes})
+		}
+		f.start()
+		a, first, second, g, replica := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3], f.nodes[4]
+		connectPipe(t, a, first)
+		connectPipe(t, first, second)
+		connectPipe(t, second, g)
+		connectPipe(t, second, replica)
+		synctest.Wait()
+		matches, err := a.ResolveIP(t.Context(), dst)
+		require.NoError(t, err)
+		require.Equal(t, wide, matches[0].Prefix)
+		matches, err = a.RefreshIP(t.Context(), vip)
+		require.NoError(t, err)
+		require.Len(t, matches, 2)
+
+		// Both relays answer from stale caches before the gateway replies.
+		gateway.RoutedPrefixes = []netip.Prefix{site}
+		require.NoError(t, g.ApplyTopology(t.Context(), f.cfg))
+		matches, err = a.RefreshIP(t.Context(), dst)
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		require.Equal(t, site, matches[0].Prefix)
+		_, selected := a.DownstreamGateway(dst)
+		require.Equal(t, g.id, selected)
+
+		// Only the second relay has received the route withdrawal.
+		gateway.RoutedPrefixes = nil
+		require.NoError(t, g.ApplyTopology(t.Context(), f.cfg))
+		g.exchangeHello(g.preferredSession(second.id, true))
+		require.Empty(t, second.ipMatches(dst, nil))
+		require.NotEmpty(t, first.ipMatches(dst, nil))
+		_, err = a.RefreshIP(t.Context(), dst)
+		require.ErrorIs(t, err, ErrPeerUnavailable)
+		_, selected = a.DownstreamGateway(dst)
+		require.Zero(t, selected)
+
+		// The gateway itself must reply even after withdrawing its last VIP.
+		gateway.AnycastIPs = nil
+		require.NoError(t, g.ApplyTopology(t.Context(), f.cfg))
+		matches, err = a.RefreshIP(t.Context(), vip)
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		require.Equal(t, replica.id, matches[0].Peer)
+		require.Equal(t, matches, a.ipMatches(vip, nil))
+	})
+}
+
 func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp")
 	wide := netip.MustParsePrefix("172.30.0.0/16")
@@ -549,7 +720,7 @@ func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	intro.RoutedPrefixes = []netip.Prefix{wide}
 	validSignature, err := intro.encodeCMS(g.Cluster().Network(), g.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
-	_, _, accepted := a.learnIntroduction(t.Context(), validSignature, &query{IP: netip.MustParseAddr("172.30.8.1")})
+	_, accepted := a.learnLookupReply(t.Context(), &query{IP: netip.MustParseAddr("172.30.8.1")}, &lookupReply{object: validSignature})
 	require.False(t, accepted)
 	require.NoError(t, a.ConnectPeer(t.Context(), f.ips[1]))
 	got, err := a.ResolveIP(t.Context(), netip.MustParseAddr("172.30.9.1"))
@@ -569,15 +740,15 @@ func TestLookupReplyAfterRouteWithdrawal(t *testing.T) {
 	member.RoutedPrefixes = nil
 	require.NoError(t, gateway.ApplyTopology(t.Context(), Topology{Network: f.cfg.Network, Members: []Member{member}}))
 	current := gateway.localIntroduction(gateway.policy.Load())
-	_, _, ok := visitor.learnIntroduction(t.Context(), cms.Object{DER: current.record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, visitor, cms.Object{DER: current.record}))
 
 	// A delayed answer cannot satisfy a query for a withdrawn route.
-	_, _, ok = visitor.learnIntroduction(t.Context(), cms.Object{DER: older.record}, &query{IP: route.Addr().Next()})
+	reply := lookupReply{object: cms.Object{DER: older.record}}
+	_, ok := visitor.learnLookupReply(t.Context(), &query{IP: route.Addr().Next()}, &reply)
 	require.False(t, ok)
-	_, latest, ok := visitor.learnIntroduction(t.Context(), cms.Object{DER: older.record}, &query{IP: member.IPv4})
+	_, ok = visitor.learnLookupReply(t.Context(), &query{IP: member.IPv4}, &reply)
 	require.True(t, ok)
-	require.Equal(t, current.record, latest.record)
+	require.Equal(t, current.record, reply.object.DER)
 }
 
 func TestConcurrentResolveCancellation(t *testing.T) {
@@ -888,7 +1059,7 @@ func TestForwardedLookupPreservesSignedFields(t *testing.T) {
 	require.NotNil(t, s)
 	cred := origin.cred.Load()
 	intro := origin.localIntroduction(origin.policy.Load())
-	intro.Expires = intro.Expires.Add(time.Second)
+	intro.Revision++
 	body, err := intro.marshalBody()
 	require.NoError(t, err)
 	// Leading unknown fields would change position on re-encoding.
@@ -910,7 +1081,7 @@ func TestForwardedLookupPreservesSignedFields(t *testing.T) {
 	require.NoError(t, reply.UnmarshalVT(response))
 	record, err := s.restoreIntroduction(reply.Record)
 	require.NoError(t, err)
-	id, _, ok := origin.learnIntroduction(t.Context(), record, &q)
+	id, ok := origin.learnLookupReply(t.Context(), &q, &lookupReply{object: record, wire: reply})
 	require.True(t, ok)
 	require.Equal(t, target.id, id)
 	target.mu.Lock()

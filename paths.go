@@ -20,9 +20,10 @@ type peerPaths struct {
 	cancelAlternate    context.CancelFunc
 	lastAlternateProbe time.Time
 
-	lastPathChange   time.Time
-	directRetryAfter time.Time
-	nextEndpoint     int
+	lastPathChange      time.Time
+	directProbeRevision uint64
+	directRetryAfter    time.Time
+	nextEndpoint        int
 
 	replacement    relayReplacement
 	lastRelayTrial time.Time
@@ -53,10 +54,13 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session)
 		if old.kind != s.kind || old.outgoing != s.outgoing || !slices.Equal(old.path, s.path) || old.closed.Load() || !s.n.sessionAllowedLocked(old) {
 			continue
 		}
-		previous := old.contactEndpoint()
 		if s.kind == "relay" {
+			if old == paths.active && s.lease.trial {
+				continue
+			}
 			return old, nil
 		}
+		previous := old.contactEndpoint()
 		if s.outgoing && previous == remote {
 			if old.failures > 0 && paths.cancelRecovery != nil {
 				return nil, old
@@ -96,11 +100,17 @@ func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failove
 	if paths.cancelRecovery != nil && paths.active != nil && paths.active.failures == 0 {
 		paths.cancelRecovery()
 	}
-	if s.outgoing && s.lease != nil && previous != nil && previous.lease != nil {
+	if s.lease != nil && previous != nil && previous.lease != nil {
 		// Different routes in an explicit topology are independent backups.
-		recovered := failover && s.sharesBinding(previous) && (n.policy.Load().automatic || slices.Equal(previous.path, s.path))
+		sameRoute := slices.Equal(previous.path, s.path)
+		recovered := s.outgoing && failover && s.sharesBinding(previous) && (n.policy.Load().automatic || sameRoute)
 		if s.lease.trial || recovered {
 			paths.replacement = relayReplacement{old: previous, next: s}
+		}
+		if s.lease.trial && sameRoute {
+			// A refused or interrupted trial must not consume the first-leg change.
+			l := previous.lease
+			l.lastReview, l.baseline, l.slowRounds = s.registeredAt, previous.rtt, 0
 		}
 	}
 	return failover
@@ -130,7 +140,11 @@ func (n *Node) removeSessionLocked(s *session) {
 	if paths.active == s {
 		paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(nil), time.Now(), "path removed")
 	}
-	if paths.replacement.old == s || paths.replacement.next == s {
+	if pair := paths.replacement; pair.old == s || pair.next == s {
+		// A replacement for a permanent route becomes a normal backup.
+		if pair.old == s && !s.lease.trial {
+			pair.next.lease.trial = false
+		}
 		paths.replacement = relayReplacement{}
 	}
 	if paths.comparison.candidate == s {

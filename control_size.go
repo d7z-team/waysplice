@@ -3,6 +3,7 @@ package waysplice
 import (
 	"crypto/x509"
 	"errors"
+	"math"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
@@ -28,11 +29,12 @@ var maxGrantChain = maxDERField - (&protocol.SessionGrant{
 	Instance:  make([]byte, len(InstanceID{})),
 }).SizeVT()
 
-// The largest lookup reaches its destination after visiting every prior hop.
+// A full IPv6 refresh with all prior hops is larger than a route query.
 var maxLookupRecordAndSignature = func() int {
 	target := protocol.Query{
 		Id: make([]byte, queryIDSize), Expires: 1,
-		Kind: protocol.Query_ROUTE, Target: make([]byte, len(PeerID{})),
+		Kind: protocol.Query_IPV6, Target: make([]byte, 16),
+		RecheckIpv4: make([]uint32, maxLookupAnswers),
 	}
 	m := protocol.Lookup{
 		Query:       make([]byte, target.SizeVT()),
@@ -84,7 +86,7 @@ func (n *Node) checkControlCapacity(p *topologyView, cred *credentials) error {
 	if err != nil {
 		return err
 	}
-	intro := n.buildIntroduction(p, cred.identity, endpoints, time.Now().Add(introductionLifetime))
+	intro := n.buildIntroduction(p, cred.identity, endpoints, math.MaxUint64, time.Now().Add(introductionLifetime))
 	if _, err := intro.encodeCMS(p.cluster.Network(), cred.cmsSigner, false); err != nil {
 		return err
 	}

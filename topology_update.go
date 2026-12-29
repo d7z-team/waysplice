@@ -68,9 +68,10 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	n.reviewing.Store(true)
 	defer n.reviewing.Store(false)
 	old, creds := n.policy.Load(), n.cred.Load()
-	var introductions map[PeerID]learnedIntroduction
-	if next == nil {
-		introductions = maps.Clone(n.introductions.byPeer)
+	// Review blocks new introductions, but pruning and dial updates can continue.
+	records := make([][]byte, 0, len(n.introductions.byPeer))
+	for _, intro := range n.introductions.byPeer {
+		records = append(records, intro.record)
 	}
 	conflicts := maps.Clone(n.conflicts)
 	sessions := n.sessionListLocked()
@@ -114,13 +115,12 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 			deadlines[s] = d
 		}
 	}
-	for id, old := range introductions {
-		_, checked, err := n.verifyIntroduction(ctx, p, cms.Object{DER: old.record}, nil)
-		if err != nil {
-			delete(introductions, id)
-			continue
+	introDeadlines := make(map[PeerID]time.Time, len(records))
+	for _, record := range records {
+		identity, checked, err := n.verifyIntroduction(ctx, p, cms.Object{DER: record}, nil)
+		if err == nil && p.acceptsIdentity(identity) {
+			introDeadlines[identity.ID] = checked.authorizedUntil
 		}
-		introductions[id] = checked
 	}
 	n.verifyConflictClaims(ctx, p, conflicts)
 	n.mu.Lock()
@@ -150,13 +150,13 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	updated.until = end
 	n.cred.Store(&updated)
 	n.policy.Store(p)
+	n.introductions.applyReview(introDeadlines, old, p)
 	if next != nil {
 		clear(n.routeCursors)
-		n.introductions.reset()
-		clear(n.observations)
+		maps.DeleteFunc(n.observations, func(source observer, _ observation) bool {
+			return !n.peerPathModeLocked(source.peer).allowsDirect()
+		})
 		n.shaper.setRate(n.ctx, p.members[n.id].BytesPerSecond)
-	} else {
-		n.introductions.applyReview(introductions)
 	}
 	return slices.Collect(maps.Keys(n.grantWrites)), nil
 }

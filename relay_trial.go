@@ -2,6 +2,7 @@ package waysplice
 
 import (
 	"cmp"
+	"slices"
 	"time"
 )
 
@@ -17,31 +18,85 @@ type relayPlan struct {
 	backup bool
 }
 
-// Recheck trial eligibility when reserving the circuit. A signed lookup
-// can outlive a policy change or a failover.
-func (n *Node) canTrialRelayLocked(paths *peerPaths, now time.Time) bool {
+func (n *Node) canTrialRelayLocked(paths *peerPaths) bool {
 	return paths != nil && paths.cancelRecovery == nil && paths.active.healthy() &&
-		n.sessionCount < n.o.MaxSessions &&
-		paths.hasRecentIPTraffic(now) && n.usableLocked(paths.active)
+		paths.replacement.next == nil && n.sessionCount < n.o.MaxSessions && n.usableLocked(paths.active)
 }
 
-// Only the accepting endpoint can build a second stream over the same
-// sequence of hops. Intermediate leg changes are invisible to the endpoints.
-func (n *Node) reviewRelayLocked(s *session, now time.Time) bool {
+// Both endpoints reserve capacity before the inner handshake and recheck
+// the authenticated binding at registration.
+func (l *circuitLease) reserveTrialLocked() bool {
+	n := l.n
+	outgoing := l.inbound == (PeerID{})
+	target := l.path[0]
+	if outgoing {
+		target = l.path[len(l.path)-1]
+	}
+	paths := n.peers[target]
+	if !n.canTrialRelayLocked(paths) {
+		return false
+	}
+	active := paths.active
+	if outgoing {
+		if !paths.hasRecentIPTraffic(time.Now()) || active.lease == nil && n.peerPathModeLocked(target) != Auto {
+			return false
+		}
+		if active.lease != nil && active.outgoing && (!slices.Equal(active.path, l.path) || n.betterFirstLegLocked(active) == nil) {
+			return false
+		}
+	}
+	for other := range n.circuits {
+		if other == active.lease || other.transit || other.path[0] != target && other.path[len(other.path)-1] != target {
+			continue
+		}
+		// In crossed trials the original dialer controls the improved first leg.
+		if !outgoing && !active.outgoing && active.lease != nil && slices.Equal(l.path, active.lease.path) &&
+			other.trialOf == active && other.inbound == (PeerID{}) {
+			continue
+		}
+		// A distinct explicit route is a permanent backup.
+		if active.lease == nil || n.policy.Load().automatic || other.trial || slices.Equal(other.path, l.path) {
+			return false
+		}
+	}
+	l.trialOf = active
+	return true
+}
+
+// A backup for a direct path may use a rotated grant. A relay replacement
+// must preserve the original circuit's return-traffic binding.
+func (l *circuitLease) acceptTrialLocked(s *session) bool {
+	paths := l.n.peers[s.peer]
+	base := l.trialOf
+	l.trialOf = nil
+	return l.n.canTrialRelayLocked(paths) && paths.active == base && s.instance == base.instance &&
+		(base.lease == nil || s.sharesBinding(base))
+}
+
+func (n *Node) betterFirstLegLocked(s *session) *session {
+	first := s.lease.legs[0]
+	next := n.preferredSessionLocked(n.peers[first.peer], true, nil)
+	if next.healthy() && next != first && next.rtt > 0 && (!first.healthy() || next.improvesOn(first)) {
+		return next
+	}
+	return nil
+}
+
+// Either endpoint can see a better first leg. Only the accepting endpoint
+// schedules periodic and degradation reviews for the opaque intermediate legs.
+func (n *Node) shouldReviewRelayLocked(s *session, now time.Time) bool {
 	l := s.lease
-	first := l.legs[0]
-	neighbor := n.peers[first.peer]
-	next := n.preferredSessionLocked(neighbor, true, nil)
-	changed := next.healthy() && next != first && next.rtt > 0 && (!first.healthy() || next.improvesOn(first)) &&
-		(neighbor.lastSwitch.After(l.lastReview) || next.registeredAt.After(l.lastReview))
+	next := n.betterFirstLegLocked(s)
+	if next != nil && (n.peers[next.peer].lastSwitch.After(l.lastReview) || next.registeredAt.After(l.lastReview)) {
+		return true
+	}
+	if s.outgoing {
+		return false
+	}
 	age := now.Sub(cmp.Or(l.lastReview, s.registeredAt))
 	// Stagger reviews without adding a timer or work for low-latency paths.
 	due := s.rtt > pathMargin(s.rtt) && age >= relayReviewInterval+time.Duration(n.id[0]^s.peer[0])*time.Second/4
-	if !changed && l.slowRounds < pathDecisionRounds && !due {
-		return false
-	}
-	l.lastReview, l.baseline, l.slowRounds = now, s.rtt, 0
-	return true
+	return l.slowRounds >= pathDecisionRounds || due
 }
 
 // Keep outage recovery independent of the rate limit on speculative circuits.
@@ -63,19 +118,19 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) relayPlan {
 	needRelay := direct == nil || direct.failures > 0
 	fallback := relayPlan{backup: needRelay && (relays == 0 || !automatic && relays == 1)}
 	if now.Sub(paths.lastRelayTrial) < relayTrialInterval || len(n.circuits) >= n.o.MaxCircuits ||
-		!n.canTrialRelayLocked(paths, now) || active.rtt == 0 {
+		!n.canTrialRelayLocked(paths) || !paths.hasRecentIPTraffic(now) || active.rtt == 0 {
 		return fallback
 	}
 	if active.lease != nil {
-		if active.outgoing || automatic && relays != 1 || paths.replacement.next != nil {
+		if automatic && relays != 1 {
 			return fallback
 		}
-		if n.reviewRelayLocked(active, now) {
+		if n.shouldReviewRelayLocked(active, now) {
 			paths.lastTrialHop = PeerID{}
 			paths.lastRelayTrial = now
 			return relayPlan{path: active.path}
 		}
-		if !automatic {
+		if !automatic || active.outgoing {
 			return fallback
 		}
 	} else if mode != Auto || relays != 0 || comparePeer(n.id, target) >= 0 {
@@ -144,23 +199,33 @@ func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bo
 	if s.lease == nil {
 		return false
 	}
+	pair := paths.replacement
+	replacing := s == pair.old || s == pair.next
+	// The replacement dialer owns both circuits during comparison.
+	dialer := s
+	if replacing {
+		dialer = pair.next
+	}
+	if !dialer.outgoing {
+		return false
+	}
+
 	idle := now.Sub(s.ipIdleSince())
 	interval := n.o.Probe.Interval
 	keep := paths.active
-	pair := paths.replacement
-	replacing := pair.next != nil && (s == pair.old || s == pair.next)
-	if replacing || !s.lease.trial {
-		// Explicit backups remain available. Automatic circuits need a
-		// recent successful probe on the surviving path before retirement.
-		if !replacing && (!n.policy.Load().automatic || !s.outgoing || idle < relayIdleTimeout) {
+	used := keep == s || !s.lastIPTraffic.IsZero()
+	if !replacing && s.lease.trial {
+		if idle/5 < interval || used && idle < relayIdleTimeout {
 			return false
 		}
-		if keep == s || !keep.healthy() || now.Sub(keep.lastProbeSuccess)/2 > max(interval, idleProbeInterval) || !n.usableLocked(keep) {
-			return false
-		}
-		if !replacing {
-			return keep.sharesBinding(s)
-		}
+		keep = n.preferredSessionLocked(paths, true, nil)
+	} else if !replacing && (!n.policy.Load().automatic || idle < relayIdleTimeout) {
+		return false
+	}
+	if keep == s || !keep.healthy() || now.Sub(keep.lastProbeSuccess)/2 > max(interval, idleProbeInterval) || !n.usableLocked(keep) {
+		return false
+	}
+	if replacing {
 		if keep.lastProbeSuccess.Before(pair.next.registeredAt) {
 			return false
 		}
@@ -177,17 +242,11 @@ func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bo
 		return idle >= pathHoldDown && paths.comparison.switchRounds == 0 &&
 			(s.lastIPTraffic.IsZero() || keep.sharesBinding(s))
 	}
-
-	used := keep == s || !s.lastIPTraffic.IsZero()
-	if idle/5 < interval || used && idle < relayIdleTimeout {
-		return false
-	}
-	direct := n.preferredSessionLocked(paths, true, nil)
-	if !direct.healthy() || now.Sub(direct.lastProbeSuccess)/2 > max(interval, idleProbeInterval) {
-		return false
+	if !s.lease.trial {
+		return keep.sharesBinding(s)
 	}
 	if used {
-		if !s.sharesBinding(direct) {
+		if !s.sharesBinding(keep) {
 			return false
 		}
 		// After idle retirement the next burst can try the fastest hop again.

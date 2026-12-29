@@ -176,33 +176,30 @@ func TestInstanceRestartAndSignedIntroductions(t *testing.T) {
 		require.Len(t, rows, 1)
 		return rows[0]
 	}
-	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, client, cms.Object{DER: record}))
 	first := discovered()
 	require.NotEmpty(t, first.Advertised)
 	endpoint := first.Advertised[0]
 	first.Advertised[0] = Endpoint{}
 	require.Equal(t, endpoint, discovered().Advertised[0])
-	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, client, cms.Object{DER: record}))
 	require.Equal(t, first.LastSeen, discovered().LastSeen)
 	require.NoError(t, client.ConnectPeerID(t.Context(), a.id))
-	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
-	require.False(t, ok)
+	require.False(t, cacheSignedIntroduction(t, client, cms.Object{DER: b.localIntroduction(b.policy.Load()).record}))
 	require.True(t, slices.ContainsFunc(client.InspectIP(a.Addresses().IPv4), func(o IPObservation) bool {
 		return o.Source == "introduction" && o.Instance == b.instance && o.Decision == "instance mismatch"
 	}))
+	waitForSession(t, a, client.id)
 	before := a.ControlStatus().Instance
 	require.NoError(t, a.ReloadCertificates(t.Context(), f.issue(a.Addresses().IPv4, pki.Scope{})))
 	require.Equal(t, before, a.ControlStatus().Instance)
 	require.NoError(t, a.Close())
-	require.Eventually(t, func() bool { _, ok := client.PreferredPath(a.id); return !ok }, time.Second, time.Millisecond)
+	// Allow the normal probe failure window if the QUIC close packet is lost.
+	require.Eventually(t, func() bool { _, ok := client.PreferredPath(a.id); return !ok }, 3*time.Second, time.Millisecond)
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.NoError(t, err)
-	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
-	require.True(t, ok)
-	_, _, ok = client.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
-	require.False(t, ok)
+	require.True(t, cacheSignedIntroduction(t, client, cms.Object{DER: b.localIntroduction(b.policy.Load()).record}))
+	require.False(t, cacheSignedIntroduction(t, client, cms.Object{DER: record}))
 	require.Equal(t, b.instance, client.Paths()[0].Instance)
 }
 
@@ -262,8 +259,7 @@ func TestInspectAddressClaims(t *testing.T) {
 	client, b := f.nodes[0], f.nodes[2]
 	_, err := client.ConnectEndpoint(t.Context(), f.cfg.Members[2].Endpoints[0])
 	require.Error(t, err)
-	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: b.localIntroduction(b.policy.Load()).record}, nil)
-	require.False(t, ok)
+	require.False(t, cacheSignedIntroduction(t, client, cms.Object{DER: b.localIntroduction(b.policy.Load()).record}))
 	for _, ip := range []netip.Addr{addr.IPv4, addr.IPv6} {
 		obs := client.InspectIP(ip)
 		require.True(t, slices.ContainsFunc(obs, func(o IPObservation) bool {
@@ -374,8 +370,7 @@ func TestChaosRestartWithClockSkew(t *testing.T) {
 	record, err := old.encodeCMS(previous.Cluster().Network(), previous.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
 	require.NoError(t, previous.Close())
-	_, _, ok := client.learnIntroduction(t.Context(), record, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, client, record))
 
 	round := client.rendezvous(t.Context(), current.id)
 	require.True(t, round.answered)
@@ -388,8 +383,7 @@ func TestChaosRestartWithClockSkew(t *testing.T) {
 
 	require.NoError(t, client.ConnectPeerID(t.Context(), current.id))
 	require.Equal(t, current.instance, waitForSession(t, client, current.id).instance)
-	_, _, accepted := client.learnIntroduction(t.Context(), record, nil)
-	require.False(t, accepted)
+	require.False(t, cacheSignedIntroduction(t, client, record))
 	require.NoError(t, hub.Close())
 	require.Equal(t, current.instance, waitForSession(t, client, current.id).instance)
 }

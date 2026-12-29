@@ -284,11 +284,7 @@ func (n *Node) prunePaths() {
 	maps.DeleteFunc(n.observations, func(_ observer, entry observation) bool {
 		return !now.Before(entry.expires)
 	})
-	for peer, intro := range n.introductions.byPeer {
-		if !now.Before(intro.authorizedUntil) {
-			n.introductions.remove(peer, intro)
-		}
-	}
+	n.introductions.prune(now)
 	for ep, entry := range n.deniedUDP {
 		_, mode := n.peerPathModesLocked(entry.peer, entry.addresses)
 		if !now.Before(entry.expires) || mode.allowsDirect() {

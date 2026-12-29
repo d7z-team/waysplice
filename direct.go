@@ -11,6 +11,11 @@ const directRetryDelay = 30 * time.Second
 
 func (paths *peerPaths) endpointsChanged(now time.Time) {
 	paths.lastPathChange = now
+	paths.resetDirectProbes()
+}
+
+func (paths *peerPaths) resetDirectProbes() {
+	paths.directProbeRevision++
 	paths.directRetryAfter = time.Time{}
 	paths.nextEndpoint = 0
 }
@@ -160,7 +165,7 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 	known := now.Before(n.introductions.byPeer[peer].authorizedUntil)
 	eps := n.endpointsLocked(peer)
 	candidates := n.probeCandidatesLocked(peer, eps, failed)
-	start := paths.nextEndpoint
+	start, revision := paths.nextEndpoint, paths.directProbeRevision
 	n.mu.Unlock()
 
 	for i := range candidates {
@@ -184,7 +189,7 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 			return
 		}
 		n.mu.Lock()
-		if !recovering && ctx.Err() == nil && !paths.lastPathChange.After(now) {
+		if !recovering && ctx.Err() == nil && paths.directProbeRevision == revision {
 			paths.nextEndpoint = (index + 1) % len(candidates)
 			if !reverse || len(candidates) == 1 {
 				paths.directRetryAfter = time.Now().Add(directRetryDelay)

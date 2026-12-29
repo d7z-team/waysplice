@@ -65,6 +65,7 @@ type Node struct {
 	policy                 atomic.Pointer[topologyView]
 	policyWriter           chan struct{}
 	reviewing              atomic.Bool
+	introSample            atomic.Uint64
 	introMu                sync.Mutex
 	introCache             cachedIntroduction
 	transports             map[bool]*udpTransport

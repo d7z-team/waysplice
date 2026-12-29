@@ -112,13 +112,11 @@ func TestRoleCredentialsAndObjectAuthorization(t *testing.T) {
 	s := y.preferredSession(x.ID(), false)
 	require.Equal(t, creds.Node.Certificate[0], s.state.PeerCertificates[0].Raw)
 	record := x.localIntroduction(x.policy.Load()).record
-	_, _, accepted := y.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
-	require.True(t, accepted)
+	require.True(t, cacheSignedIntroduction(t, y, cms.Object{DER: record}))
 	deny.Store(true)
 	require.NoError(t, y.Revalidate(t.Context()))
 	require.Nil(t, y.preferredSession(x.ID(), false))
-	_, _, accepted = y.learnIntroduction(t.Context(), cms.Object{DER: record}, nil)
-	require.False(t, accepted)
+	require.False(t, cacheSignedIntroduction(t, y, cms.Object{DER: record}))
 	wrong := creds
 	wrong.Grant = f.opts[1].Auth.Certificates.Grant
 	require.Error(t, x.ReloadCertificates(t.Context(), wrong))
@@ -491,29 +489,20 @@ func TestSharedAddressAdmission(t *testing.T) {
 		f.startDiscovery(1, -1)
 		n, owner, other := f.nodes[0], f.nodes[1], f.nodes[2]
 		ep := f.cfg.Members[1].Endpoints[0]
-		publish := func(source *Node, value introduction) {
-			t.Helper()
-			record, err := value.encodeCMS(source.Cluster().Network(), source.cred.Load().cmsSigner, true)
-			require.NoError(t, err)
-			_, _, ok := n.learnIntroduction(t.Context(), record, nil)
-			require.True(t, ok)
-		}
 		original := owner.localIntroduction(owner.policy.Load()).introduction
-		publish(owner, original)
+		publishIntroduction(t, owner, n, original)
 		alias := other.localIntroduction(other.policy.Load()).introduction
 		alias.Endpoints = []Endpoint{ep}
 		require.NoError(t, n.SetPeerPathPolicy(other.id, RelayOnly))
-		publish(other, alias)
+		publishIntroduction(t, other, n, alias)
 		require.True(t, n.pingSession(waitForSession(t, n, owner.id), time.Second))
 
 		require.NoError(t, n.SetPeerPathPolicy(owner.id, RelayOnly))
 		require.NoError(t, n.SetPeerPathPolicy(other.id, Auto))
 		require.False(t, n.endpointAllowed("udp", ep.Address, false))
 		original.Endpoints = nil
-		publish(owner, original)
-		require.False(t, n.endpointAllowed("udp", ep.Address, false), "an equal expiry cannot withdraw the original claim")
-		original.Expires = time.Now().Add(introductionLifetime + time.Second).UTC()
-		publish(owner, original)
+		original.Revision++
+		publishIntroduction(t, owner, n, original)
 		require.True(t, n.endpointAllowed("udp", ep.Address, false))
 	})
 }

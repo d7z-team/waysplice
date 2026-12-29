@@ -11,25 +11,25 @@ import (
 )
 
 type hello struct {
-	Observed netip.AddrPort
-	Record   []byte
-	Seen     int64
-	Sequence uint64
+	Observed     netip.AddrPort
+	Record       []byte
+	SeenRevision uint64
+	Sequence     uint64
 }
 
 func (a hello) message() *protocol.Hello {
 	return &protocol.Hello{
-		Seen: a.Seen, Sequence: a.Sequence, Record: a.Record,
+		SeenRevision: a.SeenRevision, Sequence: a.Sequence, Record: a.Record,
 		ObservedIp: a.Observed.Addr().AsSlice(), ObservedPort: uint32(a.Observed.Port()),
 	}
 }
 
 func parseHello(b []byte) (hello, bool) {
 	var m protocol.Hello
-	if len(b) > protocol.MaxControlFrame || m.UnmarshalVTUnsafe(b) != nil || m.Seen < 0 || m.Sequence == 0 {
+	if len(b) > protocol.MaxControlFrame || m.UnmarshalVTUnsafe(b) != nil || m.Sequence == 0 {
 		return hello{}, false
 	}
-	a := hello{Seen: m.Seen, Record: m.Record, Sequence: m.Sequence}
+	a := hello{SeenRevision: m.SeenRevision, Record: m.Record, Sequence: m.Sequence}
 	if len(m.ObservedIp) > 0 || m.ObservedPort != 0 {
 		ip, ok := netip.AddrFromSlice(m.ObservedIp)
 		if !ok || ip.Is4In6() || m.ObservedPort == 0 || m.ObservedPort > 65535 {
@@ -53,22 +53,26 @@ type observation struct {
 
 func (n *Node) newHello(s *session) hello {
 	p := n.policy.Load()
+	intro := n.localIntroduction(p)
 	n.mu.Lock()
 	s.helloSent++
 	a := hello{Sequence: s.helloSent}
+	if !n.memberOf(p) {
+		n.mu.Unlock()
+		return a
+	}
 	if s.q != nil {
 		a.Observed = s.remoteEndpoint()
 	}
-	if d := n.introductions.byPeer[s.peer]; time.Now().Before(d.authorizedUntil) {
-		a.Seen = d.Expires.UnixNano()
+	if d := n.introductions.byPeer[s.peer]; d.Instance == s.instance && d.active(n.peerPathOverrides[s.peer], time.Now()) {
+		a.SeenRevision = d.Revision
 	}
-	ack := s.acknowledgedIntro
+	send := intro.wire != nil && s.ackedRevision != intro.Revision
+	if send {
+		s.sentRevision = max(s.sentRevision, intro.Revision)
+	}
 	n.mu.Unlock()
-	if !n.memberOf(p) {
-		return hello{Sequence: a.Sequence}
-	}
-	intro := n.localIntroduction(p)
-	if intro.wire != nil && ack != intro.Expires.UnixNano() {
+	if send {
 		a.Record = intro.wire.forSession(s)
 	}
 	return a
@@ -102,18 +106,21 @@ func (n *Node) receiveHello(s *session, a hello) {
 		return
 	}
 	// Requests and replies can arrive out of order on independent streams.
-	// A signed introduction has its own expiry-based ordering.
+	// Signed revisions are ordered independently across all sessions.
 	n.mu.Lock()
 	newer := a.Sequence > s.helloReceived
 	if newer {
 		s.helloReceived = a.Sequence
-		s.acknowledgedIntro = a.Seen
+		s.ackedRevision = a.SeenRevision
 	}
 	n.mu.Unlock()
 	if len(a.Record) > 0 {
 		record, err := s.restoreIntroduction(a.Record)
 		if err == nil {
-			n.learnIntroduction(n.ctx, record, nil)
+			identity, intro, err := n.verifyIntroduction(n.ctx, p, record, nil)
+			if err == nil && identity.ID == s.peer && intro.Instance == s.instance {
+				n.cacheIntroduction(p, identity, &intro, false)
+			}
 		}
 	}
 	if !newer || n.o.Transport.HideEndpoints || s.q == nil {

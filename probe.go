@@ -25,12 +25,12 @@ type scheduledProbe struct {
 
 // The node lock protects both the batch and each session's probe schedule.
 type probeBatch struct {
-	pending      []scheduledProbe
-	active       int
-	rescan       bool
-	automatic    bool
-	introExpires time.Time
-	endpoints    []Endpoint
+	pending       []scheduledProbe
+	active        int
+	rescan        bool
+	automatic     bool
+	introRevision uint64
+	endpoints     []Endpoint
 }
 
 // Even a slow health probe must leave time to renew signed introductions.
@@ -98,12 +98,15 @@ func (n *Node) scanProbes() {
 	intro := n.localIntroduction(n.policy.Load())
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.probes.introExpires = intro.Expires
-	if !slices.Equal(n.probes.endpoints, intro.Endpoints) {
-		n.probes.endpoints = intro.Endpoints
-		now := time.Now()
-		for _, paths := range n.peers {
-			paths.endpointsChanged(now)
+	// A policy reload can interrupt sampling without withdrawing any endpoint.
+	if intro.Revision > n.probes.introRevision {
+		n.probes.introRevision = intro.Revision
+		if !slices.Equal(n.probes.endpoints, intro.Endpoints) {
+			n.probes.endpoints = intro.Endpoints
+			now := time.Now()
+			for _, paths := range n.peers {
+				paths.endpointsChanged(now)
+			}
 		}
 	}
 	n.probes.rescan = true
@@ -134,8 +137,7 @@ func (n *Node) collectProbesLocked(now time.Time) {
 	batch.pending = batch.pending[:0]
 	// Allow a late start in the preceding round without skipping a whole tick.
 	slack := n.o.Probe.scanInterval() / 4
-	issued := batch.introExpires.Add(-introductionLifetime)
-	version := batch.introExpires.UnixNano()
+	revision := batch.introRevision
 	for _, paths := range n.peers {
 		idle := batch.automatic && paths.idle(now)
 		for _, s := range paths.sessions {
@@ -148,9 +150,9 @@ func (n *Node) collectProbesLocked(now time.Time) {
 			}
 			ping := now.Sub(s.lastProbe) >= interval-slack
 			hello := s.lastHello.IsZero() || s.q != nil && s.remoteEndpoint() != s.reportedEndpoint
-			if !batch.introExpires.IsZero() && s.acknowledgedIntro != version {
+			if revision != 0 && s.ackedRevision != revision {
 				// Send changes immediately, but space retries of the same signed record.
-				hello = hello || s.lastHello.Before(issued) || now.Sub(s.lastHello) >= helloRetryInterval
+				hello = hello || s.sentRevision < revision || now.Sub(s.lastHello) >= helloRetryInterval
 			}
 			if s.confirmProbe || ping || hello {
 				batch.pending = append(batch.pending, scheduledProbe{session: s, ping: ping, hello: hello})
@@ -304,7 +306,12 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	}
 	now := time.Now()
 	wasFailing := s.failures > 0
+	// A pending Ping may have used the last ID. Count this round only once.
 	success := err == nil && slices.Equal(b, nonce[:])
+	if s.streamsExhausted.Load() {
+		s.lastProbe = now
+		success = false
+	}
 	s.updateProbeStats(now, rtt, sent, lost, success)
 	if c, ok := n.conflicts[s.peer]; ok && success && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
 		c.confirmedAt = now

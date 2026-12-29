@@ -187,7 +187,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 | 查主地址、自动模式的 VIP 或下游网关 | `ResolveIP(ctx, dst)` 命中有效签名介绍即返回，否则查询已有邻居。即使只命中默认路由，也会直接返回。 |
 | 寻找新网关或 VIP 实例 | `RefreshIP(ctx, dst)` 主动查询下游地址或自动模式的 VIP。返回本机匹配的通告和本轮有效应答，邻居也可用缓存应答。 |
 
-网络查询结果可能不全，按匹配前缀长度降序、成员 ID 排序。未应答的网关仍可能有有效缓存。显式拓扑下根据 `IPMatch.Addresses` 核准网关，再用 `ApplyTopology` 安装权限。自动拓扑按 [`Topology.AcceptRoutes`](addressing.md#自动选路) 导入前缀。
+结果按匹配前缀长度降序、成员 ID 排序。网络查询结果可能不全。`RefreshIP` 收到更新的签名介绍后，会清除该成员已撤回的路由或 VIP。未应答时，原缓存按有效期保留。
+
+显式拓扑下根据 `IPMatch.Addresses` 核准网关，再用 `ApplyTopology` 安装权限。自动拓扑按 [`Topology.AcceptRoutes`](addressing.md#自动选路) 导入前缀。
 
 ## 排查重复地址与实例
 
@@ -212,9 +214,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ### 拨号、探活与容量参数
 
-`Options.DialTimeout` 限制单次拨号、握手、控制交换和流写入。一次建链可包含多次尝试。用 `ctx` 限制调用方的等待时间，取消等待后节点仍可完成已开始的共享拨号。
+用 `ctx` 限制调用方的总等待时间。取消等待后节点仍可完成已开始的共享拨号。`Options.DialTimeout` 限制[单次操作](serve-config.md#外层传输与探活)，包括控制请求等待开流的时间。
 
-`Options.MaintenanceInterval` 控制邻居重连和过期清理，也决定[自动探活](serve-config.md#外层传输与探活)时活跃路径的探测间隔。将 `Probe.Interval` 设为正值可[固定探测间隔](../examples/relay/main.go)。
+`Options.MaintenanceInterval` 控制邻居重连、过期清理和活跃路径的自动探活间隔。单独[固定探活间隔](../examples/relay/main.go)用 `Probe.Interval`。
 
 建链返回 `ErrQueueFull` 时，对照 `len(node.Paths())` 和 `MaxSessions` 检查[会话容量](serve-config.md#连接与带宽上限)。入站握手受 `MaxInboundHandshakes` 限制，超限次数见 `ControlStatus().RejectedInboundHandshakes`。
 

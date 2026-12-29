@@ -1,11 +1,11 @@
 package waysplice
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"io"
 	"net/netip"
 	"slices"
@@ -25,16 +25,22 @@ const (
 )
 
 type query struct {
-	ID      [queryIDSize]byte
-	IP      netip.Addr
-	Target  *PeerID          // Peer sought by a rendezvous or a relay path query.
-	wire    *protocol.Lookup // Immutable while querying neighbors.
-	local   *introductionWire
-	skip    PeerID // Origin-only first hop excluded from a second route search.
-	via     PeerID // Origin-only first hop for a relay trial.
-	Visited []PeerID
-	Route   bool // Request the live path to Target.
-	Expires int64
+	ID          [queryIDSize]byte
+	IP          netip.Addr
+	Target      *PeerID          // Peer sought by a rendezvous or a relay path query.
+	wire        *protocol.Lookup // Immutable while querying neighbors.
+	local       *introductionWire
+	skip        PeerID // Origin-only first hop excluded from a second route search.
+	via         PeerID // Origin-only first hop for a relay trial.
+	recheckIPv4 []uint32
+	Visited     []PeerID
+	Route       bool // Request the live path to Target.
+	Expires     int64
+}
+
+// A provider's current record can withdraw the route that prompted the query.
+func (q *query) rechecks(primary netip.Addr) bool {
+	return len(q.recheckIPv4) > 0 && slices.Contains(q.recheckIPv4, binary.BigEndian.Uint32(primary.AsSlice()))
 }
 
 func (p *topologyView) discoveryAddress(ip netip.Addr) bool {
@@ -44,7 +50,7 @@ func (p *topologyView) discoveryAddress(ip netip.Addr) bool {
 	return ip != p.directedBroadcast
 }
 
-func (i introduction) match(q query, id PeerID, meshAddress bool) netip.Prefix {
+func (i *introduction) match(q *query, id PeerID, meshAddress bool) netip.Prefix {
 	if q.Target != nil {
 		if *q.Target != id {
 			return netip.Prefix{}
@@ -71,14 +77,17 @@ func longestPrefix(ip netip.Addr, prefixes []netip.Prefix) netip.Prefix {
 }
 
 type cachedAnswer struct {
-	match  IPMatch
-	record []byte
-	local  *introductionWire
+	match   IPMatch
+	version introductionVersion
+	record  []byte
+	local   *introductionWire
 }
 
-// A nil peer set accepts all matches. A refresh reads only records from
-// peers that answered its round.
-func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []cachedAnswer {
+type lookupVersions map[PeerID]introductionVersion
+
+// A nil remote set includes all cached peers. A refresh includes the local
+// advertisement and current records from peers that answered its round.
+func (n *Node) cachedAnswers(q query, remote lookupVersions) []cachedAnswer {
 	// Live rendezvous requires a reply from the target itself.
 	if q.Target != nil && *q.Target != n.id {
 		return nil
@@ -88,8 +97,10 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []cachedAnswer {
 	reserved := p.cluster.Contains(q.IP)
 	var local cachedIntroduction
 	addresses := n.Addresses()
-	localCandidate := q.Target != nil || q.IP == addresses.IPv4 || q.IP == addresses.IPv6 || slices.Contains(p.members[n.id].AnycastIPs, q.IP) || !reserved && len(p.members[n.id].RoutedPrefixes) > 0
-	if localCandidate && (peers == nil || peers[n.id]) {
+	self := p.members[n.id]
+	localCandidate := q.Target != nil || q.IP == addresses.IPv4 || q.IP == addresses.IPv6 || q.rechecks(addresses.IPv4) ||
+		slices.Contains(self.AnycastIPs, q.IP) || !reserved && len(self.RoutedPrefixes) > 0
+	if localCandidate {
 		local = n.localIntroduction(p)
 	}
 	n.mu.Lock()
@@ -103,10 +114,10 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []cachedAnswer {
 		if len(intro.record) == 0 || !intro.active(n.peerPathOverrides[id], now) {
 			return
 		}
-		if prefix := intro.match(q, id, reserved); prefix.IsValid() {
+		if prefix := intro.match(&q, id, reserved); prefix.IsValid() || q.rechecks(intro.IPv4) {
 			answers = append(answers, cachedAnswer{
-				match:  IPMatch{Peer: id, Prefix: prefix, Addresses: intro.Addresses, Endpoints: intro.Endpoints, ValidUntil: intro.authorizedUntil},
-				record: intro.record, local: wire,
+				match:   IPMatch{Peer: id, Prefix: prefix, Addresses: intro.Addresses, Endpoints: intro.Endpoints, ValidUntil: intro.authorizedUntil},
+				version: intro.introductionVersion, record: intro.record, local: wire,
 			})
 		}
 	}
@@ -117,9 +128,9 @@ func (n *Node) cachedAnswers(q query, peers map[PeerID]bool) []cachedAnswer {
 	switch {
 	case q.Target != nil:
 		return answers
-	case peers != nil:
-		for id := range peers {
-			if intro, ok := n.introductions.byPeer[id]; ok {
+	case remote != nil:
+		for id, version := range remote {
+			if intro, ok := n.introductions.byPeer[id]; ok && intro.atLeast(version) {
 				add(id, intro, nil)
 			}
 		}
@@ -152,9 +163,23 @@ func (n *Node) newQuery(intro *cachedIntroduction, q query) (query, error) {
 	if !intro.signedBy(cred) {
 		return query{}, ErrPathPolicy
 	}
+	cluster := n.Cluster()
+	if q.Target == nil && !cluster.ValidPrimary(q.IP) {
+		n.mu.Lock()
+		now, reserved := time.Now(), cluster.Contains(q.IP)
+		for id, known := range n.introductions.byPeer {
+			if known.active(n.peerPathOverrides[id], now) && known.match(&q, id, reserved).IsValid() {
+				q.recheckIPv4 = append(q.recheckIPv4, binary.BigEndian.Uint32(known.IPv4.AsSlice()))
+				if len(q.recheckIPv4) == maxLookupAnswers {
+					break
+				}
+			}
+		}
+		n.mu.Unlock()
+	}
 	rand.Read(q.ID[:])
 	q.Expires = min(intro.Expires.UnixNano(), time.Now().Add(lookupLifetime).UnixNano())
-	target := protocol.Query{Id: q.ID[:], Expires: q.Expires}
+	target := protocol.Query{Id: q.ID[:], Expires: q.Expires, RecheckIpv4: q.recheckIPv4}
 	switch {
 	case q.Target != nil:
 		target.Kind = protocol.Query_PEER
@@ -199,16 +224,17 @@ func parseQuery(body []byte) (query, bool) {
 	switch target.Kind {
 	case protocol.Query_IPV4, protocol.Query_IPV6:
 		ip, ok := netip.AddrFromSlice(target.Target)
-		if !ok || ip.Is4In6() || ip.Is4() != (target.Kind == protocol.Query_IPV4) {
+		if !ok || ip.Is4In6() || ip.Is4() != (target.Kind == protocol.Query_IPV4) || len(target.RecheckIpv4) > maxLookupAnswers {
 			return query{}, false
 		}
 		q.IP = ip
+		q.recheckIPv4 = target.RecheckIpv4
 	case protocol.Query_PEER, protocol.Query_ROUTE:
-		if len(target.Target) != len(PeerID{}) {
+		if len(target.Target) != len(PeerID{}) || len(target.RecheckIpv4) != 0 {
 			return query{}, false
 		}
 		id := PeerID(target.Target)
-		if id == (PeerID{}) {
+		if id == (PeerID{}) || slices.Contains(q.Visited, id) {
 			return query{}, false
 		}
 		q.Target = &id
@@ -234,33 +260,35 @@ func (n *Node) lookupTarget(ctx context.Context, q query) (lookupReply, []Endpoi
 type lookupReply struct {
 	object    cms.Object
 	wire      protocol.LookupReply
+	version   introductionVersion
 	local     *introductionWire
 	path      []PeerID
 	endpoints []Endpoint
 }
 
-func (n *Node) runLookup(ctx context.Context, q query, record *cms.Object, yield func(lookupReply) bool) (map[PeerID]bool, []Endpoint) {
-	seen := make(map[PeerID]bool)
+func (n *Node) runLookup(ctx context.Context, q query, record *cms.Object, yield func(lookupReply) bool) (lookupVersions, []Endpoint) {
+	seen := make(lookupVersions)
 	if ctx.Err() != nil {
 		return seen, nil
 	}
 	singleAnswer := q.Target != nil || n.Cluster().ValidPrimary(q.IP)
+	sent := 0
 	send := func(id PeerID, reply lookupReply) bool {
-		if seen[id] {
+		if seen[id].atLeast(reply.version) {
 			return true
 		}
-		seen[id] = true
-		return (yield == nil || yield(reply)) && !singleAnswer && len(seen) < maxLookupAnswers
+		seen[id] = reply.version
+		sent++
+		return (yield == nil || yield(reply)) && !singleAnswer && sent < maxLookupAnswers
 	}
-	// At the origin a fresh lookup must reach a neighbor, even when the
-	// configured gateway has a cached introduction without its new route.
+	// Only relays may answer a fresh lookup from their remote cache.
 	origin := record == nil
-	var cachedPeers map[PeerID]bool
+	var remote lookupVersions
 	if origin {
-		cachedPeers = map[PeerID]bool{n.id: true}
+		remote = seen
 	}
-	for _, answer := range n.cachedAnswers(q, cachedPeers) {
-		reply := lookupReply{object: cms.Object{DER: answer.record}, local: answer.local}
+	for _, answer := range n.cachedAnswers(q, remote) {
+		reply := lookupReply{object: cms.Object{DER: answer.record}, version: answer.version, local: answer.local}
 		if q.Route {
 			reply.path = q.Visited
 		}
@@ -325,19 +353,35 @@ func (n *Node) queryNeighbors(ctx context.Context, q query, neighbors []*session
 		if ctx.Err() != nil {
 			continue
 		}
-		id, intro, ok := n.learnIntroduction(ctx, reply.object, &q)
-		if !ok || !time.Now().Before(intro.authorizedUntil) {
-			continue
-		}
-		if !bytes.Equal(reply.object.DER, intro.record) {
-			reply.object = cms.Object{DER: intro.record}
-			reply.wire = protocol.LookupReply{}
-		}
-		reply.endpoints = intro.Endpoints
-		if !send(id, reply) {
+		if id, ok := n.learnLookupReply(ctx, &q, &reply); ok && !send(id, reply) {
 			cancel()
 		}
 	}
+}
+
+func (n *Node) learnLookupReply(ctx context.Context, q *query, reply *lookupReply) (PeerID, bool) {
+	p := n.policy.Load()
+	identity, intro, err := n.verifyIntroduction(ctx, p, reply.object, nil)
+	if err != nil {
+		return PeerID{}, false
+	}
+	matches := func() bool {
+		return q.rechecks(intro.IPv4) || intro.match(q, identity.ID, p.cluster.Contains(q.IP)).IsValid()
+	}
+	revision := intro.Revision
+	if !matches() || !n.cacheIntroduction(p, identity, &intro, q.Target != nil) {
+		return PeerID{}, false
+	}
+	// A newer cached record can withdraw a route in a delayed reply.
+	if intro.Revision != revision {
+		if !matches() {
+			return PeerID{}, false
+		}
+		reply.object = cms.Object{DER: intro.record}
+		reply.wire = protocol.LookupReply{}
+	}
+	reply.version, reply.endpoints = intro.introductionVersion, intro.Endpoints
+	return identity.ID, true
 }
 
 func (n *Node) lookupNeighbors(q query) []*session {
@@ -466,11 +510,16 @@ func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 	}
 	p := n.policy.Load()
 	if q.Target == nil {
-		if !p.discoveryAddress(q.IP) {
+		if !p.discoveryAddress(q.IP) || len(q.recheckIPv4) > 0 && p.cluster.ValidPrimary(q.IP) {
 			return
 		}
-	} else if slices.Contains(q.Visited, *q.Target) {
-		return
+		for _, addr := range q.recheckIPv4 {
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], addr)
+			if !p.cluster.ValidPrimary(netip.AddrFrom4(b)) {
+				return
+			}
+		}
 	}
 	if q.Route {
 		// Leave the query ID available to another incoming branch with capacity.

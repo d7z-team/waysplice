@@ -174,12 +174,11 @@ func (x *SessionGrant) GetChainDer() []byte {
 
 type Hello struct {
 	unknownFields []byte
-	// Acknowledge the peer's signed expiry, independently of session ordering.
-	Seen         int64  `protobuf:"fixed64,1,opt,name=seen,proto3" json:"seen,omitempty"`
-	ObservedIp   []byte `protobuf:"bytes,2,opt,name=observed_ip,json=observedIp,proto3" json:"observedIp,omitempty"`
-	ObservedPort uint32 `protobuf:"varint,3,opt,name=observed_port,json=observedPort,proto3" json:"observedPort,omitempty"`
-	Record       []byte `protobuf:"bytes,4,opt,name=record,proto3" json:"record,omitempty"`
-	Sequence     uint64 `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	ObservedIp    []byte `protobuf:"bytes,2,opt,name=observed_ip,json=observedIp,proto3" json:"observedIp,omitempty"`
+	ObservedPort  uint32 `protobuf:"varint,3,opt,name=observed_port,json=observedPort,proto3" json:"observedPort,omitempty"`
+	Record        []byte `protobuf:"bytes,4,opt,name=record,proto3" json:"record,omitempty"`
+	Sequence      uint64 `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`
+	SeenRevision  uint64 `protobuf:"varint,6,opt,name=seen_revision,json=seenRevision,proto3" json:"seenRevision,omitempty"`
 }
 
 func (x *Hello) Reset() {
@@ -187,13 +186,6 @@ func (x *Hello) Reset() {
 }
 
 func (*Hello) ProtoMessage() {}
-
-func (x *Hello) GetSeen() int64 {
-	if x != nil {
-		return x.Seen
-	}
-	return 0
-}
 
 func (x *Hello) GetObservedIp() []byte {
 	if x != nil {
@@ -219,6 +211,13 @@ func (x *Hello) GetRecord() []byte {
 func (x *Hello) GetSequence() uint64 {
 	if x != nil {
 		return x.Sequence
+	}
+	return 0
+}
+
+func (x *Hello) GetSeenRevision() uint64 {
+	if x != nil {
+		return x.SeenRevision
 	}
 	return 0
 }
@@ -298,7 +297,8 @@ type Introduction struct {
 	AnycastIps      [][]byte    `protobuf:"bytes,3,rep,name=anycast_ips,json=anycastIps,proto3" json:"anycastIps,omitempty"`
 	MulticastGroups [][]byte    `protobuf:"bytes,4,rep,name=multicast_groups,json=multicastGroups,proto3" json:"multicastGroups,omitempty"`
 	Routes          []*Prefix   `protobuf:"bytes,5,rep,name=routes,proto3" json:"routes,omitempty"`
-	Expires         int64       `protobuf:"fixed64,6,opt,name=expires,proto3" json:"expires,omitempty"` // Unix nanoseconds, also the version within an instance.
+	Expires         int64       `protobuf:"fixed64,6,opt,name=expires,proto3" json:"expires,omitempty"` // Unix nanoseconds.
+	Revision        uint64      `protobuf:"varint,7,opt,name=revision,proto3" json:"revision,omitempty"`
 }
 
 func (x *Introduction) Reset() {
@@ -349,12 +349,20 @@ func (x *Introduction) GetExpires() int64 {
 	return 0
 }
 
+func (x *Introduction) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
 type Query struct {
 	unknownFields []byte
 	Id            []byte     `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Expires       int64      `protobuf:"fixed64,2,opt,name=expires,proto3" json:"expires,omitempty"` // Unix nanoseconds.
 	Kind          Query_Kind `protobuf:"varint,3,opt,name=kind,proto3" json:"kind,omitempty"`
 	Target        []byte     `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	RecheckIpv4   []uint32   `protobuf:"fixed32,5,rep,packed,name=recheck_ipv4,json=recheckIpv4,proto3" json:"recheckIpv4,omitempty"` // Certified primary addresses of known providers.
 }
 
 func (x *Query) Reset() {
@@ -387,6 +395,13 @@ func (x *Query) GetKind() Query_Kind {
 func (x *Query) GetTarget() []byte {
 	if x != nil {
 		return x.Target
+	}
+	return nil
+}
+
+func (x *Query) GetRecheckIpv4() []uint32 {
+	if x != nil {
+		return x.RecheckIpv4
 	}
 	return nil
 }
@@ -471,6 +486,7 @@ func (x *LookupReply) GetPath() []byte {
 type Circuit struct {
 	unknownFields []byte
 	Path          []byte `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Trial         bool   `protobuf:"varint,2,opt,name=trial,proto3" json:"trial,omitempty"`
 }
 
 func (x *Circuit) Reset() {
@@ -484,6 +500,13 @@ func (x *Circuit) GetPath() []byte {
 		return x.Path
 	}
 	return nil
+}
+
+func (x *Circuit) GetTrial() bool {
+	if x != nil {
+		return x.Trial
+	}
+	return false
 }
 
 type CircuitProbe struct {
@@ -596,6 +619,11 @@ func (m *Hello) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
 	}
+	if m.SeenRevision != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.SeenRevision))
+		i--
+		dAtA[i] = 0x30
+	}
 	if m.Sequence != 0 {
 		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.Sequence))
 		i--
@@ -615,11 +643,6 @@ func (m *Hello) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 		i = protobuf_go_lite.EncodeBytes(dAtA, i, m.ObservedIp)
 		i--
 		dAtA[i] = 0x12
-	}
-	if m.Seen != 0 {
-		i = protobuf_go_lite.EncodeFixed64(dAtA, i, uint64(m.Seen))
-		i--
-		dAtA[i] = 0x9
 	}
 	return len(dAtA) - i, nil
 }
@@ -747,6 +770,11 @@ func (m *Introduction) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
 	}
+	if m.Revision != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.Revision))
+		i--
+		dAtA[i] = 0x38
+	}
 	if m.Expires != 0 {
 		i = protobuf_go_lite.EncodeFixed64(dAtA, i, uint64(m.Expires))
 		i--
@@ -826,6 +854,14 @@ func (m *Query) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	_ = l
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
+	}
+	if len(m.RecheckIpv4) > 0 {
+		for iNdEx := len(m.RecheckIpv4) - 1; iNdEx >= 0; iNdEx-- {
+			i = protobuf_go_lite.EncodeFixed32(dAtA, i, uint32(m.RecheckIpv4[iNdEx]))
+		}
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(len(m.RecheckIpv4)*4))
+		i--
+		dAtA[i] = 0x2a
 	}
 	if len(m.Target) > 0 {
 		i = protobuf_go_lite.EncodeBytes(dAtA, i, m.Target)
@@ -978,6 +1014,11 @@ func (m *Circuit) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
 	}
+	if m.Trial {
+		i = protobuf_go_lite.EncodeBool(dAtA, i, m.Trial)
+		i--
+		dAtA[i] = 0x10
+	}
 	if len(m.Path) > 0 {
 		i = protobuf_go_lite.EncodeBytes(dAtA, i, m.Path)
 		i--
@@ -1052,11 +1093,11 @@ func (m *Hello) SizeVT() (n int) {
 	}
 	var l int
 	_ = l
-	n += protobuf_go_lite.SizeFixed64NonZero(1, m.Seen)
 	n += protobuf_go_lite.SizeBytesNonEmpty(1, m.ObservedIp)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.ObservedPort)
 	n += protobuf_go_lite.SizeBytesNonEmpty(1, m.Record)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.Sequence)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.SeenRevision)
 	n += len(m.unknownFields)
 	return n
 }
@@ -1105,6 +1146,7 @@ func (m *Introduction) SizeVT() (n int) {
 		n += protobuf_go_lite.SizeMessage(1, l)
 	}
 	n += protobuf_go_lite.SizeFixed64NonZero(1, m.Expires)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.Revision)
 	n += len(m.unknownFields)
 	return n
 }
@@ -1119,6 +1161,7 @@ func (m *Query) SizeVT() (n int) {
 	n += protobuf_go_lite.SizeFixed64NonZero(1, m.Expires)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.Kind)
 	n += protobuf_go_lite.SizeBytesNonEmpty(1, m.Target)
+	n += protobuf_go_lite.SizeFixed32Packed(1, m.RecheckIpv4)
 	n += len(m.unknownFields)
 	return n
 }
@@ -1157,6 +1200,7 @@ func (m *Circuit) SizeVT() (n int) {
 	var l int
 	_ = l
 	n += protobuf_go_lite.SizeBytesNonEmpty(1, m.Path)
+	n += protobuf_go_lite.SizeBoolNonZero(1, m.Trial)
 	n += len(m.unknownFields)
 	return n
 }
@@ -1261,17 +1305,6 @@ func (m *Hello) UnmarshalVT(dAtA []byte) error {
 			return fmt.Errorf("proto: Hello: illegal tag %d (wire type %d)", fieldNum, wire)
 		}
 		switch fieldNum {
-		case 1:
-			if wireType != 1 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Seen", wireType)
-			}
-			m.Seen = 0
-			var _v64 uint64
-			_v64, iNdEx, err = protobuf_go_lite.DecodeFixed64(dAtA, iNdEx)
-			if err != nil {
-				return err
-			}
-			m.Seen = int64(_v64)
 		case 2:
 			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field ObservedIp", wireType)
@@ -1303,6 +1336,15 @@ func (m *Hello) UnmarshalVT(dAtA []byte) error {
 			}
 			m.Sequence = 0
 			m.Sequence, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeenRevision", wireType)
+			}
+			m.SeenRevision = 0
+			m.SeenRevision, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
 			if err != nil {
 				return err
 			}
@@ -1552,6 +1594,15 @@ func (m *Introduction) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			m.Expires = int64(_v64)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Revision", wireType)
+			}
+			m.Revision = 0
+			m.Revision, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
@@ -1631,6 +1682,40 @@ func (m *Query) UnmarshalVT(dAtA []byte) error {
 			m.Target, iNdEx, err = protobuf_go_lite.DecodeBytesAppend(m.Target, dAtA, iNdEx)
 			if err != nil {
 				return err
+			}
+		case 5:
+			if wireType == 5 {
+				var v uint32
+				var _v32 uint32
+				_v32, iNdEx, err = protobuf_go_lite.DecodeFixed32(dAtA, iNdEx)
+				if err != nil {
+					return err
+				}
+				v = uint32(_v32)
+				m.RecheckIpv4 = append(m.RecheckIpv4, v)
+			} else if wireType == 2 {
+				packedStart, postIndex, err := protobuf_go_lite.DecodeLengthDelimited(dAtA, iNdEx)
+				if err != nil {
+					return err
+				}
+				iNdEx = packedStart
+				var elementCount int
+				elementCount = protobuf_go_lite.PackedFixedElementCount(dAtA[iNdEx:postIndex], 4)
+				if elementCount != 0 && len(m.RecheckIpv4) == 0 {
+					m.RecheckIpv4 = make([]uint32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint32
+					var _v32 uint32
+					_v32, iNdEx, err = protobuf_go_lite.DecodeFixed32(dAtA, iNdEx)
+					if err != nil {
+						return err
+					}
+					v = uint32(_v32)
+					m.RecheckIpv4 = append(m.RecheckIpv4, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field RecheckIpv4", wireType)
 			}
 		default:
 			iNdEx = preIndex
@@ -1823,6 +1908,16 @@ func (m *Circuit) UnmarshalVT(dAtA []byte) error {
 			if err != nil {
 				return err
 			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Trial", wireType)
+			}
+			var v bool
+			v, iNdEx, err = protobuf_go_lite.DecodeVarintBool(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+			m.Trial = bool(v)
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
@@ -2002,17 +2097,6 @@ func (m *Hello) UnmarshalVTUnsafe(dAtA []byte) error {
 			return fmt.Errorf("proto: Hello: illegal tag %d (wire type %d)", fieldNum, wire)
 		}
 		switch fieldNum {
-		case 1:
-			if wireType != 1 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Seen", wireType)
-			}
-			m.Seen = 0
-			var _v64 uint64
-			_v64, iNdEx, err = protobuf_go_lite.DecodeFixed64(dAtA, iNdEx)
-			if err != nil {
-				return err
-			}
-			m.Seen = int64(_v64)
 		case 2:
 			if wireType != 2 {
 				return fmt.Errorf("proto: wrong wireType = %d for field ObservedIp", wireType)
@@ -2044,6 +2128,15 @@ func (m *Hello) UnmarshalVTUnsafe(dAtA []byte) error {
 			}
 			m.Sequence = 0
 			m.Sequence, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field SeenRevision", wireType)
+			}
+			m.SeenRevision = 0
+			m.SeenRevision, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
 			if err != nil {
 				return err
 			}
@@ -2293,6 +2386,15 @@ func (m *Introduction) UnmarshalVTUnsafe(dAtA []byte) error {
 				return err
 			}
 			m.Expires = int64(_v64)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Revision", wireType)
+			}
+			m.Revision = 0
+			m.Revision, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
@@ -2372,6 +2474,40 @@ func (m *Query) UnmarshalVTUnsafe(dAtA []byte) error {
 			m.Target, iNdEx, err = protobuf_go_lite.DecodeBytes(dAtA, iNdEx, false)
 			if err != nil {
 				return err
+			}
+		case 5:
+			if wireType == 5 {
+				var v uint32
+				var _v32 uint32
+				_v32, iNdEx, err = protobuf_go_lite.DecodeFixed32(dAtA, iNdEx)
+				if err != nil {
+					return err
+				}
+				v = uint32(_v32)
+				m.RecheckIpv4 = append(m.RecheckIpv4, v)
+			} else if wireType == 2 {
+				packedStart, postIndex, err := protobuf_go_lite.DecodeLengthDelimited(dAtA, iNdEx)
+				if err != nil {
+					return err
+				}
+				iNdEx = packedStart
+				var elementCount int
+				elementCount = protobuf_go_lite.PackedFixedElementCount(dAtA[iNdEx:postIndex], 4)
+				if elementCount != 0 && len(m.RecheckIpv4) == 0 {
+					m.RecheckIpv4 = make([]uint32, 0, elementCount)
+				}
+				for iNdEx < postIndex {
+					var v uint32
+					var _v32 uint32
+					_v32, iNdEx, err = protobuf_go_lite.DecodeFixed32(dAtA, iNdEx)
+					if err != nil {
+						return err
+					}
+					v = uint32(_v32)
+					m.RecheckIpv4 = append(m.RecheckIpv4, v)
+				}
+			} else {
+				return fmt.Errorf("proto: wrong wireType = %d for field RecheckIpv4", wireType)
 			}
 		default:
 			iNdEx = preIndex
@@ -2564,6 +2700,16 @@ func (m *Circuit) UnmarshalVTUnsafe(dAtA []byte) error {
 			if err != nil {
 				return err
 			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Trial", wireType)
+			}
+			var v bool
+			v, iNdEx, err = protobuf_go_lite.DecodeVarintBool(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+			m.Trial = bool(v)
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])

@@ -168,7 +168,7 @@ func (n *Node) canDialCircuit(path []PeerID) bool {
 		if !slices.Equal(s.path, path) || s.closed.Load() || !n.sessionAllowedLocked(s) {
 			continue
 		}
-		// Only a reverse circuit can replace a live stream on the same route.
+		// Recovery can reverse a failed circuit. Quality trials reserve separately.
 		if s.outgoing || s.failures == 0 || paths.cancelRecovery == nil {
 			return false
 		}

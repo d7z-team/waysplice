@@ -21,12 +21,13 @@ message SessionGrant {
 }
 
 message Hello {
-  // Acknowledge the peer's signed expiry, independently of session ordering.
-  sfixed64 seen = 1;
+  reserved 1;
+  reserved "seen";
   bytes observed_ip = 2;
   uint32 observed_port = 3;
   bytes record = 4;
   uint64 sequence = 5;
+  uint64 seen_revision = 6;
 }
 
 message Endpoint {
@@ -52,7 +53,8 @@ message Introduction {
   repeated bytes anycast_ips = 3;
   repeated bytes multicast_groups = 4;
   repeated Prefix routes = 5;
-  sfixed64 expires = 6; // Unix nanoseconds, also the version within an instance.
+  sfixed64 expires = 6; // Unix nanoseconds.
+  uint64 revision = 7;
 }
 
 message Query {
@@ -67,6 +69,7 @@ message Query {
   sfixed64 expires = 2; // Unix nanoseconds.
   Kind kind = 3;
   bytes target = 4;
+  repeated fixed32 recheck_ipv4 = 5; // Certified primary addresses of known providers.
 }
 
 message Lookup {
@@ -85,6 +88,7 @@ message LookupReply {
 
 message Circuit {
   bytes path = 1;
+  bool trial = 2;
 }
 
 message CircuitProbe {

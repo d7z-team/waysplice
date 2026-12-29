@@ -6,14 +6,12 @@ Waysplice embeds a private IPv4/IPv6 network in Go applications. Nodes authentic
 | --- | --- |
 | Use VPN or port forwarding on Linux, macOS, Windows or Android | [Network client](docs/client.md) |
 | Create a cluster and enroll members | [Network client](docs/client.md#创建集群与添加成员) · [Offline issuance](docs/pki.md) |
-| Run a node | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) |
+| Run a node | [Two-node walkthrough](docs/quickstart.md) · [Node deployment](docs/serve.md) · [Cluster upgrades](docs/serve.md#升级集群) |
 | Diagnose a connection | [Check routes](docs/serve.md#核对路由与路径) · [Investigate stalls and idle disconnects](docs/serve.md#排查卡顿与空闲断线) · [Trace physical hops and mesh relays](docs/serve.md#跟踪物理路径与集群中继) |
 | Connect networks through a gateway | [Access Waysplice from an existing VPN or LAN](docs/ingress.md) · [Per-peer egress](docs/egress.md) |
 | Embed networking in a Go application | [Service and node APIs](docs/integration.md) · [Examples](#examples) |
 
 ## Installation
-
-When moving to the Protobuf control protocol, [upgrade all cluster members together](docs/serve.md#升级集群), including clients and relays.
 
 - [Network client](docs/client.md#安装与权限) · [Build from source](docs/develop/testing.md#网络客户端)
 - Standalone node on [Linux](docs/serve.md#安装-linux-服务), [macOS](docs/serve.md#macos-原生-tun) or [Windows](docs/serve.md#windows-原生-tun) · [Build the CLI](docs/develop/testing.md#cli-构建与打包)

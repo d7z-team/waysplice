@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice/pki"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,6 +88,91 @@ func TestConnectPeerAfterSuccessfulPathIsWithdrawn(t *testing.T) {
 			require.ErrorIs(t, <-done, refused)
 		}
 		require.EqualValues(t, 1, dials.Load())
+	})
+}
+
+func TestGatewayDialCooldown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		network := netip.MustParsePrefix("172.30.0.0/24")
+		f.cfg.Automatic = true
+		f.cfg.AcceptRoutes = ImportedRoutes{{Prefix: network}}
+		gateway := &f.cfg.Members[1]
+		gateway.Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+		gateway.RoutedPrefixes = []netip.Prefix{network}
+		scope := pki.Scope{RoutedPrefixes: gateway.RoutedPrefixes}
+		f.opts[1].Auth.Certificates = f.issue(gateway.IPv4, scope)
+		f.opts[2].Auth.Certificates = f.opts[1].Auth.Certificates
+		release := make(chan struct{})
+		defer close(release)
+		f.opts[0].Transport.DialTCP = func(context.Context, string, string) (net.Conn, error) {
+			<-release
+			return nil, net.ErrClosed
+		}
+		f.start()
+		a, old, next := f.nodes[0], f.nodes[1], f.nodes[2]
+		advertise := func(n *Node) {
+			a.receiveHello(&session{n: a, peer: n.id, instance: n.instance}, hello{
+				Sequence: 1, Record: n.localIntroduction(n.policy.Load()).wire.forward,
+			})
+		}
+		dst := network.Addr().Next()
+		failDuringUpdate := func() PeerID {
+			t.Helper()
+			done := make(chan error, 1)
+			go func() { done <- a.ConnectPeerID(t.Context(), gateway.ID) }()
+			synctest.Wait()
+			time.Sleep(time.Millisecond)
+			advertise(next)
+			release <- struct{}{}
+			require.ErrorIs(t, <-done, net.ErrClosed)
+			_, selected := a.DownstreamGateway(dst)
+			return selected
+		}
+
+		advertise(old)
+		time.Sleep(introductionLifetime - time.Millisecond)
+		require.Equal(t, gateway.ID, failDuringUpdate(), "gateway restart")
+		require.NoError(t, next.ReloadCertificates(t.Context(), f.issue(gateway.IPv4, scope)))
+		require.Equal(t, gateway.ID, failDuringUpdate(), "certificate rotation")
+		time.Sleep(introductionLifetime - introductionRefreshLead - time.Millisecond)
+		require.Zero(t, failDuringUpdate(), "routine renewal")
+
+		gateway.Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4243")}}
+		require.NoError(t, a.ApplyTopology(t.Context(), f.cfg))
+		_, selected := a.DownstreamGateway(dst)
+		require.Equal(t, gateway.ID, selected)
+	})
+}
+
+func TestDirectProbeAcrossCertificateRotation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.cfg.Members[1].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
+		release := make(chan struct{})
+		f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, net.ErrClosed
+		}
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		synctest.Wait()
+		go a.probeDirect(a.ctx, b.id, false)
+		synctest.Wait()
+		require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(b.Addresses().IPv4, pki.Scope{})))
+		b.exchangeHello(b.preferredSession(a.id, true))
+		close(release)
+		synctest.Wait()
+
+		require.EqualValues(t, 1, a.ControlStatus().DialFailures)
+		a.probeDirect(a.ctx, b.id, false)
+		require.EqualValues(t, 2, a.ControlStatus().DialFailures)
+		a.probeDirect(a.ctx, b.id, false)
+		require.EqualValues(t, 2, a.ControlStatus().DialFailures)
 	})
 }
 

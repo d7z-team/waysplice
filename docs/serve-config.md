@@ -40,8 +40,8 @@
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
 | `transport.alpn` | `waysplice-mesh/1` | TLS 分流标识，留空采用默认值，自定义时为 1 至 255 字节。互联节点和[共享端口分流器](portshare.md)使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
-| `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。探活可按往返时间和抖动缩短等待。多次尝试或多跳建链的总耗时可超过此值。 |
-| `probe.interval` | 自动 | 省略或写 `0s` 时，活跃路径的目标探测间隔为 2 秒，稳定空闲 1 分钟后延长至 10 秒。指定正时长可固定间隔，如 `2s`。 |
+| `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。控制请求从等待开流起计时。探活可按链路质量缩短等待，多次尝试或多跳建链的总耗时可超过此值。 |
+| `probe.interval` | 自动 | 路径探活的目标间隔。省略或写 `0s` 时，活跃路径为 2 秒，稳定空闲 1 分钟后延长至 10 秒。设为正值可固定间隔。签名介绍独立续期。 |
 | `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭路径，成功后重新计数。已有健康备线时，首次失败即可切换。填 `0` 使用默认值。 |
 
 网卡绑定和 fwmark 同时用于外层 TCP、UDP、[物理路径跟踪](serve.md#跟踪物理路径与集群中继)、吊销请求及其 DNS 查询。

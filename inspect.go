@@ -58,7 +58,8 @@ func (s *session) observation(decision string) IPObservation {
 
 func (intro *learnedIntroduction) observation(peer PeerID, decision string) IPObservation {
 	return IPObservation{
-		Addresses: intro.Addresses, Peer: peer, Instance: intro.Instance, NodeSHA256: hex.EncodeToString(intro.nodeHash[:]), GrantSHA256: hex.EncodeToString(intro.grantHash[:]),
+		Addresses: intro.Addresses, Peer: peer, Instance: intro.Instance,
+		NodeSHA256: hex.EncodeToString(intro.signer.node[:]), GrantSHA256: hex.EncodeToString(intro.signer.grant[:]),
 		Usage: x509.ExtKeyUsageCodeSigning, Source: "introduction", Decision: decision,
 		FirstSeen: intro.firstSeen, LastSeen: intro.lastSeen, Advertised: intro.Endpoints,
 	}

@@ -99,8 +99,9 @@ type circuitLease struct {
 	ends    []net.Conn // streams owned by this reservation, protected by n.mu
 	inbound PeerID
 	transit bool
-	trial   bool // Only the initiating endpoint retires an exploratory circuit.
-	ready   bool // Both transit legs are established, protected by n.mu.
+	trial   bool
+	trialOf *session // Retained only until the authenticated session registers.
+	ready   bool     // Both transit legs are established, protected by n.mu.
 
 	// Only the receiving endpoint monitors sustained end-to-end degradation.
 	lastReview time.Time
@@ -130,25 +131,8 @@ func (l *circuitLease) reserve() bool {
 	if !l.allowedLocked() {
 		return false
 	}
-	if l.trial {
-		target := l.path[len(l.path)-1]
-		paths := n.peers[target]
-		if !n.canTrialRelayLocked(paths, time.Now()) {
-			return false
-		}
-		active := paths.active
-		if active.lease == nil && n.peerPathModeLocked(target) != Auto || active.lease != nil && active.outgoing {
-			return false
-		}
-		for other := range n.circuits {
-			if other == active.lease || other.transit || other.path[0] != target && other.path[len(other.path)-1] != target {
-				continue
-			}
-			// A distinct explicit route is a permanent backup.
-			if active.lease == nil || n.policy.Load().automatic || other.trial || slices.Equal(other.path, l.path) {
-				return false
-			}
-		}
+	if l.trial && !l.reserveTrialLocked() {
+		return false
 	}
 	if l.transit && n.relay.Draining {
 		n.relay.RejectedDraining++
@@ -321,7 +305,7 @@ func (n *Node) startCircuit(parent context.Context, path []PeerID, trial bool) e
 	unlink := context.AfterFunc(parent, cancel)
 	defer unlink()
 	stop := context.AfterFunc(ctx, l.close)
-	c, err := l.openNextLeg(ctx, path[1], &protocol.Circuit{Path: appendPath(nil, path)})
+	c, err := l.openNextLeg(ctx, path[1], &protocol.Circuit{Path: appendPath(nil, path), Trial: trial})
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
@@ -358,7 +342,10 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 	if pos <= 0 || s.peer != path[pos-1] {
 		return false
 	}
-	l := &circuitLease{n: n, path: path, inbound: s.peer, transit: pos < len(path)-1, ends: []net.Conn{c}, legs: []*session{s}}
+	l := &circuitLease{
+		n: n, path: path, inbound: s.peer, transit: pos < len(path)-1,
+		trial: request.Trial && pos == len(path)-1, ends: []net.Conn{c}, legs: []*session{s},
+	}
 	if !l.reserve() {
 		return false
 	}

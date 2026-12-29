@@ -391,8 +391,7 @@ func TestChaosPinnedGatewayWithdrawal(t *testing.T) {
 	cfg.Members[0].RoutedPrefixes = nil
 	require.NoError(t, gateway.ApplyTopology(t.Context(), cfg))
 	// Deliver the signed withdrawal before the periodic exchange is due.
-	_, _, ok := client.learnIntroduction(t.Context(), cms.Object{DER: gateway.localIntroduction(gateway.policy.Load()).record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, client, cms.Object{DER: gateway.localIntroduction(gateway.policy.Load()).record}))
 	send(PeerID{})
 	cfg.Members[0].RoutedPrefixes = []netip.Prefix{exit}
 	require.NoError(t, gateway.ApplyTopology(t.Context(), cfg))
@@ -501,8 +500,12 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 		denied := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.3:443")}
 		f.opts[0].Transport.AllowOutboundEndpoint = func(ep Endpoint) bool { return ep != denied }
 		var contacts []string
+		var releaseDial chan struct{}
 		f.opts[0].Transport.DialTCP = func(_ context.Context, _, addr string) (net.Conn, error) {
 			contacts = append(contacts, addr)
+			if releaseDial != nil {
+				<-releaseDial
+			}
 			return nil, errors.New("unavailable")
 		}
 		f.start()
@@ -535,11 +538,9 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 		publish := func(address string) {
 			t.Helper()
 			value.Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort(address)}, denied}
+			value.Revision++
 			value.Expires = time.Now().Add(introductionLifetime).UTC()
-			record, err := value.encodeCMS(b.Cluster().Network(), b.cred.Load().cmsSigner, true)
-			require.NoError(t, err)
-			_, _, ok := a.learnIntroduction(t.Context(), record, nil)
-			require.True(t, ok)
+			publishIntroduction(t, b, a, value)
 		}
 		time.Sleep(time.Second)
 		publish("192.0.2.1:443")
@@ -549,9 +550,13 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 		a.probeAlternatePaths(t.Context(), b.id)
 		require.Len(t, contacts, 1)
 		time.Sleep(20 * time.Second)
-		a.probeAlternatePaths(t.Context(), b.id)
-		time.Sleep(time.Second)
+		// The old attempt fails in the same clock tick as an endpoint change.
+		releaseDial = make(chan struct{})
+		go a.probeAlternatePaths(t.Context(), b.id)
+		synctest.Wait()
 		publish("192.0.2.2:443")
+		close(releaseDial)
+		synctest.Wait()
 		a.probeAlternatePaths(t.Context(), b.id)
 		require.Equal(t, []string{"192.0.2.1:443", "192.0.2.1:443", "192.0.2.2:443"}, contacts)
 	})

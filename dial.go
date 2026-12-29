@@ -155,7 +155,9 @@ func (n *Node) startDialLocked(peer PeerID, reserved chan struct{}) *peerAttempt
 		return a
 	}
 	ctx, cancel := context.WithCancel(n.ctx)
-	endpoints := n.introductions.byPeer[peer].Endpoints
+	intro := n.introductions.byPeer[peer]
+	instance, signer, endpoints := intro.Instance, intro.signer, intro.Endpoints
+	configured := n.policy.Load().members[peer].Endpoints
 	a := &peerAttempt{changed: make(chan struct{}), cancel: cancel}
 	n.attempts[peer] = a
 	n.wg.Go(func() {
@@ -170,7 +172,11 @@ func (n *Node) startDialLocked(peer PeerID, reserved chan struct{}) *peerAttempt
 		a.err = err
 		if err != nil && n.preferredSessionLocked(n.peers[peer], false, nil) == nil {
 			n.lastConnectError = err.Error()
-			if n.policy.Load().automatic && slices.Equal(endpoints, n.introductions.byPeer[peer].Endpoints) {
+			p := n.policy.Load()
+			current := n.introductions.byPeer[peer]
+			// Renewals keep the cooldown only while the dial target stays the same.
+			if p.automatic && instance == current.Instance && signer == current.signer &&
+				slices.Equal(endpoints, current.Endpoints) && slices.Equal(configured, p.members[peer].Endpoints) {
 				n.introductions.setRetry(peer, time.Now().Add(n.o.DialTimeout))
 			}
 		}

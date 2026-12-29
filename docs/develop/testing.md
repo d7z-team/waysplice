@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。单独复现时按场景选择命令，测试共享端口时在 `-extended` 后加 `-portshare`。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[`make chaos`](../../Makefile) 覆盖根模块、yamux 和客户端。单独复现时按场景选择命令，测试共享端口时在 `-extended` 后加 `-portshare`。
 
 ```sh
 # 重放故障，将 7 换为日志中的种子
@@ -30,7 +30,7 @@ work=$(mktemp -d)
 GOWORK="$work/go.work" make race
 ```
 
-发布 `yamux/vX.Y.Z` 后，在仓库根目录执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，用发布版重新验证。
+发布 `yamux/vX.Y.Z` 后，在仓库根目录确认 `go env GOWORK` 为空或 `off`。执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 和 `make tidy`，用发布版重新验证。
 
 ## CLI 构建与打包
 

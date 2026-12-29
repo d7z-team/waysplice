@@ -35,22 +35,27 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 		f.start()
 		sender, receiver := f.nodes[0], f.nodes[1]
 		original := sender.cred.Load()
-		to := &session{n: sender, peer: receiver.id, localNode: original.nodeChain, localGrant: original.grantChain}
-		from := &session{n: receiver, peer: sender.id, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
+		to := &session{n: sender, peer: receiver.id, instance: receiver.instance, localNode: original.nodeChain, localGrant: original.grantChain}
+		from := &session{n: receiver, peer: sender.id, instance: sender.instance, remoteGrant: original.grantChain, state: tls.ConnectionState{PeerCertificates: original.nodeChain}}
 		first := sender.newHello(to)
 		require.False(t, bytes.Contains(first.Record, to.localGrant[0].Raw))
 		restored, err := from.restoreIntroduction(first.Record)
 		require.NoError(t, err)
 		initial := sender.localIntroduction(sender.policy.Load())
+		require.EqualValues(t, 1, initial.Revision)
+		require.NoError(t, sender.Revalidate(t.Context()))
+		require.NoError(t, sender.ApplyTopology(t.Context(), f.cfg))
+		require.NoError(t, sender.ReloadCertificates(t.Context(), f.opts[0].Auth.Certificates))
+		require.Equal(t, initial.record, sender.localIntroduction(sender.policy.Load()).record)
 		require.Equal(t, initial.record, restored.DER)
 		receiver.receiveHello(from, first)
 		ack := receiver.newHello(from)
-		require.Equal(t, initial.Expires.UnixNano(), ack.Seen)
+		require.Equal(t, initial.Revision, ack.SeenRevision)
 
 		set := f.opts[0].Auth.Certificates
 		reissued := f.issue(sender.Addresses().IPv4, pki.Scope{})
 		for _, next := range []LocalCertificates{{Node: reissued.Node, Grant: set.Grant}, {Node: set.Node, Grant: reissued.Grant}} {
-			to.acknowledgedIntro = ack.Seen
+			to.ackedRevision = ack.SeenRevision
 			ad := sender.newHello(to)
 			require.Empty(t, ad.Record)
 			require.NoError(t, sender.ReloadCertificates(t.Context(), next))
@@ -61,16 +66,15 @@ func TestIntroductionAfterSignerReload(t *testing.T) {
 			record, err := from.restoreIntroduction(ad.Record)
 			require.NoError(t, err)
 			local := sender.localIntroduction(sender.policy.Load())
+			require.Equal(t, initial.Expires, local.Expires)
+			require.Equal(t, ack.SeenRevision+1, local.Revision)
 			require.Equal(t, local.record, record.DER)
-			peer, _, ok := receiver.learnIntroduction(t.Context(), record, nil)
-			require.True(t, ok)
-			require.Equal(t, sender.id, peer)
+			receiver.receiveHello(from, ad)
 			ack = receiver.newHello(from)
-			require.Equal(t, local.Expires.UnixNano(), ack.Seen)
+			require.Equal(t, local.Revision, ack.SeenRevision)
 			wrong, err := from.restoreIntroduction(local.wire.direct)
 			require.NoError(t, err)
-			_, _, accepted := receiver.learnIntroduction(t.Context(), wrong, nil)
-			require.False(t, accepted)
+			require.False(t, cacheSignedIntroduction(t, receiver, wrong))
 		}
 		require.NoError(t, sender.ReloadCertificates(t.Context(), set))
 		again := sender.newHello(to)

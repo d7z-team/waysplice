@@ -9,6 +9,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"gopkg.d7z.net/waysplice/pki"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -257,7 +259,7 @@ func TestRelayTrialRetirement(t *testing.T) {
 	direct.rtt = 100 * time.Millisecond
 	start := time.Now()
 	relay := &session{
-		kind: "relay", rtt: 95 * time.Millisecond, registeredAt: start,
+		kind: "relay", outgoing: true, rtt: 95 * time.Millisecond, registeredAt: start,
 		firewallPeer: direct.firewallPeer, lease: &circuitLease{trial: true},
 	}
 	pair := pathPair{direct: direct, relay: relay}
@@ -332,57 +334,96 @@ func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
 }
 
 func TestChaosRelayFirstHopChange(t *testing.T) {
-	f := newFixture(t, "both", "both", "tcp")
-	f.link(0, 1)
-	f.link(1, 2)
-	f.cfg.Members[1].Transit = true
-	udp := f.cfg.Members[1].Endpoints[0]
-	f.cfg.Members[0].Endpoints = nil
-	f.cfg.Members[1].Endpoints = f.cfg.Members[1].Endpoints[1:]
-	for i := range f.opts {
-		f.opts[i].MaintenanceInterval = time.Hour
+	for _, side := range []string{"initiator", "receiver"} {
+		t.Run(side, func(t *testing.T) {
+			f := newFixture(t, "both", "both", "tcp")
+			f.link(0, 1)
+			f.link(1, 2)
+			f.cfg.Members[1].Transit = true
+			f.cfg.Automatic = side == "initiator"
+			udp := f.cfg.Members[1].Endpoints[0]
+			f.cfg.Members[0].Endpoints = nil
+			f.cfg.Members[1].Endpoints = f.cfg.Members[1].Endpoints[1:]
+			for i := range f.opts {
+				f.opts[i].MaintenanceInterval = time.Hour
+			}
+			f.start()
+			a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
+			ctx := t.Context()
+			require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
+			require.NoError(t, b.SetPeerPathPolicy(a.ID(), RelayOnly))
+			require.NoError(t, a.ConnectPeerID(ctx, relay.ID()))
+			waitForSession(t, relay, a.id)
+			require.NoError(t, b.ConnectPeerID(ctx, relay.ID()))
+			waitForSession(t, relay, b.id)
+			if side == "initiator" {
+				require.NoError(t, a.ConnectPeerID(ctx, b.ID()))
+				waitForSession(t, b, a.id)
+			} else {
+				require.NoError(t, b.ConnectPeerID(ctx, a.ID()))
+			}
+			original := waitForSession(t, a, b.id)
+			require.Equal(t, side == "initiator", original.outgoing)
+			require.True(t, a.pingSession(original, time.Second))
+			tcp := a.preferredSession(relay.ID(), true)
+			require.NotNil(t, tcp)
+			require.Equal(t, "tcp", tcp.kind)
+			// A new preferred path to the relay cannot migrate the existing stream.
+			require.NoError(t, a.ConnectPeerEndpoint(ctx, relay.ID(), udp))
+			a.mu.Lock()
+			legs := slices.Clone(a.peers[relay.id].sessions)
+			a.mu.Unlock()
+			for range 4 {
+				for _, s := range legs {
+					require.True(t, a.pingSession(s, time.Second))
+				}
+			}
+			direct, ok := a.PreferredPath(relay.ID())
+			require.True(t, ok)
+			require.Equal(t, "udp", direct.Transport)
+			path, ok := a.PreferredPath(b.ID())
+			require.True(t, ok)
+			require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "tcp", Endpoint: tcp.remoteEndpoint()}, path.FirstHop)
+			a.mu.Lock()
+			original.recordIPTrafficLocked(time.Now())
+			a.mu.Unlock()
+			if original.outgoing {
+				require.NoError(t, relay.SetTransitDraining(true))
+				a.probeAlternatePaths(ctx, b.id)
+				a.probeAlternatePaths(ctx, b.id)
+				require.EqualValues(t, 1, relay.RelayStatus().RejectedDraining)
+				require.NoError(t, relay.SetTransitDraining(false))
+				a.mu.Lock()
+				a.peers[b.id].lastRelayTrial = time.Now().Add(-relayTrialInterval)
+				a.mu.Unlock()
+
+				// A reverse review is still in flight when the dialer retries.
+				reverse := b.preferredSession(a.id, false)
+				b.mu.Lock()
+				reverse.recordIPTrafficLocked(time.Now())
+				b.mu.Unlock()
+				crossed := &circuitLease{n: b, path: reverse.path, trial: true}
+				require.True(t, crossed.reserve())
+				defer crossed.close()
+			}
+			a.probeAlternatePaths(ctx, b.id)
+			require.Equal(t, 2, relay.RelayStatus().TransitCircuits)
+			require.Same(t, original, a.preferredSession(b.id, false))
+			require.Eventually(t, func() bool {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				return len(b.peers[a.id].sessions) == 2
+			}, time.Second, time.Millisecond)
+			require.ErrorIs(t, a.startCircuit(ctx, original.path, true), ErrPathPolicy)
+			require.True(t, a.pingSession(original, time.Second))
+			tcp.close()
+			require.Eventually(t, func() bool {
+				next, ok := a.PreferredPath(b.ID())
+				return ok && next.FirstHop != nil && next.FirstHop.Transport == "udp" && next.FirstHop.Endpoint == udp.Address
+			}, time.Second, time.Millisecond)
+			require.Equal(t, "tcp", path.FirstHop.Transport)
+		})
 	}
-	f.start()
-	a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
-	ctx := t.Context()
-	require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
-	require.NoError(t, b.SetPeerPathPolicy(a.ID(), RelayOnly))
-	require.NoError(t, a.ConnectPeerID(ctx, relay.ID()))
-	waitForSession(t, relay, a.id)
-	require.NoError(t, b.ConnectPeerID(ctx, a.ID()))
-	in := waitForSession(t, a, b.id)
-	require.True(t, a.pingSession(in, time.Second))
-	tcp := a.preferredSession(relay.ID(), true)
-	require.NotNil(t, tcp)
-	require.Equal(t, "tcp", tcp.kind)
-	// A new preferred path to the relay cannot migrate the existing stream.
-	require.NoError(t, a.ConnectPeerEndpoint(ctx, relay.ID(), udp))
-	a.mu.Lock()
-	legs := slices.Clone(a.peers[relay.id].sessions)
-	a.mu.Unlock()
-	for range 4 {
-		for _, s := range legs {
-			require.True(t, a.pingSession(s, time.Second))
-		}
-	}
-	direct, ok := a.PreferredPath(relay.ID())
-	require.True(t, ok)
-	require.Equal(t, "udp", direct.Transport)
-	path, ok := a.PreferredPath(b.ID())
-	require.True(t, ok)
-	require.Equal(t, &RelayHop{Addresses: relay.Addresses(), Transport: "tcp", Endpoint: tcp.remoteEndpoint()}, path.FirstHop)
-	a.mu.Lock()
-	in.recordIPTrafficLocked(time.Now())
-	a.mu.Unlock()
-	a.probeAlternatePaths(ctx, b.id)
-	require.Equal(t, 2, relay.RelayStatus().TransitCircuits)
-	require.Same(t, in, a.preferredSession(b.id, false))
-	tcp.close()
-	require.Eventually(t, func() bool {
-		next, ok := a.PreferredPath(b.ID())
-		return ok && next.FirstHop != nil && next.FirstHop.Transport == "udp" && next.FirstHop.Endpoint == udp.Address
-	}, time.Second, time.Millisecond)
-	require.Equal(t, "tcp", path.FirstHop.Transport)
 }
 
 func TestRecoveryReplacesFailedContact(t *testing.T) {
@@ -456,6 +497,41 @@ func TestTransitBackupMaintenance(t *testing.T) {
 	})
 }
 
+func TestExplicitRelayBackupAfterReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "", "")
+		for _, i := range []int{1, 2} {
+			f.link(0, i)
+			f.link(i, 3)
+			f.cfg.Members[i].Transit = true
+		}
+		f.start()
+		a, left, right, b := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+		for _, relay := range []*Node{left, right} {
+			connectPipe(t, a, relay)
+			connectPipe(t, relay, b)
+			require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, relay.id, b.id}, false))
+			synctest.Wait()
+		}
+
+		// The first circuit closes mid-trial. Its replacement becomes a
+		// permanent backup while the other route carries the traffic.
+		old := b.preferredSession(a.id, false)
+		old.lastIPTraffic = time.Now()
+		require.NoError(t, b.startCircuit(t.Context(), old.path, true))
+		synctest.Wait()
+		old.close()
+		synctest.Wait()
+		active := b.preferredSession(a.id, false)
+		require.Equal(t, right.id, active.path[1])
+		active.lastIPTraffic = time.Now()
+		require.NoError(t, b.startCircuit(t.Context(), active.path, true))
+		synctest.Wait()
+		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
+		require.Equal(t, 2, right.RelayStatus().TransitCircuits)
+	})
+}
+
 func TestRelayReviewAndRetirement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, "", "", "", "")
@@ -518,6 +594,13 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 		require.True(t, b.pingSession(in, time.Second))
 		require.NoError(t, right.SetTransitDraining(false))
 		in.lastIPTraffic = time.Now()
+		// A successful handshake under a new grant cannot replace the old circuit.
+		require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(b.Addresses().IPv4, pki.Scope{})))
+		require.Error(t, b.startCircuit(t.Context(), plan.path, true))
+		synctest.Wait()
+		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
+		require.Same(t, in, b.preferredSession(a.id, false))
+		require.NoError(t, b.ReloadCertificates(t.Context(), f.opts[3].Auth.Certificates))
 		require.NoError(t, b.startCircuit(t.Context(), plan.path, true))
 		synctest.Wait()
 		require.Equal(t, 2, left.RelayStatus().TransitCircuits)

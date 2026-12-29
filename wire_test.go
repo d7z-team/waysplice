@@ -257,12 +257,12 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 
 func TestHelloWithExtension(t *testing.T) {
 	// Sequence comes first, with an unknown field between the address and port.
-	body, err := hex.DecodeString("28070901000000000000001204c0000201782a1892212202fbff")
+	body, err := hex.DecodeString("280730011204c0000201782a1892212202fbff")
 	require.NoError(t, err)
 	got, ok := parseHello(body)
 	require.True(t, ok)
 	require.Equal(t, hello{
-		Sequence: 7, Seen: 1, Observed: netip.MustParseAddrPort("192.0.2.1:4242"), Record: []byte{0xfb, 0xff},
+		Sequence: 7, SeenRevision: 1, Observed: netip.MustParseAddrPort("192.0.2.1:4242"), Record: []byte{0xfb, 0xff},
 	}, got)
 }
 
@@ -283,8 +283,13 @@ func TestLookupFrameCapacity(t *testing.T) {
 	key, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	require.NoError(t, err)
 	leaf := &x509.Certificate{PublicKey: key.Public()}
-	target := PeerID{1}
-	body, err := (&protocol.Query{Id: make([]byte, queryIDSize), Expires: time.Now().UnixNano(), Kind: protocol.Query_ROUTE, Target: target[:]}).MarshalVT()
+	target := netip.MustParseAddr("2001:db8::1")
+	providers := make([]uint32, maxLookupAnswers)
+	for i := range providers {
+		providers[i] = 0x0a0d0001 + uint32(i)
+	}
+	q := protocol.Query{Id: make([]byte, queryIDSize), Expires: time.Now().UnixNano(), Kind: protocol.Query_IPV6, Target: target.AsSlice(), RecheckIpv4: providers}
+	body, err := q.MarshalVT()
 	require.NoError(t, err)
 	visited := make([]PeerID, maxCircuitNodes-1)
 	for i := range visited {
@@ -306,11 +311,19 @@ func TestLookupFrameCapacity(t *testing.T) {
 	got, ok := parseQuery(wire)
 	require.True(t, ok)
 	require.Equal(t, visited, got.Visited)
-	require.Equal(t, target, *got.Target)
-	require.True(t, got.Route)
+	require.Equal(t, target, got.IP)
+	require.Equal(t, providers, got.recheckIPv4)
 	m.Origin = append(m.Origin, 0)
 	require.ErrorIs(t, protocol.WriteFrame(&frame, protocol.Op_LOOKUP, &m), protocol.ErrFrameTooLarge)
 	require.Zero(t, frame.Len())
+	q.RecheckIpv4 = append(q.RecheckIpv4, 0x0a0d00fe)
+	m.Query, err = q.MarshalVT()
+	require.NoError(t, err)
+	m.Origin = []byte{1}
+	oversized, err := m.MarshalVT()
+	require.NoError(t, err)
+	_, ok = parseQuery(oversized)
+	require.False(t, ok)
 }
 
 func FuzzControlFrames(f *testing.F) {
@@ -331,7 +344,7 @@ func FuzzControlFrames(f *testing.F) {
 			decoded, ok := parseHello(encoded)
 			require.True(t, ok)
 			require.Equal(t, a.Observed, decoded.Observed)
-			require.Equal(t, a.Seen, decoded.Seen)
+			require.Equal(t, a.SeenRevision, decoded.SeenRevision)
 			require.Equal(t, a.Sequence, decoded.Sequence)
 			require.True(t, bytes.Equal(a.Record, decoded.Record))
 		}
@@ -358,7 +371,7 @@ func BenchmarkHello(b *testing.B) {
 	s := &session{n: n, peer: f.nodes[1].id, localNode: cred.nodeChain, localGrant: cred.grantChain}
 	initial := n.newHello(s)
 	require.NotEmpty(b, initial.Record)
-	ack := hello{Seen: time.Now().UnixNano(), Sequence: 2}
+	ack := hello{SeenRevision: 1, Sequence: 2}
 	observed := ack
 	observed.Observed = netip.MustParseAddrPort("192.0.2.1:45678")
 	for name, a := range map[string]hello{"initial": initial, "ack": ack, "observation": observed} {

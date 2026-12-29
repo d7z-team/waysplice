@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/yamux"
 
 	"github.com/stretchr/testify/require"
 )
@@ -177,8 +180,8 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 		hub.mu.Unlock()
 		require.True(t, learned.authorizedUntil.Equal(until))
 		require.True(t, learned.Expires.After(until))
-		ack := hub.newHello(&session{peer: peer.id})
-		require.Equal(t, learned.Expires.UnixNano(), ack.Seen)
+		ack := hub.newHello(&session{peer: peer.id, instance: peer.instance})
+		require.Equal(t, learned.Revision, ack.SeenRevision)
 	}
 	peer := f.nodes[1]
 	ep := f.cfg.Members[1].Endpoints[0]
@@ -193,8 +196,7 @@ func TestIntroductionLookupAndAuthorization(t *testing.T) {
 	require.True(t, deadline.Equal(shorter))
 	require.Equal(t, peer.id, owner)
 	cutoff.Store(time.Now().Add(150 * time.Millisecond).UnixNano())
-	_, _, ok := hub.learnIntroduction(t.Context(), cms.Object{DER: peer.localIntroduction(peer.policy.Load()).record}, nil)
-	require.True(t, ok)
+	require.True(t, cacheSignedIntroduction(t, hub, cms.Object{DER: peer.localIntroduction(peer.policy.Load()).record}))
 	require.Eventually(t, func() bool {
 		hub.prunePaths()
 		hub.mu.Lock()
@@ -346,6 +348,70 @@ func advanceProbes(d time.Duration) {
 	synctest.Wait()
 }
 
+func TestControlOpenDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, remote := net.Pipe()
+		defer remote.Close()
+		cfg := yamux.DefaultConfig()
+		cfg.EnableKeepAlive = false
+		cfg.AcceptBacklog = 1
+		mux, err := yamux.Client(local, cfg)
+		require.NoError(t, err)
+		defer mux.Close()
+		go func() { _, _ = io.Copy(io.Discard, remote) }()
+		s := &session{n: &Node{o: Options{DialTimeout: DefaultDialTimeout}}, mux: mux}
+		_, err = s.open(t.Context())
+		require.NoError(t, err)
+
+		for _, timeout := range []time.Duration{time.Second, time.Minute} {
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			start := time.Now()
+			_, err := s.request(ctx, protocol.Op_PING, protocol.Raw("ping"), 4)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, min(timeout, DefaultDialTimeout), time.Since(start))
+		}
+		require.Equal(t, 1, mux.NumStreams())
+	})
+}
+
+func TestChaosRelayLegExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "")
+		f.cfg.Automatic = true
+		f.cfg.Members[1].Transit = true
+		f.start()
+		a, relay, b := f.nodes[0], f.nodes[1], f.nodes[2]
+		connectPipe(t, a, relay)
+		connectPipe(t, relay, b)
+		require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+		synctest.Wait()
+		circuit := a.preferredSession(b.id, false)
+		leg := circuit.lease.legs[0]
+		connectPipe(t, relay, a)
+		synctest.Wait()
+		require.Same(t, leg, a.preferredSession(relay.id, true))
+
+		var wg sync.WaitGroup
+		for range maxSessionStreams {
+			wg.Go(leg.markStreamsExhausted)
+		}
+		wg.Wait()
+		synctest.Wait()
+		require.Equal(t, 1, leg.failures)
+		_, err := leg.open(t.Context())
+		require.ErrorIs(t, err, yamux.ErrStreamsExhausted)
+		backup := a.preferredSession(relay.id, true)
+		require.NotSame(t, leg, backup)
+		require.True(t, a.pingSession(backup, time.Second))
+		require.True(t, a.pingSession(circuit, time.Second))
+		require.Equal(t, 1, relay.RelayStatus().TransitCircuits)
+		advanceProbes(2 * a.o.Probe.Interval)
+		require.True(t, leg.closed.Load())
+		require.Same(t, backup, a.preferredSession(relay.id, true))
+	})
+}
+
 func TestPingTimeout(t *testing.T) {
 	s := &session{}
 	require.Equal(t, DefaultDialTimeout, s.pingTimeout(DefaultDialTimeout, false))
@@ -377,7 +443,7 @@ func TestIdlePathMaintenance(t *testing.T) {
 
 		// A missing acknowledgement should not resend the signed record on every ping.
 		a.mu.Lock()
-		out.acknowledgedIntro = 0
+		out.ackedRevision = 0
 		a.mu.Unlock()
 		advanceProbes(4 * time.Second)
 		require.Equal(t, time.Now(), a.Paths()[0].LastProbeSuccess)
