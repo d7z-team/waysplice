@@ -2,6 +2,7 @@ package yamux
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"sync"
 	"time"
@@ -40,13 +41,13 @@ type frameWriter struct {
 	frame *outboundFrame
 }
 
-func (w *frameWriter) send(s *Stream, kind uint8, flags uint16, length uint32, body []byte) (bool, error) {
+func (w *frameWriter) send(ctx context.Context, s *Stream, kind uint8, flags uint16, length uint32, body []byte) (bool, error) {
 	if w.frame == nil {
 		w.frame = &outboundFrame{hdr: make(header, headerSize), done: make(chan error, 1)}
 	}
 	w.frame.hdr.encode(kind, flags, s.id, length)
 	w.frame.body = body
-	queued, err := s.session.sendFrame(w.frame)
+	queued, err := s.session.sendFrame(ctx, w.frame)
 	if err != nil {
 		// A queued frame may still own both the header and its completion.
 		w.frame = nil
@@ -97,7 +98,7 @@ func (s *Stream) Read(b []byte) (int, error) {
 		if s.recvBuf.Len() != 0 {
 			n, _ := s.recvBuf.Read(b)
 			s.stateLock.Unlock()
-			err := s.sendWindowUpdate(0)
+			err := s.sendWindowUpdate(context.Background(), 0)
 			if err == ErrSessionShutdown {
 				err = nil
 			}
@@ -145,7 +146,7 @@ func (s *Stream) Write(b []byte) (int, error) {
 
 		n := min(uint64(window), uint64(len(b)-total))
 		body := b[total : total+int(n)]
-		queued, err := s.data.send(s, typeData, 0, uint32(n), body)
+		queued, err := s.data.send(context.Background(), s, typeData, 0, uint32(n), body)
 		if queued {
 			s.stateLock.Lock()
 			s.sendWindow -= uint32(n)
@@ -159,7 +160,7 @@ func (s *Stream) Write(b []byte) (int, error) {
 	return total, nil
 }
 
-func (s *Stream) sendWindowUpdate(flags uint16) error {
+func (s *Stream) sendWindowUpdate(ctx context.Context, flags uint16) error {
 	s.control.mu.Lock()
 	defer s.control.mu.Unlock()
 	maxWindow := s.session.config.MaxStreamWindowSize
@@ -171,7 +172,7 @@ func (s *Stream) sendWindowUpdate(flags uint16) error {
 	}
 	s.recvWindow += delta
 	s.stateLock.Unlock()
-	queued, err := s.control.send(s, typeWindowUpdate, flags, delta, nil)
+	queued, err := s.control.send(ctx, s, typeWindowUpdate, flags, delta, nil)
 	if !queued {
 		s.stateLock.Lock()
 		s.recvWindow -= delta
@@ -199,12 +200,23 @@ func (s *Stream) Close() error {
 	s.stateLock.Unlock()
 	s.notifyWaiting()
 	s.control.mu.Lock()
-	_, _ = s.control.send(s, typeWindowUpdate, flagFIN, 0, nil)
+	_, _ = s.control.send(context.Background(), s, typeWindowUpdate, flagFIN, 0, nil)
 	s.control.mu.Unlock()
 	if complete {
 		s.session.closeStream(s.id)
 	}
 	return nil
+}
+
+func (s *Stream) openTimeout() {
+	session := s.session
+	session.streamLock.Lock()
+	_, pending := session.inflight[s.id]
+	session.streamLock.Unlock()
+	if pending {
+		session.logger.Printf("[ERR] yamux: stream %d open timed out (destination=%s)", s.id, session.RemoteAddr())
+		session.Close()
+	}
 }
 
 func (s *Stream) closeTimeout() {

@@ -161,6 +161,10 @@ func (h header) Flags() uint16 {
 	return binary.BigEndian.Uint16(h[2:4])
 }
 
+func (h header) opensStream() bool {
+	return h.MsgType() == typeWindowUpdate && h.Flags() == flagSYN
+}
+
 func (h header) StreamID() uint32 {
 	return binary.BigEndian.Uint32(h[4:8])
 }

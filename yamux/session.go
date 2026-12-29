@@ -53,8 +53,20 @@ type Session struct {
 type outboundFrame struct {
 	hdr  header
 	done chan error
-	mu   sync.Mutex // Protects the caller's buffer if a queued write times out.
+	mu   sync.Mutex // Protects buffer ownership and SYN cancellation.
 	body []byte
+
+	openDone  <-chan struct{}
+	abandoned bool
+}
+
+func (f *outboundFrame) openCanceledLocked() bool {
+	select {
+	case <-f.openDone:
+		return true
+	default:
+		return f.abandoned
+	}
 }
 
 func newSession(config *Config, conn io.ReadWriteCloser, client bool) (*Session, error) {
@@ -138,8 +150,17 @@ func (s *Session) Open() (net.Conn, error) {
 	return conn, nil
 }
 
-// OpenStream reserves a backlog slot until the peer acknowledges the stream.
+// OpenStream opens a new stream without a caller deadline.
 func (s *Session) OpenStream() (*Stream, error) {
+	return s.OpenStreamWithContext(context.Background())
+}
+
+// OpenStreamWithContext waits for a backlog slot and writes the opening frame.
+// Cancellation after a successful return does not affect the stream.
+func (s *Session) OpenStreamWithContext(ctx context.Context) (*Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.IsClosed() {
 		return nil, ErrSessionShutdown
 	}
@@ -148,13 +169,15 @@ func (s *Session) OpenStream() (*Stream, error) {
 	}
 	select {
 	case s.synCh <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	case <-s.shutdownCh:
 		return nil, ErrSessionShutdown
 	}
 
 	s.streamLock.Lock()
 	id := s.nextStreamID
-	var err error
+	err := ctx.Err()
 	switch {
 	case s.IsClosed():
 		err = ErrSessionShutdown
@@ -171,25 +194,21 @@ func (s *Session) OpenStream() (*Stream, error) {
 	s.nextStreamID += 2
 	stream := newStream(s, id)
 	s.streams[id] = stream
-	var timer *time.Timer
-	if timeout := s.config.StreamOpenTimeout; timeout > 0 {
-		timer = time.AfterFunc(timeout, func() {
-			s.streamLock.Lock()
-			_, pending := s.inflight[id]
-			s.streamLock.Unlock()
-			if pending {
-				s.logger.Printf("[ERR] yamux: stream %d open timed out (destination=%s)", id, s.RemoteAddr())
-				s.Close()
-			}
-		})
-	}
-	s.inflight[id] = timer
+	s.inflight[id] = nil
 	s.streamLock.Unlock()
 
-	if err := stream.sendWindowUpdate(flagSYN); err != nil {
+	if err := stream.sendWindowUpdate(ctx, flagSYN); err != nil {
 		s.closeStream(id)
 		stream.forceClose()
 		return nil, err
+	}
+	// Only a sent SYN can time out the session. Its ACK may already be here.
+	if timeout := s.config.StreamOpenTimeout; timeout > 0 {
+		s.streamLock.Lock()
+		if _, pending := s.inflight[id]; pending {
+			s.inflight[id] = time.AfterFunc(timeout, stream.openTimeout)
+		}
+		s.streamLock.Unlock()
 	}
 	return stream, nil
 }
@@ -211,18 +230,27 @@ func (s *Session) AcceptStream() (*Stream, error) {
 
 // AcceptStreamWithContext waits for a stream or context cancellation.
 func (s *Session) AcceptStreamWithContext(ctx context.Context) (*Stream, error) {
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case stream := <-s.acceptCh:
-		if err := stream.sendWindowUpdate(flagACK); err != nil {
-			s.closeStream(stream.id)
-			stream.forceClose()
-			return nil, err
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case stream := <-s.acceptCh:
+			// A canceled SYN can be reset before the application accepts it.
+			stream.stateLock.Lock()
+			reset := stream.state == streamReset
+			stream.stateLock.Unlock()
+			if reset {
+				continue
+			}
+			if err := stream.sendWindowUpdate(context.Background(), flagACK); err != nil {
+				s.closeStream(stream.id)
+				stream.forceClose()
+				return nil, err
+			}
+			return stream, nil
+		case <-s.shutdownCh:
+			return nil, s.shutdownErr
 		}
-		return stream, nil
-	case <-s.shutdownCh:
-		return nil, s.shutdownErr
 	}
 }
 
@@ -322,13 +350,13 @@ func (s *Session) sendControl(hdr header, wait bool) error {
 	if wait {
 		frame.done = make(chan error, 1)
 	}
-	_, err := s.sendFrame(frame)
+	_, err := s.sendFrame(context.Background(), frame)
 	return err
 }
 
 // sendFrame shares one deadline across queueing and writing. A queued frame
 // consumes flow-control credit even if its completion arrives after timeout.
-func (s *Session) sendFrame(frame *outboundFrame) (queued bool, err error) {
+func (s *Session) sendFrame(ctx context.Context, frame *outboundFrame) (queued bool, err error) {
 	timer, _ := s.timers.Get().(*time.Timer)
 	if timer == nil {
 		timer = time.NewTimer(s.config.ConnectionWriteTimeout)
@@ -340,8 +368,11 @@ func (s *Session) sendFrame(frame *outboundFrame) (queued bool, err error) {
 		s.timers.Put(timer)
 	}()
 
+	frame.openDone = ctx.Done()
 	select {
 	case s.sendCh <- frame:
+	case <-frame.openDone:
+		return false, ctx.Err()
 	case <-s.shutdownCh:
 		return false, ErrSessionShutdown
 	case <-timer.C:
@@ -354,15 +385,34 @@ func (s *Session) sendFrame(frame *outboundFrame) (queued bool, err error) {
 	select {
 	case err = <-frame.done:
 		return true, err
+	case <-frame.openDone:
+		err = ctx.Err()
 	case <-s.shutdownCh:
 		err = ErrSessionShutdown
 	case <-timer.C:
 		err = ErrConnectionWriteTimeout
 	}
 	frame.mu.Lock()
-	frame.body = bytes.Clone(frame.body)
+	if frame.hdr.opensStream() {
+		// Commit the open exactly once, even if cancellation races the write.
+		select {
+		case err = <-frame.done:
+		default:
+			frame.abandoned = true
+		}
+	} else {
+		frame.body = bytes.Clone(frame.body)
+	}
 	frame.mu.Unlock()
 	return true, err
+}
+
+func (s *Session) writeFrame(buf []byte) error {
+	n, err := s.conn.Write(buf)
+	if err == nil && n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return err
 }
 
 func (s *Session) sendLoop() error {
@@ -370,16 +420,30 @@ func (s *Session) sendLoop() error {
 	for {
 		select {
 		case frame := <-s.sendCh:
-			buf = append(buf[:0], frame.hdr...)
+			opening := frame.hdr.opensStream()
 			frame.mu.Lock()
+			if opening && frame.openCanceledLocked() {
+				frame.mu.Unlock()
+				continue
+			}
+			buf = append(buf[:0], frame.hdr...)
 			buf = append(buf, frame.body...)
 			frame.body = nil
 			frame.mu.Unlock()
-			n, err := s.conn.Write(buf)
-			if err == nil && n != len(buf) {
-				err = io.ErrShortWrite
-			}
-			if frame.done != nil {
+			err := s.writeFrame(buf)
+			if opening {
+				frame.mu.Lock()
+				canceled := frame.openCanceledLocked()
+				if !canceled {
+					frame.done <- err
+				}
+				frame.mu.Unlock()
+				if canceled && err == nil {
+					// The peer saw the SYN. Reset it before draining the queue.
+					header(buf).encode(typeWindowUpdate, flagRST, frame.hdr.StreamID(), 0)
+					err = s.writeFrame(buf)
+				}
+			} else if frame.done != nil {
 				frame.done <- err
 			}
 			if err != nil {
@@ -522,41 +586,29 @@ func (s *Session) handleGoAway(hdr header) error {
 	return nil
 }
 
-// incomingStream is used to create a new incoming stream
 func (s *Session) incomingStream(id uint32) error {
-	// Reject immediately if we are doing a go away
-	if s.localGoAway.Load() {
-		hdr := make(header, headerSize)
-		hdr.encode(typeWindowUpdate, flagRST, id, 0)
-		return s.sendControl(hdr, false)
-	}
-
-	stream := newStream(s, id)
-
-	s.streamLock.Lock()
-	defer s.streamLock.Unlock()
-
-	if _, ok := s.streams[id]; ok {
-		s.logger.Printf("[ERR] yamux: duplicate stream declared")
-		if sendErr := s.sendControl(s.goAway(goAwayProtoErr), false); sendErr != nil {
-			s.logger.Printf("[WARN] yamux: failed to send go away: %v", sendErr)
+	if !s.localGoAway.Load() {
+		stream := newStream(s, id)
+		s.streamLock.Lock()
+		if _, ok := s.streams[id]; ok {
+			s.streamLock.Unlock()
+			_ = s.sendControl(s.goAway(goAwayProtoErr), false)
+			return ErrDuplicateStream
 		}
-		return ErrDuplicateStream
+		s.streams[id] = stream
+		select {
+		case s.acceptCh <- stream:
+			s.streamLock.Unlock()
+			return nil
+		default:
+			delete(s.streams, id)
+			s.streamLock.Unlock()
+			s.logger.Printf("[WARN] yamux: backlog exceeded, forcing connection reset")
+		}
 	}
-
-	s.streams[id] = stream
-
-	select {
-	case s.acceptCh <- stream:
-		return nil
-	default:
-		// Backlog exceeded! RST the stream
-		s.logger.Printf("[WARN] yamux: backlog exceeded, forcing connection reset")
-		delete(s.streams, id)
-		hdr := make(header, headerSize)
-		hdr.encode(typeWindowUpdate, flagRST, id, 0)
-		return s.sendControl(hdr, false)
-	}
+	hdr := make(header, headerSize)
+	hdr.encode(typeWindowUpdate, flagRST, id, 0)
+	return s.sendControl(hdr, false)
 }
 
 // finishOpenLocked returns the backlog slot exactly once, on ACK or close.

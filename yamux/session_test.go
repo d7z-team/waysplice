@@ -2,7 +2,9 @@ package yamux
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"math"
 	"net"
 	"testing"
 	"testing/synctest"
@@ -68,14 +70,24 @@ func TestOpenBacklog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, remote := testClient(t)
 		go func() { _, _ = io.Copy(io.Discard, remote) }()
-		first, err := client.OpenStream()
+		ctx, cancel := context.WithCancel(t.Context())
+		first, err := client.OpenStreamWithContext(ctx)
+		cancel()
 		require.NoError(t, err)
+		ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+		start := time.Now()
+		_, err = client.OpenStreamWithContext(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, time.Second, time.Since(start))
+
 		hdr := make(header, headerSize)
 		hdr.encode(typeWindowUpdate, flagACK, first.StreamID(), 0)
 		_, err = remote.Write(hdr)
 		require.NoError(t, err)
 		second, err := client.OpenStream()
 		require.NoError(t, err)
+		require.Equal(t, first.StreamID()+2, second.StreamID())
 
 		// A repeated ACK for the first stream cannot release the second slot.
 		_, err = remote.Write(hdr)
@@ -92,6 +104,124 @@ func TestOpenBacklog(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, <-opened)
 		require.Equal(t, 2, client.NumStreams())
+		time.Sleep(client.config.StreamOpenTimeout)
+		synctest.Wait()
+		require.True(t, client.IsClosed())
+	})
+}
+
+func TestStreamIDExhaustion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, remote := testClient(t)
+		server, err := Server(remote, client.config)
+		require.NoError(t, err)
+		defer server.Close()
+		for _, pair := range []struct {
+			local, peer *Session
+			last        uint32
+		}{
+			{client, server, math.MaxUint32 - 2},
+			{server, client, math.MaxUint32 - 3},
+		} {
+			pair.local.nextStreamID = pair.last
+			out, err := pair.local.OpenStream()
+			require.NoError(t, err)
+			require.Equal(t, pair.last, out.StreamID())
+			in, err := pair.peer.AcceptStream()
+			require.NoError(t, err)
+			for range 2 {
+				_, err = pair.local.OpenStream()
+				require.ErrorIs(t, err, ErrStreamsExhausted)
+			}
+			_, err = out.Write([]byte("live"))
+			require.NoError(t, err)
+			require.NoError(t, out.Close())
+			b, err := io.ReadAll(in)
+			require.NoError(t, err)
+			require.Equal(t, "live", string(b))
+			require.NoError(t, in.Close())
+			_, err = pair.local.OpenStream()
+			require.ErrorIs(t, err, ErrStreamsExhausted)
+		}
+	})
+}
+
+func TestChaosCanceledOpens(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, remote := testClient(t)
+		// Stall one write, fill the queue behind it, then block admission.
+		for range cap(client.sendCh) + 2 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+			_, err := client.OpenStreamWithContext(ctx)
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+		require.Zero(t, client.NumStreams())
+		require.Empty(t, client.synCh)
+		require.Empty(t, client.inflight)
+		hdr := make(header, headerSize)
+		_, err := io.ReadFull(remote, hdr)
+		require.NoError(t, err)
+		require.Equal(t, flagSYN, hdr.Flags())
+		id := hdr.StreamID()
+		hdr.encode(typeWindowUpdate, flagACK, id, 0)
+		_, err = remote.Write(hdr)
+		require.NoError(t, err)
+		_, err = io.ReadFull(remote, hdr)
+		require.NoError(t, err)
+		require.Equal(t, flagRST, hdr.Flags())
+		require.Equal(t, id, hdr.StreamID())
+		synctest.Wait()
+		require.Empty(t, client.sendCh)
+
+		// Resume the transport immediately after canceling, before the
+		// opening goroutine necessarily observes the cancellation.
+		for range 8 {
+			ctx, cancel := context.WithCancel(t.Context())
+			result := make(chan error, 1)
+			go func() {
+				_, err := client.OpenStreamWithContext(ctx)
+				result <- err
+			}()
+			synctest.Wait()
+			cancel()
+			_, err = io.ReadFull(remote, hdr)
+			require.NoError(t, err)
+			require.Equal(t, flagSYN, hdr.Flags())
+			require.ErrorIs(t, <-result, context.Canceled)
+			_, err = io.ReadFull(remote, hdr)
+			require.NoError(t, err)
+			require.Equal(t, flagRST, hdr.Flags())
+		}
+
+		require.Zero(t, client.NumStreams())
+	})
+}
+
+func TestAcceptAfterCanceledOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, remote := testClient(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		_, err := client.OpenStreamWithContext(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		server, err := Server(remote, client.config)
+		require.NoError(t, err)
+		defer server.Close()
+		synctest.Wait()
+		require.Zero(t, server.NumStreams())
+		ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+		_, err = server.AcceptStreamWithContext(ctx)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		out, err := client.OpenStream()
+		require.NoError(t, err)
+		in, err := server.AcceptStream()
+		require.NoError(t, err)
+		require.Equal(t, out.StreamID(), in.StreamID())
+		time.Sleep(2 * client.config.StreamOpenTimeout)
+		require.False(t, client.IsClosed())
 	})
 }
 
@@ -108,7 +238,7 @@ func TestPendingRequestsOnWriteTimeout(t *testing.T) {
 		require.Empty(t, client.pings)
 
 		// Once the peer resumes, neither abandoned request should close the session.
-		_, err = io.CopyN(io.Discard, remote, 2*headerSize)
+		_, err = io.CopyN(io.Discard, remote, 3*headerSize)
 		require.NoError(t, err)
 		time.Sleep(2 * client.config.StreamOpenTimeout)
 		require.False(t, client.IsClosed())
