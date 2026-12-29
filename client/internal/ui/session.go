@@ -80,6 +80,10 @@ func (c *client) switchNetwork(rec profile.Record, key []byte, afterSave bool) {
 }
 
 func (c *client) start(rec profile.Record, key []byte, afterSave bool) {
+	if c.signingOnly {
+		clear(key)
+		return
+	}
 	c.sessionKey = key
 	if key != nil {
 		rec.Profile.Key = key
@@ -152,7 +156,7 @@ func (c *client) stop(after func(error)) {
 }
 
 func (c *client) connectRecord(rec profile.Record) {
-	if c.busy || c.update.State == platform.Stopping {
+	if c.signingOnly || c.busy || c.update.State == platform.Stopping {
 		return
 	}
 	if len(rec.CSR) > 0 || !time.Now().Before(minExpiry(rec)) {

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -63,7 +65,7 @@ func request(t testing.TB, v *Vault, grant, node Authority, algorithm string) (R
 	csr, err := pki.ParseCSR(rec.CSR)
 	require.NoError(t, err)
 	return Request{Record: Record{
-		Name: rec.Name, CSR: rec.CSR, ClusterID: grant.ClusterID, IdentityID: node.ID(), GrantID: grant.ID(), Config: v.CAs[grant.ClusterID].Config,
+		Name: rec.Name, CSR: rec.CSR, ClusterID: grant.ClusterID, IdentityID: node.ID(), GrantID: grant.ID(), Config: v.CAs[grant.ClusterID].DefaultConfig(),
 		Member: pki.Identity{Addresses: v.Suggest(grant), Scope: pki.Scope{Groups: []string{"Ops"}}}, Expires: time.Now().AddDate(1, 0, 0).Truncate(time.Second),
 	}, Approved: sha256.Sum256(csr.RawSubjectPublicKeyInfo)}, rec
 }
@@ -184,8 +186,12 @@ func TestEnrollAndReplace(t *testing.T) {
 	archive, err := ReadBackup(backup)
 	require.NoError(t, err)
 	restored := &Vault{CAs: map[string]Authority{}}
+	localRoot := Authority{Chain: root.Chain, Name: "Local Root", CRL: []string{"https://example.org/root.crl"}, OCSP: []string{"https://example.org/ocsp"}}
+	require.NoError(t, restored.Import(localRoot))
 	require.Error(t, restored.Restore(archive, map[string]string{"": "incorrect"}))
 	require.NoError(t, restored.Restore(archive, map[string]string{"": "secret"}))
+	localRoot.Key = root.Key
+	require.True(t, restored.CAs[root.ID()].SameSettings(localRoot))
 	var match Record
 	for _, r := range restored.History {
 		if r.ID() == first.ID() {
@@ -252,7 +258,7 @@ func TestDelegation(t *testing.T) {
 	req.Config = []byte("anycast_ips: [10.13.0.6]")
 	_, _, err = v.Prepare(req)
 	require.Error(t, err)
-	req.Config = cluster.Config
+	req.Config = cluster.DefaultConfig()
 	req.Expires = time.Now().AddDate(4, 0, 0)
 	_, err = v.Issue(req, "secret", "invalid")
 	require.Error(t, err)
@@ -327,6 +333,15 @@ func TestChaosIssuerCommit(t *testing.T) {
 	require.ErrorIs(t, err, fail)
 	removal, err := v.ReviewRemoval(cluster.ID())
 	require.NoError(t, err)
+	_, err = store.Update(func(v *Vault) error {
+		a := v.CAs[cluster.ID()]
+		if err := a.SetTemplate(a.DefaultTemplate, []byte("relay: true")); err != nil {
+			return err
+		}
+		v.CAs[cluster.ID()] = a
+		return nil
+	})
+	require.NoError(t, err)
 	var wins atomic.Int32
 	var wg sync.WaitGroup
 	for range 4 {
@@ -344,6 +359,8 @@ func TestChaosIssuerCommit(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, stored.History, 1)
 	require.Equal(t, node.ID(), stored.History[0].IdentityID)
+	require.Equal(t, req.Config, stored.History[0].Config)
+	require.Equal(t, "relay: true", string(stored.CAs[cluster.ID()].DefaultConfig()))
 	removal, err = stored.ReviewRemoval(cluster.ID())
 	require.NoError(t, err)
 	require.Equal(t, 1, removal.RecordCount())
@@ -396,9 +413,6 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	bad.IdentityID = cluster.ID()
 	_, _, err = v.Prepare(bad)
 	require.ErrorContains(t, err, "identity signer required")
-	bad.IdentityID = ""
-	_, _, err = v.Prepare(bad)
-	require.Error(t, err)
 	bad = req
 	bad.Approved[0] ^= 1
 	_, _, err = v.Prepare(bad)
@@ -409,7 +423,7 @@ func TestImportedRootAndSplitIssuance(t *testing.T) {
 	req.Config = nil
 	grant, err := v.Issue(req, "", "rotated")
 	require.NoError(t, err)
-	delivery := service.Profile{Node: pki.EncodeCertificatesPEM(identity.Inspection(v).Node), Grant: pki.EncodeCertificatesPEM(grant.Inspection(v).Grant), Root: pki.EncodeCertificatesPEM(root.Chain), Config: cluster.Config, Key: local.Profile.Key}
+	delivery := service.Profile{Node: pki.EncodeCertificatesPEM(identity.Inspection(v).Node), Grant: pki.EncodeCertificatesPEM(grant.Inspection(v).Grant), Root: pki.EncodeCertificatesPEM(root.Chain), Config: cluster.DefaultConfig(), Key: local.Profile.Key}
 	signed, err := delivery.ExportSigned()
 	require.NoError(t, err)
 	require.NotContains(t, string(signed), "PRIVATE KEY")
@@ -483,10 +497,10 @@ func TestTemplateAndDelegation(t *testing.T) {
 	_, _, err = v.Prepare(crossRoot)
 	require.ErrorContains(t, err, "unrelated signing roots")
 	template := []byte("static_peers: [udp://127.0.0.1:4242]")
-	require.NoError(t, second.SetTemplate(template))
+	require.NoError(t, second.SetTemplate("default", template))
 	clear(template)
-	require.Error(t, second.SetTemplate([]byte("interface: {mtu: 300}")))
-	require.Error(t, second.SetTemplate([]byte("probe: {interval: -1s}")))
+	require.Error(t, second.SetTemplate("default", []byte("interface: {mtu: 300}")))
+	require.Error(t, second.SetTemplate("default", []byte("probe: {interval: -1s}")))
 	v.CAs[second.ID()] = second
 	req, _ := request(t, v, second, node, "ed25519")
 	req.Member.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.10")}
@@ -551,7 +565,7 @@ func BenchmarkIssuerBackup(b *testing.B) {
 func TestBackupReferences(t *testing.T) {
 	v, cluster, root := testAuthorities(t, "ed25519", 1)
 	req, _ := request(t, v, cluster, root, "ed25519")
-	req.Config = bytes.Clone(cluster.Config)
+	req.Config = bytes.Clone(cluster.DefaultConfig())
 	for range 3 {
 		r, err := v.Issue(req, "secret", "secret")
 		require.NoError(t, err)
@@ -568,14 +582,168 @@ func TestBackupReferences(t *testing.T) {
 			break
 		}
 	}
-	_, err = ReadFiles(files.Sub("authorities"))
+	_, err = ReadBackupFiles(files.Sub("authorities"))
 	require.Error(t, err)
 	restored, err := ReadBackup(data)
 	require.NoError(t, err)
-	require.Equal(t, cluster.Config, restored.History[0].Config)
+	require.Equal(t, cluster.DefaultConfig(), restored.History[0].Config)
 	restored.History[2].Previous = restored.History[0].ID()
 	dst := &Vault{CAs: map[string]Authority{}}
 	require.Error(t, dst.Restore(restored, map[string]string{"": "secret"}))
 	require.Empty(t, dst.History)
 	require.Empty(t, dst.CAs)
+}
+
+func TestTemplateMigrationAndSnapshots(t *testing.T) {
+	v, ca, root := testAuthorities(t, "ed25519", 1)
+	store := Store{Dir: t.TempDir()}
+	require.NoError(t, v.assignDirectories())
+	files, err := v.encodeFiles()
+	require.NoError(t, err)
+	dir := v.CAs[ca.ID()].Directory + "/"
+	files[dir+"ca.yml"] = []byte("name: Office\n")
+	files[dir+"node.yml"] = []byte("relay: true\n")
+	delete(files, dir+"templates/default.yml")
+	legacy := workspace.Files{}
+	legacy.Add("authorities", files)
+	require.NoError(t, workspace.Restore(store.Dir, legacy))
+	loaded, err := store.Load()
+	require.NoError(t, err)
+	cluster := loaded.CAs[ca.ID()]
+	require.Equal(t, files[dir+"node.yml"], cluster.DefaultConfig())
+	req, _ := request(t, loaded, cluster, root, "ed25519")
+	req.IdentityID = ""
+	_, err = store.Update(func(v *Vault) error {
+		if _, err := v.Issue(req, "", "secret"); err != nil {
+			return err
+		}
+		a := v.CAs[ca.ID()]
+		if err := a.SetTemplate("Branch", a.DefaultConfig()); err != nil {
+			return err
+		}
+		if err := a.SetDefaultTemplate("Branch"); err != nil {
+			return err
+		}
+		if err := a.MoveTemplate("Branch", "West"); err != nil {
+			return err
+		}
+		if err := a.SetTemplate("West", []byte("interface: {mode: netstack}")); err != nil {
+			return err
+		}
+		if err := a.MoveTemplate("default", ""); err != nil {
+			return err
+		}
+		v.CAs[ca.ID()] = a
+		return nil
+	})
+	require.NoError(t, err)
+	saved, err := workspace.Snapshot(store.Dir)
+	require.NoError(t, err)
+	require.Equal(t, []byte("interface: {mode: netstack}"), saved["authorities/"+dir+"templates/West.yml"])
+	loaded, err = store.Load()
+	require.NoError(t, err)
+	cluster = loaded.CAs[ca.ID()]
+	require.Equal(t, "West", cluster.DefaultTemplate)
+	require.Error(t, cluster.MoveTemplate("West", ""))
+	require.Error(t, cluster.SetTemplate("west", []byte("{}")))
+	require.ErrorContains(t, cluster.SetTemplate("West", []byte("routes: {advertise: [192.0.2.0/24]}")), "192.0.2.0/24")
+	archive, err := loaded.Backup()
+	require.NoError(t, err)
+	recovered, err := ReadBackup(archive)
+	require.NoError(t, err)
+	require.Equal(t, cluster.DefaultConfig(), recovered.CAs[ca.ID()].DefaultConfig())
+	require.Equal(t, req.Config, recovered.History[0].Config)
+	require.Equal(t, req.Config, recovered.History[0].Inspection(recovered).Config)
+}
+
+func TestRepairClusterTemplate(t *testing.T) {
+	v, ca, _ := testAuthorities(t, "ed25519", 0)
+	store := Store{Dir: t.TempDir()}
+	v, err := store.Update(func(dst *Vault) error { dst.CAs = v.CAs; return nil })
+	require.NoError(t, err)
+	file := filepath.Join(store.Dir, "authorities", v.CAs[ca.ID()].Directory, "templates", "default.yml")
+	for _, bad := range [][]byte{[]byte("pki: {key: private.key}"), {}, nil} {
+		if bad == nil {
+			require.NoError(t, os.Remove(file))
+		} else {
+			require.NoError(t, os.WriteFile(file, bad, 0o600))
+		}
+		loaded, err := store.Load()
+		require.NoError(t, err)
+		require.Equal(t, bad, loaded.CAs[ca.ID()].DefaultConfig())
+		_, err = loaded.Backup()
+		require.ErrorContains(t, err, "templates/default.yml")
+		name := "default"
+		if bad == nil {
+			name = "Branch"
+		}
+		updated, err := store.Update(func(v *Vault) error {
+			a := v.CAs[ca.ID()]
+			if err := a.SetTemplate(name, []byte(InitialNodeYAML)); err != nil {
+				return err
+			}
+			if err := a.SetDefaultTemplate(name); err != nil {
+				return err
+			}
+			v.CAs[ca.ID()] = a
+			return nil
+		})
+		require.NoError(t, err)
+		reopened, err := store.Load()
+		require.NoError(t, err)
+		require.True(t, updated.CAs[ca.ID()].SameSettings(reopened.CAs[ca.ID()]))
+		require.YAMLEq(t, InitialNodeYAML, string(reopened.CAs[ca.ID()].DefaultConfig()))
+	}
+}
+
+func TestDelegatedRequestRecovery(t *testing.T) {
+	parent, ca, root := testAuthorities(t, "ed25519", 1)
+	store := Store{Dir: t.TempDir()}
+	var pending PendingCA
+	v, err := store.Update(func(v *Vault) error {
+		var err error
+		pending, err = v.RequestCA(CARequest{Name: "Branch", Algorithm: "ed25519", Password: "branch"})
+		return err
+	})
+	require.NoError(t, err)
+	archive, err := v.Backup()
+	require.NoError(t, err)
+	backup, err := ReadBackup(archive)
+	require.NoError(t, err)
+	dest := Store{Dir: t.TempDir()}
+	_, err = dest.Update(func(v *Vault) error { return v.Restore(backup, map[string]string{"": "branch"}) })
+	require.NoError(t, err)
+	signer, err := ca.Unlock("secret")
+	require.NoError(t, err)
+	now := time.Now()
+	site, err := parent.CreateChild(signer, CARequest{Name: "Site", CSR: pending.PEM(), Approved: sha256.Sum256(pending.CSR.RawSubjectPublicKeyInfo), Profile: pki.CAProfile{
+		NotBefore: now, NotAfter: now.AddDate(1, 0, 0), Scope: &pki.Scope{Network: ca.Plan().Network()},
+		PermittedIPs: []netip.Prefix{netip.MustParsePrefix("10.13.0.64/26"), netip.MustParsePrefix("fd13::/96")},
+	}})
+	require.NoError(t, err)
+	require.Empty(t, site.Key)
+	complete := func(a Authority, password string) error {
+		_, err := dest.Update(func(v *Vault) error { return v.CompleteCA(pending.Directory(), a, password) })
+		return err
+	}
+	require.ErrorIs(t, complete(ca, "branch"), i18n.Problem{Code: "error.keyMismatch"})
+	require.Error(t, complete(site, "wrong"))
+	loaded, err := dest.Load()
+	require.NoError(t, err)
+	require.Empty(t, loaded.CAs)
+	require.Equal(t, pending.Key, loaded.Pending[pending.Directory()].Key)
+	public := Authority{Chain: site.Chain, CRL: []string{"https://example.org/crl"}, OCSP: []string{"https://example.org/ocsp"}}
+	_, err = dest.Update(func(v *Vault) error { return v.Import(public) })
+	require.NoError(t, err)
+	require.NoError(t, complete(site, "branch"))
+	loaded, err = dest.Load()
+	require.NoError(t, err)
+	require.Empty(t, loaded.Pending)
+	require.Len(t, loaded.CAs, 3)
+	require.Empty(t, loaded.CAs[root.ID()].Key)
+	require.Empty(t, loaded.CAs[ca.ID()].Key)
+	require.Equal(t, public.CRL, loaded.CAs[site.ID()].CRL)
+	require.Equal(t, public.OCSP, loaded.CAs[site.ID()].OCSP)
+	_, err = loaded.CAs[site.ID()].Unlock("branch")
+	require.NoError(t, err)
 }

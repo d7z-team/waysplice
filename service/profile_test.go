@@ -379,6 +379,10 @@ forwards:
 		ID: waysplice.PeerID{1}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.2"), IPv6: netip.MustParseAddr("fd13::2")},
 		Scope: pki.Scope{Network: cluster.Network(), RoutedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, AnycastIPs: []netip.Addr{netip.MustParseAddr("10.13.0.200")}},
 	}
+	draft, err := InspectClusterTemplate(data, cluster)
+	require.NoError(t, err)
+	require.NoError(t, draft.ValidateForwards(draft.Forwards))
+	require.Empty(t, draft.Member)
 	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
 	require.ErrorContains(t, err, "outside local grant")
 	next, removed, err := RestrictTemplate(data, member)
@@ -392,6 +396,37 @@ forwards:
 	require.Len(t, info.Forwards, 1)
 	require.Equal(t, "10.13.0.200:80", info.Forwards[0].Listen)
 	require.Len(t, settings.Listen.TCP, 1)
+}
+
+func TestClusterTemplateScope(t *testing.T) {
+	_, ca, err := demo.NewIssuers()
+	require.NoError(t, err)
+	cluster, err := pki.ReadClusterCA(ca.Chain[0])
+	require.NoError(t, err)
+	data := []byte(`routes:
+  accept: [{prefix: 192.0.2.0/24, via: 10.13.0.1}]
+forwards:
+  - {direction: in, protocol: tcp, listen: "10.13.0.8:80", target: "127.0.0.1:8080"}
+`)
+	draft, err := InspectClusterTemplate(data, cluster)
+	require.NoError(t, err)
+	require.NoError(t, draft.ValidateForwards(draft.Forwards))
+	_, err = InspectClusterTemplate(bytes.ReplaceAll(data, []byte("via: 10.13.0.1"), []byte("via: 10.13.0.8")), cluster)
+	require.ErrorContains(t, err, "10.13.0.8")
+	_, err = InspectClusterTemplate(append(data, []byte("path_policy: {peers: {10.13.0.8: relay-only}}\n")...), cluster)
+	require.ErrorContains(t, err, "10.13.0.8")
+	_, err = InspectClusterTemplate([]byte("path_policy: {peers: {10.13.0.1: relay-only}}\nroutes: {accept: [{prefix: 192.0.2.0/24, via: 'fd13::1'}]}"), cluster)
+	require.NoError(t, err)
+	member := pki.Identity{ID: pki.PeerID{1}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.8"), IPv6: netip.MustParseAddr("fd13::8")}, Scope: pki.Scope{Network: cluster.Network()}}
+	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
+	require.NoError(t, err)
+	member.IPv4 = netip.MustParseAddr("10.13.0.9")
+	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
+	require.ErrorContains(t, err, "10.13.0.8")
+	for _, raw := range []string{"pki: {key: key.pem}", "interface: {name: tun1}", "management: true", "anycast_ips: [10.13.0.7]", "routes: {advertise: [10.13.0.8/24]}"} {
+		_, err := InspectClusterTemplate([]byte(raw), cluster)
+		require.Error(t, err, raw)
+	}
 }
 
 func TestYAMLDelivery(t *testing.T) {

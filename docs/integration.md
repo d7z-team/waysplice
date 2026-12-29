@@ -54,7 +54,7 @@ return service.Check(ctx, "", opts)
 
 ### 预览和导出部署
 
-`info, err := service.InspectProfile(ctx, profile)` 离线检查证书链和部署设置，并核对明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。签发端用 [`service.InspectTemplate`](pki.md#签发端预检与交付)。[完整示例](../examples/vpn/main.go)
+`info, err := service.InspectProfile(ctx, profile)` 离线检查证书链、部署设置和明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。[完整示例](../examples/vpn/main.go) · [签发前预检集群模板与成员部署](pki.md#签发端预检与交付)
 
 - [`Profile`](../service/profile.go) 直接指定入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
 - [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`DenyList` 按公钥和证书分别与部署名单合并，证书逐张提供 PEM。`info.Settings(overrides)` 返回可编辑设置，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。

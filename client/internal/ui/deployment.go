@@ -37,7 +37,9 @@ func (c *client) nodeConfig(rec profile.Record) {
 			return nil
 		})
 	})
-	body := container.NewVBox(edit, container.NewBorder(nil, nil, nil, copyButton, centerY(heading(c.T("config.effective")))), monoText(effective))
+	templates := action(c.T("template.title"), theme.DocumentIcon(), func() { c.networkTemplates(rec, data) })
+	title := container.NewBorder(nil, nil, nil, copyButton, centerY(heading(c.T("config.effective"))))
+	body := container.NewVBox(edit, templates, title, monoText(effective))
 	c.openPage(c.T("config.title"), body, false)
 }
 

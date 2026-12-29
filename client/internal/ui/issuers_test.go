@@ -17,6 +17,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/backup"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service"
@@ -98,8 +99,9 @@ func TestPublicCARevocationURLs(t *testing.T) {
 			Subject: pkix.Name{CommonName: "HQ"}, NotBefore: time.Now(), NotAfter: time.Now().AddDate(1, 0, 0),
 		})
 		require.NoError(t, err)
-		s := newSigning(c, &issuer.Vault{})
-		require.NoError(t, s.importCA(pki.EncodeCertificatesPEM([]*x509.Certificate{root})))
+		c.openSigning()
+		synctest.Wait()
+		pasteInput(t, c, "ca.import", pki.EncodeCertificatesPEM([]*x509.Certificate{root}))
 		controls[*widget.Accordion](c.page.content)[0].Open(0)
 		fields := controls[*formEntry](c.page.content)
 		require.False(t, c.page.dirty())
@@ -186,7 +188,8 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		fields[1].SetText("password")
 		fields[2].SetText("Office")
 		submitPage(t, c)
-		tap("ca.template")
+		tap("template.title")
+		tapRow(t, c.page.content, "default")
 		tapRow(t, c.page.content, c.T("paths.listen"))
 		controls[*widget.RadioGroup](c.page.content)[0].SetSelected(c.T("listen.explicit"))
 		tap("action.add")
@@ -198,7 +201,7 @@ func TestLocalMemberEnrollment(t *testing.T) {
 		modes[0].SetSelected(c.T("network.forward"))
 		submitPage(t, c)
 		submitPage(t, c)
-		require.Same(t, home, c.page)
+		c.popPages(home)
 		tap("ca.enroll")
 		tap("ca.requestLocal")
 		popup := c.window.Canvas().Overlays().Top()
@@ -414,8 +417,8 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		session := newSigning(c, v)
 		c.records = []profile.Record{req}
 		reissued := v.History[1].Inspection(v).Profile()
-		require.NotNil(t, session.localRecipient(v.History[1], reissued))
-		require.Nil(t, session.localRecipient(record, record.Inspection(v).Profile()))
+		require.NotNil(t, session.localRecipient(v.History[1], reissued, ""))
+		require.Nil(t, session.localRecipient(record, record.Inspection(v).Profile(), ""))
 		local, err := profile.ImportProfile(t.Context(), reissued, &req)
 		require.NoError(t, err)
 		require.True(t, local.Settings().Relay)
@@ -430,10 +433,10 @@ func TestSiteIssuanceWithOfflineRoot(t *testing.T) {
 		require.True(t, next.Settings().Relay)
 		local.Profile.Grant = bytes.ReplaceAll(local.Profile.Grant, []byte("\n"), []byte("\r\n"))
 		c.records = []profile.Record{local}
-		require.Nil(t, session.localRecipient(v.History[1], reissued))
+		require.Nil(t, session.localRecipient(v.History[1], reissued, ""))
 		c.records[0], err = profile.ImportProfile(t.Context(), service.Profile{Node: original.Profile.Node, Grant: reissued.Grant}, &original)
 		require.NoError(t, err)
-		require.Same(t, &c.records[0], session.localRecipient(v.History[1], reissued))
+		require.Same(t, &c.records[0], session.localRecipient(v.History[1], reissued, ""))
 	})
 }
 
@@ -477,7 +480,7 @@ func TestClusterSelectionUsesMatchingSignersAndTemplate(t *testing.T) {
 				require.NoError(t, err)
 				a := signingAuthority(t, grant, "grant")
 				if i == 1 {
-					a.Config = []byte("interface: {mode: netstack}\ntransport: {listen: {automatic: true}}")
+					require.NoError(t, a.SetTemplate("default", []byte("interface: {mode: netstack}\ntransport: {listen: {automatic: true}}")))
 				}
 				require.NoError(t, v.Import(a))
 				grants = append(grants, a)
@@ -806,7 +809,6 @@ func TestChaosMemberAllocationDuringReview(t *testing.T) {
 		require.Equal(t, available, current[0].Member.Addresses)
 		require.Equal(t, request.RequestFingerprint(), current[0].Member.ID.String())
 		c.popPages(s.root)
-		test.Tap(button(t, c.page.content, c.T("ca.clusterSettings")))
 		test.Tap(button(t, c.page.content, c.T("ca.ledger")))
 		tapRow(t, c.page.content, "Gateway")
 		require.Contains(t, labelText(c.page.content), allocated.IPv4.String())
@@ -943,7 +945,7 @@ forwards:
 		saved, err := store.Load()
 		require.NoError(t, err)
 		require.Equal(t, config, saved.History[0].Config)
-		require.Equal(t, v.CAs[grant.ID()].Config, saved.CAs[grant.ID()].Config)
+		require.Equal(t, v.CAs[grant.ID()].DefaultConfig(), saved.CAs[grant.ID()].DefaultConfig())
 		current := saved.Latest(v.History[0])
 		require.Empty(t, current.Member.AnycastIPs)
 		info, err := service.InspectTemplate(&service.Profile{Config: current.Config}, grant.Plan(), current.Member)
@@ -951,5 +953,197 @@ forwards:
 		require.Empty(t, info.AnycastIPs)
 		require.Len(t, info.Forwards, 1)
 		require.Equal(t, "127.0.0.1:8443", info.Forwards[0].Target)
+	})
+}
+
+func TestSigningDeskTemplateAndDelivery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.records = nil
+		c.store.Dir = t.TempDir()
+		c.showHome()
+		c.applicationSettings()
+		tapRow(t, c.page.content, c.T("mode.signing"))
+		synctest.Wait()
+		require.True(t, c.signingOnly)
+		home := c.page
+		tap := func(key string) { test.Tap(button(t, c.page.content, c.T(key))); synctest.Wait() }
+		test.Tap(button(t, home.content, c.T("ca.child", c.T("ca.cluster"))))
+		fields := controls[*formEntry](c.page.content)
+		fields[0].SetText("Office")
+		fields[1].SetText("secret")
+		fields[2].SetText("Office")
+		submitPage(t, c)
+		tap("template.title")
+		pasteInput(t, c, "ca.importYAML", []byte("relay: ["))
+		require.True(t, c.page.submit.Disabled())
+		controls[*formEntry](c.page.content)[0].SetText("Branch")
+		tap("ca.yml")
+		controls[*formEntry](c.page.content)[0].SetText("relay: true\n")
+		submitPage(t, c)
+		submitPage(t, c)
+		tapRow(t, c.page.content, c.T("template.actions"))
+		tapMenuItem(t, controls[*widget.PopUpMenu](c.window.Canvas().Overlays().Top())[0], c.T("template.makeDefault"))
+		synctest.Wait()
+		require.True(t, c.page.scroll.Visible())
+		c.popPages(home)
+		pending, err := profile.NewRequest("Alice", "ed25519", "")
+		require.NoError(t, err)
+		alias := pending
+		alias.Name = "A copy"
+		require.NoError(t, c.store.Save(&alias))
+		require.NoError(t, c.store.Save(&pending))
+		tap("ca.enroll")
+		tapRow(t, c.page.content, pending.Name)
+		tap("ca.override")
+		tap("ca.yml")
+		controls[*formEntry](c.page.content)[0].SetText("relay: true\ninterface: {mode: netstack}\n")
+		submitPage(t, c)
+		submitPage(t, c)
+		for _, pick := range controls[*widget.Select](c.page.content) {
+			if slices.Contains(pick.Options, "Branch.yml") {
+				pick.SetSelected("default.yml")
+				pick.SetSelected("Branch.yml")
+			}
+		}
+		submitPage(t, c)
+		tap("cli.title")
+		guide := labelText(c.page.content)
+		require.Contains(t, guide, "networks/"+pending.ID+"/pki/node.csr")
+		require.Contains(t, guide, "authorities/Office-2/ca.key")
+		require.Contains(t, guide, "--approved-key "+pending.RequestFingerprint())
+		c.popPages(c.page.parent)
+		signWithPasswords(t, c, "secret")
+		tap("ca.exportLocal")
+		test.Tap(button(t, c.window.Canvas().Overlays().Top(), c.T("action.cancel")))
+		require.Nil(t, c.cancel)
+		c.popPages(home)
+		tapRow(t, c.page.content, pending.Name)
+		tap("template.update")
+		test.Tap(button(t, c.page.content, "default"))
+		submitPage(t, c)
+		tap("action.copy")
+		require.Contains(t, c.app.Clipboard().Content(), "vpn")
+		saved, err := (issuer.Store{Dir: c.store.Dir}).Load()
+		require.NoError(t, err)
+		require.Len(t, saved.History, 1)
+		history := saved.History[0]
+		require.Contains(t, string(history.Config), "netstack")
+		require.Equal(t, "relay: true\n", string(saved.CAs[history.ClusterID].DefaultConfig()))
+		archive, err := backup.Export(t.Context(), c.store.Dir)
+		require.NoError(t, err)
+		dst := issuer.Store{Dir: t.TempDir()}
+		_, err = backup.Import(t.Context(), dst.Dir, archive)
+		require.NoError(t, err)
+		imported, err := dst.Load()
+		require.NoError(t, err)
+		require.True(t, saved.CAs[history.ClusterID].SameSettings(imported.CAs[history.ClusterID]))
+		requests, err := c.store.LoadRequests(t.Context())
+		require.NoError(t, err)
+		require.ElementsMatch(t, []profile.Record{alias, pending}, requests)
+	})
+}
+
+func TestNetworkTemplateRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		root, ca, err := demo.NewIssuers()
+		require.NoError(t, err)
+		opts, err := demo.NodeOptionsWithIssuers(root, ca, demo.NewHost(2))
+		require.NoError(t, err)
+		store := issuer.Store{Dir: c.store.Dir}
+		v, err := store.Update(func(v *issuer.Vault) error { return v.Import(issuer.Authority{Chain: ca.Chain}) })
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, opts[0].Auth, "interface: {mode: netstack}"), nil)
+		require.NoError(t, err)
+		rec.Group, rec.Profile.Overrides.Relay = "Office", new(true)
+		require.NoError(t, c.store.Save(&rec))
+		c.records = []profile.Record{rec}
+		c.selectNetwork(rec.ID)
+		c.nodeConfig(rec)
+		test.Tap(button(t, c.page.content, c.T("template.title")))
+		synctest.Wait()
+		test.Tap(button(t, c.page.content, c.T("template.saveAs", v.CAs[rec.Info.Cluster].Name)))
+		controls[*formEntry](c.page.content)[0].SetText("Branch")
+		submitPage(t, c)
+		v, err = store.Load()
+		require.NoError(t, err)
+		want, err := rec.Deployment().ExportTemplate(nil)
+		require.NoError(t, err)
+		require.Equal(t, want, v.CAs[rec.Info.Cluster].Templates["Branch"])
+		test.Tap(button(t, c.page.content, "default"))
+		synctest.Wait()
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, service.ModeVPN, saved[0].Info.Mode)
+		require.True(t, saved[0].Settings().Relay)
+		require.Equal(t, rec.Group, saved[0].Group)
+		require.Equal(t, rec.Profile.Key, saved[0].Profile.Key)
+	})
+}
+
+func TestOfflineCARequestImport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		c.signingView.manage = true
+		c.openSigning()
+		synctest.Wait()
+		home := c.page
+		test.Tap(button(t, c.page.content, c.T("ca.request")))
+		fields := controls[*formEntry](c.page.content)
+		fields[0].SetText("Branch")
+		fields[1].SetText("request password")
+		fields[2].SetText("request password")
+		submitPage(t, c)
+		test.Tap(button(t, c.page.content, c.T("request.copy")))
+		csr, err := pki.ParseCSR([]byte(c.app.Clipboard().Content()))
+		require.NoError(t, err)
+		root, _, err := demo.NewIssuers()
+		require.NoError(t, err)
+		now := time.Now()
+		leaf, err := root.IssueCA(csr, pki.CAProfile{Subject: pkix.Name{CommonName: "Identity"}, NotBefore: now, NotAfter: now.Add(time.Hour)}, sha256.Sum256(csr.RawSubjectPublicKeyInfo))
+		require.NoError(t, err)
+		pasteInput(t, c, "request.import", pki.EncodeCertificatesPEM(root.Chain))
+		dismissInputError(t, c, "import.failed", c.T("error.keyMismatch"))
+		c.popPages(home)
+		pasteInput(t, c, "ca.import", pki.EncodeCertificatesPEM(pki.IssuedChain(leaf, root.Chain)))
+		signWithPasswords(t, c, "request password")
+		v, err := (issuer.Store{Dir: c.store.Dir}).Load()
+		require.NoError(t, err)
+		require.Empty(t, v.Pending)
+		ca := v.CAs[issuer.Fingerprint(leaf)]
+		require.Equal(t, issuer.Identity, ca.Role)
+		_, err = ca.Unlock("request password")
+		require.NoError(t, err)
+	})
+}
+
+func TestNetworkCLIGuide(t *testing.T) {
+	const name = "Office's [North] $team"
+	require.Equal(t, "'Office'\\''s [North] $team'", shellQuote(name, false))
+	require.Equal(t, "'Office''s [North] $team'", shellQuote(name, true))
+	require.Equal(t, "'Office’’s'", shellQuote("Office’s", true))
+
+	synctest.Test(t, func(t *testing.T) {
+		c := editingClient(t)
+		c.store.Dir = t.TempDir()
+		_, ca, err := demo.NewIssuers()
+		require.NoError(t, err)
+		const pin = "authorities/" + name + "/ca.pem"
+		require.NoError(t, workspace.Restore(c.store.Dir, workspace.Files{
+			pin:                        pki.EncodeCertificatesPEM(ca.Chain),
+			"authorities/Other/ca.pem": []byte("damaged"),
+		}))
+		rec := c.records[0]
+		rec.Info.Cluster = issuer.Fingerprint(ca.Chain[0])
+		c.networkCLI(rec)
+		synctest.Wait()
+		guide := labelText(c.page.content)
+		require.Contains(t, guide, "--cluster-ca "+cliArg(pin))
+		require.Contains(t, guide, "waysplice run --check -c "+cliArg("networks/"+rec.ID+"/node.yml"))
 	})
 }

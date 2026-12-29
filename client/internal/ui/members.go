@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
-	"gopkg.d7z.net/waysplice/pki"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -100,7 +99,6 @@ func (s *signing) members(cluster issuer.Authority, list *fyne.Container) fyne.C
 	}
 	if len(records) == 0 {
 		list.Add(bodyText(s.T("ca.emptyMembers")))
-		list.Add(action(s.T("ca.template"), theme.SettingsIcon(), func() { s.template(cluster, pki.Identity{}, cluster.Config, nil) }))
 		return list
 	}
 	search := entryWithText(s.signingView.search)
@@ -266,6 +264,9 @@ func (s *signing) recordBody(r issuer.Record, inline bool) fyne.CanvasObject {
 		}
 		body.Add(reissue)
 	}
+	if r.Grant != nil {
+		body.Add(action(s.T("template.update"), theme.DocumentCreateIcon(), func() { s.updateDeployment(r) }))
+	}
 	s.recordActions(body, r)
 	if r.Previous != "" {
 		older := container.NewVBox()
@@ -286,7 +287,7 @@ func (s *signing) archivedRecord(r issuer.Record) {
 }
 
 func (s *signing) recordActions(body *fyne.Container, r issuer.Record) {
-	body.Add(action(s.T("ca.deliver"), theme.DocumentSaveIcon(), func() { s.openPage(s.T("ca.deliver"), s.delivery(r), false) }))
+	body.Add(action(s.T("ca.deliver"), theme.DocumentSaveIcon(), func() { s.withRequests(func() { s.openPage(s.T("ca.deliver"), s.delivery(r, ""), false) }) }))
 	if len(r.Config) > 0 {
 		body.Add(action(s.T("ca.deployment"), theme.SettingsIcon(), func() { s.openPage(s.T("ca.deployment"), s.deployment(r), false) }))
 	}

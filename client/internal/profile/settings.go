@@ -115,7 +115,7 @@ func (r Record) Firewall() firewall.Config {
 // Edited compares persisted choices, including overrides that are currently inactive.
 func (r Record) Edited(next Record) bool {
 	a, b := r.Profile, next.Profile
-	return r.Name != next.Name || !r.DNS.equal(next.DNS) ||
+	return r.Name != next.Name || r.Group != next.Group || !r.DNS.equal(next.DNS) ||
 		!bytes.Equal(a.Config, b.Config) || !SameChains(a, b) ||
 		!sets.Equal(a.Overrides.DenyPeers, b.Overrides.DenyPeers) ||
 		!sets.Equal(a.Overrides.DenyCertificates, b.Overrides.DenyCertificates) ||
@@ -373,13 +373,18 @@ func (r *Record) inspect(ctx context.Context, inheritForwards bool) error {
 func (r Record) ValidateAnnouncements() error {
 	info := r.Info
 	a := r.Settings().Announcements
+	allowsRoute := info.Member.AllowsRoute
+	allowsVIP := func(ip netip.Addr) bool { return slices.Contains(info.Member.AnycastIPs, ip) }
+	if plan := info.TemplateCluster; plan != nil {
+		allowsRoute, allowsVIP = plan.AllowsRoute, plan.ValidAnycast
+	}
 	for _, p := range a.Prefixes {
-		if !info.Member.AllowsRoute(p) {
+		if !allowsRoute(p) {
 			return i18n.Problem{Code: "announce.denied", Value: p.String()}
 		}
 	}
 	for _, ip := range a.AnycastIPs {
-		if !slices.Contains(info.Member.AnycastIPs, ip) {
+		if !allowsVIP(ip) {
 			return i18n.Problem{Code: "announce.denied", Value: ip.String()}
 		}
 	}

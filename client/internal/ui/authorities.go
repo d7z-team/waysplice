@@ -3,6 +3,8 @@ package ui
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -36,17 +39,32 @@ func (s *signing) authorities() fyne.CanvasObject {
 	create := action(s.T("ca.newRoot"), theme.ContentAddIcon(), func() { s.createCA(issuer.Authority{}, issuer.Root) })
 	imp := action(s.T("ca.import"), theme.FolderOpenIcon(), s.importAuthority)
 	body := container.NewVBox(container.New(&actionLayout{equal: true}, create, imp))
-	if len(s.CAs) == 0 {
+	body.Add(action(s.T("ca.request"), theme.DocumentCreateIcon(), s.requestCA))
+	for _, key := range slices.Sorted(maps.Keys(s.Pending)) {
+		p := s.Pending[key]
+		newRowButton(p.CSR.Subject.CommonName, theme.DocumentCreateIcon(), func() { s.pendingCA(p) }).addSummaryTo(body, s.T("request.pending"))
+	}
+	if len(s.CAs) == 0 && len(s.Pending) == 0 {
 		create.Importance = widget.HighImportance
 		body.Add(bodyText(s.T("ca.empty")))
 		body.Add(action(s.T("ca.restore"), theme.FolderOpenIcon(), s.openBackup))
 	}
+	var branch func(*fyne.Container, string, int)
+	branch = func(rows *fyne.Container, key string, depth int) {
+		a := s.CAs[key]
+		row := container.NewVBox()
+		s.caRow(row, a)
+		if depth > 0 {
+			rows.Add(widget.NewSeparator())
+		}
+		rows.Add(container.New(layout.NewCustomPaddedLayout(0, 0, dp(float32(min(depth, 5))*16), 0), row))
+		for _, child := range s.children[key] {
+			branch(rows, child, depth+1)
+		}
+	}
 	for _, id := range s.children[""] {
 		rows := container.NewVBox()
-		s.caRow(rows, s.CAs[id])
-		for _, child := range s.children[id] {
-			s.caRow(rows, s.CAs[child])
-		}
+		branch(rows, id, 0)
 		body.Add(card(panel, rows))
 	}
 	return body
@@ -62,7 +80,7 @@ func (s *signing) caRow(rows *fyne.Container, a issuer.Authority) {
 	case issuer.Cluster:
 		icon = theme.GridIcon()
 	}
-	newRowButton(s.caLabel(a, false), icon, func() { s.authority(a) }).addSummaryTo(rows, s.caStatus(a))
+	newRowButton(s.caLabel(a, false), icon, func() { s.authority(a) }).addSummaryTo(rows, s.caStatus(a)+" · "+a.Expires().Local().Format(time.DateOnly))
 }
 
 func (s *signing) authority(a issuer.Authority) {
@@ -161,7 +179,7 @@ func (s *signing) authorityBody(a issuer.Authority) fyne.CanvasObject {
 	s.addChildCAs(body, a, canSign)
 	if a.ClusterID == "" {
 		if canSign {
-			sign := action(s.T("ca.nodeOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signIdentity) })
+			sign := action(s.T("ca.nodeOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signIdentity, "") })
 			if a.Role == issuer.Identity {
 				sign.Importance = widget.HighImportance
 			}
@@ -186,6 +204,9 @@ func (s *signing) authorityBody(a issuer.Authority) fyne.CanvasObject {
 		body.Add(action(s.T("ca.addKey"), theme.FolderOpenIcon(), func() { s.importCAForm(a) }))
 	}
 	tools := container.NewVBox()
+	if !s.mobile {
+		tools.Add(s.cliButton(func() { s.caCLI(a) }))
+	}
 	newRowButton(s.T("ca.certificates"), theme.DocumentIcon(), func() { s.certificateDetails(issuer.Inspection{CA: a.Chain}) }).addSummaryTo(tools, a.Chain[0].Subject.CommonName)
 	tools.Add(action(s.T("ca.chain"), theme.DocumentSaveIcon(), func() { s.saveFile(workspace.PortableName(a.Name)+".pem", pki.EncodeCertificatesPEM(a.Chain), false) }))
 	if len(a.Key) > 0 {

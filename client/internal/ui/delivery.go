@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
@@ -13,7 +15,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func (s *signing) delivery(r issuer.Record) *fyne.Container {
+func (s *signing) delivery(r issuer.Record, requestID string) *fyne.Container {
 	item := r.Inspection(s.Vault)
 	body := container.NewVBox(wrappedHeading(r.Name))
 	if r.Grant != nil {
@@ -24,8 +26,17 @@ func (s *signing) delivery(r issuer.Record) *fyne.Container {
 		name := workspace.PortableName(r.Name)
 		signed := item.Profile()
 		replacement := service.Profile{Node: signed.Node, Grant: signed.Grant}
-		if local := s.localRecipient(r, signed); local != nil {
-			if len(local.CSR) > 0 {
+		if local := s.localRecipient(r, signed, requestID); local != nil {
+			if s.signingOnly {
+				body.Add(action(s.T("ca.exportLocal"), theme.DocumentSaveIcon(), func() {
+					readInput(s.client, "import.failed", func() (profile.Record, error) {
+						return profile.ImportProfile(context.Background(), signed, local)
+					}, func(rec profile.Record) error {
+						s.exportProfile(rec, false)
+						return nil
+					})
+				}))
+			} else if len(local.CSR) > 0 {
 				enroll := action(s.T("ca.importLocal"), theme.LoginIcon(), func() { s.previewImport(signed, local, false) })
 				enroll.Importance = widget.HighImportance
 				body.Add(enroll)
@@ -53,15 +64,8 @@ func (s *signing) delivery(r issuer.Record) *fyne.Container {
 			body.Add(heading("root.pem"))
 			body.Add(s.copyAndExport(s.T("action.copy"), s.T("action.save"), "root.pem", func() string { return string(pki.EncodeCertificatesPEM(root.Chain)) }))
 			body.Add(s.fingerprint(s.T("identity.root"), root.ID()))
-		} else {
-			cluster := s.CAs[r.ClusterID]
-			body.Add(s.publicYAML(s.T("ca.template"), "node", func() ([]byte, error) {
-				p := service.Profile{Config: cluster.Config}
-				if _, err := service.InspectTemplate(&p, cluster.Plan(), r.Member); err != nil {
-					return nil, err
-				}
-				return p.ExportTemplate(nil)
-			}))
+		} else if len(r.Config) > 0 {
+			body.Add(s.publicYAML("node.yml", "node", func() ([]byte, error) { return r.Config, nil }))
 		}
 	}
 	return body
@@ -84,7 +88,7 @@ func (c *client) localResults(pending profile.Record) {
 	})
 }
 
-func (s *signing) localRecipient(r issuer.Record, signed service.Profile) *profile.Record {
+func (s *signing) localRecipient(r issuer.Record, signed service.Profile, requestID string) *profile.Record {
 	if s.Latest(r).ID() != r.ID() {
 		return nil
 	}
@@ -92,7 +96,7 @@ func (s *signing) localRecipient(r issuer.Record, signed service.Profile) *profi
 	for i := range s.records {
 		local := &s.records[i]
 		if len(local.CSR) > 0 {
-			if local.RequestFingerprint() == fingerprint {
+			if (requestID == "" || local.ID == requestID) && local.RequestFingerprint() == fingerprint {
 				return local
 			}
 			continue

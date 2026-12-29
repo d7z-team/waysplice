@@ -39,6 +39,7 @@ type navigation struct {
 	drawer                     *networkDrawer
 	cancelExpiry               context.CancelFunc
 	updateCurrent              func(profile.Record)
+	rebuildDesk                func()
 }
 
 func (c *client) bindNetworkActions(busy *widget.Activity, actions ...fyne.Disableable) {
@@ -85,26 +86,7 @@ func (c *client) newNavigation(busy *widget.Activity) *navigation {
 	top := container.NewVBox(pad(8, 4, container.NewBorder(nil, nil, c.brand(32), nil, centerY(brand))),
 		container.NewBorder(nil, nil, nil, add, centerY(title)))
 
-	rows := make([]fyne.CanvasObject, 0, len(c.records)+1)
-	var pending []fyne.CanvasObject
-	for _, rec := range c.records {
-		entry := n.networkRow(rec)
-		if rec.ID == c.viewingID {
-			entry.bg = selected
-			n.current = entry
-		}
-		if len(rec.CSR) != 0 {
-			pending = append(pending, entry)
-		} else {
-			rows = append(rows, entry)
-		}
-	}
-	if len(pending) > 0 {
-		rows = append(rows, pad(0, 4, bodyText(c.T("request.pending"))))
-		rows = append(rows, pending...)
-	}
-	n.list = container.NewVScroll(container.NewVBox(rows...))
-	n.list.SetMinSize(fyne.NewSize(0, dp(56)))
+	list := n.networkList()
 	settings := newRowButton(c.T("preferences.title"), theme.SettingsIcon(), func() {
 		n.dismiss()
 		if c.page == nil || c.page.refreshPreferences == nil {
@@ -121,7 +103,7 @@ func (c *client) newNavigation(busy *widget.Activity) *navigation {
 	n.signing = newThemedCard(panel, 18, 0, 0, sign)
 	footer := container.NewVBox(widget.NewSeparator(), n.signing, n.settings)
 	// Let very short windows scroll the entire sidebar when the fixed parts no longer fit.
-	body := container.NewVScroll(container.NewBorder(top, footer, nil, nil, n.list))
+	body := container.NewVScroll(container.NewBorder(top, footer, nil, nil, list))
 	n.sidebar = newThemedCard(panel, 0, 12, 12, body)
 	return n
 }
@@ -139,6 +121,7 @@ func (n *navigation) networkRow(rec profile.Record) *themedCard {
 	lines := container.New(layout.NewCustomPaddedVBoxLayout(0), name)
 	if len(rec.CSR) != 0 {
 		row.Icon = theme.DocumentCreateIcon()
+		lines.Add(bodyText(c.T("request.pending")))
 	} else {
 		modeLabel, statusLabel := bodyText(""), bodyText("")
 		modeLabel.SizeName, statusLabel.SizeName = theme.SizeNameCaptionText, theme.SizeNameCaptionText
@@ -222,8 +205,14 @@ func (n *navigation) selectSection(active *themedCard) {
 	}
 	if active == nil {
 		active = n.current
+		if n.client.signingOnly && n.client.signingView.manage {
+			active = n.signing
+		}
 	}
 	for _, item := range []*themedCard{n.current, n.signing, n.settings} {
+		if item == nil {
+			continue
+		}
 		item.bg = panel
 		if item == active {
 			item.bg = selected
@@ -233,6 +222,9 @@ func (n *navigation) selectSection(active *themedCard) {
 }
 
 func (n *navigation) revealCurrent() {
+	if n.list == nil || n.current == nil {
+		return
+	}
 	n.list.Refresh()
 	top, height := n.current.Position().Y, n.current.Size().Height
 	visible := n.list.Size().Height
@@ -242,6 +234,9 @@ func (n *navigation) revealCurrent() {
 }
 
 func (n *navigation) fitAdd(width float32) {
+	if n.add == nil {
+		return
+	}
 	label := n.add.title
 	if width < n.headerWidth {
 		label = ""
@@ -302,7 +297,7 @@ func (n *navigation) open() {
 	d.restoreKeys = bindDismiss(cv, n.dismiss)
 	n.client.notify()
 	n.revealCurrent()
-	if !n.client.mobile {
+	if !n.client.mobile && n.add != nil {
 		cv.Focus(n.add)
 	}
 	if !animationsEnabled() {

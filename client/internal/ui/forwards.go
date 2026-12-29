@@ -2,6 +2,7 @@ package ui
 
 import (
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -83,12 +84,21 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 	proto.Required, proto.Horizontal = true, true
 	proto.SetSelected(strings.ToUpper(rule.Protocol))
 	source, dest := bodyText(""), bodyText("")
-	meshIPs := []string{rec.Info.Member.IPv4.String(), rec.Info.Member.IPv6.String()}
+	var meshIPs []string
+	if rec.Info.Member.IPv4.IsValid() {
+		meshIPs = []string{rec.Info.Member.IPv4.String(), rec.Info.Member.IPv6.String()}
+	} else if ap, err := netip.ParseAddrPort(rule.Listen); err == nil && rule.Direction == service.ForwardMeshToHost && !slices.Contains(rec.Info.AnycastIPs, ap.Addr()) {
+		meshIPs = append(meshIPs, ap.Addr().String())
+	}
 	for _, vip := range rec.Info.AnycastIPs {
 		meshIPs = append(meshIPs, vip.String())
 	}
 	dual := c.T("forward.dual")
-	meshIPs = append(meshIPs, dual)
+	if rec.Info.Member.IPv4.IsValid() {
+		meshIPs = append(meshIPs, dual)
+	} else {
+		meshIPs = append([]string{dual}, meshIPs...)
+	}
 	mesh := widget.NewSelect(meshIPs, nil)
 	mesh.OnChanged = func(value string) {
 		if direction.SelectedIndex() == 1 && value == dual {

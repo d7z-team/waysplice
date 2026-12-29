@@ -103,6 +103,9 @@ func (s *signing) commit(keep *page, change func(*issuer.Vault) error, done func
 				view.title.SetText(s.caLabel(a, false))
 			}
 			s.popPages(keep)
+			if keep == e {
+				e.scroll.Show()
+			}
 			for view := keep; view != nil; view = view.parent {
 				if view.refreshSigning != nil {
 					view.refreshSigning()
@@ -161,6 +164,10 @@ func (s *signing) caStatus(a issuer.Authority) string {
 	}
 	if len(a.Key) == 0 {
 		status += " · " + s.T("ca.public")
+	} else if a.CanSign(now) {
+		status += " · " + s.T("ca.ready")
+	} else {
+		status += " · " + s.T("ca.encrypted")
 	}
 	return status
 }
@@ -185,17 +192,25 @@ func (s *signing) browse(title string, build func() fyne.CanvasObject, actions .
 	return e
 }
 
+func (s *signing) inspectInput() {
+	prompt := inputPrompt{title: s.T("ca.inspect"), failure: "ca.inspectFailed"}
+	chooseInput(s.client, prompt, issuer.Inspect, func(item issuer.Inspection) error { s.inspect(item); return nil })
+}
+
+func (s *signing) backup() {
+	s.confirm(s.T("ca.backupWarning"), s.T("ca.backup"), func() { s.prepareExport("waysplice-ca.zip", true, s.Backup) })
+}
+
 func (s *signing) home() {
+	if s.signingOnly {
+		s.signingDesk()
+		return
+	}
 	var more *rowButton
 	more = newRowButton(s.T("ca.tools"), theme.MoreVerticalIcon(), func() {
-		items := []*fyne.MenuItem{fyne.NewMenuItemWithIcon(s.T("ca.inspect"), theme.SearchIcon(), func() {
-			prompt := inputPrompt{title: s.T("ca.inspect"), failure: "ca.inspectFailed"}
-			chooseInput(s.client, prompt, issuer.Inspect, func(item issuer.Inspection) error { s.inspect(item); return nil })
-		})}
-		if len(s.CAs) > 0 {
-			items = append(items, fyne.NewMenuItemWithIcon(s.T("ca.backup"), theme.DocumentSaveIcon(), func() {
-				s.confirm(s.T("ca.backupWarning"), s.T("ca.backup"), func() { s.prepareExport("waysplice-ca.zip", true, s.Backup) })
-			}))
+		items := []*fyne.MenuItem{fyne.NewMenuItemWithIcon(s.T("ca.inspect"), theme.SearchIcon(), s.inspectInput)}
+		if len(s.CAs)+len(s.Pending) > 0 {
+			items = append(items, fyne.NewMenuItemWithIcon(s.T("ca.backup"), theme.DocumentSaveIcon(), s.backup))
 		}
 		items = append(items, fyne.NewMenuItemWithIcon(s.T("ca.restore"), theme.FolderOpenIcon(), s.openBackup))
 		s.showMenu(more, items, false)
@@ -234,4 +249,68 @@ func (s *signing) openBackup() {
 		defer clear(data)
 		return issuer.ReadBackup(data)
 	}, s.restore)
+}
+
+// The signing desk owns the base page. Nested editors use the same page stack
+// and discard checks as the network client.
+func (s *signing) signingDesk() {
+	c := s.client
+	n := &navigation{client: c, dock: container.NewStack(), rebuildDesk: s.signingDesk}
+	c.nav = n
+	c.subscribers = nil
+	n.menu = newRowButton(c.T("ca.tools"), theme.MenuIcon(), n.open)
+	title := wrappedHeading("")
+	label, feedback := newFeedback()
+	view := container.NewStack()
+	scroll := container.NewVScroll(view)
+	header := container.NewBorder(nil, nil, n.menu, centerY(label), centerY(title))
+	base := container.NewBorder(header, nil, nil, nil, scroll)
+	s.root = &page{c: c, content: base, title: title, scroll: scroll, feedback: feedback, onClose: func() {}}
+	c.page = s.root
+	c.main = container.NewStack(base)
+	link := func(key string, icon fyne.Resource, open func()) *themedCard {
+		row := newRowButton(c.T(key), icon, func() {
+			n.dismiss()
+			if c.nav == n {
+				c.leave(s.root, func() {
+					if c.nav == n {
+						open()
+					}
+				})
+			}
+		})
+		row.dismiss = n.dismiss
+		return newThemedCard(panel, 16, 2, 2, c.compactRow(row, container.NewVBox(bodyText(row.title))))
+	}
+	section := func(manage bool) func() {
+		return func() { s.signingView.manage = manage; s.root.refreshSigning(); scroll.ScrollToTop() }
+	}
+	n.current = link("ca.clusters", theme.GridIcon(), section(false))
+	n.signing = link("ca.manage", theme.DocumentIcon(), section(true))
+	n.settings = link("preferences.title", theme.SettingsIcon(), c.applicationSettings)
+	backup := link("ca.backup", theme.DocumentSaveIcon(), s.backup)
+	menu := container.NewVBox(pad(8, 4, container.NewBorder(nil, nil, c.brand(32), nil, centerY(heading("Waysplice")))),
+		bodyText(c.T("mode.signing")), widget.NewSeparator(), n.current, n.signing, widget.NewSeparator(),
+		link("ca.inspect", theme.SearchIcon(), s.inspectInput), backup, link("ca.restore", theme.FolderOpenIcon(), s.openBackup), widget.NewSeparator(), n.settings)
+	n.sidebar = newThemedCard(panel, 0, 12, 12, container.NewVScroll(menu))
+	s.root.refreshSigning = func() {
+		if len(s.CAs)+len(s.Pending) == 0 {
+			backup.Hide()
+		} else {
+			backup.Show()
+		}
+		if s.signingView.manage {
+			title.SetText(c.T("ca.manage"))
+			view.Objects = []fyne.CanvasObject{s.authorities()}
+			n.selectSection(n.signing)
+		} else {
+			title.SetText(c.T("ca.clusters"))
+			view.Objects = []fyne.CanvasObject{s.clusters()}
+			n.selectSection(n.current)
+		}
+		view.Refresh()
+		scroll.Refresh()
+	}
+	s.root.refreshSigning()
+	c.setHomeContent(container.New(n, n.dock, pad(14, 12, c.main)))
 }

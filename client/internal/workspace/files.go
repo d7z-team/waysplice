@@ -123,6 +123,10 @@ func (files Files) Add(dir string, sub Files) {
 	}
 }
 
+func templateFile(name string) bool {
+	return path.Base(path.Dir(name)) == "templates" && path.Ext(name) == ".yml"
+}
+
 func Read(dir string) (Files, error) {
 	files := Files{}
 	total := 0
@@ -158,7 +162,7 @@ func Read(dir string) (Files, error) {
 		if err != nil {
 			return err
 		}
-		if len(data) == 0 {
+		if len(data) == 0 && !templateFile(filepath.ToSlash(rel)) {
 			return fmt.Errorf("empty file: %s", file)
 		}
 		total += len(data)

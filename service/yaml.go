@@ -6,15 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
-	"slices"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/policyyaml"
-	"gopkg.d7z.net/waysplice/pki"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -274,41 +271,4 @@ func (p Profile) ExportTemplate(replace *DenyList) ([]byte, error) {
 		}
 	}
 	return c.marshalConfig(&p, credentialSources{})
-}
-
-// RestrictTemplate proposes a deployment for a narrower grant. The caller
-// reviews the removed addresses and bindings before accepting the new YAML.
-func RestrictTemplate(config []byte, member pki.Identity) ([]byte, []string, error) {
-	p := Profile{Config: config}
-	c, err := p.effectiveSettings()
-	if err != nil {
-		return nil, nil, err
-	}
-	var removed []string
-	c.Routes.Advertise = slices.DeleteFunc(c.Routes.Advertise, func(prefix netip.Prefix) bool {
-		if member.AllowsRoute(prefix) {
-			return false
-		}
-		removed = append(removed, prefix.String())
-		return true
-	})
-	var withdrawn []netip.Addr
-	c.AnycastIPs = slices.DeleteFunc(c.AnycastIPs, func(ip netip.Addr) bool {
-		if slices.Contains(member.AnycastIPs, ip) {
-			return false
-		}
-		removed = append(removed, ip.String())
-		withdrawn = append(withdrawn, ip)
-		return true
-	})
-	c.Forwards = slices.DeleteFunc(c.Forwards, func(rule ForwardRule) bool {
-		ap, err := netip.ParseAddrPort(rule.Listen)
-		if err != nil || rule.Direction != ForwardMeshToHost || !slices.Contains(withdrawn, ap.Addr()) {
-			return false
-		}
-		removed = append(removed, rule.Protocol+"://"+rule.Listen+" → "+rule.Target)
-		return true
-	})
-	data, err := c.marshalConfig(&p, credentialSources{})
-	return data, removed, err
 }

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"cmp"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
@@ -17,27 +18,54 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func (s *signing) template(a issuer.Authority, member pki.Identity, config []byte, apply func([]byte)) {
+type deploymentTarget struct {
+	member pki.Identity
+	apply  func(profile.Record) error
+}
+
+func (s *signing) editTemplate(a issuer.Authority, name string, config []byte, target *deploymentTarget) {
 	cluster := a.Plan()
 	title := s.T("ca.override")
-	if apply == nil {
-		member = a.TemplateMember(cluster)
-		title = s.T("ca.template")
-	}
 	body := container.NewVBox()
+	var input *formEntry
+	if target == nil {
+		title = name
+		if name == "" {
+			title = s.T("template.new")
+			input = newFormEntry()
+			input.SetPlaceHolder(s.T("template.name"))
+			body.Add(input)
+		}
+		scope := a.Scope()
+		body.Add(bodyText(s.T("ca.routeScope") + " · " + cmp.Or(addressLines(scope.RoutedPrefixes), s.T("label.none"))))
+		body.Add(bodyText(s.T("ca.pools") + " · " + cmp.Or(addressLines(scope.AnycastPools), s.T("label.none"))))
+	}
+	sections := container.NewVBox()
+	body.Add(sections)
 	e := s.edit(title, body)
 	draft := profile.Record{Profile: service.Profile{Config: config}}
-	e.dirty = func() bool { return !bytes.Equal(config, draft.Profile.Config) }
-	var refresh func()
+	e.dirty = func() bool { return input != nil && input.Text != "" || !bytes.Equal(config, draft.Profile.Config) }
+	export := s.copyAndExport(s.T("export.copy"), s.T("export.title"), cmp.Or(name, "node")+".yml", func() string {
+		return string(draft.Profile.Config)
+	})
 	load := func(raw []byte) error {
 		p := service.Profile{Config: raw}
-		info, err := service.InspectTemplate(&p, cluster, member)
+		var info service.ProfileInfo
+		var err error
+		if target == nil {
+			info, err = service.InspectClusterTemplate(raw, cluster)
+		} else {
+			info, err = service.InspectTemplate(&p, cluster, target.member)
+		}
 		if err != nil {
 			return err
 		}
-		draft.Profile, draft.Base = p, info
-		draft = draft.Imported()
-		refresh()
+		draft = profile.Record{Profile: p, Base: info}.Imported()
+		sections.Objects = s.templateSections(draft)
+		sections.Refresh()
+		e.message.Hide()
+		e.submit.Enable()
+		export.Show()
 		return nil
 	}
 	e.saveTemplate = func(next profile.Record) error {
@@ -47,73 +75,89 @@ func (s *signing) template(a issuer.Authority, member pki.Identity, config []byt
 		}
 		return load(data)
 	}
-	refresh = func() {
-		e.message.Hide()
-		e.submit.Enable()
-		body.RemoveAll()
-		if draft.Info.Mode != "" {
-			mode := "VPN"
-			if draft.Info.Mode == service.ModeForward {
-				mode = s.T("network.forward")
+	body.Add(action(s.T("ca.yml"), theme.DocumentCreateIcon(), func() {
+		s.editNodeYAML(draft.Profile.Config, func(raw []byte) error {
+			if err := load(raw); err != nil {
+				return err
 			}
-			body.Add(newRowButton(s.T("settings.title"), theme.SettingsIcon(), func() { s.connectionSettings(draft) }).withLabel(bodyText(mode)))
-			body.Add(s.pathActions(draft))
-			body.Add(action(s.T("deny.title"), theme.AccountIcon(), func() { s.denyPeers(draft, waysplice.PeerID{}) }))
-			body.Add(action(s.T("deny.certificates"), theme.CancelIcon(), func() { s.denyCertificates(draft) }))
-			body.Add(action(s.T("advanced.title"), theme.SettingsIcon(), func() { s.advanced(draft) }))
-			body.Add(action(s.T("network.routes"), theme.ListIcon(), func() { s.routes(draft, s.T("network.routes")) }))
-			body.Add(action(s.T("network.firewall"), theme.SettingsIcon(), func() { s.firewall(draft) }))
-		}
-		body.Add(action(s.T("ca.yml"), theme.DocumentCreateIcon(), func() {
-			s.editNodeYAML(draft.Profile.Config, func(raw []byte) error {
-				if err := load(raw); err != nil {
-					return err
-				}
-				s.popPages(e)
-				return nil
-			})
-		}))
-		body.Add(action(s.T("ca.importYAML"), theme.FolderOpenIcon(), func() { s.readFile(limits.Profile, load) }))
-		body.Add(s.copyAndExport(s.T("export.copy"), s.T("export.title"), "node.yml", func() string { return string(draft.Profile.Config) }))
-	}
+			s.popPages(e)
+			return nil
+		})
+	}))
+	body.Add(action(s.T("ca.importYAML"), theme.FolderOpenIcon(), func() { s.readFile(limits.Profile, load) }))
+	body.Add(export)
 	if err := load(config); err != nil {
-		refresh()
 		e.fail(s.Explain(err))
 		e.submit.Disable()
-		if data, removed, err := service.RestrictTemplate(config, member); err == nil && len(removed) > 0 {
-			fix := action(s.T("ca.adjust"), theme.DocumentCreateIcon(), func() {
-				s.confirm(s.T("ca.withdraw")+"\n"+strings.Join(removed, "\n"), s.T("ca.adjust"), func() {
-					if err := load(data); err != nil {
-						e.fail(s.Explain(err))
-					}
+		export.Hide()
+		if target != nil {
+			sections.Add(bodyText(s.T("identity.prefixes") + " · " + cmp.Or(addressLines(target.member.RoutedPrefixes), s.T("label.none"))))
+			sections.Add(bodyText(s.T("identity.allowedVIP") + " · " + cmp.Or(addressLines(target.member.AnycastIPs), s.T("label.none"))))
+			if data, removed, err := service.RestrictTemplate(config, target.member); err == nil && len(removed) > 0 {
+				fix := action(s.T("ca.adjust"), theme.DocumentCreateIcon(), func() {
+					s.confirm(s.T("ca.withdraw")+"\n"+strings.Join(removed, "\n"), s.T("ca.adjust"), func() {
+						if err := load(data); err != nil {
+							e.fail(s.Explain(err))
+						}
+					})
 				})
-			})
-			body.Add(fix)
+				sections.Add(fix)
+			}
 		}
 	}
 	e.submit.SetText(s.T("action.save"))
 	e.submit.OnTapped = func() {
-		data := draft.Profile.Config
-		if apply != nil {
-			apply(data)
-			s.popPages(e.parent)
+		if target != nil {
+			if err := target.apply(draft); err != nil {
+				e.fail(s.Explain(err))
+			}
 			return
 		}
-		s.editCA(a, e.parent, func(next *issuer.Authority) error { return next.SetTemplate(data) })
+		key := name
+		if input != nil {
+			key = strings.TrimSpace(input.Text)
+			if _, ok := a.Templates[key]; ok {
+				e.fail(s.T("error.duplicate"))
+				return
+			}
+			if key == "" {
+				e.fail(s.T("error.name"))
+				return
+			}
+		}
+		s.editCA(a, e.parent, func(next *issuer.Authority) error { return next.SetTemplate(key, draft.Profile.Config) })
+	}
+}
+
+func (s *signing) templateSections(draft profile.Record) []fyne.CanvasObject {
+	mode := "VPN"
+	if draft.Info.Mode == service.ModeForward {
+		mode = s.T("network.forward")
+	}
+	settings := newRowButton(s.T("settings.title"), theme.SettingsIcon(), func() { s.connectionSettings(draft) })
+	return []fyne.CanvasObject{
+		settings.withLabel(bodyText(mode)),
+		s.pathActions(draft),
+		action(s.T("deny.title"), theme.AccountIcon(), func() { s.denyPeers(draft, waysplice.PeerID{}) }),
+		action(s.T("deny.certificates"), theme.CancelIcon(), func() { s.denyCertificates(draft) }),
+		action(s.T("advanced.title"), theme.SettingsIcon(), func() { s.advanced(draft) }),
+		action(s.T("network.routes"), theme.ListIcon(), func() { s.routes(draft, s.T("network.routes")) }),
+		action(s.T("network.firewall"), theme.SettingsIcon(), func() { s.firewall(draft) }),
 	}
 }
 
 func (s *signing) deployment(r issuer.Record) *fyne.Container {
-	body := container.NewVBox()
-	info, err := service.InspectTemplate(&service.Profile{Config: r.Config}, s.CAs[r.ClusterID].Plan(), r.Member)
-	if err == nil {
-		rec := profile.Record{Base: info, Profile: service.Profile{Config: r.Config}}
-		rec = rec.Imported()
-		body.Add(bodyText(s.routeScope(rec)))
-		s.appendDeployment(body, rec)
-	} else {
-		body.Add(bodyText(s.Explain(err)))
+	p := service.Profile{Config: r.Config}
+	info, err := service.InspectTemplate(&p, s.CAs[r.ClusterID].Plan(), r.Member)
+	if err != nil {
+		return container.NewVBox(bodyText(s.Explain(err)), monoText(string(r.Config)))
 	}
-	body.Add(widget.NewAccordion(widget.NewAccordionItem("node.yml", monoText(string(r.Config)))))
+	return s.deploymentDetails(profile.Record{Base: info, Profile: p}.Imported())
+}
+
+func (s *signing) deploymentDetails(rec profile.Record) *fyne.Container {
+	body := container.NewVBox(bodyText(s.routeScope(rec)))
+	s.appendDeployment(body, rec)
+	body.Add(widget.NewAccordion(widget.NewAccordionItem("node.yml", monoText(string(rec.Profile.Config)))))
 	return body
 }

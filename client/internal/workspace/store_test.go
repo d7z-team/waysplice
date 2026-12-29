@@ -45,6 +45,17 @@ func TestRecoverInterruptedPublish(t *testing.T) {
 	require.Equal(t, "local\n", string(data))
 }
 
+func TestRenameEmptyTemplate(t *testing.T) {
+	root := t.TempDir()
+	before := Files{"authorities/Lab/ca.yml": []byte("default_template: old"), "authorities/Lab/templates/old.yml": {}}
+	after := Files{"authorities/Lab/ca.yml": []byte("default_template: new"), "authorities/Lab/templates/new.yml": {}}
+	require.NoError(t, Restore(root, before))
+	require.NoError(t, WithLock(root, func() error { return Commit(root, before, after) }))
+	files, err := Snapshot(root)
+	require.NoError(t, err)
+	require.Equal(t, after, files)
+}
+
 func TestArchivePaths(t *testing.T) {
 	for _, names := range [][]string{
 		{"../node.key"},

@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"image/color"
+	"unicode/utf8"
 
 	"gopkg.d7z.net/waysplice/client/internal/platform"
 
@@ -218,7 +219,9 @@ func bodyText(text string) *widget.Label {
 }
 
 func monoText(text string) *widget.Label {
-	l := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Monospace: true})
+	// Fyne's monospace font lacks the regional CJK glyphs used by file names.
+	ascii := len(text) == utf8.RuneCountInString(text)
+	l := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Monospace: ascii})
 	l.Wrapping = fyne.TextWrapBreak
 	l.Selectable = true
 	return l

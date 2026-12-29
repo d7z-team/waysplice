@@ -104,9 +104,6 @@ func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 		Transit: c.Relay, BytesPerSecond: c.BytesPerSecond,
 		RoutedPrefixes: c.Routes.Advertise, AnycastIPs: c.AnycastIPs, MulticastGroups: c.Multicast.Groups,
 	}
-	if err := c.checkAdvertisements(id); err != nil {
-		return waysplice.Topology{}, err
-	}
 	if !c.Multicast.Enabled && len(c.Multicast.Groups) > 0 {
 		return waysplice.Topology{}, errors.New("multicast.groups requires multicast.enabled")
 	}

@@ -143,7 +143,7 @@ func (c *client) importCertificates(previous profile.Record) {
 	pending := len(previous.CSR) > 0
 	var draft service.Profile
 	if pending {
-		draft.Config = []byte(issuer.DefaultTemplate)
+		draft.Config = []byte(issuer.InitialNodeYAML)
 	} else {
 		draft.Node, draft.Grant = previous.Profile.Node, previous.Profile.Grant
 	}

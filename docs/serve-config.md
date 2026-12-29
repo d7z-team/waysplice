@@ -118,11 +118,12 @@ transport: {listen: {automatic: true}}
 
 ## 客户端本机设置
 
-[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发时只允许 `name`。签发后可设置 DNS 和部署覆盖项，省略的覆盖项沿用 `node.yml`。除拒绝名单外，各组整体替换，组内省略的字段取默认值。
+[工作目录](client.md#工作目录)中每个网络的 `client.yml` 由客户端维护。待签发时可填写 `name` 和 `group`。签发后可设置 DNS 和部署覆盖项，省略的覆盖项沿用 `node.yml`。除拒绝名单外，各组整体替换，组内省略的字段取默认值。
 
 | 字段 | 含义 |
 | --- | --- |
 | `name` | 必填，网络显示名，去掉首尾空白后须有 1 至 128 个字符且不含控制字符。 |
+| `group` | 可选，本机分组名，命名规则同 `name`。省略或留空归入未分组。防火墙按授权证书中的 `groups` 匹配。 |
 | `dns.servers`、`dns.search` | 按顺序填写服务器 IP 和搜索域。服务器须用 VPN 路由覆盖的单播地址，可用私网地址，排除回环和链路本地地址。设置搜索域时至少需要一个服务器。[VPN DNS](client.md#vpn-dns) |
 | `overrides.mode` | `vpn` 或 `forward`，分别对应 `node.yml` 的 `interface.mode: vpn` 和 `interface.mode: netstack`。切换时保留另一模式的设置。 |
 | `overrides.forwards`、`overrides.entrypoints`、`overrides.imports` | 分别覆盖 `forwards`、`static_peers`、`routes.accept`。`[]` 清空对应列表。 |
@@ -137,6 +138,14 @@ transport: {listen: {automatic: true}}
 | `overrides.limits` | `max_sessions`、`max_circuits`、`circuits_per_neighbor` 和 `bytes_per_second`。 |
 | `overrides.tls` | `alpn` 和 `curve_preferences`。 |
 | `overrides.deny_peers`、`overrides.deny_certificates` | 本机额外拒绝的 PeerID 和单张 PEM 证书，分别与部署名单取并集。 |
+
+## 集群配置模板
+
+`authorities/<集群目录>/templates/<名称>.yml` 保存[节点部署设置](#节点配置)，省略凭据、宿主管理的选项和客户端本机偏好。`ca.yml` 的 `default_template` 填模板名称，如 `default`。名称须为有效文件名且忽略大小写后唯一。
+
+多名成员共用模板时，Mesh 入站转发可用 `:端口` 监听各自的双栈主地址。填写具体主地址会将模板限定给该地址的成员，该地址也不能同时作为远端网关或路径策略中的对端。
+
+客户端读取原集群目录下的 `node.yml` 作为 `default` 模板，首次保存签发数据时迁入 `templates/`。签发记录中的 `node.yml` 是当次部署快照。[编辑与使用模板](client.md#配置模板)
 
 ## 配置生效范围
 

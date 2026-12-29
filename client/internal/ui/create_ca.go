@@ -186,6 +186,7 @@ func (s *signing) addCAFields(body *fyne.Container, role issuer.Role, depth int,
 		var choose *widget.Button
 		local := action(s.T("ca.local"), theme.AccountIcon(), func() {
 			f.csr = nil
+			f.checked.SetChecked(false)
 			request.Hide()
 			choose.Show()
 			localKey.Show()
@@ -202,7 +203,7 @@ func (s *signing) addCAFields(body *fyne.Container, role issuer.Role, depth int,
 				request.Objects = []fyne.CanvasObject{
 					bodyText(s.T("ca.external")),
 					bodyText(certificateAlgorithms(csr.PublicKey, csr.PublicKeyAlgorithm, csr.SignatureAlgorithm)),
-					s.fingerprint("SPKI", fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))), f.checked, local,
+					s.publicKeyFingerprint(csr.RawSubjectPublicKeyInfo), f.checked, local,
 				}
 				request.Show()
 				request.Refresh()
@@ -302,7 +303,7 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 	if root != nil {
 		e.submit.SetText(s.T("ca.createBoth"))
 	}
-	e.submit.OnTapped = func() {
+	submit := func(guide bool) {
 		now := time.Now().UTC().Truncate(time.Second)
 		req, err := fields.request(now)
 		if err != nil {
@@ -314,6 +315,10 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 				e.fail(s.Explain(err))
 				return
 			}
+		}
+		if guide {
+			s.childCLI(parent, req)
+			return
 		}
 		var parentPass string
 		var rootRequest issuer.CARequest
@@ -359,5 +364,19 @@ func (s *signing) createCA(parent issuer.Authority, role issuer.Role) {
 			}
 			s.authority(created)
 		})
+	}
+
+	e.submit.OnTapped = func() { submit(false) }
+	if !s.mobile && unlock != nil {
+		guide := s.cliButton(func() { submit(true) })
+		guide.Hide()
+		fields.checked.OnChanged = func(ok bool) {
+			if ok {
+				guide.Show()
+			} else {
+				guide.Hide()
+			}
+		}
+		body.Add(guide)
 	}
 }

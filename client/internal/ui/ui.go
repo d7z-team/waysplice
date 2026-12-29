@@ -21,10 +21,15 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-const prefLastNetwork = "last_network:"
+const (
+	prefLastNetwork = "last_network:"
+	prefSigningOnly = "signing_only:"
+)
 
 type client struct {
 	homeDirty   bool
+	collapsed   map[string]bool
+	signingOnly bool
 	signingView signingSelection
 	i18n.Language
 	languagePreference i18n.Language
@@ -106,11 +111,16 @@ func New(a fyne.App, dir string) fyne.Window {
 		return w
 	}
 	c.store = store
+	c.signingOnly = a.Preferences().Bool(prefSigningOnly + store.Dir)
 	spinner := widget.NewActivity()
 	spinner.Start()
 	w.SetContent(container.NewCenter(spinner))
 	go func() {
-		records, err := store.Load(context.Background())
+		var records []profile.Record
+		var err error
+		if !c.signingOnly {
+			records, err = store.Load(context.Background())
+		}
 		fyne.Do(func() {
 			spinner.Stop()
 			c.records = records
@@ -189,7 +199,8 @@ func (c *client) refreshSettings() {
 // Keep the current view while an overlay owns a draft or an operation is pending.
 func (c *client) applyPendingSettings() bool {
 	preferences := c.page != nil && c.page.refreshPreferences != nil
-	if c.busy || c.page != nil && !preferences || c.window.Canvas().Overlays().Top() != nil {
+	signingHome := c.signingOnly && c.page != nil && c.page.parent == nil && c.page.refreshSigning != nil
+	if c.busy || c.page != nil && !preferences && !signingHome || c.window.Canvas().Overlays().Top() != nil {
 		return false
 	}
 	p := c.app.Settings().Theme().(*palette)
@@ -204,11 +215,16 @@ func (c *client) applyPendingSettings() bool {
 	}
 	p.display, p.scale = c.display, scale
 	c.app.Settings().SetTheme(p)
-	if preferences {
+	if preferences || signingHome {
 		c.removePages(nil)
 	}
-	c.showHome()
-	if preferences {
+	if c.signingOnly && c.nav != nil && c.nav.rebuildDesk != nil {
+		c.nav.rebuildDesk()
+		c.refreshTray()
+	} else {
+		c.showHome()
+	}
+	if preferences && !c.busy {
 		c.applicationSettings()
 	}
 	return true
@@ -291,6 +307,15 @@ func (c *client) showHome() {
 		c.nav = nil
 	}
 	busy := widget.NewActivity()
+	if c.signingOnly {
+		open := action(c.T("ca.title"), theme.DocumentIcon(), c.openSigning)
+		settings := action(c.T("preferences.title"), theme.SettingsIcon(), c.applicationSettings)
+		c.bindNetworkActions(busy, open, settings)
+		c.setHomeContent(container.NewCenter(container.NewVBox(heading(c.T("mode.signing")), busy, open, settings)))
+		c.refreshTray()
+		c.openSigning()
+		return
+	}
 	r, ok := c.viewedRecord()
 	if !ok {
 		add := action(c.T("network.import"), theme.FolderOpenIcon(), func() { c.importConfig(nil, false) })

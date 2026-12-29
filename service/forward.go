@@ -108,9 +108,13 @@ func (listeners forwardListeners) reserve(b forwardBinding) bool {
 	return true
 }
 
-// ValidateForwards checks a client draft against the member's assigned addresses.
+// ValidateForwards checks bind addresses against a member or a cluster template.
 func (info *ProfileInfo) ValidateForwards(rules []ForwardRule) error {
-	_, err := parseForwardBindings(rules, info.Member.Addresses, info.AnycastIPs)
+	local := info.Member.Addresses
+	if info.TemplateCluster != nil {
+		local = templateAddresses(*info.TemplateCluster, rules, info.Imports, info.PathPolicy)
+	}
+	_, err := parseForwardBindings(rules, local, info.AnycastIPs)
 	return err
 }
 

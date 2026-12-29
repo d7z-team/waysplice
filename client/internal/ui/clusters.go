@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
-	"gopkg.d7z.net/waysplice/pki"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -67,7 +66,11 @@ func (s *signing) clusters() fyne.CanvasObject {
 		list.Add(action(s.T("ca.cluster"), theme.DocumentIcon(), func() { s.authority(a) }))
 	}
 	settings := action(s.T("ca.clusterSettings"), theme.SettingsIcon(), func() { s.clusterSettings(id) })
-	list.Add(container.New(&actionLayout{}, bodyText(s.T("ca.members")), settings))
+	templates := action(s.T("template.title"), theme.DocumentIcon(), func() { s.templates(id) })
+	ledger := action(s.T("ca.ledger"), theme.ListIcon(), func() { s.addressLedger(id) })
+	list.Add(container.New(&actionLayout{equal: true}, templates, ledger))
+	list.Add(settings)
+	list.Add(heading(s.T("ca.members")))
 	return s.members(a, list)
 }
 
@@ -94,7 +97,7 @@ func (s *signing) enrollment(a issuer.Authority, includeGrant bool) fyne.CanvasO
 	body := container.NewVBox()
 	signers := s.identitySigners(a.RootID())
 	if len(signers) > 0 {
-		enroll := action(s.T("ca.enroll"), theme.AccountIcon(), func() { s.requests(a, signMember) })
+		enroll := action(s.T("ca.enroll"), theme.AccountIcon(), func() { s.requests(a, signMember, "") })
 		enroll.Importance = widget.HighImportance
 		enroll.Alignment = widget.ButtonAlignCenter
 		body.Add(enroll)
@@ -103,7 +106,7 @@ func (s *signing) enrollment(a issuer.Authority, includeGrant bool) fyne.CanvasO
 		body.Add(action(s.T("ca.import"), theme.FolderOpenIcon(), s.importAuthority))
 	}
 	if len(signers) == 0 || includeGrant {
-		grant := action(s.T("ca.grantOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signGrant) })
+		grant := action(s.T("ca.grantOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signGrant, "") })
 		if len(signers) == 0 {
 			grant.Importance = widget.HighImportance
 		}
@@ -119,13 +122,11 @@ func (s *signing) clusterSettings(id string) {
 			return bodyText(s.T("ca.emptyCluster"))
 		}
 		box := container.NewVBox(wrappedHeading(a.Name), bodyText(s.clusterLabel(a)))
-		box.Add(action(s.T("ca.template"), theme.SettingsIcon(), func() { s.template(a, pki.Identity{}, a.Config, nil) }))
-		box.Add(action(s.T("ca.ledger"), theme.ListIcon(), func() { s.addressLedger(id) }))
 		s.caRow(box, a)
 		body := container.NewVBox(card(panel, box))
 		canSign := a.CanSign(time.Now())
 		if canSign {
-			body.Add(action(s.T("ca.grantOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signGrant) }))
+			body.Add(action(s.T("ca.grantOnly"), theme.DocumentCreateIcon(), func() { s.requests(a, signGrant, "") }))
 		}
 		s.addChildCAs(body, a, canSign)
 		return body

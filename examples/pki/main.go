@@ -27,6 +27,14 @@ func run() error {
 		return fmt.Errorf("create CA: %w", err)
 	}
 	clusterCA := issuer.Chain[0]
+	cluster, err := pki.ReadClusterCA(clusterCA)
+	if err != nil {
+		return err
+	}
+	template := []byte("interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n")
+	if _, err := service.InspectClusterTemplate(template, cluster); err != nil {
+		return fmt.Errorf("validate cluster template: %w", err)
+	}
 	siteKey, err := pki.GenerateKey("ml-dsa-87")
 	if err != nil {
 		return err
@@ -108,10 +116,6 @@ func run() error {
 
 	roots := x509.NewCertPool()
 	roots.AddCert(authority.Chain[0])
-	cluster, err := pki.ReadClusterCA(clusterCA)
-	if err != nil {
-		return err
-	}
 	grants := pki.IssuedChain(leaf, siteIssuer.Chain)
 	if err := cluster.CheckPinnedCA(nodes, grants); err != nil {
 		return err
@@ -122,7 +126,7 @@ func run() error {
 	}
 	member := pki.Identity{ID: id, Addresses: pki.Addresses{IPv4: enrollment.IPv4, IPv6: enrollment.IPv6}, Scope: enrollment.Scope}
 	deployment := service.Profile{
-		Config: []byte("{}"), Root: pki.EncodeCertificatesPEM(authority.Chain),
+		Config: template, Root: pki.EncodeCertificatesPEM(authority.Chain),
 		Node: pki.EncodeCertificatesPEM(nodes), Grant: pki.EncodeCertificatesPEM(grants),
 	}
 	if _, err = service.InspectTemplate(&deployment, cluster, member); err != nil {

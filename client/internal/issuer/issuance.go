@@ -196,10 +196,17 @@ type DeploymentError struct{ Err error }
 func (e *DeploymentError) Error() string { return e.Err.Error() }
 func (e *DeploymentError) Unwrap() error { return e.Err }
 
+func (r Record) validDeployment() bool {
+	if r.GrantID == "" {
+		return len(r.Config) == 0
+	}
+	return r.IdentityID == "" || len(r.Config) > 0
+}
+
 func (v *Vault) Prepare(req Request) (Record, *x509.CertificateRequest, error) {
 	r := req.Record
-	if (len(r.Config) != 0) != (r.IdentityID != "" && r.GrantID != "") {
-		return Record{}, nil, errors.New("member deployment requires both signing authorities")
+	if !r.validDeployment() {
+		return Record{}, nil, errors.New("invalid deployment for signing roles")
 	}
 	if !workspace.ValidDisplayName(r.Name) {
 		return Record{}, nil, i18n.Problem{Code: "error.name"}
@@ -313,7 +320,7 @@ func (r Record) checkReferences(cas map[string]Authority) error {
 		return nil
 	}
 	if (r.Node != nil) != (r.IdentityID != "") || (r.Grant != nil) != (r.GrantID != "") ||
-		(len(r.Config) != 0) != (r.Node != nil && r.Grant != nil) {
+		!r.validDeployment() {
 		return zip.ErrFormat
 	}
 	if r.Node != nil && cas[r.IdentityID].Role != Identity && cas[r.IdentityID].Role != Root {

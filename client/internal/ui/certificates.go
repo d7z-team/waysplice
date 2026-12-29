@@ -17,6 +17,10 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+func (s *signing) publicKeyFingerprint(spki []byte) fyne.CanvasObject {
+	return s.fingerprint("SPKI", pki.PeerID(sha256.Sum256(spki)).String())
+}
+
 func certificateAlgorithms(publicKey any, algorithm x509.PublicKeyAlgorithm, signature x509.SignatureAlgorithm) string {
 	label := algorithm.String()
 	switch key := publicKey.(type) {
@@ -38,7 +42,7 @@ func (s *signing) inspect(item issuer.Inspection) {
 			body.Add(bodyText(subject))
 		}
 		body.Add(bodyText(certificateAlgorithms(csr.PublicKey, csr.PublicKeyAlgorithm, csr.SignatureAlgorithm)))
-		body.Add(s.fingerprint("SPKI", fmt.Sprintf("%x", sha256.Sum256(csr.RawSubjectPublicKeyInfo))))
+		body.Add(s.publicKeyFingerprint(csr.RawSubjectPublicKeyInfo))
 		s.openPage("CSR", body, false)
 		return
 	}
@@ -131,7 +135,7 @@ func (s *signing) appendChains(body *fyne.Container, item issuer.Inspection) {
 			}
 			description := certificateAlgorithms(cert.PublicKey, cert.PublicKeyAlgorithm, cert.SignatureAlgorithm)
 			details := container.NewVBox(bodyText(cert.Issuer.String()), bodyText(description), kvRow(s.T("ca.serial"), monoText(cert.SerialNumber.Text(16))),
-				s.fingerprint("SPKI", fmt.Sprintf("%x", sha256.Sum256(cert.RawSubjectPublicKeyInfo))), s.fingerprint("X.509", issuer.Fingerprint(cert)))
+				s.publicKeyFingerprint(cert.RawSubjectPublicKeyInfo), s.fingerprint("X.509", issuer.Fingerprint(cert)))
 			if len(cert.CRLDistributionPoints) > 0 {
 				details.Add(kvRow("CRL", bodyText(strings.Join(cert.CRLDistributionPoints, "\n"))))
 			}

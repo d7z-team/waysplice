@@ -24,11 +24,16 @@ import (
 
 type Store struct{ Dir string }
 
+type NetworkMetadata struct {
+	Name  string
+	Group string `yaml:",omitempty"`
+}
+
 // Decode policies as raw YAML to distinguish omitted fields from explicit nulls.
 type settings[Paths, Filter any] struct {
-	Name      string
-	DNS       DNS `yaml:",omitempty"`
-	Overrides struct {
+	NetworkMetadata `yaml:",inline"`
+	DNS             DNS `yaml:",omitempty"`
+	Overrides       struct {
 		service.NodeOverrides `yaml:",inline"`
 		Mode                  string                    `yaml:",omitempty"`
 		Forwards              *[]service.ForwardRule    `yaml:",omitempty"`
@@ -39,20 +44,20 @@ type settings[Paths, Filter any] struct {
 	} `yaml:",omitempty"`
 }
 
-func (s Store) Save(record *Record) error {
-	r := *record
+func (r *Record) files() (workspace.Files, error) {
 	r.Name = strings.TrimSpace(r.Name)
-	if !workspace.ValidDisplayName(r.Name) {
-		return i18n.Problem{Code: "error.name"}
+	r.Group = strings.TrimSpace(r.Group)
+	if !workspace.ValidDisplayName(r.Name) || r.Group != "" && !workspace.ValidDisplayName(r.Group) {
+		return nil, i18n.Problem{Code: "error.name"}
 	}
 	p := &r.Profile
 	files := workspace.Files{"pki/node.key": p.Key}
-	cfg := settings[*policyyaml.PathPolicy, *firewall.Config]{Name: r.Name}
+	cfg := settings[*policyyaml.PathPolicy, *firewall.Config]{NetworkMetadata: NetworkMetadata{Name: r.Name, Group: r.Group}}
 	if len(r.CSR) > 0 {
 		files["pki/node.csr"] = r.CSR
 	} else {
 		if _, err := r.checkedDeployment(); err != nil {
-			return err
+			return nil, err
 		}
 		files["node.yml"] = p.Config
 		files["pki/root.pem"] = p.Root
@@ -82,14 +87,10 @@ func (s Store) Save(record *Record) error {
 	}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	files["client.yml"] = data
-	if err := s.write(&r, files); err != nil {
-		return err
-	}
-	*record = r
-	return nil
+	return files, nil
 }
 
 func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record, error) {
@@ -99,19 +100,18 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 		if len(files) != 3 {
 			return r, i18n.Problem{Code: "error.request"}
 		}
-		var request struct{ Name string }
-		if err := workspace.Decode(files["client.yml"], &request); err != nil {
+		if err := workspace.Decode(files["client.yml"], &cfg.NetworkMetadata); err != nil {
 			return r, err
 		}
-		cfg.Name = request.Name
 	} else if err := workspace.Decode(files["client.yml"], &cfg); err != nil {
 		return r, err
 	}
 	cfg.Name = strings.TrimSpace(cfg.Name)
-	if !workspace.ValidComponent(id) || !workspace.ValidDisplayName(cfg.Name) {
+	cfg.Group = strings.TrimSpace(cfg.Group)
+	if !workspace.ValidComponent(id) || !workspace.ValidDisplayName(cfg.Name) || cfg.Group != "" && !workspace.ValidDisplayName(cfg.Group) {
 		return r, i18n.Problem{Code: "error.identity"}
 	}
-	r.Name, r.DNS = cfg.Name, cfg.DNS
+	r.Name, r.Group, r.DNS = cfg.Name, cfg.Group, cfg.DNS
 	key := files["pki/node.key"]
 	if len(key) == 0 {
 		return r, i18n.Problem{Code: "error.missing", Value: "pki/node.key"}
@@ -168,14 +168,80 @@ func ReadNetwork(ctx context.Context, id string, files workspace.Files) (Record,
 	return r, err
 }
 
+func (s Store) Save(r *Record) error {
+	next := *r
+	files, err := next.files()
+	if err != nil {
+		return err
+	}
+	if err = s.write(&next, files); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
+// SetGroup changes only client.yml, so regrouping does not re-export keys or
+// turn a local setting into part of the deployment.
+func (s Store) SetGroup(records []Record, group string) ([]Record, error) {
+	group = strings.TrimSpace(group)
+	if group != "" && !workspace.ValidDisplayName(group) {
+		return nil, i18n.Problem{Code: "error.name"}
+	}
+	next := slices.Clone(records)
+	err := workspace.WithLock(s.Dir, func() error {
+		before, after := workspace.Files{}, workspace.Files{}
+		for i, r := range next {
+			files, err := s.currentFiles(r)
+			if err != nil {
+				return err
+			}
+			before.Add("networks/"+r.ID, files)
+			var cfg struct {
+				NetworkMetadata `yaml:",inline"`
+				DNS             yaml.Node `yaml:",omitempty"`
+				Overrides       yaml.Node `yaml:",omitempty"`
+			}
+			if err = workspace.Decode(files["client.yml"], &cfg); err != nil {
+				return err
+			}
+			cfg.Group = group
+			files["client.yml"], err = yaml.Marshal(cfg)
+			if err != nil {
+				return err
+			}
+			after.Add("networks/"+r.ID, files)
+			next[i].Group = group
+			next[i].revision = files.Digest()
+		}
+		return workspace.Commit(s.Dir, before, after)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+func (s Store) currentFiles(r Record) (workspace.Files, error) {
+	if !workspace.ValidComponent(r.ID) {
+		return nil, i18n.Problem{Code: "error.id"}
+	}
+	files, err := workspace.Read(filepath.Join(s.Dir, "networks", r.ID))
+	if err != nil {
+		return nil, err
+	}
+	if r.revision != files.Digest() {
+		return nil, i18n.Problem{Code: "workspace.changed"}
+	}
+	return files, nil
+}
+
 func (s Store) Delete(r Record) error { return s.write(&r, nil) }
 
 func (s Store) write(r *Record, files workspace.Files) error {
 	return workspace.WithLock(s.Dir, func() error {
-		dir := filepath.Join(s.Dir, "networks")
-		id := r.ID
-		if id == "" && files != nil {
-			entries, err := os.ReadDir(dir)
+		if r.ID == "" && files != nil {
+			entries, err := os.ReadDir(filepath.Join(s.Dir, "networks"))
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -183,30 +249,32 @@ func (s Store) write(r *Record, files workspace.Files) error {
 			for _, e := range entries {
 				used[strings.ToLower(e.Name())] = true
 			}
-			id = workspace.Unique(r.Name, used)
+			r.ID = workspace.Unique(r.Name, used)
 		}
-		if !workspace.ValidComponent(id) {
-			return i18n.Problem{Code: "error.id"}
-		}
-		old, err := workspace.Read(filepath.Join(dir, id))
+		old, err := s.currentFiles(*r)
 		if err != nil {
 			return err
 		}
-		if r.revision != old.Digest() {
-			return i18n.Problem{Code: "workspace.changed"}
-		}
 		before, after := workspace.Files{}, workspace.Files{}
-		before.Add("networks/"+id, old)
-		after.Add("networks/"+id, files)
-		if err = workspace.Commit(s.Dir, before, after); err != nil {
+		before.Add("networks/"+r.ID, old)
+		after.Add("networks/"+r.ID, files)
+		if err := workspace.Commit(s.Dir, before, after); err != nil {
 			return err
 		}
-		r.ID, r.revision = id, files.Digest()
+		r.revision = files.Digest()
 		return nil
 	})
 }
 
 func (s Store) Load(ctx context.Context) ([]Record, error) {
+	return s.load(ctx, false)
+}
+
+func (s Store) LoadRequests(ctx context.Context) ([]Record, error) {
+	return s.load(ctx, true)
+}
+
+func (s Store) load(ctx context.Context, pendingOnly bool) ([]Record, error) {
 	var records []Record
 	err := workspace.WithLock(s.Dir, func() error {
 		dir := filepath.Join(s.Dir, "networks")
@@ -221,6 +289,11 @@ func (s Store) Load(ctx context.Context) ([]Record, error) {
 		seen := map[string]bool{}
 		for _, entry := range entries {
 			id := entry.Name()
+			if pendingOnly {
+				if _, err := os.Lstat(filepath.Join(dir, id, "pki", "node.csr")); errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+			}
 			files, err := workspace.Read(filepath.Join(dir, id))
 			var rec Record
 			if err == nil {

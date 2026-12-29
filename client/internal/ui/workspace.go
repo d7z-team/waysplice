@@ -70,7 +70,9 @@ func (c *client) reloadWorkspace(data []byte) {
 		var records []profile.Record
 		var err error
 		if data == nil {
-			records, err = c.store.Load(ctx)
+			if !c.signingOnly {
+				records, err = c.store.Load(ctx)
+			}
 		} else {
 			records, err = backup.Import(ctx, c.store.Dir, data)
 			if errors.Is(err, fs.ErrExist) {
@@ -85,6 +87,9 @@ func (c *client) reloadWorkspace(data []byte) {
 				return
 			}
 			c.popPages(nil)
+			if c.signingOnly {
+				records = nil
+			}
 			c.records = records
 			c.sortRecords()
 			c.history = sessionHistory{}

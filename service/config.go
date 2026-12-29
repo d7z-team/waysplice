@@ -20,13 +20,14 @@ import (
 type config struct {
 	logger *log.Logger
 	*settings
-	host        Options
-	checkUplink func() error
-	cluster     pki.Cluster
-	identity    pki.Identity
-	opts        waysplice.Options
-	bindings    []forwardBinding
-	listeners   []waysplice.Endpoint
+	host            Options
+	checkUplink     func() error
+	cluster         pki.Cluster
+	clusterTemplate bool
+	identity        pki.Identity
+	opts            waysplice.Options
+	bindings        []forwardBinding
+	listeners       []waysplice.Endpoint
 }
 
 // Read the profile once so settings and credentials always come from the same
@@ -125,15 +126,21 @@ func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 	c.opts.MaxSessions = c.MaxSessions
 	c.opts.MaxCircuits = cmp.Or(c.MaxCircuits, waysplice.DefaultMaxCircuits)
 	c.opts.InboundCircuitLimits.Default = cmp.Or(c.CircuitsPerNeighbor, c.DefaultPerNeighbor())
+	if c.opts.PathPolicy, err = profile.pathPolicy(c.settings); err != nil {
+		return fmt.Errorf("path_policy: %w", err)
+	}
+	if c.clusterTemplate {
+		c.identity.ID[0] = 1
+		c.identity.Addresses = templateAddresses(c.cluster, c.Forwards, c.Routes.Accept, c.opts.PathPolicy)
+	} else if err := c.checkAdvertisements(c.identity); err != nil {
+		return err
+	}
 	c.opts.Topology, err = c.topology(c.identity)
 	if err != nil {
 		return err
 	}
 	if c.opts.Firewall, err = profile.firewall(c.settings); err != nil {
 		return err
-	}
-	if c.opts.PathPolicy, err = profile.pathPolicy(c.settings); err != nil {
-		return fmt.Errorf("path_policy: %w", err)
 	}
 	c.Firewall, c.PathPolicy = yaml.Node{}, yaml.Node{}
 	if err := c.prepareTransport(); err != nil {

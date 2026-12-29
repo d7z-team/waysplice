@@ -19,10 +19,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/pki"
-	"gopkg.d7z.net/waysplice/service"
 )
-
-const DefaultTemplate = "interface: {mode: vpn}\ntransport: {listen: {automatic: true}}\n"
 
 type Role string
 
@@ -34,14 +31,15 @@ const (
 )
 
 type Authority struct {
-	Name      string
-	directory string
-	Chain     []*x509.Certificate
-	Key       []byte
-	Config    []byte
-	CRL, OCSP []string
-	Role      Role
-	ClusterID string
+	Name            string
+	Directory       string
+	Chain           []*x509.Certificate
+	Key             []byte
+	DefaultTemplate string
+	Templates       map[string][]byte
+	CRL, OCSP       []string
+	Role            Role
+	ClusterID       string
 }
 
 func Fingerprint(c *x509.Certificate) string {
@@ -196,9 +194,9 @@ func (a Authority) checkMetadata() error {
 		}
 	}
 	if a.Role == Cluster {
-		return a.validateTemplate(a.Config)
+		return a.checkTemplateNames()
 	}
-	if len(a.Config) > 0 {
+	if len(a.Templates) != 0 || a.DefaultTemplate != "" {
 		return errors.New("unexpected CA template")
 	}
 	return nil
@@ -228,16 +226,18 @@ func (v *Vault) Import(a Authority) error {
 			if len(a.Key) == 0 || len(old.Key) != 0 {
 				return i18n.Problem{Code: "error.duplicate"}
 			}
-			old.Key, old.CRL, old.OCSP = a.Key, a.CRL, a.OCSP
+			old.Key = a.Key
 			parent = old
 		} else if i == 0 {
-			parent.Key, parent.CRL, parent.OCSP, parent.Config = a.Key, a.CRL, a.OCSP, a.Config
+			parent.Key, parent.CRL, parent.OCSP = a.Key, a.CRL, a.OCSP
+			parent.Templates, parent.DefaultTemplate = a.Templates, a.DefaultTemplate
 			if a.Name != "" {
 				parent.Name = a.Name
 			}
 		}
-		if parent.Role == Cluster && len(parent.Config) == 0 {
-			parent.Config = []byte(DefaultTemplate)
+		if parent.Role == Cluster && len(parent.Templates) == 0 {
+			parent.DefaultTemplate = "default"
+			parent.Templates = map[string][]byte{"default": []byte(InitialNodeYAML)}
 		}
 		if err := parent.checkMetadata(); err != nil {
 			return err
@@ -382,7 +382,8 @@ func SuggestPrefixes() (netip.Prefix, netip.Prefix) {
 }
 
 func (a Authority) SameSettings(other Authority) bool {
-	return a.Name == other.Name && slices.Equal(a.Key, other.Key) && slices.Equal(a.Config, other.Config) &&
+	return a.Name == other.Name && slices.Equal(a.Key, other.Key) && a.DefaultTemplate == other.DefaultTemplate &&
+		maps.EqualFunc(a.Templates, other.Templates, slices.Equal[[]byte]) &&
 		slices.Equal(a.CRL, other.CRL) && slices.Equal(a.OCSP, other.OCSP)
 }
 
@@ -431,38 +432,5 @@ func (r Removal) Apply(v *Vault) error {
 		delete(v.CAs, id)
 	}
 	v.History = slices.DeleteFunc(v.History, func(h Record) bool { return h.ownerID() == r.id })
-	return nil
-}
-
-// A default template has no recipient yet. Validate it against the first usable
-// address pair, then check it again with the actual grant at issuance.
-func (a Authority) TemplateMember(cluster pki.Cluster) pki.Identity {
-	m := pki.Identity{ID: sha256.Sum256(a.Chain[0].RawSubjectPublicKeyInfo), Scope: pki.Scope{Network: cluster.Network()}}
-	v4, v6 := cluster.MemberPrefixes()
-	for ip := range cluster.MemberAddresses(v4) {
-		m.IPv4 = ip
-		break
-	}
-	for ip := range cluster.MemberAddresses(v6) {
-		m.IPv6 = ip
-		break
-	}
-	return m
-}
-
-func (a Authority) validateTemplate(data []byte) error {
-	if a.Role != Cluster {
-		return errors.New("cluster CA required")
-	}
-	cluster := a.Plan()
-	_, err := service.InspectTemplate(&service.Profile{Config: data}, cluster, a.TemplateMember(cluster))
-	return err
-}
-
-func (a *Authority) SetTemplate(data []byte) error {
-	if err := a.validateTemplate(data); err != nil {
-		return err
-	}
-	a.Config = slices.Clone(data)
 	return nil
 }

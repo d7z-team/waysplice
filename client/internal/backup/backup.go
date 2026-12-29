@@ -31,7 +31,7 @@ func inspect(ctx context.Context, files workspace.Files) ([]profile.Record, erro
 		}
 		records = append(records, r)
 	}
-	if _, err := issuer.ReadFiles(cas); err != nil {
+	if _, err := issuer.ReadBackupFiles(cas); err != nil {
 		return nil, fmt.Errorf("authorities: %w", err)
 	}
 	return records, nil

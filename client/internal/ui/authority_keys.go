@@ -3,10 +3,13 @@ package ui
 import (
 	"bytes"
 	"cmp"
-	"errors"
+	"io"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/client/internal/issuer"
 	"gopkg.d7z.net/waysplice/client/internal/workspace"
 	"gopkg.d7z.net/waysplice/internal/keyfile"
@@ -20,23 +23,39 @@ import (
 )
 
 func (s *signing) importAuthority() {
-	chooseInput(s.client, inputPrompt{title: s.T("ca.import")}, limits.CertificateFile.Read, s.importCA)
+	s.chooseAuthority("")
 }
 
-func (s *signing) importCA(data []byte) error {
-	chain, err := pki.ParseCertificatesPEM(data)
-	if err != nil {
-		return err
+func (s *signing) chooseAuthority(expected string) {
+	title, keep := "ca.import", s.page
+	if expected != "" {
+		title, keep = "request.import", s.page.parent
 	}
-	a, err := issuer.ParseAuthority(chain, time.Now())
-	if err != nil {
-		return err
-	}
-	if old, ok := s.CAs[a.ID()]; ok && len(old.Key) > 0 {
-		return errors.New(s.T("error.duplicate"))
-	}
-	s.importCAForm(a)
-	return nil
+	chooseInput(s.client, inputPrompt{title: s.T(title)}, func(r io.Reader) (issuer.Authority, error) {
+		data, err := limits.CertificateFile.Read(r)
+		if err != nil {
+			return issuer.Authority{}, err
+		}
+		chain, err := pki.ParseCertificatesPEM(data)
+		if err != nil {
+			return issuer.Authority{}, err
+		}
+		return issuer.ParseAuthority(chain, time.Now())
+	}, func(a issuer.Authority) error {
+		dir := issuer.RequestDirectory(a.Chain[0].RawSubjectPublicKeyInfo)
+		if expected != "" && (a.Role == issuer.Root || dir != expected) {
+			return i18n.Problem{Code: "error.keyMismatch"}
+		}
+		if len(s.CAs[a.ID()].Key) > 0 {
+			return i18n.Problem{Code: "error.duplicate"}
+		}
+		if pending, ok := s.Pending[dir]; ok && a.Role != issuer.Root {
+			s.confirmCARequest(pending, a, keep)
+		} else {
+			s.importCAForm(a)
+		}
+		return nil
+	})
 }
 
 func (s *signing) privateKey(a issuer.Authority) {
@@ -175,6 +194,12 @@ func (s *signing) restore(archive *issuer.Vault) error {
 	common := secretField(s.T("ca.password"))
 	different := container.NewVBox()
 	entries := map[string]*formEntry{}
+	addPassword := func(id, label string) {
+		field := secretField(s.T("ca.different"))
+		entries[id] = field
+		different.Add(bodyText(label))
+		different.Add(field)
+	}
 	backup := newSigning(s.client, archive)
 	for _, id := range backup.order {
 		a := archive.CAs[id]
@@ -184,11 +209,13 @@ func (s *signing) restore(archive *issuer.Vault) error {
 			body.Add(s.fingerprint(s.T("identity.root"), a.ID()))
 		}
 		if len(a.Key) > 0 {
-			field := secretField(s.T("ca.different"))
-			entries[id] = field
-			different.Add(bodyText(label))
-			different.Add(field)
+			addPassword(id, label)
 		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(archive.Pending)) {
+		label := archive.Pending[id].CSR.Subject.CommonName + " · " + s.T("request.pending")
+		body.Add(bodyText(label))
+		addPassword(id, label)
 	}
 	if len(entries) > 0 {
 		body.Add(bodyText(s.T("ca.password")))

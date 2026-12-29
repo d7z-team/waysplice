@@ -3,6 +3,7 @@ package ui
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
@@ -43,9 +44,10 @@ const (
 
 type issuanceDraft struct {
 	issuer.Request
-	kind     issuanceKind
-	external bool
-	origin   *page
+	kind         issuanceKind
+	requestID    string
+	templateName string
+	origin       *page
 }
 
 func (s *signing) identitySigners(root string) []string {
@@ -83,23 +85,49 @@ func (s *signing) chooseCSR(title string, use func(*x509.CertificateRequest)) {
 	})
 }
 
-func (s *signing) requests(a issuer.Authority, kind issuanceKind) {
+func (s *signing) requests(a issuer.Authority, kind issuanceKind, template string) {
+	s.withRequests(func() { s.chooseRequest(a, kind, template) })
+}
+
+func (s *signing) withRequests(show func()) {
+	if s.busy {
+		return
+	}
+	if !s.signingOnly {
+		show()
+		return
+	}
+	var loadErr error
+	readInput(s.client, "network.loadFailed", func() ([]profile.Record, error) {
+		records, err := s.store.LoadRequests(context.Background())
+		loadErr = err
+		return records, nil
+	}, func(records []profile.Record) error {
+		s.records = records
+		show()
+		return loadErr
+	})
+}
+
+func (s *signing) chooseRequest(a issuer.Authority, kind issuanceKind, template string) {
 	base := issuanceDraft{kind: kind, origin: s.page}
 	title := "ca.chooseRequest"
 	switch kind {
-	case signMember:
-		base.ClusterID, base.GrantID = a.ClusterID, a.ID()
-		base.Config = s.CAs[a.ClusterID].Config
 	case signIdentity:
 		base.IdentityID = a.ID()
 		title = "ca.nodeOnly"
-	case signGrant:
+	case signMember, signGrant:
 		base.ClusterID, base.GrantID = a.ClusterID, a.ID()
-		title = "ca.grantOnly"
+		cluster := s.CAs[a.ClusterID]
+		base.templateName = cmp.Or(template, cluster.DefaultTemplate)
+		base.Config = cluster.Templates[base.templateName]
+		if kind == signGrant {
+			title = "ca.grantOnly"
+		}
 	}
-	start := func(csr *x509.CertificateRequest, name string, external bool) {
+	start := func(csr *x509.CertificateRequest, name, requestID string) {
 		draft := base
-		draft.external = external
+		draft.requestID = requestID
 		draft.Name = cmp.Or(name, csr.Subject.CommonName)
 		draft.CSR = csr.Raw
 		draft.Approved = sha256.Sum256(csr.RawSubjectPublicKeyInfo)
@@ -112,7 +140,7 @@ func (s *signing) requests(a issuer.Authority, kind issuanceKind) {
 	}
 	body := container.NewVBox(wrappedHeading(s.caLabel(a, true)))
 	body.Add(action(s.T("ca.csr"), theme.FolderOpenIcon(), func() {
-		s.chooseCSR("ca.csr", func(csr *x509.CertificateRequest) { start(csr, "", true) })
+		s.chooseCSR("ca.csr", func(csr *x509.CertificateRequest) { start(csr, "", "") })
 	}))
 	pending := container.NewVBox()
 	addPending := func(rec profile.Record, open bool) {
@@ -125,7 +153,7 @@ func (s *signing) requests(a issuer.Authority, kind issuanceKind) {
 				s.details(s.T("import.failed"), bodyText(s.Explain(err)))
 				return
 			}
-			start(csr, rec.Name, false)
+			start(csr, rec.Name, rec.ID)
 		}
 		label := s.Explain(err)
 		if err == nil {
@@ -142,7 +170,7 @@ func (s *signing) requests(a issuer.Authority, kind issuanceKind) {
 			s.requestForm(func(rec profile.Record) {
 				s.records = append(s.records, rec)
 				s.sortRecords()
-				s.homeDirty = true
+				s.homeDirty = !s.signingOnly
 				s.setBusy(false)
 				addPending(rec, true)
 			})
@@ -325,23 +353,21 @@ func (s *signing) memberForm(req issuanceDraft) {
 		e.message.Hide()
 		return true
 	}
-	editDeployment := func() {
-		s.template(cluster, req.Member, req.Config, func(data []byte) { req.Config = data })
-	}
-	if req.kind == signMember {
-		body.Add(action(s.T("ca.override"), theme.SettingsIcon(), func() {
-			if read() {
-				editDeployment()
-			}
-		}))
+	var editDeployment func()
+	if grant != nil {
+		editDeployment = s.deploymentPicker(body, cluster, &req, read)
 	}
 	e.submit.SetText(s.T("ca.review"))
 	e.submit.OnTapped = func() {
 		if !read() {
 			return
 		}
+		if req.templateName != "" && len(req.Config) == 0 {
+			editDeployment()
+			return
+		}
 		r, _, err := s.Prepare(req.Request)
-		if _, ok := errors.AsType[*issuer.DeploymentError](err); ok {
+		if _, ok := errors.AsType[*issuer.DeploymentError](err); ok && editDeployment != nil {
 			editDeployment()
 			return
 		}
@@ -403,11 +429,11 @@ func (s *signing) review(req issuanceDraft) {
 			body.Add(card(panel, diff))
 		}
 	}
-	if req.kind == signMember {
+	if len(req.Config) > 0 {
 		body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.deployment"), s.deployment(req.Record))))
 	}
 	var checked *widget.Check
-	if req.external {
+	if req.requestID == "" && req.Previous == "" {
 		body.Add(s.fingerprint("SPKI", req.Approved.String()))
 		checked = widget.NewCheck(s.T("ca.checked"), nil)
 		body.Add(checked)
@@ -425,15 +451,29 @@ func (s *signing) review(req issuanceDraft) {
 		body.Add(bodyText(s.T("ca.grantPassword") + " · " + s.caLabel(s.CAs[req.GrantID], false)))
 		body.Add(grantPassword)
 	}
+	var guide *widget.Button
+	if !s.mobile {
+		guide = s.cliButton(func() { s.memberCLI(req) })
+		body.Add(guide)
+	}
 	e := s.edit(s.T("ca.review"), body)
 	e.submit.SetText(s.T("ca.issue"))
 	if checked != nil {
 		e.submit.Disable()
+		if guide != nil {
+			guide.Disable()
+		}
 		checked.OnChanged = func(yes bool) {
 			if yes {
 				e.submit.Enable()
+				if guide != nil {
+					guide.Enable()
+				}
 			} else {
 				e.submit.Disable()
+				if guide != nil {
+					guide.Disable()
+				}
 			}
 		}
 	}
@@ -453,7 +493,7 @@ func (s *signing) review(req issuanceDraft) {
 			result, err = v.Issue(req.Request, identity, grant)
 			return err
 		}, func() {
-			s.openPage(s.T("ca.complete"), s.delivery(result), false)
+			s.openPage(s.T("ca.complete"), s.delivery(result, req.requestID), false)
 		})
 	}
 }

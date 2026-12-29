@@ -20,12 +20,12 @@ import (
 )
 
 type Record struct {
-	ID, Name   string
-	revision   [32]byte
-	Profile    service.Profile
-	DNS        DNS
-	CSR        []byte
-	Base, Info service.ProfileInfo
+	ID, Name, Group string
+	revision        [32]byte
+	Profile         service.Profile
+	DNS             DNS
+	CSR             []byte
+	Base, Info      service.ProfileInfo
 }
 
 func NewRequest(name, algorithm, password string) (Record, error) {
@@ -122,7 +122,7 @@ func ImportProfile(ctx context.Context, p service.Profile, previous *Record) (Re
 	}
 	rec := Record{Profile: p}
 	if previous != nil {
-		rec.ID, rec.Name, rec.revision = previous.ID, previous.Name, previous.revision
+		rec.ID, rec.Name, rec.Group, rec.revision = previous.ID, previous.Name, previous.Group, previous.revision
 	}
 	if previous != nil && len(previous.CSR) == 0 {
 		if len(p.Config) != 0 && !bytes.Equal(p.Config, previous.Profile.Config) {

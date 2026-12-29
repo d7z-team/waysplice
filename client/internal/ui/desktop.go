@@ -20,6 +20,9 @@ func (c *client) registerShortcuts() {
 		fyne.KeyN: c.newRequest,
 	} {
 		cv.AddShortcut(&desktop.CustomShortcut{KeyName: key, Modifier: fyne.KeyModifierShortcutDefault}, func(fyne.Shortcut) {
+			if c.signingOnly {
+				return
+			}
 			if c.nav != nil {
 				c.nav.dismiss()
 			}
@@ -129,7 +132,9 @@ func (c *client) refreshTray() {
 	}
 	statusText := c.T("tray.idle")
 	var toggleItem *fyne.MenuItem
-	if c.cancel != nil {
+	if c.signingOnly {
+		statusText = c.T("mode.signing")
+	} else if c.cancel != nil {
 		name := c.activeNetworkName()
 		state := c.update.State
 		statusText = c.T("tray.status", c.stateText(state), name)
@@ -160,8 +165,11 @@ func (c *client) refreshTray() {
 	quit.IsQuit = true
 	quit.Disabled = c.busy
 	menu := fyne.NewMenu("Waysplice", statusItem, fyne.NewMenuItemSeparator(),
-		fyne.NewMenuItem(c.T("tray.open"), func() { fyne.Do(func() { c.window.Show(); c.window.RequestFocus() }) }), toggleItem)
-	if c.app.Preferences().String(prefCloseAction) != "" {
+		fyne.NewMenuItem(c.T("tray.open"), func() { fyne.Do(func() { c.window.Show(); c.window.RequestFocus() }) }))
+	if toggleItem != nil {
+		menu.Items = append(menu.Items, toggleItem)
+	}
+	if !c.signingOnly && c.app.Preferences().String(prefCloseAction) != "" {
 		menu.Items = append(menu.Items, fyne.NewMenuItem(c.T("tray.ask"), func() {
 			fyne.Do(func() { c.setCloseAction("") })
 		}))

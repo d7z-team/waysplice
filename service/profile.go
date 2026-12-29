@@ -46,6 +46,7 @@ type ProfileInfo struct {
 	Mode                      string
 	Forwards                  []ForwardRule
 	Member                    pki.Identity
+	TemplateCluster           *pki.Cluster // Set only for a draft without a recipient.
 	Root, Cluster             string
 	NodeExpires, GrantExpires time.Time
 	Entrypoints               []string
@@ -148,34 +149,6 @@ func InspectProfile(ctx context.Context, p *Profile) (ProfileInfo, error) {
 		return ProfileInfo{}, err
 	}
 	return info, context.Cause(ctx)
-}
-
-// InspectTemplate validates a proposed member without a private key. With both
-// chains and Root, it also verifies the chains against the supplied root.
-// The caller decides whether to trust the root.
-func InspectTemplate(p *Profile, cluster pki.Cluster, member pki.Identity) (ProfileInfo, error) {
-	settings, err := p.effectiveSettings()
-	if err != nil {
-		return ProfileInfo{}, err
-	}
-	var set deploymentCredentials
-	if len(p.Node)+len(p.Grant) > 0 {
-		if err := set.readChains(p); err != nil {
-			return ProfileInfo{}, err
-		}
-	}
-	c := config{settings: settings, cluster: cluster, identity: member}
-	info, err := c.inspectDeployment(p, &set)
-	if err != nil || set.rootCA == nil {
-		return info, err
-	}
-	// The size limit includes YAML indentation and the public PEM blocks.
-	public := *p
-	public.Key = nil
-	if _, err := info.fields.marshal(public.inlinePEM(), info.PathPolicy, info.Firewall); err != nil {
-		return ProfileInfo{}, err
-	}
-	return info, nil
 }
 
 func (c *config) inspectDeployment(p *Profile, set *deploymentCredentials) (ProfileInfo, error) {

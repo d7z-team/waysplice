@@ -90,7 +90,7 @@ func (c *client) routes(rec profile.Record, title string) {
 		member := rec.Info.Member
 		settings := draft.Settings()
 		outgoing := container.NewVBox()
-		if len(member.RoutedPrefixes)+len(member.AnycastIPs) > 0 {
+		if rec.Info.TemplateCluster != nil || len(member.RoutedPrefixes)+len(member.AnycastIPs) > 0 {
 			a := settings.Announcements
 			value := strings.TrimSpace(addressLines(a.Prefixes) + "\n" + addressLines(a.AnycastIPs))
 			newRowButton(c.T("announce.title"), theme.UploadIcon(), func() { c.announcements(&draft, render) }).addSummaryTo(outgoing, cmp.Or(value, c.T("label.none")))
@@ -310,14 +310,29 @@ func (c *client) announcements(draft *profile.Record, changed func()) {
 		body.Add(pick)
 		body.Add(prefixes.Container)
 	}
+	if draft.Info.TemplateCluster != nil {
+		body.Add(heading(c.T("identity.prefixes")))
+		body.Add(prefixes.Container)
+	}
 	vips := widget.NewCheckGroup(addressStrings(member.AnycastIPs), nil)
 	if len(member.AnycastIPs) > 0 {
 		vips.SetSelected(addressStrings(a.AnycastIPs))
 		body.Add(heading(c.T("identity.anycast")))
 		body.Add(vips)
 	}
+	var addresses *valueList
+	if draft.Info.TemplateCluster != nil {
+		addresses = c.valueField("IP", addressStrings(a.AnycastIPs), normalizeIP)
+		body.Add(bodyText(c.T("ca.pools") + " · " + cmp.Or(addressLines(draft.Info.TemplateCluster.AnycastPools()), c.T("label.none"))))
+		body.Add(heading(c.T("identity.anycast")))
+		body.Add(addresses.Container)
+	}
 	e := c.edit(c.T("announce.title"), body)
-	e.watch(prefixes, vips)
+	if addresses != nil {
+		e.watch(prefixes, addresses)
+	} else {
+		e.watch(prefixes, vips)
+	}
 	e.submit.OnTapped = func() {
 		routes, err := parseValues(prefixes, netip.ParsePrefix)
 		if err != nil {
@@ -326,8 +341,16 @@ func (c *client) announcements(draft *profile.Record, changed func()) {
 		}
 		next := *draft
 		ann := &service.RouteAnnouncements{Prefixes: routes}
-		for _, value := range vips.Selected {
-			ann.AnycastIPs = append(ann.AnycastIPs, netip.MustParseAddr(value))
+		if addresses != nil {
+			ann.AnycastIPs, err = parseValues(addresses, netip.ParseAddr)
+			if err != nil {
+				e.fail(c.T("lookup.invalid"))
+				return
+			}
+		} else {
+			for _, value := range vips.Selected {
+				ann.AnycastIPs = append(ann.AnycastIPs, netip.MustParseAddr(value))
+			}
 		}
 		next.Profile.Overrides.Announcements = ann
 		if err := next.ValidateAnnouncements(); err != nil {

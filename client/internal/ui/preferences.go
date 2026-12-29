@@ -2,6 +2,7 @@ package ui
 
 import (
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
+	"gopkg.d7z.net/waysplice/client/internal/platform"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -21,10 +22,30 @@ func (c *client) applicationSettings() {
 	rows := container.New(layout.NewCustomPaddedVBoxLayout(0))
 	language := languageButton.addSummaryTo(rows, "")
 	body.Add(card(panel, rows))
+	icon := theme.CheckButtonIcon()
+	if c.signingOnly {
+		icon = theme.CheckButtonCheckedIcon()
+	}
+	mode := newRowButton(c.T("mode.signing"), icon, func() {
+		if !c.signingOnly && c.cancel != nil {
+			c.confirm(c.T("mode.disconnect", c.activeNetworkName()), c.T("mode.enable"), func() { c.changeSigningMode(true) })
+			return
+		}
+		c.changeSigningMode(!c.signingOnly)
+	})
+	mode.Text = mode.title
+	c.subscribe(func() {
+		if c.busy || c.update.State == platform.Stopping {
+			mode.Disable()
+		} else {
+			mode.Enable()
+		}
+	})
+	body.Add(card(panel, container.NewVBox(mode, bodyText(c.T("mode.hint")))))
 	body.Add(c.workspaceSettings())
 
 	var closeAction pairedLabel
-	if c.tray != nil {
+	if c.tray != nil && !c.signingOnly {
 		var closeWindow *rowButton
 		closeWindow = newRowButton(c.T("preferences.close"), theme.ComputerIcon(), func() {
 			current := c.app.Preferences().String(prefCloseAction)
@@ -39,7 +60,7 @@ func (c *client) applicationSettings() {
 		closeAction = closeWindow.addSummaryTo(rows, "")
 	}
 	background := container.NewVBox()
-	if c.background != nil {
+	if c.background != nil && !c.signingOnly {
 		body.Add(pad(0, 4, bodyText(c.T("background.title"))))
 		body.Add(background)
 	}
@@ -55,9 +76,38 @@ func (c *client) applicationSettings() {
 		if closeAction.label != nil {
 			closeAction.setText(c.closeActionText(c.app.Preferences().String(prefCloseAction)))
 		}
-		if c.background != nil {
+		if c.background != nil && !c.signingOnly {
 			c.refreshBackground(background, page.refreshPreferences)
 		}
 	}
 	page.refreshPreferences()
+}
+
+func (c *client) changeSigningMode(enabled bool) {
+	if c.busy || enabled == c.signingOnly || c.update.State == platform.Stopping {
+		return
+	}
+	if !enabled {
+		c.signingOnly = false
+		c.app.Preferences().RemoveValue(prefSigningOnly + c.store.Dir)
+		c.reloadWorkspace(nil)
+		return
+	}
+	c.setBusy(true)
+	c.stop(func(err error) {
+		if err != nil {
+			c.setBusy(false)
+			c.details(c.T("mode.signing"), bodyText(c.Explain(err)))
+			return
+		}
+		c.removePages(nil)
+		c.signingOnly = true
+		c.app.Preferences().SetBool(prefSigningOnly+c.store.Dir, true)
+		c.records = nil
+		c.history = sessionHistory{}
+		c.backgroundPending = false
+		c.update = platform.Update{State: platform.Idle}
+		c.setBusy(false)
+		c.showHome()
+	})
 }

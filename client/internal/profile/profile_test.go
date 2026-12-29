@@ -52,6 +52,7 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	pending, err := NewRequest("开发网络", "ed25519", "")
 	require.NoError(t, err)
 	store := Store{Dir: t.TempDir()}
+	pending.Group = "研发"
 	require.NoError(t, store.Save(&pending))
 	entries, err := store.Load(t.Context())
 	require.NoError(t, err)
@@ -107,6 +108,10 @@ func TestEnrollmentAndReplacement(t *testing.T) {
 	loaded, err := store.Load(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, loaded[0].Info.Member.Groups)
+	require.Equal(t, pending.Group, loaded[0].Group)
+	data, err := loaded[0].Deployment().ExportYAML()
+	require.NoError(t, err)
+	require.NotContains(t, string(data), pending.Group)
 	files["node.yml"] = []byte("relay: true")
 	_, err = Import(t.Context(), deploymentYAML(t, files), &next)
 	require.ErrorIs(t, err, i18n.Problem{Code: "error.configChanged"})
@@ -635,6 +640,11 @@ func TestDirectoryNamesAndExternalEdits(t *testing.T) {
 	require.Equal(t, "CON-office", records[0].ID)
 	require.Equal(t, "_NUL", records[1].ID)
 	require.Equal(t, "con-office-2", records[2].ID)
+	records, err = store.SetGroup(records, "Office")
+	require.NoError(t, err)
+	pending, err := store.LoadRequests(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, records, pending)
 	stale := records[0]
 	require.True(t, stale.Locked())
 	file := filepath.Join(store.Dir, "networks", stale.ID, "client.yml")
@@ -645,6 +655,23 @@ func TestDirectoryNamesAndExternalEdits(t *testing.T) {
 	records, err = store.Load(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, "External", records[0].Name)
+	_, err = store.SetGroup([]Record{pending[1], pending[0]}, "Home")
+	require.ErrorIs(t, err, i18n.Problem{Code: "workspace.changed"})
+	records, err = store.Load(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "Office", records[1].Group)
+	moved, err := store.SetGroup(records[1:], "Home")
+	require.NoError(t, err)
+	require.Equal(t, "Home", moved[1].Group)
+	_, err = store.SetGroup(moved, "")
+	require.NoError(t, err)
+	records, err = store.Load(t.Context())
+	require.NoError(t, err)
+	for i, r := range records {
+		require.Empty(t, r.Group)
+		require.Equal(t, pending[i].ID, r.ID)
+		require.Equal(t, pending[i].CSR, r.CSR)
+	}
 }
 
 func TestLocalOverrideValidation(t *testing.T) {

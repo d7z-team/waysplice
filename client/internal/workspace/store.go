@@ -106,7 +106,7 @@ func (files Files) deployments() (map[string]Files, error) {
 	for name, data := range files {
 		group, path, _ := strings.Cut(name, "/")
 		id, rel, ok := strings.Cut(path, "/")
-		if !ok || (group != "networks" && group != "authorities") || !ValidComponent(id) || len(data) == 0 {
+		if !ok || (group != "networks" && group != "authorities") || !ValidComponent(id) || len(data) == 0 && !templateFile(rel) {
 			return nil, fs.ErrInvalid
 		}
 		for part := range strings.SplitSeq(rel, "/") {
@@ -156,10 +156,11 @@ func Commit(root string, before, after Files) error {
 	if dir := dirs[0]; len(dirs) == 1 && len(old[dir]) == len(next[dir]) {
 		var edited string
 		for name, data := range next[dir] {
-			if bytes.Equal(data, old[dir][name]) {
+			previous, exists := old[dir][name]
+			if exists && bytes.Equal(data, previous) {
 				continue
 			}
-			if edited != "" || old[dir][name] == nil {
+			if edited != "" || !exists {
 				edited = ""
 				break
 			}
@@ -225,7 +226,7 @@ func stageDirectory(root, stage, dir string, old, next Files) error {
 	}
 	for name, data := range next {
 		dst := filepath.Join(stage, "next", dir, name)
-		if bytes.Equal(data, old[name]) {
+		if previous, ok := old[name]; ok && bytes.Equal(data, previous) {
 			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 				return err
 			}

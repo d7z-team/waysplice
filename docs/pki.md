@@ -83,7 +83,9 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 
 ### 签发端预检与交付
 
-用 `service.InspectTemplate(profile, cluster, member)` 预检成员部署，直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。签发前可用仅含设置的模板。签发后提供双链，核对固定集群 CA、成员公钥、授权范围和控制帧容量。另提供普通根时，验证两条链到根的签名和用途。调用者须独立确认根的可信性。
+用 `service.InspectClusterTemplate(data, cluster)` 预检[共享模板](serve-config.md#集群配置模板)。选定成员后，用 `service.InspectTemplate(profile, cluster, member)` 校验实际地址和授权。直接嵌入节点时用 `waysplice.Options.ValidateDeployment`。
+
+签发后传入身份链和授权链，核对固定集群 CA、成员公钥、授权范围和控制帧容量。传入独立确认过的普通根时，还会验证两条链到根的签名和用途。
 
 - [分别签发](client.md#分别签发)时用 `waysplice.CheckCredentialSize` 检查单链容量，另一条传 `nil`。超限可用 `errors.As` 提取 `*waysplice.SizeError`。
 - 授权收窄时，`service.RestrictTemplate` 返回调整后的 YAML 和待撤回的通告、关联转发。确认后用 `InspectTemplate` 校验。

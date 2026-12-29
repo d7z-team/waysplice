@@ -29,7 +29,11 @@ func (c *client) manageNetwork(anchor fyne.CanvasObject) {
 	}
 
 	items := []*fyne.MenuItem{
+		fyne.NewMenuItemWithIcon(c.T("group.move"), theme.FolderOpenIcon(), func() { c.groupForm([]profile.Record{rec}, false) }),
 		fyne.NewMenuItemWithIcon(c.T("network.rename"), theme.DocumentCreateIcon(), func() { c.renameNetwork(rec) }),
+	}
+	if !c.mobile {
+		items = append(items, fyne.NewMenuItemWithIcon(c.T("cli.title"), theme.ComputerIcon(), func() { c.networkCLI(rec) }))
 	}
 	if len(rec.CSR) == 0 {
 		items = append(items,

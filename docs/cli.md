@@ -52,6 +52,8 @@ waysplice pki root --key root.key --password-stdin --name 'Identity Root' --out 
 /Applications/Waysplice.app/Contents/MacOS/waysplice-client --data-dir "$HOME/waysplice"
 ```
 
+在客户端打开 [CLI 指南](client.md#cli-指南)，可复制使用实际目录名的检查、签发和导出命令。
+
 ## run
 
 先校验部署，再运行节点。[Linux 服务管理](serve.md#安装-linux-服务) · [管理套接字路径与权限](serve.md#查询正在运行的节点)

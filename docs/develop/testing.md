@@ -1,21 +1,20 @@
 # 构建、测试与故障重放
 
-从仓库根目录执行[常规检查](../../AGENTS.md#验证)。单独复现故障时按场景选择命令，端到端测试可在 `-extended` 后加 `-portshare` 启用共享端口。
+从仓库根目录执行[常规检查](../../AGENTS.md#验证)。`make chaos` 包含共享端口和十个故障种子。复现单个故障时，将下例的 `7` 换为日志中的种子。其他[端到端用例](../../e2e)可在 `-extended` 后加 `-portshare`。
 
 ```sh
-# 重放故障，将 7 换为日志中的种子
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
-# 双栈、NAT、网关与中继换路
-go test -race -count=1 -run '^Test(.*NAT|Dual|GatewayLayouts|.*Relay|ChaosHiddenTransit|ChaosFailoverAndReload)' ./e2e -args -extended
-# 多路径收发、丢包和写入阻塞
-go test -race -count=1 -run '^Test(Multipath|UDPDelivery|DegradedInbound|ChaosStripe|ChaosStalled)' .
-# 中继容量、多节点中继与收发基准
+```
+
+按需单独验证中继容量、规模和 IP 收发性能。`tcp-burst32` 按 32 个包计时，其余按单包计时。
+
+```sh
 go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity
 go test -count=1 -run '^TestRelayScale$' . -args -relay-scale
 go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 ```
 
-[收发基准](../../mesh_test.go)中 `tcp-burst32` 按 32 个包计时，其余按单包计时。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
+[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
 
 ## 协议代码生成
 
