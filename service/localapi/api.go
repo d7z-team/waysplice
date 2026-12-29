@@ -64,12 +64,14 @@ func (d *Destination) GatewayAddress() netip.Addr {
 	if d.Route != nil && d.Route.Via.IsValid() {
 		return d.Route.Via
 	}
-	if d.Path != nil && d.Path.Addresses.IPv4.IsValid() {
-		return d.Path.Addresses.IPv4
+	if d.Path != nil {
+		if addr := d.Path.Addresses.ForIP(d.IP); addr.IsValid() {
+			return addr
+		}
 	}
 	for _, o := range d.Observations {
 		if o.Peer == *d.Gateway && o.Decision == "discovered" {
-			return o.Addresses.IPv4
+			return o.Addresses.ForIP(d.IP)
 		}
 	}
 	return netip.Addr{}

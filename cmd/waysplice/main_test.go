@@ -220,6 +220,8 @@ firewall:
 				vip, err := client.Lookup(ctx, b.AnycastIPs[0])
 				require.NoError(t, err)
 				require.Equal(t, []waysplice.PeerID{b.ID}, vip.Candidates)
+				require.Len(t, vip.Observations, 1)
+				require.Equal(t, "local", vip.Observations[0].RouteState)
 			}
 			if i == 0 {
 				require.Len(t, view.Forwards, 2)

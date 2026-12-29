@@ -64,11 +64,11 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *
 		bound = n.instance
 	}
 	if n.addressConflictLocked(identity) {
-		n.recordObservationLocked(intro.observation(peer, "address conflict"), intro.RoutedPrefixes)
+		n.recordObservationLocked(intro.observation(peer, "address conflict"))
 		return false
 	}
 	if bound != (InstanceID{}) && bound != intro.Instance {
-		n.recordObservationLocked(intro.observation(peer, "instance mismatch"), intro.RoutedPrefixes)
+		n.recordObservationLocked(intro.observation(peer, "instance mismatch"))
 		return false
 	}
 	if peer == n.id {
@@ -87,7 +87,7 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *
 		}
 		delete(idx.retired, introductionSource{peer, intro.Instance})
 	case old.Instance != intro.Instance:
-		n.recordObservationLocked(intro.observation(peer, "different signed instance"), intro.RoutedPrefixes)
+		n.recordObservationLocked(intro.observation(peer, "different signed instance"))
 		return live && idx.permitsRevision(peer, intro, now)
 	case intro.Revision < old.Revision:
 		*intro = old

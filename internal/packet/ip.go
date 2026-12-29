@@ -4,7 +4,11 @@ package packet
 import (
 	"encoding/binary"
 	"net/netip"
+	"time"
 )
+
+// TCPIdleTimeout keeps a route binding alive for the lifetime of idle TCP firewall state.
+const TCPIdleTimeout = 12 * time.Minute
 
 // ValidMulticastGroup excludes interface zones and reserved IPv6 multicast scopes.
 func ValidMulticastGroup(a netip.Addr) bool {

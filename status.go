@@ -296,7 +296,7 @@ func (n *Node) ControlStatus() ControlStatus {
 }
 
 // ExitStatus summarizes eligible advertisements for an imported default route.
-// Established counts eligible gateways with a currently usable path.
+// Established counts gateways with an allowed session authorized for the default route.
 type ExitStatus struct {
 	Prefix                  netip.Prefix
 	Advertised, Established int
@@ -317,12 +317,22 @@ func (n *Node) DefaultRoutes() []ExitStatus {
 			if r.Via.IsValid() && r.Via != intro.IPv4 && r.Via != intro.IPv6 {
 				continue
 			}
-			if now.Before(intro.retryAfter) || !intro.active(n.peerPathOverrides[peer], now) || !slices.Contains(intro.RoutedPrefixes, r.Prefix) {
+			if now.Before(intro.retryAfter) || !slices.Contains(intro.RoutedPrefixes, r.Prefix) {
+				continue
+			}
+			if _, mode := n.peerPathModesLocked(peer, intro.Addresses); !intro.active(mode, now) {
 				continue
 			}
 			status.Advertised++
-			if n.preferredSessionLocked(n.peers[peer], false, nil) != nil {
-				status.Established++
+			paths := n.peers[peer]
+			if paths == nil {
+				continue
+			}
+			for _, s := range paths.sessions {
+				if !s.closed.Load() && n.sessionAllowedLocked(s) && slices.Contains(s.remoteIdentity.RoutedPrefixes, r.Prefix) {
+					status.Established++
+					break
+				}
 			}
 		}
 		exits = append(exits, status)

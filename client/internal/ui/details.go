@@ -143,16 +143,16 @@ func (c *client) newPathRow(id string) *pathRow {
 	return r
 }
 
-func pathAddresses(paths []waysplice.PathStatus) map[waysplice.PeerID]netip.Addr {
+func pathAddresses(paths []waysplice.PathStatus, ip netip.Addr) map[waysplice.PeerID]netip.Addr {
 	addresses := make(map[waysplice.PeerID]netip.Addr, len(paths))
 	for i := range paths {
 		p := &paths[i]
-		addresses[p.Peer] = p.Addresses.IPv4
+		addresses[p.Peer] = p.Addresses.ForIP(ip)
 	}
 	return addresses
 }
 
-func (c *client) pathRoute(p *waysplice.PathStatus, addresses map[waysplice.PeerID]netip.Addr) (string, []string) {
+func (c *client) pathRoute(p *waysplice.PathStatus, ip netip.Addr, addresses map[waysplice.PeerID]netip.Addr) (string, []string) {
 	if p.Endpoint.IsValid() {
 		return c.T("paths.endpoint", p.Endpoint.String()), nil
 	}
@@ -160,13 +160,13 @@ func (c *client) pathRoute(p *waysplice.PathStatus, addresses map[waysplice.Peer
 		return "", nil
 	}
 	if addresses == nil && len(p.Circuit) > 3 {
-		addresses = pathAddresses(c.update.Result.Paths)
+		addresses = pathAddresses(c.update.Result.Paths, ip)
 	}
 	hops := make([]string, 0, len(p.Circuit)-2)
 	for i := 1; i < len(p.Circuit)-1; i++ {
 		addr := addresses[p.Circuit[i]]
 		if i == 1 && p.FirstHop != nil {
-			addr = p.FirstHop.Addresses.IPv4
+			addr = p.FirstHop.Addresses.ForIP(ip)
 		}
 		var name string
 		if addr.IsValid() {
@@ -194,7 +194,7 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 		peer := row.path.Peer
 		byPeer[peer] = append(byPeer[peer], row)
 	}
-	addresses := pathAddresses(paths)
+	addresses := pathAddresses(paths, netip.Addr{})
 	rows := make([]*pathRow, len(paths))
 	for i := range paths {
 		p := &paths[i]
@@ -207,7 +207,7 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 			byPeer[p.Peer] = slices.Delete(candidates, j, j+1)
 		}
 		row := rows[i]
-		route, hops := c.pathRoute(p, addresses)
+		route, hops := c.pathRoute(p, netip.Addr{}, addresses)
 		groups := cmp.Or(strings.Join(p.Groups, " · "), c.T("label.none"))
 		details := c.T("paths.details", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), groups)
 		if route != "" {

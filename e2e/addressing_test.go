@@ -156,7 +156,7 @@ func TestAnycastTCPPathChange(t *testing.T) {
 	vip := netip.MustParseAddr("10.13.0.200")
 	l.top.Members[instance.index].AnycastIPs = []netip.Addr{vip}
 	id := l.top.Members[instance.index].ID
-	client.nicOptions.ResolveNextHop = func(netip.Addr, []byte) (waysplice.PeerID, error) { return id, nil }
+	l.top.Automatic = true
 	var direct, relayed atomic.Bool
 	client.nicOptions.ObserveTransmit = func(r waysplice.TransmitResult) {
 		if r.Peer != id || r.Destination != vip || r.Err != nil {

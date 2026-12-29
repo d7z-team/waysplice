@@ -1,19 +1,15 @@
 package waysplice
 
 import (
-	"encoding/binary"
 	"hash/maphash"
-	"maps"
 	"net/netip"
 	"slices"
 	"time"
 
-	ippacket "gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-// Imported routes and active VIPs are always limited by the publisher's signed
-// introduction as well as the credentials on the actual data session.
+// importedPrefix intersects the signed advertisement with local import rules.
 func (intro *learnedIntroduction) importedPrefix(p *topologyView, dst netip.Addr, mode PathMode, now time.Time) netip.Prefix {
 	if !intro.active(mode, now) {
 		return netip.Prefix{}
@@ -88,13 +84,22 @@ func (n *Node) DownstreamGateway(dst netip.Addr) (ImportedRoute, PeerID) {
 	if !rule.Prefix.IsValid() {
 		return rule, PeerID{}
 	}
+	now := time.Now()
 	if rule.Via.IsValid() {
-		return rule, n.pinnedGatewayLocked(rule.Via, dst)
+		id := n.introductions.byAddress[rule.Via]
+		intro := n.introductions.byPeer[id]
+		ip := innerPacket{source: n.Addresses().ForIP(dst), destination: dst}
+		if prefix, _ := n.gatewayPathLocked(id, &intro, ip, now); prefix.IsValid() {
+			return rule, id
+		}
+		return rule, PeerID{}
 	}
-	id, _ := n.selectGatewayLocked(dst, flowKey{})
+	id, _ := n.selectGatewayLocked(flowKey{innerPacket: innerPacket{destination: dst}}, now, true)
 	return rule, id
 }
 
+// Packet authorization checks the pinned advertisement against the actual
+// session. Selecting another session here would recurse into authorization.
 func (n *Node) pinnedGatewayLocked(via, dst netip.Addr) PeerID {
 	peer := n.introductions.byAddress[via]
 	intro := n.introductions.byPeer[peer]
@@ -106,111 +111,127 @@ func (n *Node) pinnedGatewayLocked(via, dst netip.Addr) PeerID {
 	return PeerID{}
 }
 
-type flowKey struct {
-	source, destination netip.Addr
-	ports               uint32
-	protocol            byte
-}
-
-func packetFlow(ip innerPacket, b []byte) flowKey {
-	payload := ippacket.Transport(b)
-	key := flowKey{source: ip.source, destination: ip.destination, protocol: payload.Proto}
-	if payload.Fragment {
-		key.protocol = payload.FragmentProto
-	} else if (key.protocol == 6 || key.protocol == 17) && len(payload.Data) >= 4 {
-		key.ports = binary.BigEndian.Uint32(payload.Data)
-	}
-	return key
-}
-
 var routeSeed = maphash.MakeSeed()
 
-func (n *Node) selectGatewayLocked(dst netip.Addr, key flowKey) (PeerID, int) {
-	var best PeerID
+type gatewayCandidate struct {
+	peer  PeerID
+	cost  time.Duration
+	state string
+}
+
+// A signed route may arrive before its session grant. Allow cold dialing, but
+// skip peers whose established paths cannot carry this packet.
+func (n *Node) gatewayPathLocked(peer PeerID, intro *learnedIntroduction, ip innerPacket, now time.Time) (netip.Prefix, *session) {
+	if now.Before(intro.retryAfter) {
+		return netip.Prefix{}, nil
+	}
+	cfg := n.policy.Load()
+	prefix := intro.importedPrefix(cfg, ip.destination, n.peerPathOverrides[peer], now)
+	if !prefix.IsValid() {
+		return netip.Prefix{}, nil
+	}
+	paths := n.peers[peer]
+	s := n.preferredSessionLocked(paths, false, nil)
+	if s == nil {
+		if _, mode := n.peerPathModesLocked(peer, intro.Addresses); mode == Blocked || n.deliveryTargetLocked(peer).suspended {
+			return netip.Prefix{}, nil
+		}
+		return prefix, nil
+	}
+	if !cfg.grantCoversAddress(&s.localIdentity, ip.source) || !cfg.grantCoversAddress(&s.remoteIdentity, ip.destination) {
+		s = n.preferredSessionLocked(paths, false, &ip)
+		if s == nil {
+			return netip.Prefix{}, nil
+		}
+	}
+	return prefix, s
+}
+
+func (n *Node) gatewayCandidatesLocked(ip innerPacket, now time.Time, candidates []gatewayCandidate) ([]gatewayCandidate, int) {
+	if !ip.source.IsValid() {
+		ip.source = n.Addresses().ForIP(ip.destination)
+	}
 	bits := -1
-	var rank uint64
-	cfg, now := n.policy.Load(), time.Now()
 	for peer, intro := range n.introductions.byPeer {
-		if now.Before(intro.retryAfter) {
+		prefix, s := n.gatewayPathLocked(peer, &intro, ip, now)
+		if !prefix.IsValid() || prefix.Bits() < bits {
 			continue
 		}
-		p := intro.importedPrefix(cfg, dst, n.peerPathOverrides[peer], now)
-		if !p.IsValid() || p.Bits() < bits {
+		if prefix.Bits() > bits {
+			bits = prefix.Bits()
+			candidates = candidates[:0]
+		}
+		c := gatewayCandidate{peer: peer}
+		switch {
+		case s != nil && !s.healthy():
+			c.state = "degraded"
+		case s == nil || s.rtt == 0:
+			c.state = "unmeasured"
+		default:
+			c.cost = s.healthCost()
+		}
+		candidates = append(candidates, c)
+	}
+	return candidates, bits
+}
+
+// Compare every candidate with the same minimum. Pairwise near ties are
+// not transitive and would make selection depend on map iteration order.
+func rankGateways(candidates []gatewayCandidate) (measured, unmeasured bool) {
+	var best time.Duration
+	for _, c := range candidates {
+		unmeasured = unmeasured || c.state == "unmeasured"
+		if c.cost > 0 && (best == 0 || c.cost < best) {
+			best = c.cost
+		}
+	}
+	for i := range candidates {
+		c := &candidates[i]
+		if c.cost > 0 {
+			c.state = "preferred"
+			if significantGain(c.cost, best) {
+				c.state = "standby"
+			}
+		}
+	}
+	return best != 0, unmeasured
+}
+
+func (n *Node) selectGatewayLocked(key flowKey, now time.Time, useQuality bool) (PeerID, int) {
+	var buf [8]gatewayCandidate
+	candidates, bits := n.gatewayCandidatesLocked(key.innerPacket, now, buf[:0])
+	switch len(candidates) {
+	case 0:
+		return PeerID{}, bits
+	case 1:
+		return candidates[0].peer, bits
+	}
+	var tier string
+	if useQuality {
+		measured, unmeasured := rankGateways(candidates)
+		switch {
+		// Only new flows, never diagnostic lookups, sample unknown paths.
+		case unmeasured && (!measured || key.source.IsValid() && maphash.Comparable(routeSeed, key)%16 == 0):
+			tier = "unmeasured"
+		case measured:
+			tier = "preferred"
+		default:
+			tier = "degraded"
+		}
+	}
+	var best PeerID
+	var rank uint64
+	for _, c := range candidates {
+		if useQuality && c.state != tier {
 			continue
 		}
 		h := maphash.Comparable(routeSeed, struct {
 			Flow flowKey
 			Peer PeerID
-		}{key, peer})
-		if p.Bits() > bits || h > rank {
-			best, bits, rank = peer, p.Bits(), h
+		}{key, c.peer})
+		if best == (PeerID{}) || h > rank {
+			best, rank = c.peer, h
 		}
 	}
 	return best, bits
-}
-
-const flowIdleTimeout = 5 * time.Minute
-
-type flowBinding struct {
-	peer  PeerID
-	until time.Time
-}
-
-// Called with both port and node locks. A miss starts one bounded lookup per
-// destination. After that lookup, the best available covering prefix is usable.
-func (p *IPPort) resolveGatewayLocked(ip innerPacket, b []byte, lookupComplete bool) (peer PeerID, pinAfterSend bool, err error) {
-	n := p.node
-	cfg := n.policy.Load()
-	rule := cfg.importRoute(ip.destination)
-	vip := cfg.cluster.ValidAnycast(ip.destination)
-	downstream := rule.Prefix.IsValid()
-	if !cfg.automatic || !vip && !downstream {
-		return PeerID{}, false, ErrNextHopRequired
-	}
-	if rule.Via.IsValid() {
-		if peer := n.pinnedGatewayLocked(rule.Via, ip.destination); peer != (PeerID{}) {
-			return peer, false, nil
-		}
-		return PeerID{}, false, ErrPeerUnavailable
-	}
-	key := packetFlow(ip, b)
-	now := time.Now()
-	if pin := p.flows[key]; now.Before(pin.until) {
-		intro := n.introductions.byPeer[pin.peer]
-		if !now.Before(intro.retryAfter) && intro.importedPrefix(cfg, ip.destination, n.peerPathOverrides[pin.peer], now).IsValid() {
-			return pin.peer, true, nil
-		}
-	}
-	peer, bits := n.selectGatewayLocked(ip.destination, key)
-	if peer == (PeerID{}) {
-		return PeerID{}, false, ErrPeerUnavailable
-	}
-	if lookupComplete {
-		if p.lookupUntil == nil {
-			p.lookupUntil = make(map[netip.Addr]time.Time)
-		}
-		if _, known := p.lookupUntil[ip.destination]; known || len(p.lookupUntil) < maxPortQueue {
-			p.lookupUntil[ip.destination] = now.Add(introductionLifetime)
-		}
-	} else if !now.Before(p.lookupUntil[ip.destination]) && (vip || bits < rule.Prefix.Bits() || bits == 0) {
-		return PeerID{}, false, ErrPeerUnavailable
-	}
-	// Commit automatic route bindings only after a successful submission.
-	return peer, true, nil
-}
-
-// Both outgoing selections and replies arriving through a gateway use the same
-// bounded flow table. A busy port keeps previously admitted flow bindings.
-func (p *IPPort) rememberFlowLocked(key flowKey, peer PeerID, now time.Time) {
-	if p.flows == nil {
-		p.flows = make(map[flowKey]flowBinding)
-	}
-	if !now.Before(p.flowSweep) {
-		maps.DeleteFunc(p.lookupUntil, func(_ netip.Addr, until time.Time) bool { return !now.Before(until) })
-		maps.DeleteFunc(p.flows, func(_ flowKey, v flowBinding) bool { return !now.Before(v.until) })
-		p.flowSweep = now.Add(time.Minute)
-	}
-	if _, exists := p.flows[key]; exists || len(p.flows) < 8192 {
-		p.flows[key] = flowBinding{peer, now.Add(flowIdleTimeout)}
-	}
 }

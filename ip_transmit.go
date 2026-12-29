@@ -76,12 +76,10 @@ func (p *IPPort) drainLane(peer PeerID, q *ipQueue, lane *ipLane) {
 		p.mu.Lock()
 		path := lane.current.session
 		lane.current = ipSubmission{}
+		p.finishFlowLocked(packet, err == nil && ctx.Err() == nil && p.queues[peer] == q)
 		if err == nil {
 			p.stats.SentPackets++
 			p.stats.SentBytes += uint64(len(packet.payload()))
-			if packet.pinAfterSend && ctx.Err() == nil && p.queues[peer] == q {
-				p.rememberFlowLocked(packetFlow(packet.innerPacket, packet.payload()), peer, time.Now())
-			}
 		} else {
 			cause := context.Cause(ctx)
 			if cause != nil {

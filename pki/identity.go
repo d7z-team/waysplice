@@ -46,6 +46,14 @@ type Addresses struct {
 	IPv6 netip.Addr `json:"ipv6"`
 }
 
+// ForIP returns the primary address matching ip's family, defaulting to IPv4.
+func (a Addresses) ForIP(ip netip.Addr) netip.Addr {
+	if ip.Is6() {
+		return a.IPv6
+	}
+	return a.IPv4
+}
+
 // OID generated from GUID 6823cd53-e1ed-409b-96d5-90ce56aa0c3b using Microsoft's GUID OID arc.
 var meshOID = asn1.ObjectIdentifier{1, 2, 840, 113556, 1, 8000, 2554, 0x6823, 0xcd53, 0xe1ed, 0x409b, 0x96d5, 0x90ce56, 0xaa0c3b}
 

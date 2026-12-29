@@ -44,7 +44,7 @@ func run() error {
 	}
 	options[1].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: gateway.ID.String()}}
 	options[2].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: client.ID.String()}}
-	options[1].Topology.AcceptRoutes = waysplice.ImportedRoutes{{Prefix: gateway.RoutedPrefixes[0], Via: gateway.IPv4}}
+	options[1].Topology.AcceptRoutes = waysplice.ImportedRoutes{{Prefix: gateway.RoutedPrefixes[0]}}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	entrance, err := demo.Listen(ctx, "udp", options[:1])
@@ -95,9 +95,9 @@ func run() error {
 	}
 	rule, peer := nodes[1].DownstreamGateway(dst)
 	if peer != gateway.ID {
-		return fmt.Errorf("no eligible gateway for %s via %s", rule.Prefix, rule.Via)
+		return fmt.Errorf("no eligible gateway for %s", rule.Prefix)
 	}
-	fmt.Printf("%s via %s (%s)\n", dst, rule.Via, peer)
+	fmt.Printf("%s via %s (%s)\n", dst, gateway.IPv4, peer)
 	if err := nodes[1].ConnectPeerID(ctx, peer); err != nil {
 		return err
 	}
@@ -105,7 +105,10 @@ func run() error {
 		return err
 	}
 	fmt.Printf("IPv6 reply from %s\n", peer)
-	for _, row := range nodes[1].InspectIP(rule.Via) {
+	for _, row := range nodes[1].InspectIP(dst) {
+		if row.RouteState != "" {
+			fmt.Printf("gateway %s: %s\n", row.Addresses.ForIP(dst), row.RouteState)
+		}
 		fmt.Printf("%s %s: peer=%s instance=%s node-sha256=%s grant-sha256=%s\n",
 			row.Source, row.Decision, row.Peer, row.Instance, row.NodeSHA256, row.GrantSHA256)
 	}

@@ -244,7 +244,7 @@ apid=$nodepid
 wait_log a '^connect tcp://'
 ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
 grep -Fxq 'Route: 172.30.0.0/24 via 10.13.0.3' lookup.log
-grep -Fxq 'Candidate gateway: waiting for advertisement' lookup.log
+grep -Fxq 'Candidate gateway: none available' lookup.log
 for ns in site exit b; do start "$ns"; done
 wait_log a '^connected .* at tcp://192[.]0[.]2[.]3:4242$'
 wait_log b '^connected '

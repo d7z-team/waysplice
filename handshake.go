@@ -119,7 +119,7 @@ func (s *session) writeGrant(ctx context.Context, w io.Writer, local *credential
 			_, configured := p.members[s.peer]
 			allowed = allowed && (configured || s.discloseToEndpoint || slices.Contains(n.o.Auth.TrustedEntrypoints, s.peer) || now.Before(n.introductions.byPeer[s.peer].authorizedUntil))
 		} else if n.addressConflictLocked(s.remoteIdentity) {
-			n.recordObservationLocked(s.observation("address conflict"), nil)
+			n.recordObservationLocked(s.observation("address conflict"))
 			allowed = false
 		}
 		if !allowed {

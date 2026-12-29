@@ -162,10 +162,10 @@ func (n *Node) peerPathModesLocked(peer PeerID, addresses pki.Addresses) (config
 			}
 			// A confirmed conflict retains the binding after the last session closes.
 			if hold := n.conflicts[peer]; addresses == (pki.Addresses{}) && !hold.confirmedAt.IsZero() && len(hold.claims) > 0 {
-				addresses = hold.claims[0].addresses
+				addresses = hold.claims[0].identity.Addresses
 				for _, claim := range hold.claims {
 					if claim.instance == hold.keep {
-						addresses = claim.addresses
+						addresses = claim.identity.Addresses
 						break
 					}
 				}

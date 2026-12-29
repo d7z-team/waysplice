@@ -2,7 +2,6 @@ package diagnostics
 
 import (
 	"fmt"
-	"net/netip"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
@@ -78,24 +77,21 @@ func formatLookup(d *localapi.Destination, verbose bool) string {
 	case d.Kind == "downstream" && d.Route == nil:
 		b.WriteString("Route: not imported\n")
 	case d.Kind == "downstream":
-		b.WriteString("Candidate gateway: waiting for advertisement\n")
+		b.WriteString("Candidate gateway: none available\n")
 	case d.Kind == "anycast":
 		fmt.Fprintf(&b, "Anycast candidates: %d\n", len(d.Candidates))
-		addresses := make(map[waysplice.PeerID]netip.Addr, len(d.Candidates))
-		for _, o := range d.Observations {
-			if o.Decision == "configured" || o.Decision == "discovered" {
-				addresses[o.Peer] = memberAddress(o.Addresses, d.IP)
-			}
-		}
-		for _, peer := range d.Candidates {
-			fmt.Fprintf(&b, "  %s", peer)
-			if addr := addresses[peer]; addr.IsValid() {
-				fmt.Fprintf(&b, "  %s", addr)
-			}
-			b.WriteByte('\n')
-		}
 	case d.Kind == "broadcast" || d.Kind == "multicast":
 		b.WriteString("Delivery: group, no single path\n")
+	}
+	for _, o := range d.Observations {
+		if o.RouteState == "" {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s  %s  %s", o.Peer, o.Addresses.ForIP(d.IP), o.RouteState)
+		if o.RouteCost != 0 {
+			fmt.Fprintf(&b, "  cost=%s", latency(o.RouteCost))
+		}
+		b.WriteByte('\n')
 	}
 	if verbose {
 		writeObservations(&b, d.Observations)

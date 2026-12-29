@@ -122,7 +122,11 @@ func (s *Service) Lookup(ctx context.Context, ip netip.Addr) (*localapi.Destinat
 		d.Kind = "broadcast"
 	case cluster.ValidAnycast(ip):
 		d.Kind = "anycast"
-		d.Candidates = node.AnycastMembers(ip)
+		for _, o := range d.Observations {
+			if o.RouteState != "" {
+				d.Candidates = append(d.Candidates, o.Peer)
+			}
+		}
 	case cluster.ValidPrimary(ip):
 		d.Kind = "primary"
 		id, configured, effective := node.PeerPathPolicyByIP(ip)

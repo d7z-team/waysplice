@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-从仓库根目录执行[常规检查](../../AGENTS.md#验证)。`make chaos` 包含共享端口和十个故障种子。复现单个故障时，将下例的 `7` 换为日志中的种子。其他[端到端用例](../../e2e)可在 `-extended` 后加 `-portshare`。
+从仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 `make chaos` 中的单个故障时，将 `7` 换为日志中的种子。[共享端口用例](../../e2e)在 `-extended` 后加 `-portshare`。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7

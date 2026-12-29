@@ -37,6 +37,8 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 		conclusion = c.T("lookup.local")
 	case d.PathPolicy != nil && d.PathPolicy.Effective == "blocked":
 		conclusion = c.T("lookup.blocked")
+	case d.Kind == "anycast" && len(d.Candidates) == 0:
+		conclusion = c.T("lookup.noInstances")
 	case d.Kind == "downstream" && d.Route == nil:
 		conclusion = c.T("lookup.unmatched")
 	case d.Route != nil && d.Gateway == nil:
@@ -63,11 +65,9 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 	}
 	if d.Gateway != nil {
 		ids = append(ids, kvRow(c.T("lookup.selected"), monoText(d.Gateway.String())))
-		gateway := bodyText(c.T("label.selected"))
-		if addr := d.GatewayAddress(); addr.IsValid() {
-			gateway = monoText(addr.String())
+		if addr := d.GatewayAddress(); addr.IsValid() && (d.Route == nil || !d.Route.Via.IsValid()) {
+			view.Add(kvRow(c.T("lookup.selected"), monoText(addr.String())))
 		}
-		view.Add(kvRow(c.T("lookup.selected"), gateway))
 	}
 	if d.Owner != nil {
 		ids = append(ids, kvRow(c.T("paths.node"), monoText(d.Owner.String())))
@@ -80,7 +80,7 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 		view.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(mode)))
 	}
 	if d.Path != nil {
-		if route, hops := c.pathRoute(d.Path, nil); route != "" {
+		if route, hops := c.pathRoute(d.Path, d.IP, nil); route != "" {
 			view.Add(bodyText(route))
 			ids = append(ids, relayIDs(d.Path, hops)...)
 		}
@@ -88,7 +88,15 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 	if len(d.Observations) > 0 {
 		observations := container.NewVBox()
 		for _, o := range d.Observations {
-			line := fmt.Sprintf("%s  ·  %s  ·  %s", o.Addresses.IPv4, c.translateLabel(o.Source), c.translateLabel(o.Decision))
+			addr := o.Addresses.ForIP(d.IP)
+			if o.RouteState != "" {
+				value := addr.String()
+				if o.RouteCost != 0 {
+					value += "  ·  " + c.T("lookup.cost", o.RouteCost.Round(time.Microsecond).String())
+				}
+				view.Add(kvRow(c.T("lookup."+o.RouteState), monoText(value)))
+			}
+			line := fmt.Sprintf("%s  ·  %s  ·  %s", addr, c.translateLabel(o.Source), c.translateLabel(o.Decision))
 			if !o.LastSeen.IsZero() {
 				line += "\n" + o.LastSeen.Local().Format(time.DateTime)
 			}

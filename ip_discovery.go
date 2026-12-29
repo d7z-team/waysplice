@@ -250,34 +250,43 @@ func (p *IPPort) discover(ctx context.Context, addr, via netip.Addr, q *pendingL
 	}
 	cfg := n.policy.Load()
 	var failures []TransmitResult
+	var resolved bool
 	for _, packet := range q.packets {
-		failure := err
-		if !primary {
-			id, packet.pinAfterSend, _ = p.resolveGatewayLocked(packet.innerPacket, packet.payload(), true)
-			if id != (PeerID{}) {
-				failure = nil
-			} else if failure == nil {
-				failure = ErrPeerUnavailable
+		peer := id
+		failure := p.checkSourceLocked(cfg, packet.source)
+		if failure == nil {
+			switch {
+			case !primary:
+				// A partial refresh may leave a valid signed route in the cache.
+				peer, failure = p.enqueueGatewayLocked(cfg, packet, true)
+				if failure == ErrPeerUnavailable && err != nil {
+					failure = err
+				}
+				resolved = resolved || peer != (PeerID{})
+			case err != nil:
+				failure = err
+			default:
+				failure = p.enqueuePeerLocked(cfg, id, packet)
 			}
 		}
 		if failure == nil {
-			failure = p.checkSourceLocked(cfg, packet.source)
+			continue
 		}
-		if failure != nil {
+		if failure != ErrQueueFull {
 			p.rejectOutboundLocked(failure, 1)
-		} else {
-			failure = p.enqueuePeerLocked(cfg, id, packet)
-			if failure == nil {
-				continue
-			}
-			if failure != ErrQueueFull {
-				p.rejectOutboundLocked(failure, 1)
-			}
 		}
 		if p.opts.ObserveTransmit != nil {
-			failures = append(failures, TransmitResult{Peer: id, Source: packet.source, Destination: addr, Err: failure})
+			failures = append(failures, TransmitResult{Peer: peer, Source: packet.source, Destination: addr, Err: failure})
 		}
 		packet.release()
+	}
+	if resolved && !via.IsValid() {
+		if p.lookupUntil == nil {
+			p.lookupUntil = make(map[netip.Addr]time.Time)
+		}
+		if _, known := p.lookupUntil[addr]; known || len(p.lookupUntil) < maxPortQueue {
+			p.lookupUntil[addr] = time.Now().Add(introductionLifetime)
+		}
 	}
 	n.mu.Unlock()
 	p.mu.Unlock()

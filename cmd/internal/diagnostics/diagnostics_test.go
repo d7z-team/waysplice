@@ -2,14 +2,40 @@ package diagnostics
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/service/localapi"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestLookupCandidates(t *testing.T) {
+	peer := waysplice.PeerID{1}
+	addr := pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.2"), IPv6: netip.MustParseAddr("fd13::2")}
+	d := &localapi.Destination{
+		Kind: "anycast", IP: netip.MustParseAddr("fd13::c8"), Candidates: []waysplice.PeerID{peer},
+		Observations: []waysplice.IPObservation{
+			{Peer: peer, Addresses: addr, Decision: "configured"},
+			{Peer: peer, Addresses: addr, Decision: "discovered", RouteState: "preferred", RouteCost: 7 * time.Millisecond},
+		},
+	}
+	result := formatLookup(d, false)
+	require.Equal(t, 1, strings.Count(result, peer.String()))
+	require.Contains(t, result, "fd13::2  preferred  cost=7.000ms")
+
+	d = &localapi.Destination{
+		Kind: "downstream", IP: netip.MustParseAddr("2001:db8::1"), Gateway: &peer,
+		Route:        &waysplice.ImportedRoute{Prefix: netip.MustParsePrefix("::/0")},
+		Observations: d.Observations[1:],
+	}
+	require.Contains(t, formatLookup(d, false), "Candidate gateway: "+peer.String()+" (fd13::2)")
+	d.Path = &waysplice.PathStatus{Addresses: addr, Transport: "tcp"}
+	require.Equal(t, addr.IPv6, d.GatewayAddress())
+}
 
 func TestPathSelection(t *testing.T) {
 	relay := waysplice.PathStatus{

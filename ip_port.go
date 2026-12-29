@@ -82,12 +82,12 @@ type IPPortOptions struct {
 
 type outboundPacket struct {
 	innerPacket
-	frame        []byte // Headroom for both normal and sequenced frames.
-	run          uint64
-	releaseAt    time.Time
-	sequence     uint32
-	pinAfterSend bool
-	pooled       bool
+	frame     []byte // Headroom for both normal and sequenced frames.
+	run       uint64
+	releaseAt time.Time
+	sequence  uint32
+	binding   *flowBinding
+	pooled    bool
 }
 
 var unicastPackets = sync.Pool{New: func() any {
@@ -117,7 +117,7 @@ type IPPort struct {
 	reorder      map[stripeKey]*reorderFlow
 	reorderBytes int
 	reorderSweep time.Time
-	flows        map[flowKey]flowBinding
+	flows        map[flowKey]*flowBinding
 	flowSweep    time.Time
 	lookupUntil  map[netip.Addr]time.Time
 	stats        PortStats
@@ -287,18 +287,18 @@ func (p *IPPort) enqueue(via PeerID, packet *outboundPacket, allowAutomatic bool
 	}
 	peer, err := n.unicastNextHopLocked(via, ip.destination)
 	if via == (PeerID{}) {
-		if err == ErrNextHopRequired && !allowAutomatic {
-			// The host resolves this packet even if a lookup is in flight.
+		if err == ErrNextHopRequired {
+			if !allowAutomatic {
+				// The host resolves this packet even if a lookup is in flight.
+				return err
+			}
+			if _, err = p.enqueueGatewayLocked(cfg, packet, false); err == ErrPeerUnavailable {
+				return p.queueForDiscoveryLocked(cfg, packet)
+			}
 			return err
 		}
 		if p.pending[ip.destination] != nil || err == ErrPeerUnavailable && cfg.cluster.ValidPrimary(ip.destination) {
 			return p.queueForDiscoveryLocked(cfg, packet)
-		}
-		if err == ErrNextHopRequired {
-			peer, packet.pinAfterSend, err = p.resolveGatewayLocked(ip, packet.payload(), false)
-			if err == ErrPeerUnavailable {
-				return p.queueForDiscoveryLocked(cfg, packet)
-			}
 		}
 	}
 	if err != nil {
@@ -407,8 +407,12 @@ func (n *Node) receiveIP(s *session, b []byte, expected *IPPort) []byte {
 		key.ports = key.ports>>16 | key.ports<<16
 		now := time.Now()
 		// Preserve an active binding when another gateway sends the same flow.
-		if pin := port.flows[key]; pin.peer == s.peer || !now.Before(pin.until) {
-			port.rememberFlowLocked(key, s.peer, now)
+		pin := port.flows[key]
+		if !pin.active(now) && port.canBindFlowLocked(key, now) {
+			pin = port.bindFlowLocked(key, s.peer)
+		}
+		if pin != nil && pin.peer == s.peer {
+			pin.refresh(now)
 		}
 	}
 	port.stats.ReceivedPackets++

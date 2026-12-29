@@ -122,13 +122,13 @@ waysplice lookup 172.30.0.2
 waysplice paths 10.13.0.3
 ```
 
-1. 在 `routes` 中确认 `Accept` 覆盖目的地址。导入默认路由时，`Exit` 中的 `advertised` 是符合条件的网关数，`established` 是其中已有可用路径的数量。
-2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有网关时，检查通告和 [`via` 限制](addressing.md#自动选路)。出现 `blocked` 时核对[双栈策略](serve-config.md#路径策略)。
-3. 用网关的主地址查 `paths`。若没有路径，先发起一次业务请求再查。多个网关可用时，`lookup` 只给出候选，已有连接可能绑定其他网关。
+1. 在 `routes` 中确认 `Accept` 覆盖目的地址。默认出口的 `advertised` 统计符合本机策略且通告有效的网关，`established` 统计其中已有会话获准承载该默认路由的网关。
+2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有候选时，检查 [`via` 限制](addressing.md#自动选路)、[双栈策略](serve-config.md#路径策略)和本机观测。`lookup --verbose` 中的 `session` 表示握手授权范围，`introduction` 表示签名通告范围。
+3. 用网关的主地址查 `paths`。若没有路径，先发起一次业务请求再查。
 
-使用 `--json` 时，`routes` 的导入规则见 `accept`，默认出口计数见 `exits[].Advertised` 和 `exits[].Established`。`lookup` 按目标类型 `kind` 返回主地址归属 `owner`、VIP 候选 `candidates` 或下游路由 `route` 和候选网关 `gateway`。首选路径见 `preferred_path`，路径策略见 `path_policy`。
+`lookup` 中的 `preferred` 是[新流首选的成员](addressing.md#自动选路)，已有连接可能绑定其他成员。VIP 和自动网关还会标出备用 `standby`、未测量 `unmeasured`、降级 `degraded`。本机承载的 VIP 标为 `local`。到成员的路径成本 `cost` 越低越好。[查询结果](../service/localapi/api.go)的 `observations` 中，`RouteState` 表示候选状态，`RouteCost` 以纳秒计。
 
-`paths` 中的 `preferred` 是首选路径，`sending` 是参与[分担流量](#双路径发送)的第二条路径，`standby` 是备线。JSON 中首选路径的 `Active` 为真，前两类路径的 `Sending` 均为真。实际流量看[发送和交付速率](#排查卡顿与空闲断线)。
+`paths` 中的 `preferred` 是到同一成员的首选路径，`sending` 是参与[分担流量](#双路径发送)的第二条路径，`standby` 是备线。实际流量看[发送和交付速率](#排查卡顿与空闲断线)。[路径字段](../status.go)
 
 直连的 `Endpoint` 是对端地址。中继的 `Circuit` 依次列出本机、各中继和对端的成员 ID，`FirstHop` 给出该电路第一段的传输和端点。后续各段须在相应中继上检查。
 
@@ -257,7 +257,7 @@ forwards:
     target: "127.0.0.1:5353"
 ```
 
-客户端按[有效通告](addressing.md#任播服务)选择实例，`anycast_ips` 和 `routes.accept` 均可留空。实例离线后需新建 TCP 连接。
+客户端依据有效通告和[路径质量](addressing.md#自动选路)选择实例，`anycast_ips` 和 `routes.accept` 均可留空。实例离线后需新建 TCP 连接。
 
 - TUN 客户端用 `dig @10.13.0.200 example.org` 查询。
 - netstack 客户端为 UDP 和 TCP 各配一条 [`out` 规则](serve-config.md#端口转发)，从 `127.0.0.1:1053` 转到 `10.13.0.200:53`。用 `dig @127.0.0.1 -p 1053 example.org` 查询，加 `+tcp` 验证 TCP。

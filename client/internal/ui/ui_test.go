@@ -520,14 +520,26 @@ func TestGatewayLookup(t *testing.T) {
 	d.Observations[0].Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	require.Contains(t, result(), "10.13.0.1")
 	d.PathPolicy = &localapi.PathPolicy{Configured: "auto", Effective: "relay-only"}
+	d.Observations[0].RouteState, d.Observations[0].RouteCost = "preferred", 7*time.Millisecond
+	require.Contains(t, result(), c.T("lookup.preferred"))
+	require.Contains(t, result(), c.T("lookup.cost", "7ms"))
 	d.Path = &waysplice.PathStatus{Transport: "relay", Circuit: []waysplice.PeerID{{2}, {3}, {1}}, FirstHop: &waysplice.RelayHop{}}
 	d.Path.FirstHop.Addresses.IPv4 = netip.MustParseAddr("10.13.0.3")
 	d.Path.Addresses.IPv4 = netip.MustParseAddr("10.13.0.1")
 	require.Contains(t, result(), d.Path.Addresses.IPv4.String())
 	require.Contains(t, result(), c.T("count.hops", 1))
 	require.Contains(t, result(), c.T("route.via", "10.13.0.3"))
+	d.IP = netip.MustParseAddr("2001:db8::1")
+	d.Route.Prefix = netip.MustParsePrefix("::/0")
+	d.Path.Addresses.IPv6 = netip.MustParseAddr("fd13::1")
+	d.Path.FirstHop.Addresses.IPv6 = netip.MustParseAddr("fd13::3")
+	d.Observations[0].Addresses = d.Path.Addresses
+	require.Contains(t, result(), "fd13::1  ·  "+c.T("lookup.cost", "7ms"))
+	require.Contains(t, result(), c.T("route.via", "fd13::3"))
 	d.Path = &waysplice.PathStatus{Transport: "udp", Endpoint: netip.MustParseAddrPort("192.0.2.2:4242")}
 	require.Contains(t, result(), c.T("paths.endpoint", d.Path.Endpoint.String()))
+	d = &localapi.Destination{IP: netip.MustParseAddr("10.13.0.200"), Kind: "anycast"}
+	require.Contains(t, result(), c.T("lookup.noInstances"))
 	d = &localapi.Destination{IP: c.records[0].Info.Member.IPv4, Kind: "primary", Local: true}
 	require.Contains(t, result(), c.T("lookup.local"))
 }

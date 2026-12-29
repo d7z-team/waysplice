@@ -8,7 +8,6 @@ import (
 	"text/tabwriter"
 
 	"gopkg.d7z.net/waysplice"
-	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
@@ -26,13 +25,6 @@ func selectPaths(paths []waysplice.PathStatus, member netip.Addr, all bool) []*w
 		selected = append(selected, p)
 	}
 	return selected
-}
-
-func memberAddress(pair pki.Addresses, ip netip.Addr) netip.Addr {
-	if ip.Is6() {
-		return pair.IPv6
-	}
-	return pair.IPv4
 }
 
 func pathState(p *waysplice.PathStatus) string {
@@ -58,9 +50,9 @@ func pathTarget(p *waysplice.PathStatus, ip netip.Addr, names map[waysplice.Peer
 		case i == 0:
 			hops[i] = "local"
 		case i == len(p.Circuit)-1:
-			hops[i] = memberAddress(p.Addresses, ip).String()
+			hops[i] = p.Addresses.ForIP(ip).String()
 		case i == 1 && p.FirstHop != nil:
-			hops[i] = memberAddress(p.FirstHop.Addresses, ip).String()
+			hops[i] = p.FirstHop.Addresses.ForIP(ip).String()
 		case names[peer].IsValid():
 			hops[i] = names[peer].String()
 		default:
@@ -80,7 +72,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 	names := make(map[waysplice.PeerID]netip.Addr, len(paths))
 	for i := range paths {
 		p := &paths[i]
-		names[p.Peer] = memberAddress(p.Addresses, ip)
+		names[p.Peer] = p.Addresses.ForIP(ip)
 	}
 	var b strings.Builder
 	if !ip.IsValid() {
@@ -108,7 +100,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 	for _, p := range selected {
 		fmt.Fprintf(&b, "\n%s  %s  %s\n", pathState(p), p.Transport, pathTarget(p, ip, names))
 		if hop := p.FirstHop; hop != nil {
-			fmt.Fprintf(&b, "First relay: %s  %s://%s\n", memberAddress(hop.Addresses, ip), hop.Transport, hop.Endpoint)
+			fmt.Fprintf(&b, "First relay: %s  %s://%s\n", hop.Addresses.ForIP(ip), hop.Transport, hop.Endpoint)
 			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)
 		}
 		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), p.Failures, p.RemoteIPLimit)
@@ -135,7 +127,7 @@ func formatTrace(event localapi.TraceEvent, ip netip.Addr) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "Member: %s  Path: %s  End-to-end RTT: %s\n", ip, p.Transport, latency(p.RTT))
 		if hop := p.FirstHop; hop != nil {
-			fmt.Fprintf(&b, "Circuit: %s\nFirst relay: %s  Physical target: %s://%s\n", pathTarget(p, ip, nil), memberAddress(hop.Addresses, ip), hop.Transport, hop.Endpoint)
+			fmt.Fprintf(&b, "Circuit: %s\nFirst relay: %s  Physical target: %s://%s\n", pathTarget(p, ip, nil), hop.Addresses.ForIP(ip), hop.Transport, hop.Endpoint)
 		} else {
 			fmt.Fprintf(&b, "Physical target: %s://%s\n", p.Transport, p.Endpoint)
 		}

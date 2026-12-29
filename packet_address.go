@@ -85,7 +85,19 @@ func (n *Node) allowsAddressLocked(peer PeerID, addr netip.Addr, cert *pki.Ident
 	if !n.importsAddressLocked(peer, addr) {
 		return false
 	}
-	return cert == nil || slices.Contains(cert.AnycastIPs, addr) || !p.cluster.InAnycastPool(addr) && longestPrefix(addr, cert.RoutedPrefixes).IsValid()
+	return cert == nil || p.grantCoversAddress(cert, addr)
+}
+
+// The topology or signed advertisement has already authorized addr. A
+// default route in the session grant cannot substitute for a VIP grant.
+func (s *topologyView) grantCoversAddress(cert *pki.Identity, addr netip.Addr) bool {
+	if addr == cert.IPv4 || addr == cert.IPv6 {
+		return true
+	}
+	if s.cluster.InAnycastPool(addr) {
+		return slices.Contains(cert.AnycastIPs, addr)
+	}
+	return !s.cluster.Subnet(addr).IsValid() && longestPrefix(addr, cert.RoutedPrefixes).IsValid()
 }
 
 func (n *Node) allowsDestinationLocked(from, to PeerID, dst netip.Addr, cert *pki.Identity) bool {

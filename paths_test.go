@@ -203,6 +203,8 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	for _, peer := range []*Node{fast, slow, c} {
 		require.NoError(t, a.ConnectPeerID(t.Context(), peer.id))
 	}
+	// The far end accepts a trial only after registering the original session.
+	waitForSession(t, c, a.id)
 	direct := a.preferredSession(c.id, true)
 	require.NotNil(t, direct)
 	a.mu.Lock()
@@ -258,9 +260,10 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	require.Same(t, relay, a.preferredSession(c.id, false))
 	require.True(t, a.pingSession(direct, time.Second))
 	a.prunePaths()
-	require.Zero(t, a.ControlStatus().Circuits)
 	require.Same(t, direct, a.preferredSession(c.id, false))
-	require.Eventually(t, func() bool { return slow.RelayStatus().TransitCircuits == 0 }, 3*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		return a.ControlStatus().Circuits == 0 && slow.RelayStatus().TransitCircuits == 0
+	}, 3*time.Second, time.Millisecond)
 }
 
 func TestRelayTrialRetirement(t *testing.T) {

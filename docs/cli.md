@@ -94,7 +94,7 @@ waysplice config export -c node.yml --include-key --out portable.yml
 | `status` | 查看[本机状态](serve.md#读取状态)。加 `--verbose` 查看完整成员 ID、证书序列号、吊销、端口映射和累计计数。 |
 | `paths [成员主地址]` | 默认列出[参与发送调度的路径](serve.md#核对路由与路径)，`--all` 包含备用路径。指定 IPv4 或 IPv6 主地址可查看该成员的全部路径、[最近切换和排队情况](serve.md#排查卡顿与空闲断线)。 |
 | `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
-| `lookup IP` | 查主地址归属、VIP 候选或下游网关。加 `--verbose` 查看[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
+| `lookup IP` | 查主地址归属、VIP 或下游网关的[候选状态与路径成本](serve.md#核对路由与路径)。加 `--verbose` 查看[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
 | `traceroute 成员主地址` | 跟踪首选路径的[物理跃点](serve.md#跟踪物理路径与集群中继)，直连时到对端，经中继时到第一中继。 |
 
 `--json` 输出所选范围的完整数据，`--verbose` 只影响文本。`traceroute --json` 每行输出一个路径或跃点事件，错误写入标准错误。[核对路由与路径](serve.md#核对路由与路径) · [本机 HTTP 接口](serve.md#unix-http-api)

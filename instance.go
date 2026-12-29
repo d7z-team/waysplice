@@ -29,16 +29,19 @@ func (id *InstanceID) UnmarshalText(text []byte) error {
 }
 
 type instanceClaim struct {
-	instance  InstanceID
-	chain     []*x509.Certificate
-	node      []*x509.Certificate
-	addresses pki.Addresses
-	usage     x509.ExtKeyUsage
+	instance InstanceID
+	chain    []*x509.Certificate
+	node     []*x509.Certificate
+	identity pki.Identity
+	usage    x509.ExtKeyUsage
 }
 
 func (s *session) handshakeClaim() instanceClaim {
 	_, usage := handshakeUsages(s.outgoing)
-	return instanceClaim{s.instance, s.remoteGrant, s.state.PeerCertificates, s.remoteIdentity.Addresses, usage}
+	return instanceClaim{
+		instance: s.instance, chain: s.remoteGrant, node: s.state.PeerCertificates, usage: usage,
+		identity: s.remoteIdentity,
+	}
 }
 
 // A fresh ping to the incumbent promotes a challenge into a hold that survives
@@ -125,7 +128,7 @@ func (n *Node) deliveryTargetLocked(peer PeerID) deliveryTarget {
 // registerSession can replace or reuse an existing path.
 func (n *Node) admitSessionLocked(s *session) error {
 	if n.addressConflictLocked(s.remoteIdentity) {
-		n.recordObservationLocked(s.observation("address conflict"), nil)
+		n.recordObservationLocked(s.observation("address conflict"))
 		return ErrPathPolicy
 	}
 	if n.state != running || !n.sessionAllowedLocked(s) {
@@ -141,7 +144,7 @@ func (n *Node) admitSessionLocked(s *session) error {
 	if !recorded && incumbent != nil && incumbent.instance != s.instance {
 		now := time.Now()
 		c = instanceConflict{keep: incumbent.instance, since: now, confirmBy: earlierDeadline(s.until, now.Add(2*n.o.DialTimeout))}
-		n.recordObservationLocked(incumbent.observation("incumbent at collision"), nil)
+		n.recordObservationLocked(incumbent.observation("incumbent at collision"))
 		// The run may have established multiple paths with distinct credentials
 		// or roles. Keep their evidence even if the paths close before review.
 		for _, path := range paths.sessions {
@@ -159,7 +162,7 @@ func (n *Node) admitSessionLocked(s *session) error {
 			n.conflicts[s.peer] = c
 		}
 		if c.keep != s.instance {
-			n.recordObservationLocked(s.observation(rejectedInstance), nil)
+			n.recordObservationLocked(s.observation(rejectedInstance))
 			return ErrInstanceConflict
 		}
 		if c.selected {
@@ -171,7 +174,7 @@ func (n *Node) admitSessionLocked(s *session) error {
 		n.wg.Go(old.close)
 	}
 	if old := n.introductions.byPeer[s.peer]; len(old.record) > 0 && old.Instance != s.instance {
-		n.recordObservationLocked(old.observation(s.peer, "different signed instance"), old.RoutedPrefixes)
+		n.recordObservationLocked(old.observation(s.peer, "different signed instance"))
 		n.introductions.remove(s.peer, old)
 	}
 	return nil
@@ -241,7 +244,7 @@ func (n *Node) verifyConflictClaims(ctx context.Context, p *topologyView, confli
 		}
 		var valid []instanceClaim
 		for _, w := range c.claims {
-			if !p.acceptsIdentity(pki.Identity{ID: peer, Addresses: w.addresses}) {
+			if !p.acceptsIdentity(w.identity) {
 				continue
 			}
 			if _, err := n.memberDeadline(ctx, p, peer, w.node, w.chain, w.usage); err == nil {

@@ -71,10 +71,14 @@ func (q *ipQueue) laneFor(path *session) *ipLane {
 // and completed address lookups. The caller holds both port and node locks.
 func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outboundPacket) error {
 	n := p.node
-	if n.peerPathModeLocked(peer) == Blocked || !n.ready(cfg) && n.preferredSessionLocked(n.peers[peer], false, &packet.innerPacket) == nil {
+	q, target := p.reconcileQueueLocked(peer)
+	// A connected target has already passed the session's path policy.
+	if !target.connected && n.peerPathModeLocked(peer) == Blocked {
 		return ErrPathPolicy
 	}
-	q, target := p.reconcileQueueLocked(peer)
+	if !n.ready(cfg) && n.preferredSessionLocked(n.peers[peer], false, &packet.innerPacket) == nil {
+		return ErrPathPolicy
+	}
 	if target.suspended {
 		return ErrInstanceConflict
 	}
@@ -187,6 +191,7 @@ func (p *IPPort) discardQueueLocked(peer PeerID, cause error) int {
 		lane := &q.lanes[i]
 		if lane.current.cancel != nil {
 			lane.current.cancel(cause)
+			p.finishFlowLocked(lane.current.outboundPacket, false)
 		}
 		count += p.discardPacketsLocked(lane.packets)
 		lane.packets = nil
@@ -199,6 +204,7 @@ func (p *IPPort) discardQueueLocked(peer PeerID, cause error) int {
 
 func (p *IPPort) discardPacketsLocked(packets []*outboundPacket) int {
 	for _, packet := range packets {
+		p.finishFlowLocked(packet, false)
 		packet.release()
 	}
 	p.stats.Queued -= len(packets)
@@ -262,6 +268,7 @@ func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
 					return false
 				}
 				lane.bytes -= len(packet.payload())
+				p.finishFlowLocked(packet, false)
 				packet.release()
 				return true
 			})

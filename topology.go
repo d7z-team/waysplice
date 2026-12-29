@@ -330,7 +330,7 @@ func (n *Node) ownerLocked(addr netip.Addr) PeerID {
 	if id, ok := p.owners[addr]; ok {
 		return id
 	}
-	if !p.cluster.Subnet(addr).IsValid() {
+	if !p.cluster.Subnet(addr).IsValid() || p.cluster.InAnycastPool(addr) {
 		return PeerID{}
 	}
 	// A confirmed dispute keeps both primaries bound even after cache expiry
@@ -338,7 +338,7 @@ func (n *Node) ownerLocked(addr netip.Addr) PeerID {
 	for peer, conflict := range n.conflicts {
 		if !conflict.confirmedAt.IsZero() {
 			for _, w := range conflict.claims {
-				if w.addresses.IPv4 == addr || w.addresses.IPv6 == addr {
+				if w.identity.IPv4 == addr || w.identity.IPv6 == addr {
 					return peer
 				}
 			}

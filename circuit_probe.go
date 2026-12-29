@@ -149,10 +149,7 @@ func (p *IPPort) probeExpiredPacket(tx ipSubmission, hop int) {
 	if err != nil {
 		return
 	}
-	src := identity.IPv4
-	if tx.source.Is6() {
-		src = identity.IPv6
-	}
+	src := identity.ForIP(tx.source)
 	allowed := func() bool {
 		n.mu.Lock()
 		defer n.mu.Unlock()

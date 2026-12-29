@@ -6,8 +6,8 @@
 | --- | --- |
 | [pki](../../pki) | 分别签发和验证节点身份、集群授权。[internal/cms](../../internal/cms) 处理签名对象和证书集合。 |
 | [internal/protocol](../../internal/protocol) | 定义 [Mesh 协议](mesh.md)的操作码、消息和帧格式。 |
-| [Node](../../node.go) | 认证、发现成员，建立直连与中继电路，在同一成员的可用路径间调度流量。 |
-| [IPPort](../../ip_port.go) | 按流选择网关或任播成员，负责 IP 包的排队、重排与交付。 |
+| [Node](../../node.go) | 认证和发现成员，[选择网关或任播成员](../../automatic.go)，管理到同一成员的直连和中继路径。 |
+| [IPPort](../../ip_port.go) | 维护[流与成员的绑定](../../ip_flow.go)，负责 IP 包的排队、重排与交付。 |
 | [firewall](../../firewall) | 对本机与下游 IP 流量执行策略并[跟踪连接](../serve-config.md#连接跟踪)。 |
 | [service/localapi](../../service/localapi) | 定义[本机管理接口](../serve.md#unix-http-api)的数据类型，提供 Unix 套接字客户端。 |
 

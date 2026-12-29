@@ -154,7 +154,7 @@ func transportUpdate(p packet.Payload) (flowUpdate, bool) {
 		if v[13]&2 != 0 && (u.fin || u.rst) {
 			return u, false
 		}
-		u.idle = 12 * time.Minute
+		u.idle = packet.TCPIdleTimeout
 	case 17:
 		if len(v) < 8 {
 			return u, false
