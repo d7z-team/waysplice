@@ -28,6 +28,10 @@ type peerPaths struct {
 	replacement    relayReplacement
 	lastRelayTrial time.Time
 	lastTrialHop   PeerID
+
+	split                        *pathSplit
+	lastSecondary                *session
+	demandUntil, splitRetryAfter time.Time
 }
 
 func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) {
@@ -35,12 +39,15 @@ func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) 
 		return
 	}
 	if paths.active != nil && next != nil {
-		if paths.active.failures > 0 && next.failures == 0 {
+		if !paths.active.healthy() && next.healthy() {
 			reason = "failover"
 		}
 		paths.lastSwitch, paths.switchReason = now, reason
 	}
 	paths.active = next
+	paths.split = nil
+	paths.lastSecondary = nil
+	paths.splitRetryAfter = time.Time{}
 	paths.comparison = pathComparison{}
 }
 
@@ -96,7 +103,7 @@ func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failove
 	}
 	pair := n.pathCandidatesLocked(paths, false, nil)
 	paths.selectPath(pair.preferred(paths.active), s.registeredAt, "new path")
-	failover = previous != nil && previous.failures > 0 && paths.active == s
+	failover = previous != nil && !previous.healthy() && paths.active == s
 	if paths.cancelRecovery != nil && paths.active != nil && paths.active.failures == 0 {
 		paths.cancelRecovery()
 	}
@@ -136,6 +143,13 @@ func (n *Node) removeSessionLocked(s *session) {
 				}
 			}
 		}
+	}
+	if paths.isSecondary(s) {
+		paths.split = nil
+	}
+	if paths.lastSecondary == s {
+		paths.lastSecondary = nil
+		paths.splitRetryAfter = time.Time{}
 	}
 	if paths.active == s {
 		paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(nil), time.Now(), "path removed")
@@ -216,7 +230,7 @@ func (s *session) sharesBinding(other *session) bool {
 }
 
 func (s *session) healthy() bool {
-	return s != nil && s.failures == 0 && s.ipRetryAfter.IsZero()
+	return s != nil && s.failures == 0 && !s.ipDegraded()
 }
 
 func (s *session) outranks(other, active, candidate *session) bool {
@@ -231,8 +245,8 @@ func (s *session) outranks(other, active, candidate *session) bool {
 			return same
 		}
 	}
-	if s.ipRetryAfter.IsZero() != other.ipRetryAfter.IsZero() {
-		return s.ipRetryAfter.IsZero()
+	if s.ipDegraded() != other.ipDegraded() {
+		return !s.ipDegraded()
 	}
 	if (s.rtt == 0) != (other.rtt == 0) {
 		return s.rtt != 0
@@ -288,7 +302,7 @@ func (pair pathPair) preferred(active *session) *session {
 			return direct
 		}
 	}
-	if !active.ipRetryAfter.IsZero() {
+	if active.ipDegraded() {
 		for _, s := range []*session{direct, relay} {
 			if s.healthy() && s.sharesBinding(active) {
 				return s
@@ -382,7 +396,11 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 		return
 	}
 	next := pair.challenger(active)
-	if !next.healthy() || !next.sharesBinding(active) {
+	// An unloaded backup can have a lower RTT precisely because it could
+	// not carry its share. Keep failure handling independent of the trial.
+	comparingLoad := paths.isSecondary(next) ||
+		next == paths.lastSecondary && now.Before(paths.splitRetryAfter) && now.Before(paths.demandUntil)
+	if !next.healthy() || !next.sharesBinding(active) || comparingLoad {
 		*c = pathComparison{}
 		return
 	}

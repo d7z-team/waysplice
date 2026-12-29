@@ -2,57 +2,32 @@ package waysplice
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
 	"time"
 
+	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/protocol"
 
 	"github.com/quic-go/quic-go"
 )
 
+type ipSubmission struct {
+	*outboundPacket
+	cancel          context.CancelCauseFunc
+	session         *session         // Selected under Node.mu, including while waiting for bandwidth.
+	committedPolicy *firewall.Policy // Policy that already accounted for this packet.
+}
+
 // The next queued packet may establish a fresh path. An actual dial failure
 // still discards the backlog for that peer.
 var errNoOutboundPath = fmt.Errorf("%w: no usable outbound path", ErrPeerUnavailable)
 
-// QUIC SendDatagram cannot be canceled while its internal queue is full.
-// Leave only the committed packet with the old worker. Its return must not
-// discard the successor's backlog or refresh a superseded gateway binding.
-func (p *IPPort) handoffQueue(peer PeerID) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	q := p.queues[peer]
-	if q == nil || p.stalled[peer] != nil {
-		return
-	}
+func (p *IPPort) drainLane(peer PeerID, q *ipQueue, lane *ipLane) {
 	n := p.node
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.state != running || n.port != p || q.current.committedPolicy == nil || q.current.session.failures == 0 {
-		return
-	}
-	next := n.preferredSessionLocked(n.peers[peer], false, nil)
-	if next == nil || next.failures != 0 || next.instance != q.instance {
-		return
-	}
-	if p.stalled == nil {
-		p.stalled = make(map[PeerID]*ipQueue)
-	}
-	p.stalled[peer] = q
-	q.current.cancel(errNoOutboundPath)
-	if len(q.packets) == 0 {
-		delete(p.queues, peer)
-		return
-	}
-	successor := &ipQueue{instance: q.instance, packets: q.packets, burstUntil: q.burstUntil}
-	q.packets = nil
-	p.queues[peer] = successor
-	n.wg.Go(func() { p.drainPeerQueue(peer, successor) })
-}
-
-func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
-	n := p.node
+	var timer *time.Timer
 	ctx, cancel := context.WithCancelCause(n.ctx)
 	defer func() { cancel(nil) }()
 	for {
@@ -61,8 +36,11 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 			p.mu.Unlock()
 			return
 		}
-		if len(q.packets) == 0 {
-			delete(p.queues, peer)
+		if len(lane.packets) == 0 {
+			*lane = ipLane{}
+			if !q.lanes[0].running && !q.lanes[1].running {
+				delete(p.queues, peer)
+			}
 			p.mu.Unlock()
 			return
 		}
@@ -70,24 +48,38 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 		if ctx.Err() != nil {
 			ctx, cancel = context.WithCancelCause(n.ctx)
 		}
-		packet := q.packets[0]
-		q.current = ipSubmission{outboundPacket: packet, cancel: cancel}
-		q.packets[0] = nil
-		q.packets = q.packets[1:]
+		packet := lane.packets[0]
+		route := lane.path
+		lane.bytes -= len(packet.payload())
+		lane.current = ipSubmission{outboundPacket: packet, cancel: cancel}
+		lane.packets[0] = nil
+		lane.packets = lane.packets[1:]
 		p.stats.Queued--
 		p.mu.Unlock()
-		s, err := p.transmitIP(ctx, peer, q)
-		p.mu.Lock()
-		path := q.current.session
-		q.current = ipSubmission{}
-		retired := len(p.stalled) > 0 && p.stalled[peer] == q
-		if retired {
-			delete(p.stalled, peer)
+		var delay time.Duration
+		if packet.run != 0 {
+			delay = time.Until(packet.releaseAt)
 		}
+		if delay > 0 {
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				timer.Reset(delay)
+			}
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+			}
+		}
+		s, err := p.transmitIP(ctx, peer, q, &lane.current, route)
+		p.mu.Lock()
+		path := lane.current.session
+		lane.current = ipSubmission{}
 		if err == nil {
 			p.stats.SentPackets++
 			p.stats.SentBytes += uint64(len(packet.payload()))
-			if packet.pinAfterSend && p.queues[peer] == q {
+			if packet.pinAfterSend && ctx.Err() == nil && p.queues[peer] == q {
 				p.rememberFlowLocked(packetFlow(packet.innerPacket, packet.payload()), peer, time.Now())
 			}
 		} else {
@@ -114,10 +106,6 @@ func (p *IPPort) drainPeerQueue(peer PeerID, q *ipQueue) {
 			}
 		}
 		p.mu.Unlock()
-		if retired {
-			// A second switch may have waited for this peer's one stalled write.
-			p.handoffQueue(peer)
-		}
 		if observe := p.opts.ObserveTransmit; observe != nil {
 			result := TransmitResult{Peer: peer, Source: packet.source, Destination: packet.destination, Err: err}
 			if s != nil {
@@ -141,22 +129,18 @@ func (n *Node) recoverIPWrite(s *session) bool {
 		return true
 	}
 	now := time.Now()
-	reopen := !now.Before(s.ipRetryAfter)
-	s.ipRetryAfter = now.Add(pathHoldDown)
+	reopen := !s.traffic.writeFailed || !now.Before(s.traffic.retryAfter)
+	s.traffic.writeFailed = true
 	paths := n.peers[s.peer]
-	if paths.active == s {
-		pair := n.pathCandidatesLocked(paths, false, nil)
-		paths.selectPath(pair.preferred(s), now, "failover")
-	}
+	s.degradeIPLocked(paths, now)
 	return reopen || paths.active != s && paths.active.healthy() && paths.active.sharesBinding(s)
 }
 
 // transmitIP keeps the selected end-to-end peer through dialing and shaping.
 // It returns the session used for submission, including on a transport error.
-func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*session, error) {
+func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue, tx *ipSubmission, route *session) (*session, error) {
 	n := p.node
-	tx := &q.current
-	s, err := n.outboundSession(peer, q, false)
+	s, err := n.outboundSession(peer, q, tx, route, false)
 	if err == errNoOutboundPath {
 		cfg := n.policy.Load()
 		var slots chan struct{}
@@ -166,7 +150,7 @@ func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*sess
 		if err := n.connectPeer(ctx, peer, slots); err != nil {
 			return nil, err
 		}
-		s, err = n.outboundSession(peer, q, false)
+		s, err = n.outboundSession(peer, q, tx, route, false)
 	}
 	if err != nil {
 		return s, err
@@ -174,17 +158,18 @@ func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*sess
 	if _, err := n.shaper.schedule(ctx, PeerID{}, len(tx.payload())); err != nil {
 		return nil, err
 	}
-	s, err = n.outboundSession(peer, q, true)
+	s, err = n.outboundSession(peer, q, tx, route, true)
 	if err != nil {
 		return s, err
 	}
 	// Group recipients share the same packet across queues.
 	if p.opts.CountRelayHops && len(s.path) > 2 && !n.policy.Load().isGroup(tx.destination) {
-		if err := p.applyRelayHops(ctx, tx); err != nil {
-			return s, err
-		}
+		err = p.applyRelayHops(ctx, tx)
 	}
-	err = tx.send(ctx)
+	if err == nil {
+		err = tx.send(ctx)
+	}
+	s.finishIPWrite(tx.outboundPacket, err)
 	if err != nil {
 		// A concurrent withdrawal can also surface as a stream or socket error.
 		if reason := tx.check(ctx, false); reason != nil {
@@ -195,7 +180,7 @@ func (p *IPPort) transmitIP(ctx context.Context, peer PeerID, q *ipQueue) (*sess
 }
 
 // A packet-specific authorization fallback must not become the general preference.
-func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*session, error) {
+func (n *Node) outboundSession(peer PeerID, q *ipQueue, tx *ipSubmission, route *session, submitting bool) (*session, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.peerPathModeLocked(peer) == Blocked {
@@ -206,7 +191,6 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 	if hold := n.conflicts[peer]; !hold.confirmedAt.IsZero() && (preferred == nil && !hold.selected || !q.bindInstance(hold.keep)) {
 		return nil, ErrInstanceConflict
 	}
-	tx := &q.current
 	if preferred == nil {
 		if !tx.authorizedBy(n, n.id, peer) {
 			return nil, ErrAddressUnauthorized
@@ -217,6 +201,10 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 		return nil, ErrInstanceConflict
 	}
 	s := preferred
+	if paths.isSecondary(route) && route.healthy() && route.sharesBinding(preferred) &&
+		len(tx.payload()) <= route.remoteIPLimit && n.usableLocked(route) {
+		s = route
+	}
 	if !tx.authorizedOn(n, s.localIdentity, s.remoteIdentity) {
 		s = n.preferredSessionLocked(paths, false, &tx.innerPacket)
 		if s == nil {
@@ -231,7 +219,9 @@ func (n *Node) outboundSession(peer PeerID, q *ipQueue, submitting bool) (*sessi
 		return s, ErrFirewallDenied
 	}
 	if submitting {
-		s.recordIPTrafficLocked(time.Now())
+		now := time.Now()
+		s.recordIPTrafficLocked(now)
+		s.traffic.writeStarted = now
 	}
 	return s, nil
 }
@@ -281,12 +271,26 @@ func (tx *ipSubmission) check(ctx context.Context, commit bool) error {
 
 func (tx *ipSubmission) send(ctx context.Context) error {
 	s := tx.session
+	frame := tx.frame[protocol.StripeHeaderSize:]
+	stream, op := &s.ipStream, protocol.Op_IP
+	if tx.run != 0 {
+		frame = tx.frame
+		header := frame[protocol.HeaderSize:]
+		binary.BigEndian.PutUint64(header, tx.run)
+		binary.BigEndian.PutUint32(header[8:], tx.sequence)
+		stream, op = &s.stripedStream, protocol.Op_STRIPED_IP
+	}
 	if s.q != nil {
-		if limit := s.budget.Load(); limit <= 0 || int64(len(tx.payload())) <= limit {
+		data := tx.payload()
+		if tx.run != 0 {
+			data = frame[protocol.HeaderSize-1:]
+			data[0] = byte(op)
+		}
+		if limit := s.budget.Load(); limit <= 0 || int64(len(data)) <= limit {
 			if err := tx.check(ctx, true); err != nil {
 				return err
 			}
-			err := s.q.SendDatagram(tx.payload())
+			err := s.q.SendDatagram(data)
 			if err == nil {
 				return nil
 			}
@@ -298,9 +302,12 @@ func (tx *ipSubmission) send(ctx context.Context) error {
 		}
 		s.overflow.Add(1)
 	}
+	if tx.run != 0 {
+		binary.BigEndian.PutUint32(frame, uint32(len(frame)-protocol.HeaderSize))
+	}
 	s.ipStreamMu.Lock()
 	defer s.ipStreamMu.Unlock()
-	if s.ipStream == nil {
+	if *stream == nil {
 		openCtx, cancel := context.WithTimeout(ctx, s.n.o.DialTimeout)
 		c, err := s.open(openCtx)
 		cancel()
@@ -308,63 +315,24 @@ func (tx *ipSubmission) send(ctx context.Context) error {
 			return err
 		}
 		if err = c.SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout)); err == nil {
-			err = protocol.WriteExact(c, []byte{byte(protocol.Op_IP)})
+			err = protocol.WriteExact(c, []byte{byte(op)})
 		}
 		if err != nil {
 			c.Close()
 			return err
 		}
-		s.ipStream = c
+		*stream = c
 	}
 	if err := tx.check(ctx, true); err != nil {
 		return err
 	}
-	err := s.ipStream.SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout))
+	err := (*stream).SetWriteDeadline(time.Now().Add(s.n.o.DialTimeout))
 	if err == nil {
-		err = protocol.WriteExact(s.ipStream, tx.frame)
+		err = protocol.WriteExact(*stream, frame)
 	}
 	if err != nil {
-		s.ipStream.Close()
-		s.ipStream = nil
+		(*stream).Close()
+		*stream = nil
 	}
 	return err
-}
-
-func (p *IPPort) revalidateQueues(expiredPeers map[PeerID]bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	n := p.node
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	for peer := range p.queues {
-		q, _ := p.reconcileQueueLocked(peer)
-		if q == nil {
-			continue
-		}
-		if n.peerPathModeLocked(peer) == Blocked || expiredPeers[peer] && n.peers[peer] == nil {
-			p.discardQueueLocked(peer, ErrPathPolicy)
-			continue
-		}
-		if current := &q.current; current.cancel != nil {
-			switch {
-			case !current.authorizedBy(n, n.id, peer):
-				current.cancel(ErrAddressUnauthorized)
-			case current.session != nil && !n.sessionAllowedLocked(current.session):
-				current.cancel(ErrPathPolicy)
-			case current.session != nil && !current.firewallAllowsLocked(false):
-				current.cancel(ErrFirewallDenied)
-			}
-		}
-		before := len(q.packets)
-		q.packets = slices.DeleteFunc(q.packets, func(packet *outboundPacket) bool {
-			if packet.authorizedBy(n, n.id, peer) {
-				return false
-			}
-			packet.release()
-			return true
-		})
-		dropped := before - len(q.packets)
-		p.stats.Queued -= dropped
-		p.rejectOutboundLocked(ErrAddressUnauthorized, dropped)
-	}
 }

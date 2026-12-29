@@ -132,6 +132,22 @@ func TestRelayCongestionAndCooldown(t *testing.T) {
 	require.Same(t, d, paths.active)
 	round(r.rtt)
 	require.Same(t, r, paths.active)
+
+	// A failed capacity trial must not delay a different direct path's recovery.
+	paths.lastSecondary = d
+	paths.demandUntil = now.Add(time.Minute)
+	paths.splitRetryAfter = now.Add(pathHoldDown)
+	d.rtt = time.Millisecond
+	for range pathDecisionRounds {
+		round(r.rtt)
+	}
+	require.Same(t, r, paths.active)
+	d = &session{kind: "udp", rtt: 2 * time.Millisecond}
+	pair.direct = d
+	for range pathDecisionRounds {
+		round(r.rtt)
+	}
+	require.Same(t, d, paths.active)
 }
 
 func TestUDPRecoveryDuringHoldDown(t *testing.T) {

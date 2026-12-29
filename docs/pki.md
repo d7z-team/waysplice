@@ -21,7 +21,7 @@
 
 - CSR 或证书链输入文件各限 4 MiB。每个 CSR 文件只放一份申请，证书链按上表顺序拼接 PEM 块。PKCS#8 私钥文件使用单个 PEM 块，最多 64 KiB。[单文件配置限制](serve-config.md#单文件配置) · [CLI 口令选项](cli.md#密钥口令) · [客户端 CA 保管](client.md#分级签发与保管)
 - [`pki verify`](cli.md#pki-verify) 按完整 DER 检查单链。身份链最多 65,536 字节，授权链最多 65,510 字节，包含末尾的固定集群 CA。
-- 用 [`waysplice run --check`](cli.md#run) 检查完整部署。两条链和通告还须一起装入[签名介绍](develop/mesh.md#cms-证书传输)，超限时缩短证书链或精简通告。
+- 用 [`waysplice run --check`](cli.md#run) 检查两条证书链和通告能否一起装入[签名介绍](develop/mesh.md#签名介绍与查询)。超限时缩短证书链或精简通告。
 
 ### 交付客户端配置
 
@@ -97,14 +97,14 @@ waysplice pki inspect --in pki/root.pem --fingerprint certificate
 | --- | --- | --- |
 | 普通根 | 省略 | 自签，身份和授权链共用，省略 mesh 扩展与 IP 名称约束。 |
 | 身份中间 CA | 仅 `clientAuth`、`serverAuth` | 省略 mesh 扩展与 IP 名称约束。 |
-| 节点身份叶 | `clientAuth`、`serverAuth` 和[私有节点 EKU](develop/mesh.md#证书扩展编码) | 由普通根或身份中间 CA 签发。主体仅 `CN=mesh node`，密钥用途仅 `digitalSignature`。 |
+| 节点身份叶 | `clientAuth`、`serverAuth` 和[私有节点 EKU](../pki/pki.go) | 由普通根或身份中间 CA 签发。主体仅 `CN=mesh node`，密钥用途仅 `digitalSignature`。 |
 | 集群 CA | 仅 `codeSigning` | 普通根直接签发。`cluster` 为真，IP 名称约束恰好允许一个 IPv4 和一个 IPv6 成员网段。 |
 | 站点 CA | 仅 `codeSigning` | 从上级委派双栈范围。`cluster` 为假。 |
 | 集群授权叶 | 包含 `codeSigning` | X.509 v3，与身份叶同钥。若指定密钥用途，须包含 `digitalSignature`。 |
 
 身份叶允许的扩展为密钥用途、扩展密钥用途、基本约束、主体密钥标识、颁发者密钥标识、CRL 分发点、AIA 和 `noRevAvail`。[身份验证](../pki/pki.go)
 
-授权叶的 SAN 中须有 IPv4 和原生 IPv6 主地址各一个，顺序任意。网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。[Mesh 扩展编码](develop/mesh.md#证书扩展编码)
+授权叶的 SAN 中须有 IPv4 和原生 IPv6 主地址各一个，顺序任意。网络名使用 1 至 128 个小写 ASCII 字母、数字、下划线、点或连字符。[Mesh 扩展定义](../pki/identity.go)
 
 ## 签名对象 API
 

@@ -64,7 +64,7 @@ func TestWireStreams(t *testing.T) {
 		require.NoError(t, err)
 		response, err := io.ReadAll(c)
 		require.NoError(t, err)
-		require.Equal(t, []byte{0, 0, 0, 3, 'p', '2', 'p'}, response)
+		require.Equal(t, []byte{0, 0, 0, 5, 0x0a, 3, 'p', '2', 'p'}, response)
 	})
 	t.Run("IP receive limit and stream reuse", func(t *testing.T) {
 		packets := make(chan []byte, 2)
@@ -72,14 +72,22 @@ func TestWireStreams(t *testing.T) {
 		require.NoError(t, err)
 		defer port.Close()
 		// The receiver decides at the header, before waiting for any payload.
-		overLimit := open(t)
-		_, err = overLimit.Write(binary.BigEndian.AppendUint32([]byte{byte(protocol.Op_IP)}, uint32(relay.MaxIPSize()+1)))
-		require.NoError(t, err)
-		_, err = overLimit.Read(make([]byte, 1))
-		require.ErrorIs(t, err, io.EOF)
+		for op, limit := range map[protocol.Op]int{
+			protocol.Op_IP:         relay.MaxIPSize(),
+			protocol.Op_STRIPED_IP: relay.MaxIPSize() + protocol.StripeHeaderSize,
+		} {
+			overLimit := open(t)
+			_, err = overLimit.Write(binary.BigEndian.AppendUint32([]byte{byte(op)}, uint32(limit+1)))
+			require.NoError(t, err)
+			_, err = overLimit.Read(make([]byte, 1))
+			require.ErrorIs(t, err, io.EOF)
+		}
 		stats := port.Stats()
-		require.EqualValues(t, 1, stats.RejectedInbound)
+		require.EqualValues(t, 2, stats.RejectedInbound)
 		require.Equal(t, ErrPacketTooLarge.Error(), stats.LastDrop)
+		pong, err := session.ping(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, stats.RejectedInbound, pong.Dropped)
 
 		// A fresh data stream on the same session can carry multiple packets.
 		const first = "450000150000000040fd65d00a0d00010a0d000261"
@@ -250,9 +258,14 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	ping, err := s.openRequest(t.Context(), protocol.Op_PING, protocol.Raw(payload))
 	require.NoError(t, err)
 	defer ping.Close()
-	reply, err := io.ReadAll(ping)
+	reply, err := protocol.ReadFrame(ping, maxPongFrame)
 	require.NoError(t, err)
-	require.Equal(t, append(binary.BigEndian.AppendUint32(nil, uint32(len(payload))), payload...), reply)
+	var pong protocol.Pong
+	require.NoError(t, pong.UnmarshalVT(reply))
+	require.Equal(t, payload, pong.Nonce)
+	require.Positive(t, pong.Packets)
+	_, err = ping.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestHelloWithExtension(t *testing.T) {

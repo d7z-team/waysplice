@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.d7z.net/waysplice/internal/protocol"
-
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,9 +42,8 @@ func TestCircuitWithdrawalWhileOpening(t *testing.T) {
 		t.Fatal("withdrawn circuit still waiting for the relay's ready reply")
 	}
 	require.Zero(t, src.ControlStatus().Circuits)
-	reply, err := neighbor.request(t.Context(), protocol.Op_PING, protocol.Raw("ping"), 4)
+	_, err := neighbor.ping(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []byte("ping"), reply)
 }
 
 // startBackbone builds one or two distinct first hops into a shared hub.
@@ -109,9 +106,8 @@ func TestRelayCapacity(t *testing.T) {
 			}
 			s := left.preferredSession(right.id, true)
 			at := time.Now()
-			reply, err := s.request(t.Context(), protocol.Op_PING, protocol.Raw("ping"), 4)
+			_, err := s.ping(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, []byte("ping"), reply)
 			t.Log("backbone ping", time.Since(at))
 			// Ask across the backbone for a target outside the left relay's cache.
 			a, b := f.nodes[2], f.nodes[len(f.nodes)-1]
@@ -239,7 +235,7 @@ func TestTransitDraining(t *testing.T) {
 	require.NoError(t, backup.SetTransitDraining(false))
 	require.NoError(t, src.ConnectPeerID(t.Context(), y.id))
 	require.Equal(t, backup.id, src.preferredSession(y.id, false).path[1])
-	_, err := old.request(t.Context(), protocol.Op_PING, protocol.Raw("old"), 3)
+	_, err := old.ping(t.Context())
 	require.NoError(t, err)
 	// The draining relay continues to accept circuits ending at itself.
 	require.NoError(t, x.ConnectPeerID(t.Context(), primary.id))
@@ -311,11 +307,10 @@ func TestRelaySessionSurvivesRequestTimeout(t *testing.T) {
 	burst := r.shaper.limiter.ReserveN(time.Now(), r.shaper.limiter.Burst())
 	r.shaper.mu.Unlock()
 	require.True(t, burst.OK())
-	_, err := s.request(t.Context(), protocol.Op_PING, protocol.Raw("slow"), 4)
+	_, err := s.ping(t.Context())
 	require.Error(t, err)
 	f.cfg.Members[0].BytesPerSecond = 0
 	require.NoError(t, r.ApplyTopology(t.Context(), f.cfg))
-	reply, err := s.request(t.Context(), protocol.Op_PING, protocol.Raw("live"), 4)
+	_, err = s.ping(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []byte("live"), reply)
 }

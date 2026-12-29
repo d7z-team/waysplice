@@ -105,6 +105,7 @@ type session struct {
 	streamsExhausted              atomic.Bool
 	ipStreamMu                    sync.Mutex
 	ipStream                      net.Conn
+	stripedStream                 net.Conn
 	budget                        atomic.Int64
 	overflow                      atomic.Uint64
 
@@ -112,7 +113,7 @@ type session struct {
 	helloSent, helloReceived    uint64
 	sentRevision, ackedRevision uint64
 	lastIPTraffic               time.Time
-	ipRetryAfter                time.Time
+	traffic                     pathTraffic
 	lastCircuitTraffic          time.Time // A direct leg also carries opaque traffic for other peers.
 	lastProbe, lastHello        time.Time
 	lastProbeSuccess            time.Time
@@ -414,7 +415,11 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 				if err != nil {
 					return
 				}
-				n.receiveIP(s, packet)
+				if len(packet) > 0 && packet[0] == byte(protocol.Op_STRIPED_IP) {
+					n.receiveStripe(s, packet[1:])
+				} else {
+					n.receiveIP(s, packet, nil)
+				}
 			}
 		})
 	}
@@ -541,17 +546,23 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		return b, err == nil && n.usable(s)
 	}
 	switch protocol.Op(op[0]) {
-	case protocol.Op_IP:
+	case protocol.Op_IP, protocol.Op_STRIPED_IP:
+		striped := protocol.Op(op[0]) == protocol.Op_STRIPED_IP
+		limit := n.o.MaxIPSize
+		if striped {
+			limit += protocol.StripeHeaderSize
+		}
 		if err := c.SetDeadline(time.Time{}); err != nil {
 			return
 		}
 		header := make([]byte, protocol.HeaderSize)
 		buf := header
 		for {
-			b, err := protocol.ReadFrameInto(c, n.o.MaxIPSize, buf)
+			b, err := protocol.ReadFrameInto(c, limit, buf)
 			if err != nil {
 				if err == protocol.ErrFrameTooLarge {
 					n.mu.Lock()
+					s.traffic.received.Dropped++
 					port := n.port
 					n.mu.Unlock()
 					if port != nil {
@@ -560,14 +571,22 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 				}
 				return
 			}
-			buf = n.receiveIP(s, b)
+			if striped {
+				buf = n.receiveStripe(s, b)
+			} else {
+				buf = n.receiveIP(s, b, nil)
+			}
 			if buf == nil || cap(buf) > maxReusableIPSize {
 				buf = header
 			}
 		}
 	case protocol.Op_PING:
 		if b, ok := read(maxPingFrame); ok {
-			_ = protocol.WriteFrame(c, 0, protocol.Raw(b))
+			n.mu.Lock()
+			pong := s.traffic.received
+			n.mu.Unlock()
+			pong.Nonce = b
+			_ = protocol.WriteFrame(c, 0, &pong)
 		}
 	case protocol.Op_HELLO:
 		b, ok := read(protocol.MaxControlFrame)

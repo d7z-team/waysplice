@@ -22,6 +22,7 @@ const (
 	Op_CIRCUIT       Op = 4
 	Op_IP            Op = 5
 	Op_CIRCUIT_PROBE Op = 6
+	Op_STRIPED_IP    Op = 7
 )
 
 // Enum value maps for Op.
@@ -34,6 +35,7 @@ var (
 		4: "CIRCUIT",
 		5: "IP",
 		6: "CIRCUIT_PROBE",
+		7: "STRIPED_IP",
 	}
 	Op_value = map[string]int32{
 		"UNSPECIFIED":   0,
@@ -43,6 +45,7 @@ var (
 		"CIRCUIT":       4,
 		"IP":            5,
 		"CIRCUIT_PROBE": 6,
+		"STRIPED_IP":    7,
 	}
 )
 
@@ -136,6 +139,56 @@ func (x Query_Kind) String() string {
 		return name
 	}
 	return strconv.Itoa(int(x))
+}
+
+type Pong struct {
+	unknownFields   []byte
+	Nonce           []byte `protobuf:"bytes,1,opt,name=nonce,proto3" json:"nonce,omitempty"`
+	Packets         uint64 `protobuf:"varint,2,opt,name=packets,proto3" json:"packets,omitempty"`
+	BytesReceived   uint64 `protobuf:"varint,3,opt,name=bytes_received,json=bytesReceived,proto3" json:"bytesReceived,omitempty"`
+	Dropped         uint64 `protobuf:"varint,4,opt,name=dropped,proto3" json:"dropped,omitempty"`
+	ReorderTimeouts uint64 `protobuf:"varint,5,opt,name=reorder_timeouts,json=reorderTimeouts,proto3" json:"reorderTimeouts,omitempty"`
+}
+
+func (x *Pong) Reset() {
+	*x = Pong{}
+}
+
+func (*Pong) ProtoMessage() {}
+
+func (x *Pong) GetNonce() []byte {
+	if x != nil {
+		return x.Nonce
+	}
+	return nil
+}
+
+func (x *Pong) GetPackets() uint64 {
+	if x != nil {
+		return x.Packets
+	}
+	return 0
+}
+
+func (x *Pong) GetBytesReceived() uint64 {
+	if x != nil {
+		return x.BytesReceived
+	}
+	return 0
+}
+
+func (x *Pong) GetDropped() uint64 {
+	if x != nil {
+		return x.Dropped
+	}
+	return 0
+}
+
+func (x *Pong) GetReorderTimeouts() uint64 {
+	if x != nil {
+		return x.ReorderTimeouts
+	}
+	return 0
 }
 
 type SessionGrant struct {
@@ -541,6 +594,63 @@ func (x *CircuitProbe) GetNonce() []byte {
 		return x.Nonce
 	}
 	return nil
+}
+
+func (m *Pong) MarshalVT() (dAtA []byte, err error) {
+	if m == nil {
+		return nil, nil
+	}
+	size := m.SizeVT()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBufferVT(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *Pong) MarshalToVT(dAtA []byte) (int, error) {
+	size := m.SizeVT()
+	return m.MarshalToSizedBufferVT(dAtA[:size])
+}
+
+func (m *Pong) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.unknownFields != nil {
+		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
+	}
+	if m.ReorderTimeouts != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.ReorderTimeouts))
+		i--
+		dAtA[i] = 0x28
+	}
+	if m.Dropped != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.Dropped))
+		i--
+		dAtA[i] = 0x20
+	}
+	if m.BytesReceived != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.BytesReceived))
+		i--
+		dAtA[i] = 0x18
+	}
+	if m.Packets != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.Packets))
+		i--
+		dAtA[i] = 0x10
+	}
+	if len(m.Nonce) > 0 {
+		i = protobuf_go_lite.EncodeBytes(dAtA, i, m.Nonce)
+		i--
+		dAtA[i] = 0xa
+	}
+	return len(dAtA) - i, nil
 }
 
 func (m *SessionGrant) MarshalVT() (dAtA []byte, err error) {
@@ -1074,6 +1184,21 @@ func (m *CircuitProbe) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *Pong) SizeVT() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	n += protobuf_go_lite.SizeBytesNonEmpty(1, m.Nonce)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.Packets)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.BytesReceived)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.Dropped)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.ReorderTimeouts)
+	n += len(m.unknownFields)
+	return n
+}
+
 func (m *SessionGrant) SizeVT() (n int) {
 	if m == nil {
 		return 0
@@ -1218,6 +1343,92 @@ func (m *CircuitProbe) SizeVT() (n int) {
 	return n
 }
 
+func (m *Pong) UnmarshalVT(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	var err error
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		wire, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+		if err != nil {
+			return err
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: Pong: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: Pong: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Nonce", wireType)
+			}
+			m.Nonce, iNdEx, err = protobuf_go_lite.DecodeBytesAppend(m.Nonce, dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Packets", wireType)
+			}
+			m.Packets = 0
+			m.Packets, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BytesReceived", wireType)
+			}
+			m.BytesReceived = 0
+			m.BytesReceived, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Dropped", wireType)
+			}
+			m.Dropped = 0
+			m.Dropped, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ReorderTimeouts", wireType)
+			}
+			m.ReorderTimeouts = 0
+			m.ReorderTimeouts, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return protobuf_go_lite.ErrInvalidLength
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.unknownFields = append(m.unknownFields, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
 func (m *SessionGrant) UnmarshalVT(dAtA []byte) error {
 	l := len(dAtA)
 	iNdEx := 0
@@ -1985,6 +2196,92 @@ func (m *CircuitProbe) UnmarshalVT(dAtA []byte) error {
 				return fmt.Errorf("proto: wrong wireType = %d for field Nonce", wireType)
 			}
 			m.Nonce, iNdEx, err = protobuf_go_lite.DecodeBytesAppend(m.Nonce, dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return protobuf_go_lite.ErrInvalidLength
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.unknownFields = append(m.unknownFields, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *Pong) UnmarshalVTUnsafe(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	var err error
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		wire, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+		if err != nil {
+			return err
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: Pong: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: Pong: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Nonce", wireType)
+			}
+			m.Nonce, iNdEx, err = protobuf_go_lite.DecodeBytes(dAtA, iNdEx, false)
+			if err != nil {
+				return err
+			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Packets", wireType)
+			}
+			m.Packets = 0
+			m.Packets, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field BytesReceived", wireType)
+			}
+			m.BytesReceived = 0
+			m.BytesReceived, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 4:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Dropped", wireType)
+			}
+			m.Dropped = 0
+			m.Dropped, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+		case 5:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field ReorderTimeouts", wireType)
+			}
+			m.ReorderTimeouts = 0
+			m.ReorderTimeouts, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
 			if err != nil {
 				return err
 			}

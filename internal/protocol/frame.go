@@ -7,8 +7,9 @@ import (
 )
 
 const (
-	HeaderSize      = 4
-	MaxControlFrame = 64 << 10
+	HeaderSize       = 4
+	StripeHeaderSize = 12 // Big-endian run ID (uint64) and packet number (uint32).
+	MaxControlFrame  = 64 << 10
 )
 
 var ErrFrameTooLarge = errors.New("frame too large")

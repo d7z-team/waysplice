@@ -1,0 +1,333 @@
+package waysplice
+
+import (
+	"encoding/binary"
+	"math/rand/v2"
+	"net/netip"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/protocol"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestMultipathRelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "", "", "", "")
+		f.cfg.Automatic = true
+		for i := 1; i <= 3; i++ {
+			f.cfg.Members[i].Transit = true
+		}
+		for i := range f.opts {
+			f.opts[i].MaintenanceInterval = time.Hour
+			f.opts[i].Probe.Interval = time.Second
+		}
+		f.start()
+		a, left, right, shared, b := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3], f.nodes[4]
+		connectPipe(t, a, left)
+		connectPipe(t, left, shared)
+		connectPipe(t, shared, b)
+		connectPipe(t, a, shared)
+		connectPipe(t, a, right)
+		connectPipe(t, right, b)
+		require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
+		require.NoError(t, b.SetPeerPathPolicy(a.id, RelayOnly))
+		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, left.id, shared.id, b.id}, false))
+		synctest.Wait()
+		first := a.preferredSession(b.id, false)
+		first.rtt = 4 * time.Millisecond
+		a.preferredSession(shared.id, true).rtt = 3 * time.Millisecond
+		a.preferredSession(right.id, true).rtt = 5 * time.Millisecond
+		received := make(chan uint32, 1024)
+		in, err := b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { received <- binary.BigEndian.Uint32(b[40:]) }})
+		require.NoError(t, err)
+		out, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+		require.NoError(t, err)
+		pkt := testIPv4(f.ips[0], b.Addresses().IPv4, string(make([]byte, 1180)))
+		pkt[8], pkt[9], pkt[32], pkt[33] = 64, 6, 5<<4, 16
+		binary.BigEndian.PutUint16(pkt[20:], 1200)
+		binary.BigEndian.PutUint16(pkt[22:], 443)
+		var sent uint32
+		send := func(count int) {
+			t.Helper()
+			for range count {
+				binary.BigEndian.PutUint32(pkt[40:], sent)
+				require.NoError(t, out.WriteIP(b.id, pkt))
+				sent++
+			}
+			synctest.Wait()
+			advanceProbes(10 * time.Millisecond)
+		}
+		paths := a.peers[b.id]
+		for range 2 {
+			send(32)
+			require.True(t, a.pingSession(first, time.Second))
+		}
+		// The faster neighbor is already on the first circuit.
+		a.probeAlternatePaths(t.Context(), b.id)
+		synctest.Wait()
+		require.Len(t, paths.sessions, 2)
+		second := paths.sessions[1]
+		require.Equal(t, right.id, second.path[1])
+		second.rtt = 5 * time.Millisecond
+		send(32)
+		require.True(t, a.pingSession(first, time.Second))
+		require.NotNil(t, paths.split)
+		for range 10 {
+			send(24)
+		}
+		require.True(t, a.pingSession(first, time.Second))
+		require.True(t, a.pingSession(second, time.Second))
+		synctest.Wait()
+		var sending int
+		for _, st := range a.Paths() {
+			if st.Peer != b.id {
+				continue
+			}
+			require.True(t, st.Sending)
+			require.Positive(t, st.StripedPackets)
+			require.Positive(t, st.DeliveryBytesPerSecond)
+			require.Zero(t, st.ReorderTimeouts)
+			sending++
+		}
+		require.Equal(t, 2, sending)
+		require.Len(t, received, int(sent))
+		for i := range sent {
+			require.Equal(t, i, <-received)
+		}
+		first.close()
+		synctest.Wait()
+		require.Same(t, second, a.preferredSession(b.id, false))
+		send(8)
+		require.EqualValues(t, sent, in.Stats().ReceivedPackets)
+		require.EqualValues(t, sent, out.Stats().SentPackets)
+		require.Zero(t, out.Stats().Queued)
+	})
+}
+
+func TestChaosStripeArrival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		connectPipe(t, b, a)
+		synctest.Wait()
+		paths := b.peers[a.id].sessions
+		var got []byte
+		opts := IPPortOptions{Deliver: func(_ PeerID, b []byte) { got = append(got, b[20]) }}
+		port, err := b.OpenIPPort(opts)
+		require.NoError(t, err)
+		deliver := func(run uint64, seq uint32) {
+			buf := binary.BigEndian.AppendUint64(nil, run)
+			buf = binary.BigEndian.AppendUint32(buf, seq)
+			b.receiveStripe(paths[seq%2], append(buf, testIPv4(f.ips[0], f.ips[1], string([]byte{byte(seq)}))...))
+		}
+		rng := rand.New(rand.NewPCG(11, 23))
+		for run := uint64(1); run <= 8; run++ {
+			got = nil
+			for _, seq := range rng.Perm(maxPeerQueue) {
+				deliver(run, uint32(seq+1))
+			}
+			deliver(run, 1)
+			require.Empty(t, got)
+			deliver(run, 0)
+			require.Len(t, got, maxPeerQueue+1)
+			require.True(t, slices.IsSorted(got))
+			require.Zero(t, port.reorderBytes)
+		}
+		got = nil
+		deliver(10, 1)
+		deliver(11, 0)
+		advanceProbes(reorderWait)
+		require.Equal(t, []byte{0, 1}, got)
+		require.EqualValues(t, 1, paths[1].traffic.received.ReorderTimeouts)
+		deliver(10, 0)
+		require.Equal(t, []byte{0, 1, 0}, got)
+		deliver(12, 1)
+		require.NoError(t, b.ApplyFirewall(firewall.Config{}))
+		advanceProbes(reorderWait)
+		require.EqualValues(t, 1, port.Stats().FirewallInbound)
+		deliver(13, 1)
+		port.Close()
+		port, err = b.OpenIPPort(opts)
+		require.NoError(t, err)
+		advanceProbes(reorderWait)
+		require.Zero(t, port.Stats().RejectedInbound)
+		require.NoError(t, b.ApplyFirewall(f.opts[1].Firewall))
+		deliver(14, 1)
+		require.NoError(t, b.SetPeerPathPolicy(a.id, Blocked))
+		advanceProbes(reorderWait)
+		require.EqualValues(t, 1, port.Stats().RejectedInbound)
+		require.Len(t, got, 3)
+	})
+}
+
+func TestUDPDeliveryFailover(t *testing.T) {
+	f := newFixture(t, "both", "both")
+	for i := range f.opts {
+		f.opts[i].Probe.Interval = time.Hour
+	}
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	_, err := a.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
+	require.NoError(t, err)
+	udp := a.preferredSession(b.id, false)
+	require.NotNil(t, udp.q)
+	now := time.Now()
+	var reply protocol.Pong
+	sample := func(received, dropped uint64) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		now = now.Add(time.Second)
+		udp.rtt = 3 * time.Millisecond
+		udp.traffic.sentPackets += 200
+		udp.traffic.sentBytes += 200000
+		reply.Packets += received
+		reply.BytesReceived += received * 1000
+		reply.Dropped += dropped
+		udp.recordDeliveryLocked(a.peers[b.id], now, reply)
+	}
+	sample(100, 100)
+	sample(150, 0)
+	require.Same(t, udp, a.preferredSession(b.id, false))
+	a.mu.Lock()
+	a.peers[b.id].directRetryAfter = time.Now().Add(directRetryDelay)
+	a.mu.Unlock()
+	sample(150, 0)
+	require.Eventually(t, func() bool {
+		st, ok := a.PreferredPath(b.id)
+		return ok && st.Transport == "tcp" && st.SwitchReason == "failover"
+	}, 2*time.Second, time.Millisecond)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p := a.peers[b.id]
+	tcp := p.active
+	tcp.rtt = 10 * time.Millisecond
+	require.False(t, udp.healthy())
+	now = now.Add(pathHoldDown)
+	udp.updateProbeStats(now, udp.rtt, 0, 0, true)
+	for i := range pathDecisionRounds {
+		pair := a.pathCandidatesLocked(p, false, nil)
+		p.recordProbe(pair, tcp, tcp.rtt, now)
+		p.recordProbe(pair, udp, udp.rtt, now)
+		if i < pathDecisionRounds-1 {
+			require.Same(t, tcp, p.active)
+		}
+	}
+	require.Same(t, udp, p.active)
+	a.reviewDataPathsLocked(p, udp, now)
+	require.Nil(t, p.split)
+}
+
+func TestMultipathFlowPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.opts[0].Probe.Interval = time.Minute
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		connectPipe(t, b, a)
+		synctest.Wait()
+		paths := a.peers[b.id]
+		first, other := paths.sessions[0], paths.sessions[1]
+		first.endpoint = netip.MustParseAddrPort("192.0.2.1:1234")
+		other.endpoint = netip.MustParseAddrPort("192.0.2.2:1234")
+		first.rtt, other.rtt = time.Millisecond, time.Millisecond
+		first.traffic.deliveryRate = 1 << 20
+		at := time.Now()
+		paths.demandUntil = at.Add(time.Minute)
+		a.reviewDataPathsLocked(paths, first, at)
+		require.NotNil(t, paths.split)
+		var queue ipQueue
+		choose := func(packet []byte) (*session, *outboundPacket) {
+			ip, err := parseInnerPacket(packet)
+			require.NoError(t, err)
+			pkt := &outboundPacket{innerPacket: ip, frame: append(make([]byte, packetHeadroom), packet...)}
+			return a.assignPacketLocked(paths, &queue, pkt, at), pkt
+		}
+		game := testUDP4(f.ips[0], f.ips[1], 20, 21)
+		stream := testUDP4(f.ips[0], f.ips[1], 22, 21)
+		one, _ := choose(game)
+		two, _ := choose(stream)
+		require.NotSame(t, one, two)
+		for range 12 {
+			s, pkt := choose(game)
+			require.Same(t, one, s)
+			require.Zero(t, pkt.run)
+		}
+		tcp := testIPv4(f.ips[0], f.ips[1], string(make([]byte, 20)))
+		tcp[9], tcp[32], tcp[33] = 6, 5<<4, 16
+		binary.BigEndian.PutUint32(tcp[20:], 123<<16|443)
+		_, pkt := choose(tcp)
+		flow := paths.split.flows[packetFlow(pkt.innerPacket, tcp)]
+		flow.bytes, flow.sequence = minStripeBytes, ^uint32(0)
+		flow.run = 8
+		a.nextStripeID = flow.run
+		_, old := choose(tcp)
+		_, next := choose(tcp)
+		require.Equal(t, ^uint32(0), old.sequence)
+		require.Zero(t, next.sequence)
+		require.Greater(t, next.run, old.run)
+
+		// A gap on one path stops striping while other flows can still share.
+		at = at.Add(time.Millisecond)
+		other.recordDeliveryLocked(paths, at, protocol.Pong{ReorderTimeouts: 1})
+		selected, single := choose(tcp)
+		require.Same(t, first, selected)
+		require.Zero(t, single.run)
+		selected, _ = choose(stream)
+		require.Same(t, two, selected)
+
+		// A shared bottleneck brings no gain, even though both paths deliver.
+		for range pathDecisionRounds {
+			at = at.Add(time.Second)
+			first.traffic.sampledAt, other.traffic.sampledAt = at, at
+			first.traffic.deliveryRate, other.traffic.deliveryRate = 1<<19, 1<<19
+			a.reviewDataPathsLocked(paths, other, at)
+		}
+		require.Nil(t, paths.split)
+		first.traffic.deliveryRate = 1 << 20
+		a.reviewDataPathsLocked(paths, first, at.Add(time.Second))
+		require.Nil(t, paths.split)
+		a.reviewDataPathsLocked(paths, first, at.Add(pathHoldDown))
+		require.NotNil(t, paths.split)
+	})
+}
+
+func TestMultipathQUICFrames(t *testing.T) {
+	f := newFixture(t, "udp", "udp")
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+	s := a.preferredSession(b.id, true)
+	incoming := make(chan []byte, 2)
+	_, err := b.OpenIPPort(IPPortOptions{Deliver: func(_ PeerID, b []byte) { incoming <- b }})
+	require.NoError(t, err)
+	_, err = a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+	require.NoError(t, err)
+	// A single run crosses the datagram budget without changing the IP payload.
+	for seq, size := range []int{32, 4096} {
+		b := testIPv4(f.ips[0], f.ips[1], string(make([]byte, size)))
+		ip, err := parseInnerPacket(b)
+		require.NoError(t, err)
+		packet := &outboundPacket{innerPacket: ip, frame: append(make([]byte, packetHeadroom), b...), run: 3, sequence: uint32(seq)}
+		tx := ipSubmission{session: s, outboundPacket: packet}
+		require.NoError(t, tx.send(t.Context()))
+		select {
+		case got := <-incoming:
+			require.Equal(t, b, got)
+		case <-time.After(time.Second):
+			t.Fatal("missing IP packet")
+		}
+	}
+	require.EqualValues(t, 1, s.overflow.Load())
+	pong, err := s.ping(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, 2, pong.Packets)
+	require.EqualValues(t, 32+4096+2*20, pong.BytesReceived)
+}

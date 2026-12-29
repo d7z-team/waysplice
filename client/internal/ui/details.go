@@ -104,7 +104,11 @@ func (c *client) pathSummary(p *waysplice.PathStatus) string {
 	} else if p.RTT > 0 {
 		rtt = "<1ms"
 	}
-	return kind + "  ·  " + rtt
+	summary := kind + "  ·  " + rtt
+	if p.Degraded {
+		summary += "  ·  " + c.T("paths.degraded")
+	}
+	return summary
 }
 
 type pathRow struct {
@@ -309,7 +313,10 @@ func (c *client) paths(id string) {
 		}
 		for i, row := range rows {
 			p := &paths[i]
-			if sameDetails && row.path.RTT == p.RTT && row.path.Active == p.Active && row.path.Jitter == p.Jitter && row.path.Failures == p.Failures {
+			old := &row.path
+			if sameDetails && old.Active == p.Active && old.Sending == p.Sending && old.Degraded == p.Degraded &&
+				old.RTT == p.RTT && old.Jitter == p.Jitter && old.Failures == p.Failures &&
+				old.PathQueued == p.PathQueued && old.SendBytesPerSecond == p.SendBytesPerSecond && old.DeliveryBytesPerSecond == p.DeliveryBytesPerSecond {
 				continue
 			}
 			row.path = *p
@@ -317,13 +324,19 @@ func (c *client) paths(id string) {
 			role := "paths.standby"
 			if p.Active {
 				role = "paths.preferred"
+			} else if p.Sending {
+				role = "paths.sending"
 			}
 			setLabelText(row.title, c.T(role, title))
 			jitter := "-"
 			if p.RTT > 0 {
 				jitter = p.Jitter.Round(time.Microsecond).String()
 			}
-			setLabelText(row.health, c.T("paths.health", jitter, p.Failures))
+			health := c.T("paths.health", jitter, p.Failures)
+			if p.Sending || p.PathQueued > 0 || p.SendBytesPerSecond != 0 || p.DeliveryBytesPerSecond != 0 {
+				health += "\n" + c.T("paths.traffic", formatBytes(p.SendBytesPerSecond), formatBytes(p.DeliveryBytesPerSecond), p.PathQueued)
+			}
+			setLabelText(row.health, health)
 		}
 	})
 }

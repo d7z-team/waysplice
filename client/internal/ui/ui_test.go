@@ -684,6 +684,17 @@ func TestPathDetailsSurviveUpdates(t *testing.T) {
 	update.Result.Paths[0].RTT = 23 * time.Millisecond
 	c.showState(update)
 	require.Contains(t, labelText(overlay), "23ms")
+	update.Result.Paths[0].Sending = true
+	c.showState(update)
+	require.Contains(t, labelText(overlay), "分担")
+	update.Result.Paths[0].DeliveryBytesPerSecond = 2048
+	c.showState(update)
+	require.Contains(t, labelText(overlay), "2.0 KiB/s")
+	update.Result.Paths[0].Sending = false
+	update.Result.Paths[0].Degraded = true
+	c.showState(update)
+	require.Contains(t, labelText(overlay), c.T("paths.degraded"))
+	require.True(t, details.Items[0].Open)
 	test.Tap(button(t, overlay, "IPv6"))
 	require.Len(t, c.commands, 1)
 	require.Equal(t, path.Addresses.IPv6, (<-c.commands).IP)

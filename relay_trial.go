@@ -23,6 +23,15 @@ func (n *Node) canTrialRelayLocked(paths *peerPaths) bool {
 		paths.replacement.next == nil && n.sessionCount < n.o.MaxSessions && n.usableLocked(paths.active)
 }
 
+func shareRelay(a, b []PeerID) bool {
+	for _, hop := range a[1 : len(a)-1] {
+		if slices.Contains(b, hop) {
+			return true
+		}
+	}
+	return false
+}
+
 // Both endpoints reserve capacity before the inner handshake and recheck
 // the authenticated binding at registration.
 func (l *circuitLease) reserveTrialLocked() bool {
@@ -38,11 +47,23 @@ func (l *circuitLease) reserveTrialLocked() bool {
 	}
 	active := paths.active
 	if outgoing {
-		if !paths.hasRecentIPTraffic(time.Now()) || active.lease == nil && n.peerPathModeLocked(target) != Auto {
+		now := time.Now()
+		if !paths.hasRecentIPTraffic(now) || active.lease == nil && n.peerPathModeLocked(target) != Auto {
 			return false
 		}
-		if active.lease != nil && active.outgoing && (!slices.Equal(active.path, l.path) || n.betterFirstLegLocked(active) == nil) {
-			return false
+		if active.lease != nil {
+			switch {
+			case slices.Equal(active.path, l.path):
+				if active.outgoing && n.betterFirstLegLocked(active) == nil {
+					return false
+				}
+			case paths.wantsCapacity(now):
+				if shareRelay(active.path, l.path) {
+					return false
+				}
+			case active.outgoing:
+				return false
+			}
 		}
 	}
 	for other := range n.circuits {
@@ -115,12 +136,13 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) relayPlan {
 		}
 	}
 	direct := n.preferredSessionLocked(paths, true, nil)
-	needRelay := direct == nil || direct.failures > 0
-	fallback := relayPlan{backup: needRelay && (relays == 0 || !automatic && relays == 1)}
+	needRelay := !direct.healthy()
+	fallback := relayPlan{backup: needRelay && (relays == 0 || relays == 1 && (!automatic || !active.healthy()))}
 	if now.Sub(paths.lastRelayTrial) < relayTrialInterval || len(n.circuits) >= n.o.MaxCircuits ||
 		!n.canTrialRelayLocked(paths) || !paths.hasRecentIPTraffic(now) || active.rtt == 0 {
 		return fallback
 	}
+	capacity := paths.wantsCapacity(now)
 	if active.lease != nil {
 		if automatic && relays != 1 {
 			return fallback
@@ -130,34 +152,33 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) relayPlan {
 			paths.lastRelayTrial = now
 			return relayPlan{path: active.path}
 		}
-		if !automatic || active.outgoing {
+		if !automatic || active.outgoing && !capacity {
 			return fallback
 		}
-	} else if mode != Auto || relays != 0 || comparePeer(n.id, target) >= 0 {
+	} else if mode != Auto || relays != 0 || !capacity && comparePeer(n.id, target) >= 0 {
 		return fallback
 	}
 
-	margin := pathMargin(active.rtt)
-	if active.rtt <= margin {
+	if !capacity && active.rtt <= pathMargin(active.rtt) {
 		return fallback
 	}
-	next := n.nextTrialHopLocked(paths, margin)
+	next := n.nextTrialHopLocked(paths, capacity)
 	if next == nil {
-		if active.lease == nil {
+		if active.lease == nil || capacity {
 			paths.lastRelayTrial = now
 		}
 		return fallback
 	}
 	paths.lastRelayTrial = now
 	paths.lastTrialHop = next.peer
-	if active.lease != nil {
+	if active.lease != nil || capacity && automatic {
 		return relayPlan{via: next.peer}
 	}
 	return relayPlan{path: []PeerID{n.id, next.peer, target}}
 }
 
 // Rotate first hops in RTT order, wrapping to the fastest.
-func (n *Node) nextTrialHopLocked(paths *peerPaths, margin time.Duration) *session {
+func (n *Node) nextTrialHopLocked(paths *peerPaths, capacity bool) *session {
 	active := paths.active
 	automatic := n.policy.Load().automatic
 	previous := n.preferredSessionLocked(n.peers[paths.lastTrialHop], true, nil)
@@ -166,15 +187,15 @@ func (n *Node) nextTrialHopLocked(paths *peerPaths, margin time.Duration) *sessi
 	}
 	var fastest, next *session
 	for via, neighbor := range n.peers {
-		if via == active.peer || active.lease != nil && via == active.path[1] {
+		if via == active.peer || active.lease != nil && via == active.path[1] || capacity && slices.Contains(active.path, via) {
 			continue
 		}
 		first := n.preferredSessionLocked(neighbor, true, nil)
-		if !first.healthy() || first.rtt == 0 || active.rtt-first.rtt < margin {
+		if !first.healthy() || first.rtt == 0 || !capacity && !significantGain(active.rtt, first.rtt) {
 			continue
 		}
 		// Avoid repeating a signed route lookup through an unchanged neighbor.
-		if active.lease != nil && first == previous && !first.registeredAt.After(paths.lastRelayTrial) &&
+		if !capacity && active.lease != nil && first == previous && !first.registeredAt.After(paths.lastRelayTrial) &&
 			!neighbor.lastSwitch.After(paths.lastRelayTrial) {
 			continue
 		}
@@ -196,7 +217,7 @@ type relayReplacement struct {
 }
 
 func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bool {
-	if s.lease == nil {
+	if s.lease == nil || paths.split != nil && (s == paths.active || s == paths.split.secondary) {
 		return false
 	}
 	pair := paths.replacement

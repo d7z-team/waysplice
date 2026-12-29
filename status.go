@@ -13,8 +13,8 @@ import (
 )
 
 // PathStatus describes one established path to Peer. Active marks the preferred
-// path for general traffic. See TransmitResult for the path used by a packet.
-// QUIC counters are populated for UDP paths.
+// path. Sending includes it and any path selected to share traffic, even when
+// idle. See TransmitResult for the path used by a packet.
 type PathStatus struct {
 	Addresses                   pki.Addresses
 	NodeSerial, LocalNodeSerial string
@@ -43,19 +43,29 @@ type PathStatus struct {
 	Failures    int
 	// LastProbeSuccess is zero until the first authenticated Ping reply.
 	LastProbeSuccess time.Time `json:",omitzero"`
-	// Only the preferred path reports the last switch and queue depth for this peer.
+	// Only the preferred path reports the last switch and total queue depth.
 	LastSwitch   time.Time `json:",omitzero"`
 	SwitchReason string    `json:",omitempty"`
-	PeerQueued   int       // Excludes in-flight submissions.
+	PeerQueued   int
+	// PathQueued excludes in-flight submissions.
+	PathQueued      int
+	Active, Sending bool
+	// Degraded reports IP delivery problems even if probes still succeed.
+	Degraded bool
+	// Rates count inner IP bytes during the latest successful probe interval.
+	SendBytesPerSecond, DeliveryBytesPerSecond uint64
+	// StripedPackets counts sequenced IP packets sent over this path.
+	StripedPackets uint64
+	// The peer reports cumulative rejections and reorder window expirations or overflows.
+	RemoteDrops, ReorderTimeouts uint64
 	// RemoteIPLimit is the peer's authenticated receive ceiling for complete IP packets.
 	RemoteIPLimit int
-	// DatagramSize is the current directional QUIC payload budget in bytes.
+	// DatagramSize is the current QUIC payload budget in bytes. QUIC counters apply to UDP paths.
 	DatagramSize                     int64
 	QUICBytesSent, QUICBytesReceived uint64
 	QUICPacketsLost, QUICPacketsSent uint64
 	CongestionWindow                 uint64
 	StreamFallbacks                  uint64
-	Active                           bool
 }
 
 // RelayHop identifies the adjacent relay and its observed physical endpoint.
@@ -69,9 +79,11 @@ type RelayHop struct {
 func (n *Node) Paths() []PathStatus {
 	n.mu.Lock()
 	out := make([]PathStatus, 0, n.sessionCount)
+	sessions := make([]*session, 0, n.sessionCount)
 	for _, paths := range n.peers {
 		active := n.preferredSessionLocked(paths, false, nil)
 		for _, s := range paths.sessions {
+			sessions = append(sessions, s)
 			out = append(out, s.pathStatusLocked(active == s))
 		}
 	}
@@ -80,9 +92,7 @@ func (n *Node) Paths() []PathStatus {
 	if port != nil {
 		port.mu.Lock()
 		for i := range out {
-			if q := port.queues[out[i].Peer]; out[i].Active && q != nil {
-				out[i].PeerQueued = len(q.packets)
-			}
+			out[i].readQueueLocked(port, sessions[i])
 		}
 		port.mu.Unlock()
 	}
@@ -136,12 +146,26 @@ func (n *Node) PreferredPath(peer PeerID) (PathStatus, bool) {
 	n.mu.Unlock()
 	if port != nil {
 		port.mu.Lock()
-		if q := port.queues[peer]; q != nil {
-			out.PeerQueued = len(q.packets)
-		}
+		out.readQueueLocked(port, s)
 		port.mu.Unlock()
 	}
 	return out, true
+}
+
+func (st *PathStatus) readQueueLocked(port *IPPort, s *session) {
+	q := port.queues[st.Peer]
+	if q == nil {
+		return
+	}
+	if st.Active {
+		st.PeerQueued = q.depth()
+	}
+	for i := range q.lanes {
+		lane := &q.lanes[i]
+		if lane.path == s || lane.path == nil && st.Active {
+			st.PathQueued += len(lane.packets)
+		}
+	}
 }
 
 type pathSerials struct {
@@ -159,9 +183,13 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 			localGrant: s.localGrant[0].SerialNumber.String(),
 		}
 	}
+	paths := s.n.peers[s.peer]
 	st := PathStatus{
+		Active: active, Sending: active || paths.isSecondary(s), Degraded: s.ipDegraded(),
+		SendBytesPerSecond: s.traffic.sendRate, DeliveryBytesPerSecond: s.traffic.deliveryRate,
+		StripedPackets: s.traffic.striped, RemoteDrops: s.traffic.remote.Dropped, ReorderTimeouts: s.traffic.remote.ReorderTimeouts,
 		Addresses: s.remoteIdentity.Addresses,
-		Peer:      s.peer, Instance: s.instance, Active: active,
+		Peer:      s.peer, Instance: s.instance,
 		Groups:    slices.Clone(s.remoteIdentity.Groups),
 		Transport: s.kind, Endpoint: s.remoteEndpoint(), Circuit: slices.Clone(s.path),
 		RTT: s.rtt, Jitter: s.jitter, Failures: s.failures, LastProbeSuccess: s.lastProbeSuccess,
@@ -172,7 +200,6 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
 	}
 	if active {
-		paths := s.n.peers[s.peer]
 		st.LastSwitch, st.SwitchReason = paths.lastSwitch, paths.switchReason
 	}
 	if s.lease != nil {

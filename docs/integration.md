@@ -210,7 +210,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
 - `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
-- `PreferredPath(peerID)` 读取当前首选路径，`Paths()` 返回所有已建路径并用 `Active` 标记首选。直连看 `Endpoint`，中继首段看 [`FirstHop`](../examples/relay/main.go)。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
+- `PreferredPath(peerID)` 读取当前首选路径，`Paths()` 返回所有已建路径。`Active` 标记首选，`Sending` 覆盖首选和[分担路径](serve.md#双路径发送)。直连看 `Endpoint`，中继首段看 [`FirstHop`](../examples/relay/main.go)。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
 
@@ -241,18 +241,18 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 每个节点可挂接一个 IP 端口。`OpenIPPort(waysplice.IPPortOptions{Deliver: receive})` 将认证成员 ID 和完整 IP 包交给 `receive(from, packet)`。回调可能并发，须在回调外关闭节点。默认可[保留切片](../examples/quickstart/main.go)，设 [`BorrowReceiveBuffer: true`](../examples/addressing/main.go) 时只在回调内有效。
 
-`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。同一成员共用发送队列。
+`port.WriteIP(waysplice.PeerID{}, packet)` 按目的地址选路。访问 VIP 或下游网段时，可指定成员、配置 `ResolveNextHop` 或使用[自动选路](addressing.md#下一跳与回程)。同一成员的多条路径共用排队上限。
 
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
-| 排队 | 首选路径的 `PeerQueued` 统计该成员的队列。`port.Stats().Queued` 汇总所有成员队列和等待地址发现的包。两者均不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
+| 排队 | `PathQueued` 统计单条路径的排队数，首选路径的 `PeerQueued` 汇总该成员的队列。`port.Stats().Queued` 汇总所有成员队列和等待地址发现的包。上述计数均不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
 | 提交 | `ObserveTransmit` 报告发现或转入成员队列时的失败，以及出队后的提交结果。未确定成员时 `Peer` 为零。超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
 | 过滤 | 发送时被拒绝会通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 分别统计本机入站、出站拒绝数，`FirewallForward` 合计下游两个方向的拒绝数。 |
 
 直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 
-故障切换时，新路径接手排队的包，旧路径的回调可能更晚到达。已提交的包不会在新路径重发。提交成功只表示传输层已接收，远端交付用业务回执确认。
+双路发送和故障切换时，同一成员的提交回调可能并发、乱序。新路径只接手尚未提交的包。提交成功只表示传输层已接收，远端交付用业务回执确认。
 
 `ClearPending(peerID)` 返回从该成员队列移除的包数，并尝试取消在途提交。已提交的包无法撤回，等待地址发现的包仍会继续解析。
 

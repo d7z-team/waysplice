@@ -12,6 +12,15 @@ enum Op {
   CIRCUIT = 4;
   IP = 5;
   CIRCUIT_PROBE = 6;
+  STRIPED_IP = 7;
+}
+
+message Pong {
+  bytes nonce = 1;
+  uint64 packets = 2;
+  uint64 bytes_received = 3;
+  uint64 dropped = 4;
+  uint64 reorder_timeouts = 5;
 }
 
 message SessionGrant {

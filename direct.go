@@ -135,7 +135,7 @@ func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) [
 		}
 		if ep.Network == "tcp" && listeners[ip.BitLen()] == 1 && slices.ContainsFunc(n.peers[peer].sessions, func(s *session) bool {
 			return s.kind == "tcp" && !s.outgoing && s.endpoint.Addr() == ip &&
-				s.failures == 0 && !s.closed.Load() && n.sessionAllowedLocked(s)
+				s.healthy() && !s.closed.Load() && n.sessionAllowedLocked(s)
 		}) {
 			continue
 		}
@@ -166,6 +166,15 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 	eps := n.endpointsLocked(peer)
 	candidates := n.probeCandidatesLocked(peer, eps, failed)
 	start, revision := paths.nextEndpoint, paths.directProbeRevision
+	// During UDP loss, try an advertised TCP listener before another UDP mapping.
+	if !reverse && direct != nil && direct.q != nil && direct.ipDegraded() {
+		for i, ep := range candidates {
+			if ep.Network == "tcp" {
+				candidates[0], candidates[i] = candidates[i], candidates[0]
+				break
+			}
+		}
+	}
 	n.mu.Unlock()
 
 	for i := range candidates {

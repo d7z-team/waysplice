@@ -242,9 +242,8 @@ func TestReloadDuringTLSHandshake(t *testing.T) {
 			require.NotNil(t, s)
 			require.Equal(t, kind, s.kind)
 			require.True(t, s.state.PeerCertificates[0].Equal(old))
-			response, err := s.request(t.Context(), protocol.Op_PING, protocol.Raw("old session"), 16)
+			_, err := s.ping(t.Context())
 			require.NoError(t, err)
-			require.Equal(t, "old session", string(response))
 			path, ok := b.PreferredPath(a.id)
 			require.True(t, ok)
 			require.Equal(t, old.SerialNumber.String(), path.LocalNodeSerial)
@@ -313,7 +312,7 @@ func TestGrantDisclosure(t *testing.T) {
 			clientState := a.preferredSession(b.ID(), false).state
 			serverState := b.preferredSession(a.ID(), false).state
 			fingerprint := sha256.Sum256(f.ca.Raw)
-			tags, err := clientState.ExportKeyingMaterial("EXPORTER-waysplice-mesh-v1", fingerprint[:], 64)
+			tags, err := clientState.ExportKeyingMaterial("EXPORTER-waysplice-mesh-cluster", fingerprint[:], 64)
 			require.NoError(t, err)
 			for _, st := range []tls.ConnectionState{clientState, serverState} {
 				require.Equal(t, "waysplice-mesh/1", st.NegotiatedProtocol)

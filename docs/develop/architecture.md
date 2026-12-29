@@ -6,10 +6,10 @@
 | --- | --- |
 | [pki](../../pki) | 签发和验证身份与集群授权。[internal/cms](../../internal/cms) 处理签名对象和证书集合。 |
 | [internal/protocol](../../internal/protocol) | 定义 [Mesh 协议](mesh.md)的操作码、消息和帧格式。[会话](../../session.go)负责分发。 |
-| [Node](../../node.go) | 认证成员、[解析地址](../../ip_discovery.go)、[选择路径](../../paths.go)和[探测中继](mesh.md#中继电路)。 |
-| [IPPort](../../ip_port.go) | 向宿主收发 IP 包，[按流绑定网关或任播成员](../../automatic.go)，按成员排队。 |
+| [Node](../../node.go) | 认证和发现成员，建立直连与[中继电路](../../circuit.go)，为每个成员[确定首选路径](../../paths.go)和[调度多路径发送](../../multipath.go)。 |
+| [IPPort](../../ip_port.go) | 对接宿主，按流[选择网关或任播成员](../../automatic.go)，按成员[排队发送](../../ip_queue.go)，接收时[重排带序号的包](../../ip_reorder.go)。 |
 | [firewall](../../firewall) | 过滤本机与下游 IP 流量，维护[连接状态](../serve-config.md#连接跟踪)。 |
-| [service](../../service) | 管理物理出口、静态入口、IP 接口、[端口映射](../../portmap)和[物理路径跟踪](../../service/traceroute.go)，提供[本机 HTTP 接口](../../service/management.go)。 |
+| [service](../../service) | 管理物理出口、静态入口、IP 接口和[端口映射](../../portmap)，提供[本机 HTTP 接口](../../service/management.go)。 |
 | [service/localapi](../../service/localapi) | 定义管理接口的数据类型，提供 [CLI 诊断命令](../../cmd/internal/diagnostics)使用的 Unix 套接字客户端。 |
 
 ## 网络客户端

@@ -65,7 +65,7 @@ func Commands() []*cobra.Command {
 	})
 	status.Flags().BoolVar(&verboseStatus, "verbose", false, "include credentials, revocation evidence, forwards and counters")
 
-	paths := newCommand("paths [member-IP]", "List preferred paths or inspect all paths to a member", func(ctx context.Context, q query) error {
+	paths := newCommand("paths [member-IP]", "List sending paths or inspect all paths to a member", func(ctx context.Context, q query) error {
 		established, err := q.client.Paths(ctx)
 		if err != nil {
 			return err

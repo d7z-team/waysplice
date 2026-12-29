@@ -16,6 +16,7 @@ import (
 
 const (
 	maxPingFrame         = 32
+	maxPongFrame         = 96
 	maxCircuitFrame      = 1024
 	maxCircuitProbeFrame = 64
 )

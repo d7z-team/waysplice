@@ -87,6 +87,7 @@ type Node struct {
 	sharedAddressDialSlots chan struct{}
 	pathRegistered         chan struct{} // lazy notification for callers waiting for a cold-dial slot
 	port                   *IPPort
+	nextStripeID           uint64
 	handshakeSlots         chan struct{}
 	handshakeRejections    uint64                     // Protected by mu.
 	grantWrites            map[chan struct{}]struct{} // in-flight grant frames, protected by mu

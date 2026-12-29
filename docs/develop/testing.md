@@ -1,14 +1,14 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[`make chaos`](../../Makefile) 覆盖根模块、yamux 和客户端。单独复现时按场景选择命令，测试共享端口时在 `-extended` 后加 `-portshare`。
+从仓库根目录执行[常规检查](../../AGENTS.md#验证)。单独复现故障时按场景选择命令，端到端测试可在 `-extended` 后加 `-portshare` 启用共享端口。
 
 ```sh
 # 重放故障，将 7 换为日志中的种子
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
-# 双栈直连、NAT 穿透与重绑定
-go test -race -count=1 -run '^Test(.*NAT|DualStack|GatewayLayouts)' ./e2e -args -extended
-# 中继择优、多跳换路与故障恢复
-go test -race -count=1 -run '^TestChaos(.*Relay|HiddenTransit|FailoverAndReload)' ./e2e -args -extended
+# 双栈、NAT、网关与中继换路
+go test -race -count=1 -run '^Test(.*NAT|Dual|GatewayLayouts|.*Relay|ChaosHiddenTransit|ChaosFailoverAndReload)' ./e2e -args -extended
+# 多路径收发、丢包和写入阻塞
+go test -race -count=1 -run '^Test(Multipath|UDPDelivery|DegradedInbound|ChaosStripe|ChaosStalled)' .
 # 中继容量、多节点中继与收发基准
 go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity
 go test -count=1 -run '^TestRelayScale$' . -args -relay-scale

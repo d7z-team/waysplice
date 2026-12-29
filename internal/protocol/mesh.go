@@ -7,6 +7,6 @@ const (
 
 	// A custom ALPN changes routing only. Both cryptographic labels stay fixed.
 	DefaultALPN          = name + "/" + version
-	ClusterExporterLabel = "EXPORTER-" + name + "-v" + version
+	ClusterExporterLabel = "EXPORTER-" + name + "-cluster"
 	LookupDomain         = DefaultALPN + " lookup\x00"
 )

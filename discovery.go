@@ -80,14 +80,21 @@ func (n *Node) newHello(s *session) hello {
 
 func (n *Node) exchangeHello(s *session) {
 	a := n.newHello(s)
+	start := time.Now()
 	reply, err := s.request(s.ctx, protocol.Op_HELLO, a.message(), protocol.MaxControlFrame)
 	if err != nil {
 		return
 	}
+	elapsed := time.Since(start)
 	remote, ok := parseHello(reply)
 	if !ok {
 		return
 	}
+	n.mu.Lock()
+	if s.traffic.baseRTT == 0 {
+		s.traffic.baseRTT = elapsed
+	}
+	n.mu.Unlock()
 	n.receiveHello(s, remote)
 	if !a.Observed.IsValid() {
 		return

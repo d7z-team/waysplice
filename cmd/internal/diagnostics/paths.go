@@ -20,7 +20,7 @@ func selectPaths(paths []waysplice.PathStatus, member netip.Addr, all bool) []*w
 			if member != p.Addresses.IPv4 && member != p.Addresses.IPv6 {
 				continue
 			}
-		} else if !all && !p.Active {
+		} else if !all && !p.Sending {
 			continue
 		}
 		selected = append(selected, p)
@@ -36,10 +36,16 @@ func memberAddress(pair pki.Addresses, ip netip.Addr) netip.Addr {
 }
 
 func pathState(p *waysplice.PathStatus) string {
+	state := "standby"
 	if p.Active {
-		return "preferred"
+		state = "preferred"
+	} else if p.Sending {
+		state = "sending"
 	}
-	return "standby"
+	if p.Degraded {
+		state += " (degraded)"
+	}
+	return state
 }
 
 func pathTarget(p *waysplice.PathStatus, ip netip.Addr, names map[waysplice.PeerID]netip.Addr) string {
@@ -79,9 +85,11 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 	var b strings.Builder
 	if !ip.IsValid() {
 		table := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tJITTER\tFAILURES\tENDPOINT / CIRCUIT")
+		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tJITTER\tFAILURES\tQUEUE\tSENT/s\tDELIVERED/s\tENDPOINT / CIRCUIT")
 		for _, p := range selected {
-			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n", p.Addresses.IPv4, pathState(p), p.Transport, latency(p.RTT), latency(p.Jitter), p.Failures, pathTarget(p, ip, names))
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+				p.Addresses.IPv4, pathState(p), p.Transport, latency(p.RTT), latency(p.Jitter), p.Failures, p.PathQueued,
+				byteSize(p.SendBytesPerSecond), byteSize(p.DeliveryBytesPerSecond), pathTarget(p, ip, names))
 		}
 		_ = table.Flush()
 		return b.String()
@@ -104,6 +112,8 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)
 		}
 		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), p.Failures, p.RemoteIPLimit)
+		fmt.Fprintf(&b, "IP: queue=%d sent=%s/s delivered=%s/s\n", p.PathQueued, byteSize(p.SendBytesPerSecond), byteSize(p.DeliveryBytesPerSecond))
+		fmt.Fprintf(&b, "Striped packets: %d  Remote drops: %d  Reorder timeouts: %d\n", p.StripedPackets, p.RemoteDrops, p.ReorderTimeouts)
 		fmt.Fprintf(&b, "Last successful probe: %s\n", timestamp(p.LastProbeSuccess))
 		fmt.Fprintf(&b, "Instance: %s\n", p.Instance)
 		if len(p.Groups) > 0 {

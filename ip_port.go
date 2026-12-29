@@ -1,7 +1,6 @@
 package waysplice
 
 import (
-	"context"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -23,6 +22,7 @@ const (
 	maxPeerBurst      = 128
 	peerBurstWindow   = time.Millisecond
 	maxReusableIPSize = 1536
+	packetHeadroom    = protocol.HeaderSize + protocol.StripeHeaderSize
 )
 
 // PortStats holds counters for one IP port. Byte counts cover the inner IP packet.
@@ -76,72 +76,51 @@ type IPPortOptions struct {
 	// ObserveTransmit reports each dequeued attempt and failures during discovery
 	// or handoff to a peer queue. Immediate write errors and bulk discards have
 	// no individual callback. Results for one peer can arrive out of order
-	// during failover. Return promptly to unblock the queue.
+	// during multipath transmission or failover. Return promptly.
 	ObserveTransmit func(TransmitResult)
 }
 
 type outboundPacket struct {
 	innerPacket
-	frame        []byte // Includes the length prefix for stream transports.
+	frame        []byte // Headroom for both normal and sequenced frames.
+	run          uint64
+	releaseAt    time.Time
+	sequence     uint32
 	pinAfterSend bool
 	pooled       bool
 }
 
 var unicastPackets = sync.Pool{New: func() any {
-	return &outboundPacket{frame: make([]byte, protocol.HeaderSize+maxReusableIPSize), pooled: true}
+	return &outboundPacket{frame: make([]byte, packetHeadroom+maxReusableIPSize), pooled: true}
 }}
 
 func (packet *outboundPacket) payload() []byte {
-	return packet.frame[protocol.HeaderSize:]
+	return packet.frame[packetHeadroom:]
 }
 
 func (packet *outboundPacket) release() {
 	if packet.pooled {
 		clear(packet.frame)
-		packet.pinAfterSend = false
+		*packet = outboundPacket{frame: packet.frame, pooled: true}
 		unicastPackets.Put(packet)
 	}
 }
 
-type ipQueue struct {
-	instance   InstanceID // Protected by Node.mu; bound once the destination run is known.
-	burstUntil time.Time
-	packets    []*outboundPacket
-	current    ipSubmission
-}
-
-// bindInstance pins the queue to the first known run. An unknown destination
-// leaves the existing binding in place while the peer is disconnected.
-func (q *ipQueue) bindInstance(instance InstanceID) bool {
-	if instance == (InstanceID{}) {
-		return true
-	}
-	if q.instance == (InstanceID{}) {
-		q.instance = instance
-	}
-	return q.instance == instance
-}
-
-type ipSubmission struct {
-	*outboundPacket
-	cancel          context.CancelCauseFunc
-	session         *session         // Selected under Node.mu, including while waiting for bandwidth.
-	committedPolicy *firewall.Policy // Policy that already accounted for this packet.
-}
-
 // IPPort delivers complete IPv4 and IPv6 packets for one attachment.
 type IPPort struct {
-	node        *Node
-	opts        IPPortOptions
-	mu          sync.Mutex
-	closed      bool
-	pending     map[netip.Addr]*pendingLookup
-	queues      map[PeerID]*ipQueue
-	stalled     map[PeerID]*ipQueue
-	flows       map[flowKey]flowBinding
-	flowSweep   time.Time
-	lookupUntil map[netip.Addr]time.Time
-	stats       PortStats
+	node         *Node
+	opts         IPPortOptions
+	mu           sync.Mutex
+	closed       bool
+	pending      map[netip.Addr]*pendingLookup
+	queues       map[PeerID]*ipQueue
+	reorder      map[stripeKey]*reorderFlow
+	reorderBytes int
+	reorderSweep time.Time
+	flows        map[flowKey]flowBinding
+	flowSweep    time.Time
+	lookupUntil  map[netip.Addr]time.Time
+	stats        PortStats
 
 	tracker                                      firewall.Tracker // Protected by Node.mu, like the current policy.
 	deniedInbound, deniedOutbound, deniedForward atomic.Uint64
@@ -166,6 +145,13 @@ func (n *Node) OpenIPPort(opts IPPortOptions) (*IPPort, error) {
 func (p *IPPort) Close() {
 	p.mu.Lock()
 	p.closed = true
+	for _, f := range p.reorder {
+		if f.timer != nil {
+			f.timer.Stop()
+		}
+	}
+	p.reorder = nil
+	p.reorderBytes = 0
 	p.flows = nil
 	p.lookupUntil = nil
 	for _, q := range p.pending {
@@ -187,61 +173,12 @@ func (p *IPPort) Close() {
 }
 
 // ClearPending returns the number of packets discarded from the peer's queue.
-// It requests cancellation of the current submission but cannot recall a packet
+// It requests cancellation of current submissions but cannot recall a packet
 // already handed to the transport. Packets awaiting address discovery are unaffected.
 func (p *IPPort) ClearPending(peer PeerID) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.discardQueueLocked(peer, nil)
-}
-
-func (p *IPPort) discardQueueLocked(peer PeerID, cause error) int {
-	q := p.queues[peer]
-	if q == nil {
-		return 0
-	}
-	if q.current.cancel != nil {
-		q.current.cancel(cause)
-	}
-	delete(p.queues, peer)
-	count := p.discardPacketsLocked(q.packets)
-	q.packets = nil
-	if cause != nil {
-		p.rejectOutboundLocked(cause, count)
-	}
-	return count
-}
-
-func (p *IPPort) discardPacketsLocked(packets []*outboundPacket) int {
-	for _, packet := range packets {
-		packet.release()
-	}
-	p.stats.Queued -= len(packets)
-	return len(packets)
-}
-
-// syncInstanceQueue binds a cold queue on first admission and drops work for
-// a displaced or suspended run without affecting other peers.
-func (p *IPPort) syncInstanceQueue(peer PeerID) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.queues[peer] == nil {
-		return
-	}
-	p.node.mu.Lock()
-	defer p.node.mu.Unlock()
-	p.reconcileQueueLocked(peer)
-}
-
-// The caller holds the port and node locks, in that order.
-func (p *IPPort) reconcileQueueLocked(peer PeerID) (*ipQueue, deliveryTarget) {
-	target := p.node.deliveryTargetLocked(peer)
-	q := p.queues[peer]
-	if q != nil && (target.suspended || !q.bindInstance(target.instance)) {
-		p.discardQueueLocked(peer, ErrInstanceConflict)
-		return nil, target
-	}
-	return q, target
 }
 
 func (p *IPPort) rejectOutboundLocked(err error, count int) {
@@ -280,7 +217,7 @@ func (p *IPPort) WriteIP(via PeerID, b []byte) error {
 	// Copy before taking the port and node locks. Group queues share one
 	// immutable packet whose lifetime extends through the last recipient.
 	var packet *outboundPacket
-	size := protocol.HeaderSize + len(b)
+	size := packetHeadroom + len(b)
 	if len(b) <= maxReusableIPSize && !p.node.policy.Load().isGroup(ip.destination) {
 		packet = unicastPackets.Get().(*outboundPacket)
 		packet.frame = packet.frame[:size]
@@ -288,7 +225,7 @@ func (p *IPPort) WriteIP(via PeerID, b []byte) error {
 		packet = &outboundPacket{frame: make([]byte, size)}
 	}
 	packet.innerPacket = ip
-	binary.BigEndian.PutUint32(packet.frame, uint32(len(b)))
+	binary.BigEndian.PutUint32(packet.frame[protocol.StripeHeaderSize:], uint32(len(b)))
 	copy(packet.payload(), b)
 	err = p.enqueue(via, packet, p.opts.ResolveNextHop == nil)
 	if err == ErrNextHopRequired && p.opts.ResolveNextHop != nil {
@@ -405,45 +342,9 @@ func (p *IPPort) enqueueGroupLocked(cfg *topologyView, peers []PeerID, packet *o
 	return rejection
 }
 
-// enqueuePeerLocked admits a packet to the same per-peer queue for direct writes
-// and completed address lookups. The caller holds both port and node locks.
-func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outboundPacket) error {
-	n := p.node
-	if n.peerPathModeLocked(peer) == Blocked || !n.ready(cfg) && n.preferredSessionLocked(n.peers[peer], false, &packet.innerPacket) == nil {
-		return ErrPathPolicy
-	}
-	q, target := p.reconcileQueueLocked(peer)
-	if target.suspended {
-		return ErrInstanceConflict
-	}
-	canBurst := func() bool {
-		return target.connected && cfg.members[n.id].BytesPerSecond == 0
-	}
-	portFull := p.stats.Queued >= maxPortQueue || q == nil && len(p.queues) >= maxPortQueue
-	peerFull := q != nil && len(q.packets) >= maxPeerQueue &&
-		(len(q.packets) >= maxPeerBurst || !canBurst() || !time.Now().Before(q.burstUntil))
-	if portFull || peerFull {
-		p.stats.PeerQueueDrops++
-		p.rejectOutboundLocked(ErrQueueFull, 1)
-		return ErrQueueFull
-	}
-	if q == nil {
-		q = &ipQueue{instance: target.instance}
-		// Only a fresh queue gets extra room. Sustained backlog must not renew it.
-		if canBurst() {
-			q.burstUntil = time.Now().Add(peerBurstWindow)
-		}
-		p.queues[peer] = q
-		n.wg.Go(func() { p.drainPeerQueue(peer, q) })
-	}
-	q.packets = append(q.packets, packet)
-	p.stats.Queued++
-	return nil
-}
-
 // receiveIP returns the buffer only if the actual recipient did not retain it.
 // A different port can be attached between frames on the same stream.
-func (n *Node) receiveIP(s *session, b []byte) []byte {
+func (n *Node) receiveIP(s *session, b []byte, expected *IPPort) []byte {
 	ip, err := parseInnerPacket(b)
 	n.mu.Lock()
 	port := n.port
@@ -453,7 +354,8 @@ func (n *Node) receiveIP(s *session, b []byte) []byte {
 	if err == nil && (!n.usableLocked(s) || !ip.authorizedOn(n, s.remoteIdentity, s.localIdentity)) {
 		err = ErrAddressUnauthorized
 	}
-	if port == nil {
+	if port == nil || expected != nil && expected != port {
+		s.traffic.received.Dropped++
 		n.mu.Unlock()
 		return b
 	}
@@ -473,6 +375,8 @@ func (n *Node) receiveIP(s *session, b []byte) []byte {
 		now := time.Now()
 		if port.tracker.Allow(n.firewall, &s.firewallPeer, b, true, group, true, now) {
 			s.recordIPTrafficLocked(now)
+			s.traffic.received.Packets++
+			s.traffic.received.BytesReceived += uint64(len(b))
 		} else {
 			err = ErrFirewallDenied
 			if s.firewallPeer.Forwards(ip.destination, group) {
@@ -481,6 +385,9 @@ func (n *Node) receiveIP(s *session, b []byte) []byte {
 				port.deniedInbound.Add(1)
 			}
 		}
+	}
+	if err != nil {
+		s.traffic.received.Dropped++
 	}
 	pinReply := err == nil && ip.source != s.remoteIdentity.IPv4 && ip.source != s.remoteIdentity.IPv6 &&
 		!n.policy.Load().importRoute(ip.source).Via.IsValid() && n.importsAddressLocked(s.peer, ip.source)

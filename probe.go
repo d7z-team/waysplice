@@ -3,6 +3,7 @@ package waysplice
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -233,7 +234,7 @@ func (n *Node) runProbe(work scheduledProbe) {
 	now := time.Now()
 	elapsed := now.Sub(paths.lastAlternateProbe)
 	// Compare by division so long configured intervals cannot overflow.
-	if elapsed < 5*time.Second || elapsed/5 < n.o.Probe.Interval {
+	if elapsed < 5*time.Second || elapsed/5 < n.o.Probe.Interval && !paths.wantsCapacity(now) {
 		return
 	}
 	idle := paths.idle(now)
@@ -285,13 +286,26 @@ func (n *Node) scheduleAlternateLocked(s *session, now time.Time, probe alternat
 	}
 }
 
-func (n *Node) pingSession(s *session, timeout time.Duration) bool {
-	s.refreshBudget()
+func (s *session) ping(ctx context.Context) (protocol.Pong, error) {
 	var nonce [8]byte
 	rand.Read(nonce[:])
+	var pong protocol.Pong
+	body, err := s.request(ctx, protocol.Op_PING, protocol.Raw(nonce[:]), maxPongFrame)
+	if err != nil {
+		return pong, err
+	}
+	if pong.UnmarshalVTUnsafe(body) != nil || !slices.Equal(pong.Nonce, nonce[:]) {
+		return pong, errors.New("invalid ping response")
+	}
+	pong.Nonce = nil
+	return pong, nil
+}
+
+func (n *Node) pingSession(s *session, timeout time.Duration) bool {
+	s.refreshBudget()
 	ctx, cancel := context.WithTimeout(s.ctx, timeout)
 	at := time.Now()
-	b, err := s.request(ctx, protocol.Op_PING, protocol.Raw(nonce[:]), len(nonce))
+	pong, err := s.ping(ctx)
 	cancel()
 	rtt := time.Since(at)
 	var sent, lost uint64
@@ -307,7 +321,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	now := time.Now()
 	wasFailing := s.failures > 0
 	// A pending Ping may have used the last ID. Count this round only once.
-	success := err == nil && slices.Equal(b, nonce[:])
+	success := err == nil
 	if s.streamsExhausted.Load() {
 		s.lastProbe = now
 		success = false
@@ -318,9 +332,14 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		n.conflicts[s.peer] = c
 	}
 	paths := n.peers[s.peer]
+	if success {
+		s.recordDeliveryLocked(paths, now, pong)
+	}
 	if len(paths.sessions) > 1 {
 		paths.recordProbe(n.pathCandidatesLocked(paths, false, nil), s, rtt, now)
 	}
+	n.reviewDataPathsLocked(paths, s, now)
+	degraded := s.ipDegraded()
 	failures := s.failures
 	if failures > 0 {
 		n.startRecoveryLocked(paths, now)
@@ -329,7 +348,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	}
 	port := n.port
 	n.mu.Unlock()
-	if (failures > 0 || wasFailing) && port != nil {
+	if (failures > 0 || wasFailing || degraded) && port != nil {
 		port.handoffQueue(s.peer)
 	}
 	if failures >= n.o.Probe.FailureThreshold {
@@ -356,8 +375,8 @@ func (s *session) updateProbeStats(now time.Time, rtt time.Duration, sent, lost 
 	}
 	s.failures = 0
 	s.lastProbeSuccess = now
-	if !s.ipRetryAfter.IsZero() && !now.Before(s.ipRetryAfter) {
-		s.ipRetryAfter = time.Time{}
+	if s.ipDegraded() && !now.Before(s.traffic.retryAfter) {
+		s.traffic.retryAfter = time.Time{}
 	}
 	if s.rtt != 0 {
 		s.jitter = (3*s.jitter + (rtt - s.rtt).Abs()) / 4

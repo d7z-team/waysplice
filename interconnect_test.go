@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
-	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 
@@ -343,6 +342,21 @@ func TestInboundTCPCanaryAndExplicitDial(t *testing.T) {
 	require.Len(t, b.Paths(), 3)
 }
 
+func TestDegradedInboundTCPRedialsListener(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
+	require.Eventually(t, func() bool { return b.preferredSession(a.id, true) != nil }, time.Second, time.Millisecond)
+	inbound := b.preferredSession(a.id, true)
+	require.False(t, inbound.outgoing)
+	require.True(t, b.recoverIPWrite(inbound))
+	require.Eventually(t, func() bool {
+		path, ok := b.PreferredPath(a.id)
+		return ok && path.Endpoint == f.cfg.Members[0].Endpoints[0].Address && path.SwitchReason == "failover"
+	}, 2*time.Second, time.Millisecond)
+}
+
 func advanceProbes(d time.Duration) {
 	time.Sleep(d)
 	synctest.Wait()
@@ -366,7 +380,7 @@ func TestControlOpenDeadline(t *testing.T) {
 		for _, timeout := range []time.Duration{time.Second, time.Minute} {
 			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			start := time.Now()
-			_, err := s.request(ctx, protocol.Op_PING, protocol.Raw("ping"), 4)
+			_, err := s.ping(ctx)
 			cancel()
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Equal(t, min(timeout, DefaultDialTimeout), time.Since(start))

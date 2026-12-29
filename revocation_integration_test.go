@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/internal/testutil"
 	"gopkg.d7z.net/waysplice/pki"
 
@@ -134,9 +133,8 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 	go func() { reloaded <- target.ReloadCertificates(t.Context(), invalid) }()
 	session := gateway.preferredSession(target.id, false)
 	require.NotNil(t, session)
-	pong, err := session.request(t.Context(), protocol.Op_PING, protocol.Raw("during reload"), 32)
+	_, err = session.ping(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, "during reload", string(pong))
 	require.Error(t, <-reloaded)
 	require.Same(t, previous, target.cred.Load())
 	nodeCSR, err := pki.CreateCSR(labKey(f.ips[1]), pkix.Name{})

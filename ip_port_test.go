@@ -132,25 +132,41 @@ func TestChaosStalledSubmissionFailover(t *testing.T) {
 		read(firstReader, 5)
 		read(secondReader, 4)
 		require.EqualValues(t, 5, port.Stats().SentPackets)
-		require.Empty(t, port.stalled)
+		require.Empty(t, port.queues)
 
 		// If only the data stream stalls, Ping stays healthy. The timed-out
 		// submission must not be replayed or discard the rest of the queue.
 		require.True(t, a.pingSession(second, a.o.DialTimeout))
-		send(6, 7, 8, 9)
-		require.Equal(t, 3, port.Stats().Queued)
+		send(6)
 		require.True(t, a.pingSession(first, a.o.DialTimeout))
-		advanceProbes(a.o.DialTimeout)
+		start := time.Now()
+		// The first packet behind a stalled write can switch before the next probe.
+		advanceProbes(300 * time.Millisecond)
+		require.Same(t, first, a.preferredSession(b.id, false))
+		send(7)
 		require.Same(t, second, a.preferredSession(b.id, false))
+		send(8, 9)
 		read(secondReader, 7)
 		read(secondReader, 8)
 		read(secondReader, 9)
+		advanceProbes(time.Until(start.Add(a.o.DialTimeout)))
 		require.EqualValues(t, 1, port.Stats().RejectedOutbound)
 		require.True(t, a.pingSession(first, a.o.DialTimeout))
 		next, ok = a.PreferredPath(b.id)
 		require.True(t, ok)
 		require.Equal(t, "failover", next.SwitchReason)
-		require.Equal(t, time.Now(), next.LastSwitch)
+		require.True(t, next.LastSwitch.After(start))
+		require.True(t, next.LastSwitch.Before(start.Add(a.o.DialTimeout)))
+		require.EqualValues(t, 8, port.Stats().SentPackets)
+
+		// With no backup, the next packet can reopen the data stream even if
+		// a probe already reported the stall before the write deadline.
+		first.close()
+		synctest.Wait()
+		send(10, 11, 12)
+		advanceProbes(a.o.DialTimeout)
+		require.Equal(t, []byte{2, 3, 11, 12}, received)
+		require.EqualValues(t, 2, port.Stats().RejectedOutbound)
 	})
 }
 
