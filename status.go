@@ -40,13 +40,18 @@ type PathStatus struct {
 	FirstHop *RelayHop `json:",omitempty"`
 	// RTT and Jitter are smoothed end-to-end measurements, zero until the first successful probe.
 	RTT, Jitter time.Duration
+	// QualityCost includes smoothed jitter and measured loss.
+	QualityCost time.Duration
 	Failures    int
 	// LastProbeSuccess is zero until the first authenticated Ping reply.
 	LastProbeSuccess time.Time `json:",omitzero"`
-	// Only the preferred path reports the last switch and total queue depth.
-	LastSwitch   time.Time `json:",omitzero"`
-	SwitchReason string    `json:",omitempty"`
-	PeerQueued   int
+	// Only the preferred path reports peer-wide queue and scheduling decisions.
+	LastSwitch       time.Time `json:",omitzero"`
+	SwitchReason     string    `json:",omitempty"`
+	PeerQueued       int
+	QualityHoldUntil time.Time `json:",omitzero"`
+	SplitState       string    `json:",omitempty"` // "trial", "active", or "draining"
+	LastSplitReason  string    `json:",omitempty"`
 	// PathQueued excludes in-flight submissions.
 	PathQueued      int
 	Active, Sending bool
@@ -216,8 +221,18 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		NodeSerial: s.serials.node, LocalNodeSerial: s.serials.localNode,
 		GrantSerial: s.serials.grant, LocalGrantSerial: s.serials.localGrant,
 	}
+	if s.rtt != 0 {
+		st.QualityCost = s.smoothedCost()
+	}
 	if active {
 		st.LastSwitch, st.SwitchReason = paths.lastSwitch, paths.switchReason
+		if until := paths.lastSwitch.Add(pathHoldDown); time.Now().Before(until) {
+			st.QualityHoldUntil = until
+		}
+		st.LastSplitReason = paths.splitReason
+		if split := paths.split; split != nil {
+			st.SplitState = split.state
+		}
 	}
 	if s.lease != nil {
 		leg := s.lease.legs[0]

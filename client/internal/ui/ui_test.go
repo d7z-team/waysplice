@@ -719,9 +719,9 @@ func TestPathDetailsSurviveUpdates(t *testing.T) {
 	c.showState(update)
 	require.Contains(t, labelText(overlay), c.T("paths.firstHop", "UDP IPv4  "+relay.Endpoint.String()))
 	update.Result.Paths[0].LastSwitch = time.Now()
-	update.Result.Paths[0].SwitchReason = "ipv6 preference"
+	update.Result.Paths[0].SwitchReason = "load rollback"
 	c.showState(update)
-	require.Contains(t, labelText(overlay), "优先使用 IPv6")
+	require.Contains(t, labelText(overlay), "带载表现变差，已回退")
 	update.Result.Paths[0].RTT = 23 * time.Millisecond
 	c.showState(update)
 	require.Contains(t, labelText(overlay), "23ms")

@@ -251,11 +251,10 @@ func (n *Node) enforcePathPolicy() {
 	n.mu.Lock()
 	for _, paths := range n.peers {
 		if paths.split != nil && !n.canSplitLocked(paths.active, paths.split.secondary) {
-			paths.split = nil
+			paths.stopSplit("policy")
 		}
 		if paths.active != nil && !paths.active.healthy() {
-			pair := n.pathCandidatesLocked(paths, false, nil)
-			paths.selectPath(pair.preferred(paths.active), time.Now(), "policy")
+			n.ensureActiveLocked(paths, time.Now(), "policy")
 		}
 	}
 	n.mu.Unlock()

@@ -446,7 +446,7 @@
   "label.instance_conflict": "Instance conflict",
   "label.instance_mismatch": "Instance mismatch",
   "label.introduction": "Signed introduction",
-  "label.ipv6_preference": "IPv6 preferred",
+  "label.load_rollback": "Switched back after performance dropped under load",
   "label.new_path": "New path",
   "label.none": "None",
   "label.off": "Off",

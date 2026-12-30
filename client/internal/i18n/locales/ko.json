@@ -440,7 +440,7 @@
   "label.instance_conflict": "인스턴스 충돌",
   "label.instance_mismatch": "인스턴스 불일치",
   "label.introduction": "서명된 소개",
-  "label.ipv6_preference": "IPv6 우선",
+  "label.load_rollback": "부하 시 성능 저하로 이전 경로로 복귀",
   "label.new_path": "새 경로",
   "label.none": "없음",
   "label.off": "꺼짐",

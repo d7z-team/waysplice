@@ -84,10 +84,10 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 	var b strings.Builder
 	if !ip.IsValid() {
 		table := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tJITTER\tFAILURES\tQUEUE\tSENT/s\tDELIVERED/s\tENDPOINT / CIRCUIT")
+		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tCOST\tJITTER\tFAILURES\tQUEUE\tSENT/s\tDELIVERED/s\tENDPOINT / CIRCUIT")
 		for _, p := range selected {
-			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
-				p.Addresses.IPv4, pathState(p), pathTransport(p), latency(p.RTT), latency(p.Jitter), p.Failures, p.PathQueued,
+			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
+				p.Addresses.IPv4, pathState(p), pathTransport(p), latency(p.RTT), latency(p.QualityCost), latency(p.Jitter), p.Failures, p.PathQueued,
 				byteSize(p.SendBytesPerSecond), byteSize(p.DeliveryBytesPerSecond), pathTarget(p, ip, names))
 		}
 		_ = table.Flush()
@@ -98,9 +98,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 	fmt.Fprintf(&b, "Peer: %s\nIPv4: %s  IPv6: %s\n", first.Peer, first.Addresses.IPv4, first.Addresses.IPv6)
 	if first.Active {
 		fmt.Fprintf(&b, "Queued packets: %d\n", first.PeerQueued)
-		if !first.LastSwitch.IsZero() {
-			fmt.Fprintf(&b, "Last path switch: %s (%s)\n", timestamp(first.LastSwitch), first.SwitchReason)
-		}
+		writePathDecision(&b, first, "")
 	} else {
 		b.WriteString("No preferred path.\n")
 	}
@@ -110,7 +108,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 			fmt.Fprintf(&b, "First relay: %s  %s://%s\n", hop.Addresses.ForIP(ip), hop.Transport, hop.Endpoint)
 			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)
 		}
-		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), p.Failures, p.RemoteIPLimit)
+		fmt.Fprintf(&b, "RTT: %s  Jitter: %s  Cost: %s  Failures: %d  IP limit: %d B\n", latency(p.RTT), latency(p.Jitter), latency(p.QualityCost), p.Failures, p.RemoteIPLimit)
 		fmt.Fprintf(&b, "IP: queue=%d sent=%s/s delivered=%s/s\n", p.PathQueued, byteSize(p.SendBytesPerSecond), byteSize(p.DeliveryBytesPerSecond))
 		fmt.Fprintf(&b, "Striped packets: %d  Remote drops: %d  Reorder timeouts: %d\n", p.StripedPackets, p.RemoteDrops, p.ReorderTimeouts)
 		fmt.Fprintf(&b, "Last successful probe: %s\n", timestamp(p.LastProbeSuccess))
@@ -127,6 +125,21 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 		}
 	}
 	return b.String()
+}
+
+func writePathDecision(b *strings.Builder, p *waysplice.PathStatus, indent string) {
+	if !p.LastSwitch.IsZero() {
+		fmt.Fprintf(b, "%sLast path switch: %s (%s)\n", indent, timestamp(p.LastSwitch), p.SwitchReason)
+	}
+	if !p.QualityHoldUntil.IsZero() {
+		fmt.Fprintf(b, "%sQuality hold until: %s\n", indent, timestamp(p.QualityHoldUntil))
+	}
+	if p.SplitState != "" {
+		fmt.Fprintf(b, "%sSplit: %s\n", indent, p.SplitState)
+	}
+	if p.LastSplitReason != "" {
+		fmt.Fprintf(b, "%sLast split exit: %s\n", indent, p.LastSplitReason)
+	}
 }
 
 func formatTrace(event localapi.TraceEvent, ip netip.Addr) string {

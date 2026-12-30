@@ -440,7 +440,7 @@
   "label.instance_conflict": "インスタンス競合",
   "label.instance_mismatch": "インスタンス不一致",
   "label.introduction": "署名付き紹介",
-  "label.ipv6_preference": "IPv6 を優先",
+  "label.load_rollback": "負荷時の性能低下により元の経路に復帰",
   "label.new_path": "新しい経路",
   "label.none": "なし",
   "label.off": "オフ",

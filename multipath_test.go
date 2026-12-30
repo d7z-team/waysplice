@@ -65,6 +65,8 @@ func TestMultipathRelay(t *testing.T) {
 		paths := a.peers[b.id]
 		for range 2 {
 			send(32)
+			first.traffic.baseRTT = time.Millisecond
+			first.rtt = 12 * time.Millisecond
 			require.True(t, a.pingSession(first, time.Second))
 		}
 		// The faster neighbor is already on the first circuit.
@@ -73,9 +75,13 @@ func TestMultipathRelay(t *testing.T) {
 		require.Len(t, paths.sessions, 2)
 		second := paths.sessions[1]
 		require.Equal(t, right.id, second.path[1])
-		second.rtt = 5 * time.Millisecond
-		send(32)
-		require.True(t, a.pingSession(first, time.Second))
+		for range pathDecisionRounds + 1 {
+			first.rtt, second.rtt = 12*time.Millisecond, 12*time.Millisecond
+			first.traffic.baseRTT = time.Millisecond
+			send(32)
+			require.True(t, a.pingSession(second, time.Second))
+			require.True(t, a.pingSession(first, time.Second))
+		}
 		require.NotNil(t, paths.split)
 		for range 10 {
 			send(24)
@@ -195,7 +201,7 @@ func TestUDPDeliveryFailover(t *testing.T) {
 	// A 40% spike leaves the smoothed loss above the threshold in a clean window.
 	for i, lost := range []uint64{80, 80} {
 		a.mu.Lock()
-		udp.updateProbeStats(now, 3*time.Millisecond, uint64(i+1)*200, lost, true)
+		udp.updateProbeStatsLocked(now, 3*time.Millisecond, uint64(i+1)*200, lost, true)
 		a.mu.Unlock()
 		sample(200, 0)
 	}
@@ -220,21 +226,21 @@ func TestUDPDeliveryFailover(t *testing.T) {
 	defer a.mu.Unlock()
 	p := a.peers[b.id]
 	tcp := p.active
-	tcp.rtt = 10 * time.Millisecond
+	tcp.rtt = 50 * time.Millisecond
 	require.False(t, udp.healthy())
 	now = now.Add(pathHoldDown)
-	udp.updateProbeStats(now, udp.rtt, 600, 80, true)
+	udp.updateProbeStatsLocked(now, udp.rtt, 600, 80, true)
 	for i := range pathDecisionRounds {
-		udp.updateProbeStats(now, udp.rtt, 800+uint64(i)*200, 80, true)
-		pair := a.pathCandidatesLocked(p, false, nil)
-		p.recordProbe(pair, tcp, tcp.rtt, now)
-		p.recordProbe(pair, udp, udp.rtt, now)
+		udp.updateProbeStatsLocked(now, udp.rtt, 800+uint64(i)*200, 80, true)
+		tcp.updateProbeStatsLocked(now, tcp.rtt, 0, 0, true)
+		a.reviewPathQualityLocked(p, tcp, now)
+		a.reviewPathQualityLocked(p, udp, now)
 		if i < pathDecisionRounds-1 {
 			require.Same(t, tcp, p.active)
 		}
 	}
 	require.Same(t, udp, p.active)
-	a.reviewDataPathsLocked(p, udp, now)
+	a.reviewSplitLocked(p, udp, now)
 	require.Nil(t, p.split)
 }
 
@@ -252,11 +258,8 @@ func TestMultipathFlowPlacement(t *testing.T) {
 		first.endpoint = netip.MustParseAddrPort("192.0.2.1:1234")
 		other.endpoint = netip.MustParseAddrPort("192.0.2.2:1234")
 		first.rtt, other.rtt = time.Millisecond, time.Millisecond
-		first.traffic.deliveryRate = 1 << 20
+		first.traffic.sendRate, first.traffic.deliveryRate = 1<<20, 1<<20
 		at := time.Now()
-		paths.demandUntil = at.Add(time.Minute)
-		a.reviewDataPathsLocked(paths, first, at)
-		require.NotNil(t, paths.split)
 		var queue ipQueue
 		choose := func(packet []byte) (*session, *outboundPacket) {
 			ip, err := parseInnerPacket(packet)
@@ -266,9 +269,36 @@ func TestMultipathFlowPlacement(t *testing.T) {
 		}
 		game := testUDP4(f.ips[0], f.ips[1], 20, 21)
 		stream := testUDP4(f.ips[0], f.ips[1], 22, 21)
+		// Pressure from a single UDP flow or the host shaper cannot justify a split.
+		queue.lanes[0] = ipLane{path: first, bytes: 16 << 10}
+		background := testUDP4(f.ips[0], f.ips[1], 23, 21)
+		for i := range 8 {
+			choose(game)
+			at = at.Add(2 * time.Millisecond)
+			if i < 3 {
+				choose(game)
+			} else {
+				choose(background)
+			}
+			var limit uint64
+			if i >= 3 && i < 6 {
+				limit = 1 << 20
+			}
+			paths.capacity.offeredRate = 1 << 20
+			paths.capacity.measurePressure(first, limit, true)
+			samplePath(other, at, 1, 0)
+			samplePath(first, at, 1, 0)
+			a.reviewSplitLocked(paths, first, at)
+			if i < 7 {
+				require.Nil(t, paths.split)
+			}
+		}
+		require.NotNil(t, paths.split)
+		queue = ipQueue{}
 		one, _ := choose(game)
 		two, _ := choose(stream)
-		require.NotSame(t, one, two)
+		require.Same(t, first, one)
+		require.Same(t, other, two)
 		for range 12 {
 			s, pkt := choose(game)
 			require.Same(t, one, s)
@@ -278,7 +308,7 @@ func TestMultipathFlowPlacement(t *testing.T) {
 		tcp[9], tcp[32], tcp[33] = 6, 5<<4, 16
 		binary.BigEndian.PutUint32(tcp[20:], 123<<16|443)
 		_, pkt := choose(tcp)
-		flow := paths.split.flows[packetFlow(pkt.innerPacket, tcp)]
+		flow := paths.capacity.flows[packetFlow(pkt.innerPacket, tcp)]
 		flow.bytes, flow.sequence = minStripeBytes, ^uint32(0)
 		flow.run = 8
 		a.nextStripeID = flow.run
@@ -299,17 +329,25 @@ func TestMultipathFlowPlacement(t *testing.T) {
 
 		// A shared bottleneck brings no gain, even though both paths deliver.
 		for range pathDecisionRounds {
-			at = at.Add(time.Second)
+			at = at.Add(time.Millisecond)
+			selected, _ = choose(stream)
+			require.Same(t, two, selected)
 			first.traffic.sampledAt, other.traffic.sampledAt = at, at
 			first.traffic.deliveryRate, other.traffic.deliveryRate = 1<<19, 1<<19
-			a.reviewDataPathsLocked(paths, other, at)
+			a.reviewSplitLocked(paths, other, at)
 		}
-		require.Nil(t, paths.split)
+		require.Equal(t, "draining", first.pathStatusLocked(true).SplitState)
+		selected, _ = choose(stream)
+		require.Same(t, two, selected)
+		selected, _ = choose(testUDP4(f.ips[0], f.ips[1], 40, 41))
+		require.Same(t, first, selected)
+		at = at.Add(time.Second)
+		first.traffic.sampledAt, other.traffic.sampledAt = at, at
 		first.traffic.deliveryRate = 1 << 20
-		a.reviewDataPathsLocked(paths, first, at.Add(time.Second))
+		a.reviewSplitLocked(paths, first, at)
 		require.Nil(t, paths.split)
-		a.reviewDataPathsLocked(paths, first, at.Add(pathHoldDown))
-		require.NotNil(t, paths.split)
+		require.Equal(t, "no throughput gain", paths.splitReason)
+		require.EqualValues(t, 1<<20, paths.capacity.failedRate)
 	})
 }
 
@@ -344,4 +382,88 @@ func TestMultipathQUICFrames(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 2, pong.Packets)
 	require.EqualValues(t, 32+4096+2*20, pong.BytesReceived)
+}
+
+func TestCapacityPressureAndRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t, "", "")
+		f.opts[0].Probe.Interval = 2 * time.Second
+		f.start()
+		a, b := f.nodes[0], f.nodes[1]
+		connectPipe(t, a, b)
+		connectPipe(t, b, a)
+		synctest.Wait()
+		p := a.peers[b.id]
+		primary, other := p.sessions[0], p.sessions[1]
+		primary.endpoint = netip.MustParseAddrPort("192.0.2.1:42")
+		other.endpoint = netip.MustParseAddrPort("192.0.2.2:42")
+		primary.traffic.baseRTT = 20 * time.Millisecond
+		other.traffic.baseRTT = 20 * time.Millisecond
+		at := time.Now()
+		round := func(rate uint64, queued bool) {
+			at = at.Add(2 * time.Second)
+			d := &primary.traffic
+			d.sendRate, p.capacity.offeredRate, d.deliveryRate = rate, rate, rate
+			p.capacity.queued = queued
+			p.capacity.firstFlow = flowKey{protocol: 6, ports: 1}
+			p.capacity.measurePressure(primary, 0, false)
+			samplePath(other, at, 20, 0)
+			samplePath(primary, at, 20, 0)
+			a.reviewSplitLocked(p, primary, at)
+		}
+		for range 4 {
+			round(1<<20, false)
+		}
+		require.Nil(t, p.split)
+		other.kind = "ws"
+		for range 3 {
+			round(1<<20, true)
+		}
+		require.Nil(t, p.split)
+		other.kind = primary.kind
+		round(1<<20, true)
+		require.NotNil(t, p.split)
+		require.Equal(t, "trial", primary.pathStatusLocked(true).SplitState)
+		for i := range 8 {
+			at = at.Add(2 * time.Second)
+			rate := uint64(1 << 20)
+			if i == 1 || i >= 5 {
+				rate = 16 << 10
+			}
+			for _, s := range p.sessions {
+				s.traffic.sampledAt = at
+				s.traffic.deliveryRate = rate
+			}
+			p.capacity.offeredRate = 2 * rate
+			a.reviewSplitLocked(p, other, at)
+			if i == 3 {
+				require.Equal(t, "trial", primary.pathStatusLocked(true).SplitState)
+			}
+			if i >= 4 && i < 7 {
+				require.Equal(t, "active", primary.pathStatusLocked(true).SplitState)
+			}
+		}
+		require.Nil(t, p.split)
+		require.Equal(t, "low demand", p.splitReason)
+		require.Zero(t, p.capacity.failedRate)
+		p.capacity.failedRate = 1 << 20
+		p.capacity.failedCost = other.smoothedCost()
+		for range 24 {
+			round(1<<20, true)
+		}
+		require.Nil(t, p.split)
+		for range 3 {
+			round(3<<20, true)
+		}
+		require.NotNil(t, p.split)
+		// The secondary can become primary during a capacity trial.
+		for range 12 {
+			at = at.Add(2 * time.Second)
+			samplePath(primary, at, 80, 0)
+			samplePath(other, at, 15, 0)
+		}
+		require.Same(t, other, p.active)
+		require.Nil(t, p.split)
+		require.Equal(t, "quality", p.switchReason)
+	})
 }

@@ -5,12 +5,13 @@
 | 组件 | 职责 |
 | --- | --- |
 | [service](../../service) | 校验部署，管理物理监听、节点生命周期、系统网络和[本机 HTTP 接口](../../service/localapi)。 |
-| [Node](../../node.go) | 认证与发现成员，建立直连与中继电路，选择路径和网关。 |
+| [Node](../../node.go) | 认证与发现成员，建立直连与中继电路，选择[任播成员和网关](../../automatic.go)。 |
+| [成员路径](../../paths.go) | 按[探测质量](../../path_quality.go)选择主线，按队列压力和交付收益决定[分流](../../multipath.go)。 |
+| [IPPort](../../ip_port.go) | 收发 IP 包，管理[发送队列](../../ip_queue.go)和[接收重排](../../ip_reorder.go)。 |
 | [pki](../../pki) | 签发和验证节点身份与集群授权。[internal/cms](../../internal/cms) 处理签名对象。 |
 | [internal/protocol](../../internal/protocol) | 定义 [Mesh 协议](mesh.md)的消息和帧格式。 |
-| [portshare](../../portshare) | 按 [meshwire](../../meshwire) 的 ALPN 和共享 UDP 接口约定分流节点与宿主服务的流量。 |
+| [portshare](../../portshare) | 按 [meshwire](../../meshwire) 约定分流 Mesh 和网站流量。 |
 | [portmap](../../portmap) | 转发 TCP 字节流与 UDP 报文，供端口映射和共享端口后端复用。 |
-| [IPPort](../../ip_port.go) | 收发 IP 包，维护流绑定、队列和重排。 |
 | [firewall](../../firewall) | 过滤本机与下游流量，跟踪连接。 |
 
 ## 网络客户端

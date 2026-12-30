@@ -276,8 +276,10 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		paths := a.peers[b.id]
+		now := time.Now()
 		for _, path := range sessions {
-			paths.recordProbe(a.pathCandidatesLocked(paths, false, nil), path, path.rtt, time.Now())
+			path.updateProbeStatsLocked(now, path.rtt, 0, 0, true)
+			a.reviewPathQualityLocked(paths, path, now)
 		}
 	}
 	setRTTs(10, 11)
@@ -295,6 +297,9 @@ func TestCanaryAndTransmitHysteresis(t *testing.T) {
 	primary, err = a.dialEndpoint(t.Context(), b.id, f.cfg.Members[1].Endpoints[0], true)
 	require.NoError(t, err)
 	sessions[0] = primary
+	a.mu.Lock()
+	a.peers[b.id].lastSwitch = time.Now().Add(-pathHoldDown)
+	a.mu.Unlock()
 	setRTTs(10, 100)
 	for range 2 {
 		round()
@@ -923,13 +928,13 @@ func TestProbeRecheckSharesOneDeadline(t *testing.T) {
 			require.Equal(t, tc.attempts, calls.Load(), tc.name)
 			require.Equal(t, tc.success, success, tc.name)
 			s := session{rtt: 10 * time.Millisecond}
-			s.updateProbeStats(time.Now(), rtt, 100, 40, success)
+			s.updateProbeStatsLocked(time.Now(), rtt, 100, 40, success)
 			require.Equal(t, 10*time.Millisecond, s.rtt)
 			require.Zero(t, s.jitter)
 			require.Equal(t, !tc.success, s.failures == 1)
 			if tc.attempts > 1 && tc.success {
 				require.Zero(t, s.loss)
-				s.updateProbeStats(time.Now(), 10*time.Millisecond, 200, 40, true)
+				s.updateProbeStatsLocked(time.Now(), 10*time.Millisecond, 200, 40, true)
 				require.Zero(t, s.windowLoss)
 				require.Zero(t, s.loss)
 			}

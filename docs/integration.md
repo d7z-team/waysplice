@@ -211,7 +211,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 选择直连或中继
 
-[`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认使用 `Auto`。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
+[`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认由 `Auto` [选择主线](serve.md#主线选择)。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
 
 [固定上游](serve.md#固定上游)时，用 `Options.UpstreamPeer` 指定身份，用 `Auth.TrustedEndpoints` 或 `Auth.TrustedWebSockets` 指定入口。出站仅连接这些入口。入站 UDP 匹配配置的地址和端口，入站 TCP 匹配配置的 TCP 入口 IP。双向均校验上游身份。[网关发现示例](../examples/discovery/main.go)
 
@@ -288,5 +288,5 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 1. 先查 [`ControlStatus()`](../status.go)。`Started` 表示收发已启动，`Ready` 表示本机授权有效，启动前也可能为真。实际授权期限看 `AuthorizedUntil`。
 2. 建链失败时，入站检查 `ListenerErrors` 和 `RejectedInboundHandshakes`，出站结合拨号错误、`LastError` 和 `DialFailures` 排查。
 3. 用 `InspectDestination(ip)` 在同一份本机快照中核对地址归属、网关和[各成员已有路径的授权](serve.md#核对路由与路径)。默认网关另查 `DefaultRoutes()`。
-4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 对照全部路径。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
+4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 比较各路径的 `QualityCost`，在首选路径查看[分流状态](serve.md#排查卡顿与空闲断线)。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
 5. 对比两次 `PortStats()` 定位排队与丢包。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。

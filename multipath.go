@@ -12,6 +12,7 @@ const (
 	minSplitRate   = 128 << 10 // bytes per second
 	minStripeBytes = 128 << 10
 	maxPacingDelay = 200 * time.Millisecond
+	pacingSlack    = 3 * time.Millisecond
 )
 
 // Probe samples and packet placement share Node.mu. QUIC counters cover
@@ -25,7 +26,7 @@ type pathTraffic struct {
 	baseRTT                      time.Duration
 	striped                      uint64
 	sendRate, deliveryRate       uint64
-	busy, impaired, writeFailed  bool
+	impaired, writeFailed        bool
 	degradation                  string
 }
 
@@ -59,14 +60,19 @@ func (s *session) recordDeliveryLocked(paths *peerPaths, now time.Time, pong pro
 		}
 	}
 	d.remote = pong
-	busy := d.sendRate >= minSplitRate
-	if busy && d.busy {
-		paths.demandUntil = now.Add(3 * s.n.o.Probe.Interval)
+	behind := arrivals < sent-sent/8
+	if paths.active == s {
+		demand := &paths.capacity
+		demand.offeredRate = uint64(float64(demand.offeredBytes) / elapsed.Seconds())
+		demand.offeredBytes = 0
+		if paths.split == nil {
+			limit := uint64(s.n.policy.Load().members[s.n.id].BytesPerSecond)
+			demand.measurePressure(s, limit, sent >= 64 && behind)
+		}
 	}
-	d.busy = busy
 
 	// A Ping can overtake data in flight. Require two poor samples.
-	udpLoss := s.q != nil && (arrivals < sent-sent/8 || s.windowLoss >= 0.08)
+	udpLoss := s.q != nil && (behind || s.windowLoss >= 0.08)
 	impaired := sent >= 64 && (arrivals == 0 || udpLoss)
 	switch {
 	case s.writeStalled(now):
@@ -84,12 +90,12 @@ func (s *session) degradeIPLocked(paths *peerPaths, now time.Time, reason string
 	first := !s.ipDegraded()
 	s.traffic.retryAfter = now.Add(pathHoldDown)
 	if paths.active == s || paths.isSecondary(s) {
-		paths.split = nil
+		paths.stopSplit(reason)
 	}
 	if paths.active != s {
 		return
 	}
-	paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(s), now, reason)
+	n.ensureActiveLocked(paths, now, reason)
 	if first && paths.active == s {
 		if s.q != nil {
 			// A previous round may have put the advertised TCP listener on cooldown.
@@ -99,21 +105,91 @@ func (s *session) degradeIPLocked(paths *peerPaths, now time.Time, reason string
 	}
 }
 
+// Demand covers all traffic offered to the peer. Delivery is measured per path.
+type capacityDemand struct {
+	offeredBytes, offeredRate uint64
+	firstFlow                 flowKey
+	multiple, queued          bool
+	backlogSince              time.Time
+
+	pressureRounds int
+	singleTCP      bool
+	flows          map[flowKey]*pathFlow
+
+	failedRate  uint64
+	failedCost  time.Duration
+	rateChanges int
+}
+
+func (d *capacityDemand) measurePressure(s *session, limit uint64, behind bool) {
+	t := &s.traffic
+	delayed := t.baseRTT > 0 && significantGain(s.rtt, t.baseRTT)
+	shaped := limit != 0 && (t.sendRate >= limit-limit/10 || d.offeredRate >= limit)
+	pressure := t.sendRate >= minSplitRate && !shaped && (delayed || behind || limit == 0 && d.queued)
+	if pressure && (d.multiple || d.firstFlow.protocol == 6) {
+		d.pressureRounds++
+		d.singleTCP = !d.multiple
+		// Track hot flows before admission so starting a split cannot move them.
+		if d.flows == nil {
+			d.flows = make(map[flowKey]*pathFlow)
+		} else if len(d.flows) >= maxPortQueue {
+			maps.DeleteFunc(d.flows, func(_ flowKey, f *pathFlow) bool { return t.sampledAt.Sub(f.last) > pathIdleAfter })
+		}
+	} else {
+		d.pressureRounds = 0
+		d.flows = nil
+	}
+	d.firstFlow, d.multiple, d.queued = flowKey{}, false, false
+	d.backlogSince = time.Time{}
+	if d.failedRate == 0 || comparableRates(d.offeredRate, d.failedRate) {
+		d.rateChanges = 0
+		return
+	}
+	d.rateChanges++
+	if d.rateChanges >= pathDecisionRounds {
+		d.failedRate, d.failedCost = 0, 0
+	}
+}
+
+const (
+	splitTrial    = "trial"
+	splitActive   = "active"
+	splitDraining = "draining"
+)
+
 type pathSplit struct {
-	secondary       *session
-	baseline        uint64
-	checked         time.Time
-	misses          int
-	flowOnly        bool
-	firstCheck      time.Time
-	stripingStarted bool
-	flows           map[flowKey]*pathFlow
-	ready           [2]time.Time
-	rate            [2]uint64
+	secondary            *session
+	baseline             uint64
+	checked              time.Time
+	misses, gains, quiet int
+	state                string
+	flowOnly             bool
+	firstCheck           time.Time
+	stripingStarted      bool
+	ready                [2]time.Time
+	rate                 [2]uint64
 }
 
 func (paths *peerPaths) wantsCapacity(now time.Time) bool {
-	return paths.split == nil && now.Before(paths.demandUntil) && !now.Before(paths.splitRetryAfter)
+	if paths.split != nil || paths.load.previous != nil || paths.capacity.pressureRounds < 2 ||
+		!paths.active.healthy() || !paths.active.measuredRecently(now) {
+		return false
+	}
+	for _, s := range paths.sessions {
+		if s != paths.active && s.comparison.wins > 0 && s.measuredRecently(now) {
+			return false
+		}
+	}
+	return true
+}
+
+func (paths *peerPaths) stopSplit(reason string) {
+	if paths.split != nil {
+		paths.split = nil
+		paths.splitReason = reason
+		paths.capacity.pressureRounds = 0
+		paths.capacity.flows = nil
+	}
 }
 
 func (paths *peerPaths) isSecondary(s *session) bool {
@@ -145,92 +221,168 @@ func (n *Node) canSplitLocked(primary, secondary *session) bool {
 	}
 }
 
-func (n *Node) reviewDataPathsLocked(paths *peerPaths, measured *session, now time.Time) {
-	a := paths.active
-	if !a.healthy() || !now.Before(paths.demandUntil) || !n.usableLocked(a) {
-		paths.split = nil
+func (s *session) canStripeWith(other *session) bool {
+	return s.kind == other.kind && (s.unloadedRTT()-other.unloadedRTT()).Abs() < reorderWait/2
+}
+
+func (n *Node) reviewSplitLocked(paths *peerPaths, measured *session, now time.Time) {
+	primary, split := paths.active, paths.split
+	if measured != primary && !paths.isSecondary(measured) {
 		return
 	}
-	if split := paths.split; split != nil {
-		b := split.secondary
-		if !n.canSplitLocked(a, b) {
-			paths.split = nil
+	if !primary.healthy() || primary.closed.Load() || !n.sessionAllowedLocked(primary) {
+		paths.stopSplit("unavailable")
+		return
+	}
+	demand := &paths.capacity
+	if split == nil {
+		if primary.traffic.deliveryRate < minSplitRate || !paths.wantsCapacity(now) {
 			return
 		}
-		if !a.traffic.sampledAt.After(split.checked) || !b.traffic.sampledAt.After(split.checked) {
-			return
+		var best *session
+		for _, secondary := range paths.sessions {
+			if secondary.comparison.standbyRounds < pathDecisionRounds || !secondary.measuredRecently(now) || !n.canSplitLocked(primary, secondary) {
+				continue
+			}
+			if demand.singleTCP && !primary.canStripeWith(secondary) {
+				continue
+			}
+			if demand.failedRate > 0 && !significantGain(demand.failedCost, secondary.smoothedCost()) {
+				continue
+			}
+			if best == nil || secondary.smoothedCost() < best.smoothedCost() {
+				best = secondary
+			}
 		}
-		split.checked = now
-		maps.DeleteFunc(split.flows, func(_ flowKey, f *pathFlow) bool { return now.Sub(f.last) > pathIdleAfter })
-		rate := a.traffic.deliveryRate + b.traffic.deliveryRate
-		for i, s := range []*session{a, b} {
+		if best != nil {
+			rate := primary.traffic.deliveryRate
+			paths.split = &pathSplit{
+				secondary: best, state: splitTrial, baseline: rate, checked: now,
+				rate: [2]uint64{rate, rate},
+			}
+		}
+		return
+	}
+	secondary := split.secondary
+	if !n.canSplitLocked(primary, secondary) {
+		paths.stopSplit("secondary unavailable")
+		return
+	}
+	if !primary.traffic.sampledAt.After(split.checked) || !secondary.traffic.sampledAt.After(split.checked) {
+		return
+	}
+	split.checked = now
+	maps.DeleteFunc(demand.flows, func(_ flowKey, f *pathFlow) bool { return now.Sub(f.last) > pathIdleAfter })
+	if split.state != splitDraining {
+		rate := primary.traffic.deliveryRate + secondary.traffic.deliveryRate
+		for i, s := range []*session{primary, secondary} {
 			if r := s.traffic.deliveryRate; r != 0 && s.traffic.sendRate >= split.rate[i]/2 {
 				split.rate[i] = (3*split.rate[i] + r) / 4
 			}
 		}
-		if rate >= minSplitRate {
-			paths.demandUntil = now.Add(3 * n.o.Probe.Interval)
-		}
-		if a.traffic.deliveryRate == 0 || b.traffic.deliveryRate == 0 || rate < split.baseline+split.baseline/10 {
-			split.misses++
-			if split.misses >= pathDecisionRounds {
-				paths.split = nil
-				paths.lastSecondary = b
-				paths.splitRetryAfter = now.Add(pathHoldDown)
+		offered := demand.offeredRate
+		switch {
+		case offered < minSplitRate || offered < split.baseline-split.baseline/10:
+			// An application-limited window says nothing about network capacity.
+			split.quiet++
+			split.misses, split.gains = 0, 0
+			if split.quiet < pathDecisionRounds {
+				return
 			}
-		} else {
-			split.misses = 0
+			paths.splitReason = "low demand"
+		case primary.traffic.deliveryRate == 0 || secondary.traffic.deliveryRate == 0 || rate < split.baseline+split.baseline/10:
+			split.misses++
+			split.quiet, split.gains = 0, 0
+			if split.misses < pathDecisionRounds {
+				return
+			}
+			demand.failedRate, demand.failedCost, demand.rateChanges = offered, secondary.smoothedCost(), 0
+			paths.splitReason = "no throughput gain"
+		default:
+			split.misses, split.quiet = 0, 0
+			if split.state == splitTrial {
+				split.gains++
+				if split.gains >= pathDecisionRounds {
+					split.state = splitActive
+				}
+			}
+			return
 		}
-		return
+		split.state = splitDraining
 	}
-	if now.Before(paths.splitRetryAfter) || a.rtt == 0 || a.traffic.deliveryRate < minSplitRate || a != measured {
-		return
-	}
-	var best *session
-	for _, b := range paths.sessions {
-		if !n.canSplitLocked(a, b) {
-			continue
-		}
-		if best == nil || b.healthCost() < best.healthCost() {
-			best = b
+	// A continuous flow may still be using the secondary. Stop assigning new
+	// flows there and let the existing ones reach an idle gap.
+	for _, f := range demand.flows {
+		if f.lane == 1 && f.run == 0 && !f.idle(now, primary, secondary) {
+			return
 		}
 	}
-	if best != nil {
-		rate := a.traffic.deliveryRate
-		paths.split = &pathSplit{
-			secondary: best, baseline: rate, checked: now,
-			rate: [2]uint64{rate, rate}, flows: make(map[flowKey]*pathFlow),
-		}
-	}
+	paths.stopSplit(paths.splitReason)
+}
+
+func (f *pathFlow) idle(now time.Time, primary, secondary *session) bool {
+	return f.last.IsZero() || now.Sub(f.last) > max(50*time.Millisecond, primary.rtt, secondary.rtt)
 }
 
 func (n *Node) assignPacketLocked(paths *peerPaths, q *ipQueue, pkt *outboundPacket, now time.Time) *session {
-	split := paths.split
-	primary, secondary := paths.active, split.secondary
+	primary, split, d := paths.active, paths.split, &paths.capacity
 	size := len(pkt.payload())
-	if !primary.healthy() || !secondary.healthy() || size > min(primary.remoteIPLimit, secondary.remoteIPLimit) {
+	d.offeredBytes += uint64(size)
+	if d.flows == nil && d.multiple && d.queued {
 		return primary
 	}
 	key := packetFlow(pkt.innerPacket, pkt.payload())
-	if key.protocol != 6 && key.protocol != 17 || key.ports == 0 {
+	if key.ports == 0 {
 		return primary
 	}
-	flow := split.flows[key]
-	if flow == nil {
-		if len(split.flows) >= maxPortQueue {
+	if split == nil {
+		if d.firstFlow.ports == 0 {
+			d.firstFlow = key
+		} else if key != d.firstFlow {
+			d.multiple = true
+		}
+		// Ignore less than 5 ms of queueing and bursts that drain within one RTT.
+		if rate := primary.traffic.deliveryRate; rate < minSplitRate || uint64(q.queuedBytes(primary)) <= rate/200 {
+			d.backlogSince = time.Time{}
+		} else if d.backlogSince.IsZero() {
+			d.backlogSince = now
+		} else if now.Sub(d.backlogSince) >= primary.rtt {
+			d.queued = true
+		}
+		if d.flows == nil {
 			return primary
 		}
-		flow = &pathFlow{}
-		split.flows[key] = flow
+	} else if !primary.healthy() || !split.secondary.healthy() || size > min(primary.remoteIPLimit, split.secondary.remoteIPLimit) {
+		return primary
 	}
-	gap := flow.last.IsZero() || now.Sub(flow.last) > max(50*time.Millisecond, primary.rtt, secondary.rtt)
+	flow := d.flows[key]
+	if flow == nil {
+		if len(d.flows) >= maxPortQueue || split != nil && split.state == splitDraining {
+			return primary
+		}
+		flow = &pathFlow{since: now}
+		d.flows[key] = flow
+	}
+	if split == nil {
+		flow.last = now
+		return primary
+	}
+	secondary := split.secondary
+	gap := flow.idle(now, primary, secondary)
+	if split.state == splitDraining && (gap || flow.run != 0 || flow.lane == 0) {
+		delete(d.flows, key)
+		return primary
+	}
+	if key.protocol == 6 && !flow.last.IsZero() && now.Sub(flow.last) < pathIdleAfter {
+		gap = false
+	}
 	if gap {
 		*flow = pathFlow{since: now}
 	}
 	flow.last = now
 
 	// An existing bulk TCP flow should finish its unsequenced prefix on the primary.
-	choose := gap && (key.protocol != 6 || len(split.flows) > 1)
+	choose := gap && (key.protocol != 6 || len(d.flows) > 1)
 	if key.protocol == 6 {
 		if now.Sub(flow.since) > time.Second {
 			if flow.bytes < minStripeBytes {
@@ -240,8 +392,7 @@ func (n *Node) assignPacketLocked(paths *peerPaths, q *ipQueue, pkt *outboundPac
 		}
 		flow.bytes += uint64(size)
 		bulk := flow.bytes >= minStripeBytes || flow.run != 0
-		if bulk && !split.flowOnly && primary.kind == secondary.kind &&
-			(primary.unloadedRTT()-secondary.unloadedRTT()).Abs() < reorderWait/2 {
+		if bulk && split.state != splitDraining && !split.flowOnly && primary.canStripeWith(secondary) {
 			if flow.sequence == 0 {
 				n.nextStripeID++
 				flow.run = n.nextStripeID
@@ -268,14 +419,15 @@ func (paths *peerPaths) schedulePacket(q *ipQueue, pkt *outboundPacket, flow *pa
 	striped := pkt.run != 0
 	if striped && !split.stripingStarted {
 		split.stripingStarted = true
-		// Align the first burst with the tail already in flight on the original circuit.
-		ready := now
+		// The unsequenced prefix and the striped suffix run on separate
+		// streams. Queued bytes cannot have drained since the last Pong.
 		d := &paths.active.traffic
+		pending := time.Duration(uint64(q.queuedBytes(paths.active)) * uint64(time.Second) / split.baseline)
 		if paths.active.lease != nil && d.sentBytes >= d.remote.BytesReceived && d.remote.Dropped == 0 {
-			pending := d.sentBytes - d.remote.BytesReceived + uint64(q.queuedBytes(paths.active))
-			backlog := time.Duration(float64(pending)/float64(split.baseline)*float64(time.Second)) - now.Sub(d.sampledAt)
-			ready = now.Add(max(0, min(backlog, maxPacingDelay)))
+			flight := time.Duration(float64(d.sentBytes-d.remote.BytesReceived) / float64(split.baseline) * float64(time.Second))
+			pending += max(0, flight-now.Sub(d.sampledAt))
 		}
+		ready := now.Add(min(maxPacingDelay, pending+paths.active.rtt+pacingSlack))
 		split.ready = [2]time.Time{ready, ready}
 		split.firstCheck = ready.Add(5 * reorderWait)
 		q.burstUntil = split.firstCheck
@@ -308,7 +460,7 @@ func (paths *peerPaths) schedulePacket(q *ipQueue, pkt *outboundPacket, flow *pa
 	}
 	split.ready[flow.lane] = finish
 	if striped {
-		pkt.releaseAt = finish.Add(-3 * time.Millisecond)
+		pkt.releaseAt = finish.Add(-pacingSlack)
 	}
 	return targets[flow.lane]
 }

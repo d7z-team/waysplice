@@ -61,7 +61,7 @@ func (l *circuitLease) reserveTrialLocked() bool {
 				if shareRelay(active.path, l.path) {
 					return false
 				}
-			case active.outgoing:
+			case active.outgoing && !active.poorQuality():
 				return false
 			}
 		}
@@ -97,27 +97,14 @@ func (l *circuitLease) acceptTrialLocked(s *session) bool {
 func (n *Node) betterFirstLegLocked(s *session) *session {
 	first := s.lease.legs[0]
 	next := n.preferredSessionLocked(n.peers[first.peer], true, nil)
-	if next.healthy() && next != first && next.rtt > 0 && (!first.healthy() || next.improvesOn(first)) {
+	if next.healthy() && next != first && next.rtt > 0 && (!first.healthy() || significantGain(first.smoothedCost(), next.smoothedCost())) {
 		return next
 	}
 	return nil
 }
 
-// Either endpoint can see a better first leg. Only the accepting endpoint
-// schedules periodic and degradation reviews for the opaque intermediate legs.
-func (n *Node) shouldReviewRelayLocked(s *session, now time.Time) bool {
-	l := s.lease
-	next := n.betterFirstLegLocked(s)
-	if next != nil && (n.peers[next.peer].lastSwitch.After(l.lastReview) || next.registeredAt.After(l.lastReview)) {
-		return true
-	}
-	if s.outgoing {
-		return false
-	}
-	age := now.Sub(cmp.Or(l.lastReview, s.registeredAt))
-	// Stagger reviews without adding a timer or work for low-latency paths.
-	due := s.rtt > pathMargin(s.rtt) && age >= relayReviewInterval+time.Duration(n.id[0]^s.peer[0])*time.Second/4
-	return l.slowRounds >= pathDecisionRounds || due
+func (s *session) poorQuality() bool {
+	return s.poorRounds >= pathDecisionRounds || s.lease != nil && s.lease.slowRounds >= pathDecisionRounds
 }
 
 // Keep outage recovery independent of the rate limit on speculative circuits.
@@ -142,48 +129,64 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) relayPlan {
 		!n.canTrialRelayLocked(paths) || !paths.hasRecentIPTraffic(now) || active.rtt == 0 {
 		return fallback
 	}
-	capacity := paths.wantsCapacity(now)
-	if active.lease != nil {
+	capacity := paths.wantsCapacity(now) && paths.capacity.failedRate == 0 &&
+		(!paths.capacity.singleTCP || active.lease != nil)
+	poor := active.poorQuality()
+	review := false
+	if lease := active.lease; lease != nil {
 		if automatic && relays != 1 {
 			return fallback
 		}
-		if n.shouldReviewRelayLocked(active, now) {
+		// Either endpoint may improve the first leg. Only the accepting
+		// endpoint periodically reviews the opaque intermediate legs.
+		next := n.betterFirstLegLocked(active)
+		changed := next != nil && (n.peers[next.peer].lastSwitch.After(lease.lastReview) || next.registeredAt.After(lease.lastReview))
+		if !active.outgoing {
+			age := now.Sub(cmp.Or(lease.lastReview, active.registeredAt))
+			due := relayReviewInterval + time.Duration(n.id[0]^target[0])*time.Second/4
+			review = lease.slowRounds >= pathDecisionRounds || active.rtt > pathMargin(active.rtt) && age >= due
+		}
+		if changed || review && (!poor || !automatic || next != nil) {
 			paths.lastTrialHop = PeerID{}
 			paths.lastRelayTrial = now
 			return relayPlan{path: active.path}
 		}
-		if !automatic || active.outgoing && !capacity {
+		if !automatic || active.outgoing && !capacity && !poor {
 			return fallback
 		}
-	} else if mode != Auto || relays != 0 || !capacity && comparePeer(n.id, target) >= 0 {
+	} else if mode != Auto || relays != 0 || !capacity && !poor && comparePeer(n.id, target) >= 0 {
 		return fallback
 	}
 
-	if !capacity && active.rtt <= pathMargin(active.rtt) {
+	if cost := active.smoothedCost(); !capacity && cost <= pathMargin(cost) {
 		return fallback
 	}
 	next := n.nextTrialHopLocked(paths, capacity)
 	if next == nil {
-		if active.lease == nil || capacity {
+		if review {
+			paths.lastRelayTrial = now
+			return relayPlan{path: active.path}
+		}
+		if active.lease == nil || capacity || poor {
 			paths.lastRelayTrial = now
 		}
 		return fallback
 	}
 	paths.lastRelayTrial = now
 	paths.lastTrialHop = next.peer
-	if active.lease != nil || capacity && automatic {
+	if active.lease != nil || (capacity || poor) && automatic {
 		return relayPlan{via: next.peer}
 	}
 	return relayPlan{path: []PeerID{n.id, next.peer, target}}
 }
 
-// Rotate first hops in RTT order, wrapping to the fastest.
+// Rotate first hops in quality order, wrapping to the fastest.
 func (n *Node) nextTrialHopLocked(paths *peerPaths, capacity bool) *session {
 	active := paths.active
 	automatic := n.policy.Load().automatic
 	previous := n.preferredSessionLocked(n.peers[paths.lastTrialHop], true, nil)
 	compare := func(a, b *session) int {
-		return cmp.Or(cmp.Compare(a.rtt, b.rtt), comparePeer(a.peer, b.peer))
+		return cmp.Or(cmp.Compare(a.smoothedCost(), b.smoothedCost()), comparePeer(a.peer, b.peer))
 	}
 	var fastest, next *session
 	for via, neighbor := range n.peers {
@@ -191,12 +194,12 @@ func (n *Node) nextTrialHopLocked(paths *peerPaths, capacity bool) *session {
 			continue
 		}
 		first := n.preferredSessionLocked(neighbor, true, nil)
-		if !first.healthy() || first.rtt == 0 || !capacity && !significantGain(active.rtt, first.rtt) {
+		if !first.healthy() || first.rtt == 0 || !capacity && !significantGain(active.smoothedCost(), first.smoothedCost()) {
 			continue
 		}
 		// Avoid repeating a signed route lookup through an unchanged neighbor.
-		if !capacity && active.lease != nil && first == previous && !first.registeredAt.After(paths.lastRelayTrial) &&
-			!neighbor.lastSwitch.After(paths.lastRelayTrial) {
+		if first == previous && active.lease != nil && !capacity && !active.poorQuality() &&
+			!first.registeredAt.After(paths.lastRelayTrial) && !neighbor.lastSwitch.After(paths.lastRelayTrial) {
 			continue
 		}
 		if !automatic && !n.circuitAllowedLocked([]PeerID{n.id, via, active.peer}) {
@@ -217,7 +220,8 @@ type relayReplacement struct {
 }
 
 func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bool {
-	if s.lease == nil || paths.split != nil && (s == paths.active || s == paths.split.secondary) {
+	if s.lease == nil || paths.split != nil && (s == paths.active || s == paths.split.secondary) ||
+		paths.load.previous == s && now.Sub(paths.lastSwitch) < relayTrialInterval {
 		return false
 	}
 	pair := paths.replacement
@@ -235,16 +239,26 @@ func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bo
 	interval := n.o.Probe.Interval
 	keep := paths.active
 	used := keep == s || !s.lastIPTraffic.IsZero()
-	if !replacing && s.lease.trial {
-		if idle/5 < interval || used && idle < relayIdleTimeout {
+	// An idle, consistently worse circuit should leave a trial slot for a
+	// different first hop when the primary is also deteriorating.
+	automatic := n.policy.Load().automatic
+	rotate := !replacing && (s.lease.trial || automatic) && idle >= relayTrialInterval &&
+		s.comparison.standbyRounds >= pathDecisionRounds && keep != nil && keep != s && keep.sharesBinding(s) && keep.poorQuality()
+	if !replacing && !rotate {
+		if s.lease.trial {
+			if idle/5 < interval || used && idle < relayIdleTimeout {
+				return false
+			}
+			keep = n.preferredSessionLocked(paths, true, nil)
+		} else if !automatic || idle < relayIdleTimeout {
 			return false
 		}
-		keep = n.preferredSessionLocked(paths, true, nil)
-	} else if !replacing && (!n.policy.Load().automatic || idle < relayIdleTimeout) {
-		return false
 	}
 	if keep == s || !keep.healthy() || now.Sub(keep.lastProbeSuccess)/2 > max(interval, idleProbeInterval) || !n.usableLocked(keep) {
 		return false
+	}
+	if rotate {
+		return true
 	}
 	if replacing {
 		if keep.lastProbeSuccess.Before(pair.next.registeredAt) {
@@ -260,7 +274,7 @@ func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bo
 		if s == pair.old {
 			return keep.sharesBinding(s) && now.Sub(paths.lastSwitch) >= interval
 		}
-		return idle >= pathHoldDown && paths.comparison.switchRounds == 0 &&
+		return idle >= pathHoldDown && (s.comparison.standbyRounds >= pathDecisionRounds || idle >= relayTrialInterval) &&
 			(s.lastIPTraffic.IsZero() || keep.sharesBinding(s))
 	}
 	if !s.lease.trial {
@@ -275,11 +289,8 @@ func (n *Node) retireRelayLocked(paths *peerPaths, s *session, now time.Time) bo
 		paths.lastTrialHop = PeerID{}
 		return true
 	}
-	if idle < pathHoldDown {
-		c := &paths.comparison
-		if c.candidate != s || c.stableRounds < pathDecisionRounds {
-			return false
-		}
+	if idle < relayTrialInterval && s.comparison.standbyRounds < pathDecisionRounds {
+		return false
 	}
 	paths.lastRelayTrial = now
 	return true

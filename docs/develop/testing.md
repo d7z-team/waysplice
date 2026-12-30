@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[端到端测试](../../e2e)用 `-extended` 开启扩展场景，共享端口另加 `-portshare`。重放 `make chaos` 故障时将 `7` 换成日志中的种子。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[端到端测试](../../e2e)可加 `-extended`（扩展场景）或 `-portshare`（共享端口）。重放 `make chaos` 时将 `7` 换成日志中的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
@@ -15,7 +15,7 @@ go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -
 
 ## 协议代码生成
 
-修改 [mesh.proto](../../internal/protocol/mesh.proto) 后用 `make proto` 生成并提交 `mesh.pb.go`。需安装 `protoc`。
+修改 [mesh.proto](../../internal/protocol/mesh.proto) 后执行 `make proto`（需 `protoc`），一并提交 `mesh.pb.go`。
 
 ## 联调与发布 yamux
 
@@ -26,7 +26,7 @@ work=$(mktemp -d)
 GOWORK="$work/go.work" make race
 ```
 
-发布 `yamux/vX.Y.Z` 后，在仓库根目录确认 `go env GOWORK` 为空或 `off`，再执行 `go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z`、`make tidy` 和 `make race`。
+发布 `yamux/vX.Y.Z` 后，在根目录用 `GOWORK=off go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 更新依赖，再用 `GOWORK=off make tidy race` 复测。
 
 ## CLI 构建与打包
 
@@ -34,7 +34,7 @@ GOWORK="$work/go.work" make race
 
 ## 网络客户端
 
-[构建产物](../../Makefile)位于 `build/client/` 或 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
+[构建产物](../../Makefile)位于 `build/client/`（桌面）或 `client/android/build/outputs/apk/debug/`（Android）。[安装与权限](../client.md#安装与权限)
 
 | 目标 | 构建环境 |
 | --- | --- |
@@ -47,7 +47,7 @@ Android Lint 用 `bash client/android/build.sh lintDebug lintRelease`。修改 [
 
 ## Linux 原生 TUN
 
-需 sudo、`/dev/net/tun`、iproute2、util-linux 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)另需 `CAP_NET_RAW`、ping、OpenSSL、Python 3 和支持 UDP、ICMP、TCP 的 traceroute。[客户端测试](../../client/test-linux.sh)在 systemd-resolved、resolvectl 和 dbus-daemon 齐备时另测 DNS。
+需 sudo、`/dev/net/tun`、iproute2、util-linux 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)另需 `CAP_NET_RAW`、ping、OpenSSL、Python 3 和支持 UDP、ICMP、TCP 的 traceroute。[客户端脚本](../../client/test-linux.sh)按环境启用 DNS 测试。
 
 ```sh
 make build

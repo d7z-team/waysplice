@@ -91,20 +91,17 @@ func (n *Node) exchangeHello(s *session) {
 		return
 	}
 	n.mu.Lock()
+	if a.Observed.IsValid() {
+		if s.reportedEndpoint.IsValid() && a.Observed != s.reportedEndpoint && n.usableLocked(s) {
+			n.peers[s.peer].pathMigrated(s, time.Now())
+		}
+		s.reportedEndpoint = a.Observed
+	}
 	if s.traffic.baseRTT == 0 {
 		s.traffic.baseRTT = elapsed
 	}
 	n.mu.Unlock()
 	n.receiveHello(s, remote)
-	if !a.Observed.IsValid() {
-		return
-	}
-	n.mu.Lock()
-	if s.reportedEndpoint.IsValid() && a.Observed != s.reportedEndpoint && n.usableLocked(s) {
-		n.peers[s.peer].endpointsChanged(time.Now())
-	}
-	s.reportedEndpoint = a.Observed
-	n.mu.Unlock()
 }
 
 func (n *Node) receiveHello(s *session, a hello) {

@@ -112,7 +112,7 @@ func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outbo
 	var targetPath *session
 	if paths != nil {
 		targetPath = paths.active
-		if paths.split != nil && !cfg.isGroup(packet.destination) {
+		if targetPath != nil && !cfg.isGroup(packet.destination) {
 			targetPath = n.assignPacketLocked(paths, q, packet, now)
 		}
 	}

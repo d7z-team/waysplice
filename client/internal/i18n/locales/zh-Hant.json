@@ -440,7 +440,7 @@
   "label.instance_conflict": "執行個體衝突",
   "label.instance_mismatch": "執行個體不符",
   "label.introduction": "已簽署的介紹",
-  "label.ipv6_preference": "優先使用 IPv6",
+  "label.load_rollback": "負載下效能下降，已切回原路徑",
   "label.new_path": "新路徑可用",
   "label.none": "無",
   "label.off": "關閉",

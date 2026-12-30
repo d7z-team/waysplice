@@ -123,7 +123,10 @@ type session struct {
 	probing                     bool
 	confirmProbe                bool // An instance collision requires a fresh ping.
 	rtt, jitter                 time.Duration
-	failures                    int
+	sample                      pathSample
+	comparison                  pathComparison
+	loadedCost                  time.Duration
+	failures, poorRounds        int
 	loss, windowLoss            float64
 	sent, lost                  uint64
 }

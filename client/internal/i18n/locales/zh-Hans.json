@@ -440,7 +440,7 @@
   "label.instance_conflict": "实例冲突",
   "label.instance_mismatch": "实例不匹配",
   "label.introduction": "签名介绍",
-  "label.ipv6_preference": "优先使用 IPv6",
+  "label.load_rollback": "带载表现变差，已回退",
   "label.new_path": "新路径可用",
   "label.none": "无",
   "label.off": "关闭",

@@ -453,6 +453,13 @@ func TestNATReverseDialAfterRelay(t *testing.T) {
 	l.start()
 	l.connectObserver(h, a, b)
 	l.connect(a, b, "relay")
+	observer := l.top.Members[h.index].Endpoints[0].Address
+	l.net.disturb(func(d datagram) disturbance {
+		if d.from == observer || d.to == observer {
+			return disturbance{delay: 12 * time.Millisecond}
+		}
+		return disturbance{}
+	})
 	// Only the accepting peer can initiate a working handshake. Its source
 	// port towards A differs from the one visible at H.
 	c, d := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)

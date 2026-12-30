@@ -122,7 +122,7 @@ func run() error {
 	case <-ctx.Done():
 		for _, current := range nodes[0].Paths() {
 			if current.Peer == b.ID && current.Sending {
-				fmt.Printf("path %s: %d failed probes, %d queued, %d B/s delivered\n", current.Transport, current.Failures, current.PathQueued, current.DeliveryBytesPerSecond)
+				fmt.Printf("path %s: cost %s, %d failed probes, %d queued, %d B/s delivered\n", current.Transport, current.QualityCost, current.Failures, current.PathQueued, current.DeliveryBytesPerSecond)
 			}
 		}
 		return fmt.Errorf("waiting for hop 1: %w", ctx.Err())

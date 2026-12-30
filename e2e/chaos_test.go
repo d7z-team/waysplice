@@ -134,9 +134,21 @@ func TestHealthSwitchesTransportAndRecovers(t *testing.T) {
 	receipt(t, c, d, 0)
 
 	l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.protocol == 17} })
-	waitPath(t, a, b, "tcp")
+	fallback := waitPath(t, a, b, "tcp")
 	receipt(t, c, d, 1)
 	l.net.disturb(slowerTCP)
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Transport == "udp" && p.Failures == 0 && p.LastProbeSuccess.After(fallback.LastSwitch)
+		})
+	}, 12*time.Second, 25*time.Millisecond)
+	if !fallback.QualityHoldUntil.IsZero() {
+		current, ok := a.node.PreferredPath(b.node.ID())
+		require.True(t, ok)
+		require.Equal(t, fallback.LastSwitch, current.LastSwitch)
+		require.Equal(t, "tcp", current.Transport)
+		time.Sleep(time.Until(fallback.QualityHoldUntil))
+	}
 	waitPath(t, a, b, "udp")
 	receipt(t, c, d, 2)
 	require.True(t, slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
@@ -254,6 +266,12 @@ func TestChaosFailoverAndReload(t *testing.T) {
 		})
 	}, 8*time.Second, 25*time.Millisecond)
 	l.net.disturb(slowerTCP)
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Transport == "udp" && p.GrantSerial == path.GrantSerial && !p.LastProbeSuccess.IsZero()
+		})
+	}, 12*time.Second, 25*time.Millisecond)
+	l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.protocol == 6} })
 	require.Equal(t, path.GrantSerial, waitPath(t, a, b, "udp").GrantSerial)
 	receipt(t, c, d, 3)
 }
@@ -435,8 +453,9 @@ func TestChaosCanaryAfterNATRebind(t *testing.T) {
 	roundTrip(t, up, down)
 	// The next healthy canary is at least five seconds away.
 	require.Eventually(t, func() bool {
-		p, ok := fixed.node.PreferredPath(mobile.node.ID())
-		return ok && p.Transport == "udp" && p.Endpoint == next
+		return slices.ContainsFunc(fixed.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Peer == mobile.node.ID() && p.Transport == "udp" && p.Endpoint == next && p.Failures == 0
+		})
 	}, time.Until(started.Add(4500*time.Millisecond)), 15*time.Millisecond)
 	require.True(t, slices.ContainsFunc(observer.node.Paths(), func(p waysplice.PathStatus) bool {
 		return p.Peer == mobile.node.ID() && p.Endpoint == next
@@ -582,7 +601,11 @@ func TestChaosRelayTransportRecovery(t *testing.T) {
 	}))
 	receipt(t, server, client, 1)
 	l.net.disturb(nil)
-	waitPath(t, left, right, "udp")
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(left.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Peer == right.node.ID() && p.Transport == "udp" && p.Failures == 0 && !p.LastProbeSuccess.IsZero()
+		})
+	}, 12*time.Second, 25*time.Millisecond)
 	require.Eventually(t, func() bool {
 		return left.node.RelayStatus().TransitCircuits == 1 && right.node.RelayStatus().TransitCircuits == 1
 	}, 5*time.Second, 25*time.Millisecond)
@@ -1005,6 +1028,20 @@ func TestChaosLateIPv6Uplink(t *testing.T) {
 		}
 		return false
 	}
+	require.Eventually(t, func() bool {
+		return advertised(ips[1]) && slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Endpoint.Addr() == ips[1] && !p.LastProbeSuccess.IsZero()
+		})
+	}, 8*time.Second, 20*time.Millisecond)
+	current, ok := a.node.PreferredPath(b.node.ID())
+	require.True(t, ok)
+	require.Equal(t, first.Endpoint, current.Endpoint)
+	l.net.disturb(func(d datagram) disturbance {
+		if d.segment == "wan4" {
+			return disturbance{delay: 25 * time.Millisecond}
+		}
+		return disturbance{}
+	})
 	require.Eventually(t, func() bool {
 		path, ok := a.node.PreferredPath(b.node.ID())
 		return ok && path.Endpoint.Addr() == ips[1] && advertised(ips[1])

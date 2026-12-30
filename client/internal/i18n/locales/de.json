@@ -446,7 +446,7 @@
   "label.instance_conflict": "Instanzkonflikt",
   "label.instance_mismatch": "Abweichende Instanz",
   "label.introduction": "Signierte Vorstellung",
-  "label.ipv6_preference": "IPv6 bevorzugt",
+  "label.load_rollback": "Wegen Leistungsabfall unter Last zurückgewechselt",
   "label.new_path": "Neuer Pfad",
   "label.none": "Keine",
   "label.off": "Aus",

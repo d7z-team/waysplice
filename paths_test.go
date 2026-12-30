@@ -4,7 +4,6 @@ import (
 	"context"
 	"net"
 	"net/netip"
-	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,176 +12,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestRelaySelectionMargins(t *testing.T) {
-	for _, tc := range []struct {
-		name                  string
-		direct, relay         int
-		startRelay, wantRelay bool
-	}{
-		{"small saving", 8, 6, false, false},
-		{"absolute threshold", 15, 10, false, true},
-		{"relative threshold", 100, 80, false, true},
-		{"keep direct", 100, 85, false, false},
-		{"keep relay", 100, 85, true, true},
-		{"return threshold", 100, 90, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			d := &session{kind: "tcp", rtt: time.Duration(tc.direct) * time.Millisecond}
-			r := &session{kind: "relay", rtt: time.Duration(tc.relay) * time.Millisecond}
-			pair := pathPair{direct: d, relay: r}
-			initial, candidate := d, r
-			if tc.startRelay {
-				initial, candidate = r, d
-			}
-			paths := peerPaths{active: initial}
-			now := time.Now()
-			for range 3 {
-				paths.recordProbe(pair, candidate, candidate.rtt, now)
-				require.Same(t, initial, paths.active)
-				paths.recordProbe(pair, initial, initial.rtt, now)
-				now = now.Add(time.Second)
-			}
-			require.Equal(t, tc.wantRelay, paths.active == r)
-		})
-	}
-}
-
-func TestRelaySelectionFreshnessAndRecovery(t *testing.T) {
-	d := &session{kind: "udp", rtt: 100 * time.Millisecond}
-	r := &session{kind: "relay", rtt: 15 * time.Millisecond}
-	pair := pathPair{direct: d, relay: r}
-	p := peerPaths{active: d}
-	at := time.Now()
-	sample := func(s *session, ms int) {
-		at = at.Add(time.Second)
-		p.recordProbe(pair, s, time.Duration(ms)*time.Millisecond, at)
-	}
-
-	sample(r, 15)
-	sample(d, 100)
-	for range 5 {
-		sample(r, 15)
-	}
-	require.Same(t, d, pair.preferred(p.active))
-
-	// A spike still affects the EWMA after the latest RTT has recovered.
-	for range 3 {
-		sample(d, 15)
-		sample(r, 15)
-	}
-	require.Same(t, d, pair.preferred(p.active))
-	for range 4 {
-		sample(d, 100)
-		sample(r, 81)
-		sample(d, 100)
-		sample(r, 79)
-	}
-	require.Same(t, d, pair.preferred(p.active))
-	for range 3 {
-		sample(d, 100)
-		sample(r, 15)
-	}
-	require.Same(t, r, pair.preferred(p.active))
-
-	d.rtt = 12 * time.Millisecond
-	for range 14 {
-		sample(d, 12)
-		sample(r, 15)
-	}
-	require.Same(t, r, pair.preferred(p.active))
-	sample(d, 12)
-	sample(r, 15)
-	require.Same(t, d, pair.preferred(p.active))
-
-	d.failures++
-	p.recordProbe(pair, d, 0, at)
-	require.Same(t, r, pair.preferred(p.active))
-	d.failures = 0
-	sample(d, 12)
-	require.Same(t, r, pair.preferred(p.active))
-	r.failures++
-	p.recordProbe(pair, r, 0, at)
-	require.Same(t, d, pair.preferred(p.active))
-}
-
-func TestRelayCongestionAndCooldown(t *testing.T) {
-	d := &session{kind: "udp", rtt: 100 * time.Millisecond}
-	r := &session{kind: "relay", rtt: 150 * time.Millisecond}
-	pair := pathPair{direct: d, relay: r}
-	now := time.Now()
-	paths := peerPaths{active: r, lastQualitySwitch: now}
-	round := func(relayRTT time.Duration) {
-		now = now.Add(time.Second)
-		paths.recordProbe(pair, d, d.rtt, now)
-		paths.recordProbe(pair, r, relayRTT, now)
-	}
-	round(r.rtt)
-	round(90 * time.Millisecond)
-	round(r.rtt)
-	round(r.rtt)
-	require.Same(t, r, paths.active)
-	round(r.rtt)
-	require.Same(t, d, paths.active)
-
-	r.rtt = 13 * time.Millisecond
-	for range 29 {
-		round(r.rtt)
-	}
-	require.Same(t, d, paths.active)
-	round(r.rtt)
-	require.Same(t, r, paths.active)
-
-	// A failed capacity trial must not delay a different direct path's recovery.
-	paths.lastSecondary = d
-	paths.demandUntil = now.Add(time.Minute)
-	paths.splitRetryAfter = now.Add(pathHoldDown)
-	d.rtt = time.Millisecond
-	for range pathDecisionRounds {
-		round(r.rtt)
-	}
-	require.Same(t, r, paths.active)
-	d = &session{kind: "udp", rtt: 2 * time.Millisecond}
-	pair.direct = d
-	for range pathDecisionRounds {
-		round(r.rtt)
-	}
-	require.Same(t, d, paths.active)
-}
-
-func TestUDPRecoveryDuringHoldDown(t *testing.T) {
-	f := newFixture(t, "", "")
-	f.start()
-	n, peer := f.nodes[0], f.nodes[1].id
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	now := time.Now()
-	until := now.Add(time.Minute)
-	tcp := &session{n: n, peer: peer, kind: "tcp", rtt: 100 * time.Millisecond, until: until}
-	udp := &session{n: n, peer: peer, kind: "udp", rtt: 95 * time.Millisecond, until: until}
-	other := &session{n: n, peer: peer, kind: "udp", rtt: 96 * time.Millisecond, until: until}
-	paths := peerPaths{sessions: []*session{tcp, udp, other}, active: tcp, lastQualitySwitch: now}
-	round := func() {
-		now = now.Add(time.Second)
-		pair := n.pathCandidatesLocked(&paths, false, nil)
-		for _, path := range paths.sessions {
-			paths.recordProbe(pair, path, path.rtt, now)
-		}
-	}
-	// TCP's transport penalty alone must not interrupt the hold-down.
-	for range 3 {
-		round()
-	}
-	// Two recovered QUIC paths trade places by less than the switch margin.
-	udp.rtt, other.rtt = 2*time.Millisecond, 3*time.Millisecond
-	round()
-	udp.rtt, other.rtt = other.rtt, udp.rtt
-	round()
-	require.Same(t, tcp, paths.active)
-	udp.rtt, other.rtt = other.rtt, udp.rtt
-	round()
-	require.Same(t, udp, paths.active)
-}
 
 func TestRelayTrialLifecycle(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
@@ -246,9 +75,9 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	require.Equal(t, 1, slow.RelayStatus().TransitCircuits)
 	require.Same(t, direct, a.preferredSession(c.id, false))
 	a.mu.Lock()
-	relay := a.pathCandidatesLocked(paths, false, nil).relay
+	relay := paths.sessions[1]
 	a.mu.Unlock()
-	require.NotNil(t, relay)
+	require.NotNil(t, relay.lease)
 	require.ErrorIs(t, a.startCircuit(t.Context(), relay.path, true), ErrPathPolicy)
 	a.prunePaths()
 	require.Equal(t, 1, a.ControlStatus().Circuits)
@@ -281,13 +110,18 @@ func TestRelayTrialRetirement(t *testing.T) {
 		kind: "relay", outgoing: true, rtt: 95 * time.Millisecond, registeredAt: start,
 		firewallPeer: direct.firewallPeer, lease: &circuitLease{trial: true},
 	}
-	pair := pathPair{direct: direct, relay: relay}
+	relay.n, relay.peer, relay.until = a, b.id, direct.until
+	paths.sessions = append(paths.sessions, relay)
+	defer func() { paths.sessions = paths.sessions[:1] }()
 	at := start.Add(5 * a.o.Probe.Interval)
 	direct.lastProbeSuccess = at
 	for range 3 {
 		require.False(t, a.retireRelayLocked(paths, relay, at))
-		paths.recordProbe(pair, direct, direct.rtt, at)
-		paths.recordProbe(pair, relay, relay.rtt, at)
+		for _, s := range paths.sessions {
+			s.updateProbeStatsLocked(at, s.rtt, 0, 0, true)
+			a.reviewPathQualityLocked(paths, s, at)
+		}
+		at = at.Add(a.o.Probe.Interval)
 	}
 	require.True(t, a.retireRelayLocked(paths, relay, at))
 	require.Equal(t, at, paths.lastRelayTrial)
@@ -314,6 +148,7 @@ func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
 		f.cfg.Automatic = true
 		f.cfg.Members[1].Transit = true
 		f.cfg.Members[2].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.3:4242")}}
+		f.opts[0].MaintenanceInterval = time.Hour
 		f.opts[0].PathPolicy.Default = PreferDirect
 		f.opts[0].Transport.DialTCP = func(ctx context.Context, _, _ string) (net.Conn, error) {
 			<-ctx.Done()
@@ -354,7 +189,8 @@ func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
 		}
 		require.False(t, a.pingSession(direct, 0))
 		synctest.Wait()
-		require.Zero(t, a.peers[b.id].comparison.switchRounds)
+		require.Zero(t, direct.comparison.wins)
+		advanceProbes(pathHoldDown)
 		for range pathDecisionRounds {
 			require.Same(t, circuit, a.preferredSession(b.id, false))
 			require.True(t, a.pingSession(direct, a.o.DialTimeout))
@@ -403,13 +239,18 @@ func TestChaosRelayFirstHopChange(t *testing.T) {
 			// A new preferred path to the relay cannot migrate the existing stream.
 			require.NoError(t, a.ConnectPeerEndpoint(ctx, relay.ID(), udp))
 			a.mu.Lock()
-			legs := slices.Clone(a.peers[relay.id].sessions)
-			a.mu.Unlock()
-			for range 4 {
-				for _, s := range legs {
-					require.True(t, a.pingSession(s, time.Second))
+			paths := a.peers[relay.id]
+			for range pathDecisionRounds {
+				now := time.Now()
+				for _, s := range paths.sessions {
+					ms := 1
+					if s == tcp {
+						ms = 60
+					}
+					samplePath(s, now, ms, 0)
 				}
 			}
+			a.mu.Unlock()
 			direct, ok := a.PreferredPath(relay.ID())
 			require.True(t, ok)
 			require.Equal(t, "udp", direct.Transport)
@@ -637,7 +478,7 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 		synctest.Wait()
 		require.Equal(t, 2, left.RelayStatus().TransitCircuits)
 		require.ErrorIs(t, b.startCircuit(t.Context(), plan.path, true), ErrPathPolicy)
-		advanceProbes(pathHoldDown)
+		advanceProbes(relayTrialInterval)
 		b.prunePaths()
 		synctest.Wait()
 		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
@@ -666,38 +507,6 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 		require.Zero(t, left.RelayStatus().TransitCircuits)
 		require.Same(t, direct, a.preferredSession(b.id, false))
 	})
-}
-
-func TestRelayQualityRequiresSustainedGain(t *testing.T) {
-	old := &session{kind: "relay", rtt: 100 * time.Millisecond}
-	next := &session{kind: "relay", rtt: 79 * time.Millisecond}
-	paths := peerPaths{active: old}
-	at := time.Now()
-	round := func(sample time.Duration) {
-		at = at.Add(time.Second)
-		pair := pathPair{relay: next}
-		paths.recordProbe(pair, old, old.rtt, at)
-		paths.recordProbe(pair, next, sample, at)
-	}
-	for range 4 {
-		round(79 * time.Millisecond)
-		round(81 * time.Millisecond)
-	}
-	require.Same(t, old, paths.active)
-	for range 3 {
-		round(79 * time.Millisecond)
-	}
-	require.Same(t, next, paths.active)
-	old.rtt = 20 * time.Millisecond
-	old, next = next, old
-	for range 3 {
-		round(next.rtt)
-	}
-	require.Same(t, old, paths.active)
-	old.failures++
-	paths.recordProbe(pathPair{relay: next}, old, 0, at)
-	require.Same(t, next, paths.active)
-	require.Equal(t, "failover", paths.switchReason)
 }
 
 func TestChaosLastPathClosesDuringRecovery(t *testing.T) {
@@ -736,46 +545,4 @@ func TestChaosLastPathClosesDuringRecovery(t *testing.T) {
 		require.Empty(t, a.alternateProbeSlots)
 		require.Empty(t, a.attempts)
 	})
-}
-
-func TestIPv6PreferenceNeedsComparableSamples(t *testing.T) {
-	for _, kind := range []string{"tcp", "udp"} {
-		v4 := &session{kind: kind, rtt: 14 * time.Millisecond, endpoint: netip.MustParseAddrPort("192.0.2.3:4242")}
-		v6 := &session{kind: kind, rtt: 15 * time.Millisecond, endpoint: netip.MustParseAddrPort("[2001:db8::3]:4242")}
-		backup := &session{kind: kind, rtt: 13 * time.Millisecond, endpoint: netip.MustParseAddrPort("192.0.2.4:4242")}
-		require.True(t, v6.outranks(backup, v4, nil))
-		require.False(t, backup.outranks(v6, v4, nil))
-		paths := peerPaths{active: v4}
-		now := time.Now()
-		round := func(rtt time.Duration) {
-			now = now.Add(2 * time.Second)
-			pair := pathPair{direct: v6}
-			paths.recordProbe(pair, v4, v4.rtt, now)
-			paths.recordProbe(pair, v6, rtt, now)
-		}
-		for range 2 {
-			round(v6.rtt)
-		}
-		round(40 * time.Millisecond)
-		v6.firewallPeer.Binding[0]++
-		for range 3 {
-			round(v6.rtt)
-		}
-		v6.firewallPeer.Binding[0]--
-		v6.rtt = 70 * time.Millisecond
-		for range 3 {
-			round(14 * time.Millisecond)
-		}
-		v6.rtt = 15 * time.Millisecond
-		for range pathDecisionRounds {
-			require.Same(t, v4, paths.active)
-			round(v6.rtt)
-		}
-		require.Same(t, v6, paths.active)
-		require.Equal(t, "ipv6 preference", paths.switchReason)
-		v6.failures++
-		paths.recordProbe(pathPair{direct: v4}, v6, 0, now)
-		require.Same(t, v4, paths.active)
-		require.Equal(t, "failover", paths.switchReason)
-	}
 }

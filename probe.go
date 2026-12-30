@@ -49,11 +49,11 @@ func (s *session) pingTimeout(limit time.Duration, confirm bool) time.Duration {
 
 // Sample both sides of a comparison at the same cadence, including on resume.
 func (paths *peerPaths) idle(now time.Time) bool {
-	if paths.comparison.switchRounds > 0 || now.Sub(paths.lastPathChange) < pathIdleAfter {
+	if now.Sub(paths.lastPathChange) < pathIdleAfter {
 		return false
 	}
 	for _, s := range paths.sessions {
-		if s.failures > 0 || now.Sub(s.ipIdleSince()) < pathIdleAfter {
+		if s.failures > 0 || s.comparison.wins > 0 || now.Sub(s.ipIdleSince()) < pathIdleAfter {
 			return false
 		}
 	}
@@ -331,13 +331,14 @@ func probeRound(parent context.Context, timeout time.Duration, recheck bool, pin
 func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	s.refreshBudget()
 	recheck := false
-	if s.q != nil && timeout >= time.Second {
+	if timeout >= time.Second {
 		n.mu.Lock()
+		now := time.Now()
 		paths := n.peers[s.peer]
 		_, conflict := n.conflicts[s.peer]
 		if !conflict && paths != nil && paths.active == s && s.healthy() && s.rtt > 0 && s.rtt+s.jitter <= timeout/8 {
 			recheck = slices.ContainsFunc(paths.sessions, func(b *session) bool {
-				return b != s && b.healthy() && b.sharesBinding(s) && n.usableLocked(b)
+				return b.eligibleBackupLocked(s, now)
 			})
 		}
 		n.mu.Unlock()
@@ -361,20 +362,18 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		s.lastProbe = now
 		success = false
 	}
-	s.updateProbeStats(now, rtt, sent, lost, success)
+	s.updateProbeStatsLocked(now, rtt, sent, lost, success)
 	if c, ok := n.conflicts[s.peer]; ok && success && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
 		c.confirmedAt = now
 		n.conflicts[s.peer] = c
 	}
 	paths := n.peers[s.peer]
+	if success && rtt > 0 {
+		s.recordDeliveryLocked(paths, now, pong)
+	}
+	n.reviewPathQualityLocked(paths, s, now)
 	if !success || rtt > 0 {
-		if success {
-			s.recordDeliveryLocked(paths, now, pong)
-		}
-		if len(paths.sessions) > 1 {
-			paths.recordProbe(n.pathCandidatesLocked(paths, false, nil), s, rtt, now)
-		}
-		n.reviewDataPathsLocked(paths, s, now)
+		n.reviewSplitLocked(paths, s, now)
 	}
 	degraded := s.ipDegraded()
 	failures := s.failures
@@ -392,49 +391,6 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		s.close()
 	}
 	return failures == 0
-}
-
-func (s *session) updateProbeStats(now time.Time, rtt time.Duration, sent, lost uint64, success bool) {
-	// A liveness-only reply closes the QUIC window without scoring it.
-	s.windowLoss = 0
-	if (!success || rtt > 0) && sent > s.sent {
-		if lost > s.lost {
-			s.windowLoss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
-		}
-		s.loss = (s.loss + s.windowLoss) / 2
-	}
-	s.sent, s.lost = sent, lost
-	if !success {
-		s.failures++
-		if s.lease != nil {
-			s.lease.slowRounds = 0
-		}
-		return
-	}
-	s.failures = 0
-	s.lastProbeSuccess = now
-	if rtt == 0 {
-		return
-	}
-	if s.ipDegraded() && !now.Before(s.traffic.retryAfter) {
-		s.traffic.retryAfter = time.Time{}
-	}
-	if s.rtt != 0 {
-		s.jitter = (3*s.jitter + (rtt - s.rtt).Abs()) / 4
-		s.rtt = (3*s.rtt + rtt) / 4
-	} else {
-		s.rtt = rtt
-	}
-	if l := s.lease; l != nil && !s.outgoing {
-		if l.baseline == 0 || s.rtt < l.baseline {
-			l.baseline = s.rtt
-		}
-		if rtt-l.baseline >= pathMargin(l.baseline) {
-			l.slowRounds++
-		} else {
-			l.slowRounds = 0
-		}
-	}
 }
 
 // Recovery has its own budget. A slow physical dial or rendezvous must not

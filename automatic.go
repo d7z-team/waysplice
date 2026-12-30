@@ -172,7 +172,7 @@ func (n *Node) gatewayCandidatesLocked(ip innerPacket, now time.Time, candidates
 		case s == nil || s.rtt == 0:
 			c.state = "unmeasured"
 		default:
-			c.cost = s.healthCost()
+			c.cost = s.smoothedCost()
 		}
 		candidates = append(candidates, c)
 	}

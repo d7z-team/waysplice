@@ -133,7 +133,7 @@ waysplice paths 10.13.0.3
 | --- | --- |
 | 新流可能走哪个成员 | `lookup` 的 VIP 和自动网关候选中，`preferred` 表示[新流首选](addressing.md#自动选路)，`cost` 越低越好。已有流可能仍绑定其他成员。 |
 | 哪条路径能访问目标 | [`lookup --json`](../service/localapi/api.go) 的 `paths[].Eligible` 表示会话允许同族本机主地址访问目标。`Selected` 表示预计路径，任播或多网关时只标 `Candidate`。实际交付还受防火墙和流量调度影响。 |
-| 到同一成员的首选和备线 | `paths` 的 `preferred` 对应 `Active` 和 `lookup` 的 `preferred_path`。`sending` 是[分担流量](#双路径发送)的另一条路径，`standby` 是备线。 |
+| 到同一成员的首选和备线 | `preferred` 对应 `Active`。`lookup --json` 的 `preferred_path` 只列出目标成员或网关的首选路径，全部已建路径看 `paths`。`sending` 是[分担流量](#双路径发送)的另一条路径，`standby` 是备线。 |
 | 外层走 IPv4 还是 IPv6 | 直连看 `Endpoint`，中继看 `FirstHop` 的实际端点。`Circuit` 列出本机、各中继和对端的成员 ID，后续各段须在相应中继上检查。 |
 
 ### Unix HTTP API
@@ -148,7 +148,7 @@ waysplice paths 10.13.0.3
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
 | `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
 
-成功返回 HTTP 200。跟踪使用 `application/x-ndjson`，其余使用 `application/json`。[路径](../status.go)的 `RTT`、`Jitter` 和[跃点](../service/localapi/api.go)的 `rtt` 均以纳秒计。首次探测成功前，路径的两项测量值均为零。
+成功返回 HTTP 200。跟踪使用 `application/x-ndjson`，其余使用 `application/json`。[路径](../status.go)的 `RTT`、`Jitter`、`QualityCost` 和[跃点](../service/localapi/api.go)的 `rtt` 均以纳秒计。尚未测得往返时间时，这三项路径指标均为零。
 
 `hop.status` 为 `hop`（中间跃点）、`timeout`（超时）、`reached`（到达）或 `unreachable`（不可达）。后两种结束跟踪。不可达时 `code` 为 ICMP 原因码，省略表示 0。
 
@@ -191,14 +191,24 @@ A 自动隐藏端点。无论谁发起连接，A 与其他成员的电路都经�
 
 H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥后须更新 A 上的 PeerID。此限制由 A 执行，作用于 Mesh 连接。宿主应用的流量仍由系统路由决定。
 
+### 主线选择
+
+通信双方独立选择主线。按成员拨号时先试 UDP，同协议下先试 IPv6，再错峰尝试 IPv4。后到的 IPv6 地址也会参与探测。
+
+默认的[自动模式](serve-config.md#路径策略)按端到端往返时间、抖动和丢包比较直连和中继。近期有业务时，节点也会尝试更快的中继。
+
+按质量换路时，备线须能沿用[连接状态](serve-config.md#连接跟踪)。即时成本和平滑成本都要连续 3 轮优于主线，每项至少降低 20% 且降幅不小于 5 毫秒。
+
+换路后有 30 秒保护期。新路径带载表现明显变差时可退回原路，故障时可立即切换。换路可能短暂乱序，内层 TCP 通常能继续使用。[更换网关](addressing.md#自动选路)时，原网关的 NAT 状态无法随之迁移。
+
 ### 双路径发送
 
-两端独立选路。持续负载下，节点可按[路径策略](serve-config.md#路径策略)自动试用第二条路径。两条直连须使用不同的对端 IP，两条中继电路须经过互不重叠的中继节点。
+持续排队、交付滞后或带载延迟升高时，节点可试用第二条路径分担流量。两条直连须使用不同的对端 IP，两条中继电路须经过互不重叠的中继节点。
 
-- TCP 和 UDP 单播默认按流分担。同一 UDP 流连续发包时保持单路。
-- 两条路径类型相同、时延接近时，同一大流量 TCP 连接可逐包分配。重排超时会退回按流分担，持续没有吞吐收益时恢复单路。
+- TCP 和 UDP 单播按流分担。连续发送的 UDP 流保持原路，新流可走备线。
+- 同类路径时延接近时，大流量 TCP 连接可逐包分配。重排超时会退回按流分担。
 
-换路时可能短暂乱序。只要对端实例与双方授权不变，换路会保留有效的[连接跟踪](serve-config.md#连接跟踪)记录，内层 TCP 通常能继续使用。[更换网关](addressing.md#自动选路)时，原网关的 NAT 状态无法随之迁移。
+合计交付速率连续 3 轮比单路提高至少 10% 才确认分流有效。持续未达标或需求下降时，新流回到主线，已有流可在发送间隙切回。
 
 ### 排查卡顿与空闲断线
 
@@ -206,8 +216,10 @@ H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥�
 
 | 现象 | 如何判断 |
 | --- | --- |
+| 备线 RTT 更低但未切换 | 对比平滑成本 `QualityCost`，越低越好。查看主线的保护截止时间 `QualityHoldUntil` 和[改选条件](#主线选择)。空闲备线还会参考近期带载成本。 |
+| 两条路径都显示 `Sending` | 这两条路径都参与调度，实际流量看发送和交付速率。主线的 `SplitState` 表示试用（`trial`）、分担（`active`）或收尾（`draining`）。`LastSplitReason` 记录最近一次退出原因。 |
 | 空闲后首包卡住 | 查连续失败次数 `Failures` 和最近探测成功时间 `LastProbeSuccess`，首次成功前省略时间。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
-| 业务中途停顿 | 查首选路径的 `LastSwitch` 和 `SwitchReason`，区分质量改选、偏好回切和故障切换。若 `Degraded` 为真，检查持续丢包和写入阻塞。需要 TCP 备线时，确认对端[监听并通告](serve-config.md#外层传输与探活)了可达的 TCP 地址，或将它配置为静态入口。 |
+| 业务中途停顿 | 查主线的 `LastSwitch` 和 `SwitchReason`。`load rollback` 表示新路径带载表现变差，已退回原路。若 `Degraded` 为真，检查持续丢包和写入阻塞。需要 TCP 备线时，确认对端[监听并通告](serve-config.md#外层传输与探活)了可达的 TCP 地址，或将它配置为静态入口。 |
 | 发送快、交付慢 | 对比各路径的 `PathQueued`、`SendBytesPerSecond` 和 `DeliveryBytesPerSecond`。速率按相邻成功探活之间的内层 IP 字节计算。短时差值可能是在途数据。`RemoteDrops` 增长表示对端拒收，结合[两端的队满和防火墙计数](#读取状态)排查。 |
 | 单条 TCP 连接提速不明显 | `StripedPackets` 增长表示正在跨路径分包。`ReorderTimeouts` 增长表示接收端重排超时或超限，检查两条路径的时延和带宽差异。 |
 | 路径恢复后仍慢 | 首选路径的 `PeerQueued` 只统计该成员尚未出队的包。新路径接手队列，已提交的包由上层协议负责重传。队列排空后检查 TCP 重传和网关出口。 |
