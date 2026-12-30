@@ -1,4 +1,4 @@
-// Command discovery finds a member through one physical neighbor and exchanges IP packets.
+// Command discovery finds a gateway and exchanges IP packets through a pinned upstream.
 package main
 
 import (
@@ -23,6 +23,7 @@ func main() {
 
 func run() error {
 	neighbor, client, gateway := demo.NewHost(1), demo.NewHost(2), demo.NewHost(3)
+	neighbor.Transit = true
 	gateway.RoutedPrefixes = []netip.Prefix{netip.MustParsePrefix("172.30.0.0/24")}
 	gateway.CertificateRoutes = gateway.RoutedPrefixes
 	options, err := demo.NodeOptions(neighbor, client, gateway)
@@ -32,16 +33,15 @@ func run() error {
 	for i := range options {
 		options[i].Topology.Automatic = true
 		options[i].Topology.Members = []waysplice.Member{options[i].Topology.Members[i]}
-		// Publish the configured topology endpoint and accept NAT reports from our neighbor.
 		options[i].Transport.AllowAdvertiseEndpoint = func(c waysplice.EndpointCandidate) bool {
 			return c.Source == waysplice.EndpointFromTopology ||
 				c.Source == waysplice.EndpointFromObservation && c.Observer == neighbor.ID
 		}
-		// All three demo nodes use loopback for physical connections.
 		options[i].Transport.AllowOutboundEndpoint = func(ep waysplice.Endpoint) bool {
 			return ep.Address.Addr().IsLoopback()
 		}
 	}
+	options[1].UpstreamPeer = neighbor.ID
 	options[1].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: gateway.ID.String()}}
 	options[2].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: client.ID.String()}}
 	options[1].Topology.AcceptRoutes = waysplice.ImportedRoutes{{Prefix: gateway.RoutedPrefixes[0]}}
@@ -101,6 +101,11 @@ func run() error {
 	if err := nodes[1].ConnectPeerID(ctx, peer); err != nil {
 		return err
 	}
+	path, ok := nodes[1].PreferredPath(peer)
+	if !ok || !slices.Equal(path.Circuit, []waysplice.PeerID{client.ID, neighbor.ID, gateway.ID}) {
+		return fmt.Errorf("unexpected gateway path: %v", path.Circuit)
+	}
+	fmt.Printf("Gateway circuit via %s\n", path.Circuit[1])
 	if err := demo.ExchangeIPv6(ctx, nodes[1], nodes[2], peer); err != nil {
 		return err
 	}

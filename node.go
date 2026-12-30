@@ -69,6 +69,7 @@ type Node struct {
 	introMu                sync.Mutex
 	introCache             cachedIntroduction
 	transports             map[bool]*udpTransport
+	upstreamEndpoints      map[Endpoint]bool
 	peers                  map[PeerID]*peerPaths
 	sessionCount           int
 	peerPathOverrides      map[PeerID]PathMode
@@ -217,6 +218,15 @@ func New(parent context.Context, o Options) (*Node, error) {
 		neighborDialSlots:      make(chan struct{}, 4),
 		sharedAddressDialSlots: make(chan struct{}, 8),
 	}
+	if o.UpstreamPeer != (PeerID{}) {
+		n.upstreamEndpoints = make(map[Endpoint]bool, len(o.Auth.TrustedEndpoints))
+		for _, ep := range o.Auth.TrustedEndpoints {
+			n.upstreamEndpoints[ep] = true
+			if ep.Network == "tcp" {
+				n.upstreamEndpoints[ep.tcpSourceKey()] = true
+			}
+		}
+	}
 	if len(o.KeepalivePeers) > 0 {
 		n.keepalive = make(map[netip.Addr]*peerRetry, len(o.KeepalivePeers))
 		n.keepaliveWake = make(chan struct{}, 1)
@@ -315,7 +325,7 @@ func (n *Node) Start() error {
 		}
 		transport := n.newUDPTransport(udp)
 		n.transports[family == "udp6"] = transport
-		listener, err := transport.Listen(n.tlsConfig(PeerID{}, false, nil), transport.config)
+		listener, err := transport.Listen(n.tlsConfig(n.o.UpstreamPeer, false, nil), transport.config)
 		if err != nil {
 			n.mu.Unlock()
 			n.Close()
@@ -332,7 +342,7 @@ func (n *Node) Start() error {
 					return
 				}
 				if !n.tryInboundHandshake(func() {
-					_, _ = n.attachQUIC(n.ctx, q, PeerID{}, false, q.Context().Value(credentialContextKey{}).(*credentials), false)
+					_, _ = n.attachQUIC(n.ctx, q, n.o.UpstreamPeer, false, q.Context().Value(credentialContextKey{}).(*credentials), false)
 				}) {
 					q.CloseWithError(0, "closing")
 				}
@@ -355,7 +365,7 @@ func (n *Node) Start() error {
 					c.Close()
 					continue
 				}
-				if !n.tryInboundHandshake(func() { _, _ = n.attachTLS(n.ctx, c, PeerID{}, nil, false, nil, netip.AddrPort{}) }) {
+				if !n.tryInboundHandshake(func() { _, _ = n.attachTLS(n.ctx, c, n.o.UpstreamPeer, nil, false, nil, netip.AddrPort{}) }) {
 					c.Close()
 				}
 			}

@@ -358,6 +358,19 @@ func (c *client) knownPeers(id string) []waysplice.PathStatus {
 	return peers
 }
 
+func peerIDText(id waysplice.PeerID) string {
+	if id == (waysplice.PeerID{}) {
+		return ""
+	}
+	return id.String()
+}
+
+func remotePeerID(value string, local waysplice.PeerID) (waysplice.PeerID, bool) {
+	var id waysplice.PeerID
+	err := id.UnmarshalText([]byte(strings.TrimSpace(value)))
+	return id, err == nil && id != (waysplice.PeerID{}) && id != local
+}
+
 func (c *client) peerChoices(id string, target *formEntry, byKey bool) *widget.Select {
 	keys := make(map[string]string)
 	var choices []string
@@ -373,7 +386,12 @@ func (c *client) peerChoices(id string, target *formEntry, byKey bool) *widget.S
 	}
 	pick := widget.NewSelect(choices, target.SetText)
 	if byKey {
-		pick.OnChanged = func(label string) { target.SetText(keys[label]) }
+		pick.OnChanged = func(label string) {
+			if id, ok := keys[label]; ok {
+				target.SetText(id)
+				pick.ClearSelected()
+			}
+		}
 	}
 	pick.PlaceHolder = c.T("firewall.peer")
 	if len(choices) == 0 {

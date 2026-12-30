@@ -76,9 +76,11 @@ func TestPathSelection(t *testing.T) {
 
 func TestDestinationPathsAndAdvertisement(t *testing.T) {
 	ep := waysplice.Endpoint{Network: "udp", Address: netip.MustParseAddrPort("[2001:db8::3]:12345")}
-	st := localapi.Snapshot{Advertised: []waysplice.Endpoint{ep}}
+	st := localapi.Snapshot{Advertised: []waysplice.Endpoint{ep}, Node: waysplice.ControlStatus{UpstreamPeer: waysplice.PeerID{3}}}
 	require.NotContains(t, formatStatus(st, false), "Advertised:")
 	require.Contains(t, formatStatus(st, true), "Advertised: udp://[2001:db8::3]:12345")
+	require.Contains(t, formatStatus(st, false), "Upstream: "+st.Node.UpstreamPeer.String()[:12]+"\n")
+	require.Contains(t, formatStatus(st, true), "Upstream: "+st.Node.UpstreamPeer.String())
 	d := localapi.Destination{IP: netip.MustParseAddr("10.13.0.2"), Kind: "primary"}
 	a := pki.Addresses{IPv4: d.IP}
 	d.Paths = []waysplice.DestinationPath{

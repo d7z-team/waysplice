@@ -63,6 +63,36 @@ func TestProfileDeployment(t *testing.T) {
 	}
 }
 
+func TestUpstreamProfile(t *testing.T) {
+	const entries = "static_peers: [tcp://192.0.2.1:443]\n"
+	hub := waysplice.PeerID{3}
+	p := testProfile(t, entries+"transport: {alpn: &hub "+hub.String()+"}\nupstream_peer: *hub")
+	data, err := p.ExportTemplate(nil)
+	require.NoError(t, err)
+	p.Config = data
+	info, err := InspectProfile(t.Context(), p)
+	require.NoError(t, err)
+	require.Equal(t, hub, info.Settings(NodeOverrides{}).UpstreamPeer)
+
+	for _, id := range []string{info.Member.ID.String(), (waysplice.PeerID{}).String(), "abc", "null", "''", "[1, 2]"} {
+		p.Config = []byte(entries + "upstream_peer: " + id)
+		_, err := InspectProfile(t.Context(), p)
+		require.ErrorContains(t, err, "upstream_peer", id)
+	}
+	p.Config = data
+	p.Overrides.UpstreamPeer = &info.Member.ID
+	_, err = p.ExportYAML()
+	require.ErrorContains(t, err, "upstream_peer")
+	_, err = p.ExportSigned()
+	require.ErrorContains(t, err, "upstream_peer")
+	p.Overrides.UpstreamPeer = nil
+	for _, entries := range [][]string{nil, {"tcp://" + info.Member.IPv4.String() + ":443"}} {
+		p.Entrypoints = &entries
+		_, err = p.ExportYAML()
+		require.ErrorContains(t, err, "static_peers")
+	}
+}
+
 func TestProfileInterfaceSelection(t *testing.T) {
 	p := testProfile(t, "{}")
 	for _, tt := range []struct{ config, mode string }{
@@ -440,6 +470,12 @@ forwards:
 	member := pki.Identity{ID: pki.PeerID{1}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.8"), IPv6: netip.MustParseAddr("fd13::8")}, Scope: pki.Scope{Network: cluster.Network()}}
 	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
 	require.NoError(t, err)
+	pinned := []byte("static_peers: [udp://192.0.2.1:4242, 'tcp://[2001:db8::1]:443']\nupstream_peer: " + member.ID.String())
+	template, err := InspectClusterTemplate(pinned, cluster)
+	require.NoError(t, err)
+	require.Equal(t, member.ID, template.Settings(NodeOverrides{}).UpstreamPeer)
+	_, err = InspectTemplate(&Profile{Config: pinned}, cluster, member)
+	require.ErrorContains(t, err, "upstream_peer")
 	member.IPv4 = netip.MustParseAddr("10.13.0.9")
 	_, err = InspectTemplate(&Profile{Config: data}, cluster, member)
 	require.ErrorContains(t, err, "10.13.0.8")
@@ -492,16 +528,14 @@ func TestYAMLSizeIncludesFormatting(t *testing.T) {
 	p := testProfile(t, "")
 	var set deploymentCredentials
 	require.NoError(t, set.readMember(p))
-	cluster, err := pki.ReadClusterCA(set.clusterCA)
-	require.NoError(t, err)
 	const peer = "'udp://[2001:0db8:0000:0000:0000:0000:0000:0001]:4242',"
 	n := (limits.Profile.Max - p.size() - 32) / len(peer)
 	p.Config = []byte("static_peers: [" + strings.Repeat(peer, n) + "]")
 	require.Less(t, p.size(), limits.Profile.Max)
-	_, err = p.ExportYAML()
+	_, err := p.ExportYAML()
 	require.ErrorIs(t, err, ErrProfileTooLarge)
 	p.Key = nil
-	_, err = InspectTemplate(p, cluster, set.identity)
+	_, err = InspectTemplate(p, set.cluster, set.identity)
 	require.ErrorIs(t, err, ErrProfileTooLarge)
 	_, err = ReadProfile(strings.NewReader(strings.Repeat(" ", limits.Profile.Max+1)))
 	require.ErrorIs(t, err, ErrProfileTooLarge)

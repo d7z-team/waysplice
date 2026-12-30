@@ -139,11 +139,7 @@ func InspectProfile(ctx context.Context, p *Profile) (ProfileInfo, error) {
 	if err := set.inspectKey(p.Key); err != nil {
 		return ProfileInfo{}, err
 	}
-	cluster, err := pki.ReadClusterCA(set.clusterCA)
-	if err != nil {
-		return ProfileInfo{}, err
-	}
-	c := config{settings: settings, cluster: cluster, identity: set.identity}
+	c := config{settings: settings, cluster: set.cluster, identity: set.identity}
 	info, err := c.inspectDeployment(p, &set)
 	if err != nil {
 		return ProfileInfo{}, err

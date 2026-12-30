@@ -34,6 +34,9 @@ type Options struct {
 	Transport TransportOptions
 	Topology  Topology
 	Probe     ProbeOptions
+	// UpstreamPeer limits direct mesh traffic to this identity at Auth.TrustedEndpoints.
+	// All other peers require a relay circuit. A nonzero value hides local endpoints.
+	UpstreamPeer PeerID
 	// KeepalivePeers maintains a path to each remote primary address even
 	// without IP traffic. This grants no additional trust or routing rights.
 	KeepalivePeers []netip.Addr
@@ -90,8 +93,8 @@ type AuthOptions struct {
 	RevocationCacheDir string
 	// TrustedEntrypoints identifies approved first contacts in this cluster by public key.
 	TrustedEntrypoints []PeerID
-	// TrustedEndpoints permits disclosure of the local grant on explicit outbound
-	// ConnectEndpoint calls to these physical addresses after TLS identity verification.
+	// TrustedEndpoints approves physical contacts for ConnectEndpoint after TLS
+	// identity verification. With UpstreamPeer, only that peer can use these addresses.
 	TrustedEndpoints []Endpoint
 	// RootCA is the ordinary, self-signed trust anchor for identity and grant chains.
 	RootCA *x509.Certificate
@@ -299,6 +302,18 @@ func (o *Options) prepareDeployment(cluster pki.Cluster, member pki.Identity) (*
 	}
 	if err = o.prepareRuntime(view); err != nil {
 		return nil, nil, err
+	}
+	if upstream := o.UpstreamPeer; upstream != (PeerID{}) {
+		if upstream == member.ID {
+			return nil, nil, errors.New("upstream_peer: cannot be the local member")
+		}
+		if len(o.Auth.TrustedEndpoints) == 0 {
+			return nil, nil, errors.New("upstream_peer: at least one trusted endpoint is required")
+		}
+		o.Transport.HideEndpoints = true
+		if !slices.Contains(o.Auth.TrustedEntrypoints, upstream) {
+			o.Auth.TrustedEntrypoints = append(o.Auth.TrustedEntrypoints, upstream)
+		}
 	}
 	return view, filter, nil
 }

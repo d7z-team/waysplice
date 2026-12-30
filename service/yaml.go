@@ -12,6 +12,7 @@ import (
 	"gopkg.d7z.net/waysplice/firewall"
 	"gopkg.d7z.net/waysplice/internal/limits"
 	"gopkg.d7z.net/waysplice/internal/policyyaml"
+	"gopkg.d7z.net/waysplice/pki"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -52,8 +53,9 @@ func decodeSettings(path string, file io.Reader) (*settings, error) {
 	// Inline pointers track the presence of each section. Even relay: false
 	// supplies settings, whereas a PKI-only replacement must preserve them.
 	var doc *struct {
-		Credentials *struct{ PKI credentialSources } `yaml:",inline"`
-		Node        *settings                        `yaml:",inline"`
+		Credentials  *struct{ PKI credentialSources } `yaml:",inline"`
+		Node         *settings                        `yaml:",inline"`
+		UpstreamPeer yaml.Node                        `yaml:"upstream_peer"`
 	}
 	decoder := yaml.NewDecoder(file)
 	decoder.KnownFields(true)
@@ -69,12 +71,18 @@ func decodeSettings(path string, file io.Reader) (*settings, error) {
 	}
 	c := doc.Node
 	if c == nil {
-		c = &settings{credentialsOnly: doc.Credentials != nil}
+		c = &settings{credentialsOnly: doc.Credentials != nil && doc.UpstreamPeer.IsZero()}
 	}
 	if doc.Credentials != nil {
 		c.pki = doc.Credentials.PKI
 		if path == "" && c.pki == (credentialSources{}) {
 			return nil, errors.New("pki: expected inline certificates")
+		}
+	}
+	if !doc.UpstreamPeer.IsZero() {
+		var id string
+		if doc.UpstreamPeer.Decode(&id) != nil || c.UpstreamPeer.UnmarshalText([]byte(id)) != nil || c.UpstreamPeer == (waysplice.PeerID{}) {
+			return nil, errors.New("upstream_peer: expected a nonzero 64-digit hexadecimal PeerID")
 		}
 	}
 	c.path = path
@@ -111,7 +119,7 @@ func ReadProfile(in io.Reader) (*Profile, error) {
 	if err := c.configureProfile(p); err != nil {
 		return nil, err
 	}
-	p.Config, err = c.marshalConfig(p, credentialSources{})
+	p.Config, err = c.marshalConfig(p, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +153,7 @@ func ExportConfig(path string, includeKey bool) ([]byte, error) {
 	if err := c.inlineDeniedCertificates(); err != nil {
 		return nil, err
 	}
-	return c.marshalConfig(nil, p.inlinePEM())
+	return c.marshalConfig(p, &set)
 }
 
 func (p *Profile) inlinePEM() credentialSources {
@@ -178,7 +186,19 @@ func (p *Profile) effectiveSettings() (*settings, error) {
 	return c, nil
 }
 
-func (c *settings) marshalConfig(p *Profile, credentials credentialSources) ([]byte, error) {
+func (c *settings) marshalConfig(p *Profile, set *deploymentCredentials) ([]byte, error) {
+	var credentials credentialSources
+	var cluster pki.Cluster
+	var local waysplice.PeerID
+	if set != nil {
+		credentials = p.inlinePEM()
+		cluster, local = set.cluster, set.identity.ID
+	}
+	if c.UpstreamPeer != (waysplice.PeerID{}) {
+		if _, err := c.staticEndpoints(cluster, local); err != nil {
+			return nil, err
+		}
+	}
 	paths, err := p.pathPolicy(c)
 	if err != nil {
 		return nil, fmt.Errorf("path_policy: %w", err)
@@ -198,16 +218,22 @@ func (fields *nodeFields) marshal(credentials credentialSources, paths waysplice
 	if !filter.Equal(firewall.Config{}) {
 		rules = &filter
 	}
+	var upstream *waysplice.PeerID
+	if fields.UpstreamPeer != (waysplice.PeerID{}) {
+		upstream = &fields.UpstreamPeer
+	}
 	data, err := yaml.Marshal(struct {
-		PKI        credentialSources `yaml:",omitempty"`
-		nodeFields `yaml:",inline"`
-		PathPolicy policyyaml.PathPolicy `yaml:"path_policy,omitempty"`
-		Firewall   *firewall.Config      `yaml:",omitempty"`
+		PKI          credentialSources `yaml:",omitempty"`
+		nodeFields   `yaml:",inline"`
+		UpstreamPeer *waysplice.PeerID     `yaml:"upstream_peer,omitempty"`
+		PathPolicy   policyyaml.PathPolicy `yaml:"path_policy,omitempty"`
+		Firewall     *firewall.Config      `yaml:",omitempty"`
 	}{
-		PKI:        credentials,
-		nodeFields: *fields,
-		PathPolicy: policyyaml.PathPolicy(paths),
-		Firewall:   rules,
+		PKI:          credentials,
+		nodeFields:   *fields,
+		UpstreamPeer: upstream,
+		PathPolicy:   policyyaml.PathPolicy(paths),
+		Firewall:     rules,
 	})
 	if err != nil {
 		return nil, err
@@ -231,17 +257,14 @@ func (p Profile) ExportYAML() ([]byte, error) {
 // Omit Config for a same-key replacement. The node key is always excluded.
 func (p Profile) ExportSigned() ([]byte, error) {
 	p.Key = nil
+	if len(p.Config) > 0 {
+		return p.marshalDeployment()
+	}
 	var set deploymentCredentials
 	if err := set.readChains(&p); err != nil {
 		return nil, err
 	}
-	if len(p.Config) == 0 {
-		return (&nodeFields{}).marshal(p.inlinePEM(), waysplice.PathPolicy{}, firewall.Config{})
-	}
-	if len(p.Root) == 0 {
-		return nil, errors.New("missing pki.root_ca")
-	}
-	return p.marshalDeployment()
+	return (&nodeFields{}).marshal(p.inlinePEM(), waysplice.PathPolicy{}, firewall.Config{})
 }
 
 func (p *Profile) marshalDeployment() ([]byte, error) {
@@ -249,7 +272,11 @@ func (p *Profile) marshalDeployment() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.marshalConfig(p, p.inlinePEM())
+	var set deploymentCredentials
+	if err := set.readMember(p); err != nil {
+		return nil, err
+	}
+	return c.marshalConfig(p, &set)
 }
 
 // ExportTemplate returns effective settings without credentials.
@@ -270,5 +297,5 @@ func (p Profile) ExportTemplate(replace *DenyList) ([]byte, error) {
 			}
 		}
 	}
-	return c.marshalConfig(&p, credentialSources{})
+	return c.marshalConfig(&p, nil)
 }

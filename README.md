@@ -34,7 +34,7 @@ The [stateful firewall](docs/serve-config.md#防火墙) allows local outbound tr
 The guides are in Chinese. Run `go doc gopkg.d7z.net/waysplice` for the Go API.
 
 - [CLI](docs/cli.md) · [Node and client YAML](docs/serve-config.md) · [Local HTTP API](docs/serve.md#unix-http-api)
-- [Addressing](docs/addressing.md) · [Anycast and gateway selection](docs/addressing.md#自动选路) · [NAT traversal and relays](docs/serve.md#自动发现与中继) · [Multipath transmission](docs/serve.md#双路径发送) · [Shared TCP and UDP listeners](docs/portshare.md)
+- [Addressing](docs/addressing.md) · [Anycast and gateway selection](docs/addressing.md#自动选路) · [NAT traversal and relays](docs/serve.md#自动发现与中继) · [Pinned upstream](docs/serve.md#固定上游) · [Multipath transmission](docs/serve.md#双路径发送) · [Shared TCP and UDP listeners](docs/portshare.md)
 - [Single-file YAML](docs/serve-config.md#单文件配置) · [Client exports and backups](docs/client.md#导出配置) · [Node credentials](docs/pki.md). Full configurations and workspace backups can contain plaintext node keys.
 
 ## Examples
@@ -43,7 +43,7 @@ Run `go run ./examples/<name>` from the repository root. The `tun` example requi
 
 | Scenario | Examples |
 | --- | --- |
-| Peer discovery and relaying | [discovery](examples/discovery), [relay](examples/relay) |
+| Peer discovery, pinned upstream and relaying | [discovery](examples/discovery), [relay](examples/relay) |
 | Subnet gateways and service addresses | [gateway](examples/gateway), [addressing](examples/addressing), [anycast](examples/anycast) |
 | Host sockets and interfaces | [netstack](examples/netstack), [tun](examples/tun) |
 | Shared HTTPS and mesh listeners | [portshare](examples/portshare) |

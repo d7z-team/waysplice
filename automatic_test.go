@@ -75,6 +75,92 @@ func TestPrimaryPathPolicy(t *testing.T) {
 	require.NotNil(t, a.preferredSession(h.ID(), true))
 }
 
+func TestUpstreamPeer(t *testing.T) {
+	for i, transport := range []string{"udp", "tcp"} {
+		t.Run(transport, func(t *testing.T) {
+			f := newFixture(t, "both", "both", "both")
+			leaf, hub, remote := f.cfg.Members[0], f.cfg.Members[1], f.cfg.Members[2]
+			hub.Transit = true
+			for i, m := range []Member{leaf, hub, remote} {
+				f.opts[i].Topology = Topology{Automatic: true, Members: []Member{m}}
+			}
+			ep, other := hub.Endpoints[i], hub.Endpoints[1-i]
+			f.opts[0].UpstreamPeer = hub.ID
+			f.opts[0].Auth.TrustedEndpoints = []Endpoint{ep}
+			f.opts[1].Auth.TrustedEndpoints = leaf.Endpoints
+			f.opts[2].Auth.TrustedEndpoints = []Endpoint{leaf.Endpoints[1], ep}
+			f.start()
+			a, h, b := f.nodes[0], f.nodes[1], f.nodes[2]
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			require.True(t, a.EndpointDialNeeded(h.id, ep))
+			require.False(t, a.EndpointDialNeeded(h.id, other))
+			_, err := a.ConnectEndpoint(ctx, other)
+			require.ErrorIs(t, err, ErrPathPolicy)
+			require.ErrorIs(t, a.ConnectPeerEndpoint(ctx, b.id, ep), ErrPathPolicy)
+
+			// A TCP caller can share the upstream's source IP.
+			_, err = b.ConnectEndpoint(ctx, leaf.Endpoints[1])
+			require.Error(t, err)
+			from, to := a, b
+			if transport == "tcp" {
+				_, err = h.ConnectEndpoint(ctx, leaf.Endpoints[1])
+				from, to = b, a
+			} else {
+				err = a.ConnectPeerID(ctx, h.id)
+			}
+			require.NoError(t, err)
+			waitForSession(t, a, h.id)
+			waitForSession(t, h, a.id)
+			_, err = b.ConnectEndpoint(ctx, ep)
+			require.NoError(t, err)
+			waitForSession(t, h, b.id)
+
+			require.NoError(t, from.ConnectPeer(ctx, to.Addresses().IPv6))
+			waitForSession(t, to, from.id)
+			path, ok := a.PreferredPath(b.id)
+			require.True(t, ok)
+			require.Equal(t, []PeerID{a.id, h.id, b.id}, path.Circuit)
+			require.NotNil(t, path.FirstHop)
+			require.Equal(t, transport, path.FirstHop.Transport)
+			_, err = a.ConnectEndpoint(ctx, remote.Endpoints[0])
+			require.ErrorIs(t, err, ErrPathPolicy)
+			require.True(t, b.rendezvous(ctx, a.id).answered)
+			require.Empty(t, a.AdvertisedEndpoints())
+			require.Zero(t, f.sockets[0].count(remote.Endpoints[0].Address))
+
+			got := make(chan PeerID, 2)
+			opts := IPPortOptions{Deliver: func(id PeerID, _ []byte) { got <- id }}
+			ap, err := a.OpenIPPort(opts)
+			require.NoError(t, err)
+			bp, err := b.OpenIPPort(opts)
+			require.NoError(t, err)
+			require.NoError(t, ap.WriteIP(PeerID{}, testIPv6(leaf.IPv6, remote.IPv6, 64)))
+			require.NoError(t, bp.WriteIP(PeerID{}, testIPv4(remote.IPv4, leaf.IPv4, "reply")))
+			var sources []PeerID
+			for range 2 {
+				select {
+				case id := <-got:
+					sources = append(sources, id)
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
+			require.ElementsMatch(t, []PeerID{a.id, b.id}, sources)
+
+			require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: DirectOnly}))
+			require.ErrorIs(t, a.ConnectPeerID(ctx, b.id), ErrPathPolicy)
+			require.NoError(t, a.ApplyPathPolicy(PathPolicy{}))
+			configured, effective := a.PeerPathPolicy(b.id)
+			require.Equal(t, Auto, configured)
+			require.Equal(t, RelayOnly, effective)
+			require.NoError(t, a.SetPeerPathPolicy(h.id, RelayOnly))
+			require.ErrorIs(t, a.ConnectPeerID(ctx, h.id), ErrPathPolicy)
+			require.Empty(t, a.Paths())
+		})
+	}
+}
+
 func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 	// Only the two ends know the respective entry addresses. Intermediates
 	// accept new circuits on their live legs even with hidden endpoints.
@@ -84,8 +170,9 @@ func TestChaosAutomaticRelayWithdrawal(t *testing.T) {
 		self := f.cfg.Members[i]
 		self.Transit = i == 1 || i == 3
 		f.opts[i].Topology = Topology{Network: "lab", Automatic: true, Members: []Member{self}}
-		f.opts[i].Transport.HideEndpoints = true
+		f.opts[i].Transport.HideEndpoints = i != 0
 	}
+	f.opts[0].UpstreamPeer = f.cfg.Members[1].ID
 	for _, e := range edges {
 		endpoints := f.cfg.Members[e[1]].Endpoints
 		ep := endpoints[0]

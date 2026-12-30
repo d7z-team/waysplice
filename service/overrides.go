@@ -12,6 +12,8 @@ import (
 // NodeOverrides replaces whole settings groups. Nil inherits the deployment.
 // Local denials are added to the deployment's deny list.
 type NodeOverrides struct {
+	// A non-nil zero ID clears an inherited upstream.
+	UpstreamPeer   *waysplice.PeerID   `yaml:"upstream_peer,omitempty"`
 	KeepalivePeers *[]netip.Addr       `yaml:"keepalive_peers,omitempty"`
 	Listen         *ListenerConfig     `yaml:",omitempty"`
 	Publication    *EndpointPolicy     `yaml:",omitempty"`
@@ -27,7 +29,7 @@ type NodeOverrides struct {
 }
 
 func (o NodeOverrides) Active() bool {
-	return o.KeepalivePeers != nil || o.Listen != nil || o.Publication != nil || o.Relay != nil ||
+	return o.UpstreamPeer != nil || o.KeepalivePeers != nil || o.Listen != nil || o.Publication != nil || o.Relay != nil ||
 		o.Announcements != nil || o.Delivery != nil || o.MTU != nil ||
 		o.Timing != nil || o.Limits != nil || o.TLS != nil || o.Forwarding != nil ||
 		len(o.DenyPeers) > 0 || len(o.DenyCertificates) > 0
@@ -75,6 +77,7 @@ type TLSOptions struct {
 
 // NodeSettings preserves automatic values (including zero) for editing and export.
 type NodeSettings struct {
+	UpstreamPeer   waysplice.PeerID
 	KeepalivePeers []netip.Addr
 	// Nil selects DefaultUDPPort on each available address family.
 	Listen        *ListenerConfig
@@ -91,6 +94,9 @@ type NodeSettings struct {
 }
 
 func (c *nodeFields) applyOverrides(o NodeOverrides) {
+	if o.UpstreamPeer != nil {
+		c.UpstreamPeer = *o.UpstreamPeer
+	}
 	if v := o.KeepalivePeers; v != nil {
 		c.KeepalivePeers = *v
 	}
@@ -150,6 +156,7 @@ func (info ProfileInfo) Settings(o NodeOverrides) NodeSettings {
 	}
 	c.applyOverrides(o)
 	return NodeSettings{
+		UpstreamPeer:   c.UpstreamPeer,
 		KeepalivePeers: c.KeepalivePeers,
 		Listen:         c.Transport.Listen,
 		Publication:    EndpointPolicy{c.Transport.HideEndpoints, c.Transport.Advertise},

@@ -380,11 +380,13 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 
 func TestClearedOverridesSurviveReopen(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nkeepalive_peers: [10.13.0.3]\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}")
+	upstream := waysplice.PeerID{3}
+	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nupstream_peer: " + upstream.String() + "\nkeepalive_peers: [10.13.0.3]\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}")
 	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	rec.Profile.Overrides.KeepalivePeers = new([]netip.Addr)
 	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
+	rec.Profile.Overrides.UpstreamPeer = new(waysplice.PeerID)
 	require.Empty(t, *rec.Deployment().Overrides.KeepalivePeers)
 	rec.Profile.Entrypoints = new([]string)
 	rec.Profile.Imports = new(waysplice.ImportedRoutes)
@@ -395,11 +397,12 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	got := records[0]
+	require.Zero(t, got.Settings().UpstreamPeer)
 	require.Empty(t, got.Settings().KeepalivePeers)
 	require.Empty(t, got.Info.Entrypoints)
 	require.Empty(t, got.Info.Imports)
 	require.Equal(t, []firewall.Rule{}, got.Info.Firewall.Outbound)
-	require.Equal(t, []Category{Entrypoints, Routes, Firewall, Keepalive}, got.Differences(got.Imported()))
+	require.Equal(t, []Category{Entrypoints, Routes, Firewall, Upstream, Keepalive}, got.Differences(got.Imported()))
 	updated, err := got.Update(t.Context(), strings.NewReader("firewall: {inbound: [{proto: icmp, peer: any}]}"))
 	require.NoError(t, err)
 	require.NoError(t, updated.Inspect(t.Context()))
@@ -407,6 +410,9 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	updated.Restore(Firewall)
 	require.Len(t, updated.Firewall().Inbound, 1)
 	require.Nil(t, updated.Firewall().Outbound)
+	got.Restore(Upstream)
+	require.Equal(t, upstream, got.Settings().UpstreamPeer)
+	require.Error(t, got.ValidateUpstream())
 	got.Restore(Keepalive)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.13.0.3")}, got.Settings().KeepalivePeers)
 	got.Restore(Routes)
@@ -438,6 +444,12 @@ func TestEffectiveChanges(t *testing.T) {
 	require.Equal(t, SaveOnly, r.ChangeTo(next))
 	next.Profile.Overrides.Publication.Hide = false
 	require.Equal(t, Reconnect, r.ChangeTo(next))
+	next = r
+	next.Profile.Overrides.UpstreamPeer = &waysplice.PeerID{3}
+	require.Equal(t, Reconnect, r.ChangeTo(next))
+	r = next
+	next.Profile.Overrides.Publication = &service.EndpointPolicy{Endpoints: ep}
+	require.Equal(t, SaveOnly, r.ChangeTo(next))
 }
 
 func TestExportSavedDeployment(t *testing.T) {
@@ -750,7 +762,9 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	listen := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[::]:4242")}}
 	published := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.5:4242")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443")}}
+	rec.Profile.Entrypoints = &[]string{"tcp://192.0.2.1:443"}
 	rec.Profile.Overrides = service.NodeOverrides{
+		UpstreamPeer:   &waysplice.PeerID{3},
 		KeepalivePeers: &[]netip.Addr{netip.MustParseAddr("10.13.0.3")},
 		Listen:         &service.ListenerConfig{Endpoints: listen}, Publication: &service.EndpointPolicy{Hide: true, Endpoints: published},
 		Relay: new(false), MTU: new(uint32(1350)),
@@ -766,7 +780,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
 	require.Equal(t, []waysplice.PeerID{imported, local}, rec.Settings().DenyPeers)
 	require.Equal(t, []string{inheritedCert, localCert}, rec.Settings().DenyCertificates)
-	require.ElementsMatch(t, nodeCategories, rec.Differences(rec.Imported()))
+	require.ElementsMatch(t, append([]Category{Entrypoints}, nodeCategories...), rec.Differences(rec.Imported()))
 	store := Store{Dir: t.TempDir()}
 	require.NoError(t, store.Save(&rec))
 	records, err := store.Load(ctx)

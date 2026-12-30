@@ -244,9 +244,10 @@ func (n *Node) PortStats() PortStats {
 
 // ControlStatus describes local node readiness and cumulative transport activity.
 type ControlStatus struct {
-	Groups   []string `json:",omitempty"`
-	Firewall firewall.Status
-	Peer     PeerID
+	Groups       []string `json:",omitempty"`
+	Firewall     firewall.Status
+	Peer         PeerID
+	UpstreamPeer PeerID `json:",omitzero"`
 	// Instance identifies this Node for its lifetime.
 	Instance     InstanceID
 	NodeExpires  time.Time
@@ -294,6 +295,7 @@ func (n *Node) ControlStatus() ControlStatus {
 		Groups:                    slices.Clone(credentials.identity.Groups),
 		Firewall:                  filter,
 		Peer:                      n.id,
+		UpstreamPeer:              n.o.UpstreamPeer,
 		Instance:                  n.instance,
 		NodeExpires:               credentials.Node.Leaf.NotAfter,
 		NodeSerial:                credentials.Node.Leaf.SerialNumber.String(),

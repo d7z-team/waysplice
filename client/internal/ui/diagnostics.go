@@ -342,7 +342,11 @@ func (c *client) diagnostics(rec profile.Record) {
 			}
 			t := snapshot.Traffic
 			traffic.setText("↑ " + formatBytes(t.SentBytes) + "  ·  ↓ " + formatBytes(t.ReceivedBytes))
-			pathCounts.setText(c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths))
+			summary := c.T("paths.summary", snapshot.DirectPaths, snapshot.RelayPaths)
+			if upstream := peerIDText(snapshot.Node.UpstreamPeer); upstream != "" {
+				summary += "\n" + c.T("paths.upstream") + "\n" + upstream
+			}
+			pathCounts.setText(summary)
 			failures.setText(c.T("diagnostics.attempts", snapshot.Node.DialFailures, snapshot.Node.RejectedInboundHandshakes))
 			capacity.setText(c.T("diagnostics.capacityCounts", snapshot.Relay.RejectedCapacity, snapshot.Relay.RejectedPeerLimit))
 			denied.setText(c.T("firewall.summary", t.FirewallInbound, fmt.Sprint(t.FirewallOutbound), t.FirewallForward))

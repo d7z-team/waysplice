@@ -41,19 +41,25 @@ func (c *client) listenerText(l *service.ListenerConfig) string {
 
 func (c *client) pathActions(rec profile.Record) *fyne.Container {
 	settings := rec.Settings()
-	published := cmp.Or(endpointLines(settings.Publication.List()), c.T("label.auto"))
-	if settings.Publication.Hide {
-		published = c.T("publish.hide")
+	entries := cmp.Or(strings.Join(rec.Entrypoints(), "\n"), c.T("label.none"))
+	if upstream := peerIDText(settings.UpstreamPeer); upstream != "" {
+		entries = c.T("paths.upstream") + " · " + upstream[:12] + "\n" + entries
 	}
 	relay := c.T("label.off")
 	if settings.Relay {
 		relay = c.T("label.on")
 	}
 	list := container.NewVBox()
-	newRowButton(c.T("identity.peers"), theme.LoginIcon(), func() { c.editEntrypoints(rec) }).addSummaryTo(list, cmp.Or(strings.Join(rec.Entrypoints(), "\n"), c.T("label.none")))
+	newRowButton(c.T("identity.peers"), theme.LoginIcon(), func() { c.editEntrypoints(rec) }).addSummaryTo(list, entries)
 	newRowButton(c.T("paths.keepalive"), theme.HistoryIcon(), func() { c.editKeepalive(rec) }).addSummaryTo(list, cmp.Or(addressLines(settings.KeepalivePeers), c.T("label.none")))
 	newRowButton(c.T("paths.listen"), theme.StorageIcon(), func() { c.editEndpoints(rec, profile.Listen) }).addSummaryTo(list, c.listenerText(settings.Listen))
-	newRowButton(c.T("publish.title"), theme.UploadIcon(), func() { c.editEndpoints(rec, profile.Publication) }).addSummaryTo(list, published)
+	if settings.UpstreamPeer == (waysplice.PeerID{}) {
+		published := cmp.Or(endpointLines(settings.Publication.List()), c.T("label.auto"))
+		if settings.Publication.Hide {
+			published = c.T("publish.hide")
+		}
+		newRowButton(c.T("publish.title"), theme.UploadIcon(), func() { c.editEndpoints(rec, profile.Publication) }).addSummaryTo(list, published)
+	}
 	newRowButton(c.T("lookup.pathPolicy"), theme.GridIcon(), func() { c.pathPolicy(rec) }).addSummaryTo(list, c.translateLabel(rec.Paths().Default.String()))
 	newRowButton(c.T("relay.title"), theme.MailForwardIcon(), func() { c.editRelay(rec) }).addSummaryTo(list, relay)
 	return list
@@ -71,21 +77,65 @@ func (c *client) entryHint(rec profile.Record) string {
 
 func (c *client) editEntrypoints(rec profile.Record) {
 	draft := rec
-	body := container.NewVBox()
+	settings := rec.Settings()
+	entries := container.NewVBox()
+	body := container.NewVBox(kvRow(c.T("paths.listen"), bodyText(c.listenerText(settings.Listen))), entries)
 	e := c.edit(c.T("identity.peers"), body)
 	changed := e.bindDraft(rec, &draft)
+	field := newFormEntry()
+	field.MultiLine, field.Wrapping = true, fyne.TextWrapBreak
+	field.SetPlaceHolder("PeerID")
+	field.SetText(peerIDText(settings.UpstreamPeer))
+	pick := c.peerChoices(rec.ID, field, true)
+	pick.PlaceHolder = c.T("identity.node")
+	inherited := rec.Base.Settings(service.NodeOverrides{}).UpstreamPeer
+	restore := e.restoreButton(&draft, profile.Upstream, func() {
+		field.SetText(peerIDText(inherited))
+	})
+	if rec.Profile.Overrides.UpstreamPeer == nil {
+		restore.Hide()
+	}
+	var invalid bool
+	e.dirty = func() bool { return invalid || rec.Edited(draft) }
+	field.OnChanged = func(value string) {
+		id, ok := remotePeerID(value, rec.Info.Member.ID)
+		invalid = !ok && strings.TrimSpace(value) != ""
+		switch {
+		case invalid:
+			restore.Show()
+		case id == inherited:
+			draft.Restore(profile.Upstream)
+			restore.Hide()
+		default:
+			draft.Profile.Overrides.UpstreamPeer = &id
+			restore.Show()
+		}
+		changed()
+	}
+	e.submit.OnTapped = func() {
+		if invalid {
+			e.fail(c.T("identity.invalidPeer"))
+			return
+		}
+		if err := draft.ValidateUpstream(); err != nil {
+			e.fail(c.Explain(err))
+			return
+		}
+		e.checkWarnings(c.pathWarnings(rec, draft), func() { e.saveDraft(draft) })
+	}
+	body.Add(container.NewVBox(widget.NewSeparator(), widget.NewLabel(c.T("paths.upstream")),
+		bodyText(c.T("paths.upstreamHint")), pick, field, restore))
+
+	edit := func(value string, apply func(string)) {
+		c.editEndpoint(draft, profile.Entrypoints, value, func(ep waysplice.Endpoint) { apply(endpointText(ep)) })
+	}
 	var render func()
 	render = func() {
-		body.RemoveAll()
-
-		body.Add(kvRow(c.T("paths.listen"), bodyText(c.listenerText(rec.Settings().Listen))))
+		entries.RemoveAll()
 		if len(draft.Entrypoints()) == 0 {
-			body.Add(bodyText(c.entryHint(draft)))
+			entries.Add(bodyText(c.entryHint(draft)))
 		}
-		edit := func(value string, apply func(string)) {
-			c.editEndpoint(draft, profile.Entrypoints, value, func(ep waysplice.Endpoint) { apply(endpointText(ep)) })
-		}
-		body.Add(editList(e, "action.add", draft.Entrypoints(), func(value string) fyne.CanvasObject { return monoText(value) }, edit, func(values []string) {
+		entries.Add(editList(e, "action.add", draft.Entrypoints(), func(value string) fyne.CanvasObject { return monoText(value) }, edit, func(values []string) {
 			draft.Profile.Entrypoints = &values
 			if slices.Equal(values, draft.Base.Entrypoints) {
 				draft.Restore(profile.Entrypoints)
@@ -93,8 +143,9 @@ func (c *client) editEntrypoints(rec profile.Record) {
 			render()
 		}))
 		if draft.Profile.Entrypoints != nil {
-			body.Add(e.restoreButton(&draft, profile.Entrypoints, render))
+			entries.Add(e.restoreButton(&draft, profile.Entrypoints, render))
 		}
+		e.scroll.Refresh()
 		changed()
 	}
 	render()

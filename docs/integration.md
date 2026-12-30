@@ -50,16 +50,16 @@ return service.Check(ctx, "", opts)
 
 用同一组选项调用 `service.Start(ctx, "", opts)`。设置 `Options.Profile` 后忽略文件路径。预检、启动和重载各读取一次不可变快照。若快照读取或配置解析失败，本次重载直接结束。
 
-直接构造 `Profile` 时，`Config` 仅放[网络设置](serve-config.md#单文件配置)，PEM 分别放入 `Root`、`Node`、`Grant` 和 `Key`。读取仅含公开凭据的换证 YAML 时，`Config` 为空。补齐原设置、私钥和缺省的根证书后，用 `profile.MissingFile()` 检查缺项。
+直接构造 [`Profile`](../service/profile.go) 时，`Config` 仅放[网络设置](serve-config.md#单文件配置)，PEM 分别放入 `Root`、`Node`、`Grant` 和 `Key`。仅换证时 `Config` 为空，补齐原设置、私钥和缺省的根证书后用 `profile.MissingFile()` 检查缺项。
 
 ### 预览和导出部署
 
 `info, err := service.InspectProfile(ctx, profile)` 离线检查证书链、部署设置和明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。[完整示例](../examples/vpn/main.go) · [签发前预检集群模板与成员部署](pki.md#签发端预检与交付)
 
-- [`Profile`](../service/profile.go) 直接指定入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
-- [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`DenyList` 按公钥和证书分别与部署名单合并，证书逐张提供 PEM。`info.Settings(overrides)` 返回可编辑设置，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
-- `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求映射列表为空，忽略转发超时。`service.ModeForward` 替换[端口映射](../service/forward.go)，方向用 `service.ForwardMeshToHost` 或 `service.ForwardHostToMesh`。
-- 用 `info.ValidateForwards(rules)` 检查映射，用 `profile.Overrides.Forwarding.Validate()` 检查[空闲超时](serve-config.md#端口转发)。显式填零采用默认超时。
+- `Profile` 可覆盖入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
+- [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`UpstreamPeer` 指向零值时清空继承的上游。`DenyList` 与部署名单合并，证书逐张提供 PEM。
+- `info.Settings(overrides)` 保留自动值，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
+- `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求映射列表为空，`service.ModeForward` 替换[端口映射](../service/forward.go)。用 `info.ValidateForwards(rules)` 预检。
 
 | 导出方法 | 内容 |
 | --- | --- |
@@ -68,7 +68,7 @@ return service.Check(ctx, "", opts)
 | `profile.ExportTemplate(nil)` | 仅设置，包含合并后的拒绝名单。传入 `*service.DenyList` 时，非 nil 切片替换对应名单，空切片清空该名单。 |
 | `service.ExportConfig(path, includeKey)` | 展开本地文件中的凭据和拒绝名单路径。仅用于可信配置。 |
 
-内存部署的设置与 PEM 合计、格式化后的 YAML 各限 2 MiB。超限用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
+导出带凭据的部署时会读取证书链，固定上游须使用集群地址范围外的物理入口。设置与 PEM 合计、格式化后的 YAML 各限 2 MiB。超限用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
 
 ### 接入宿主 VPN 接口
 
@@ -124,7 +124,7 @@ opts.Firewall = cfg
 
 ### 只通告指定物理端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址、物理出口和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。其余名额可补充[自动发现的端点](serve-config.md#外层传输与探活)。
 
 宿主为 IPv6 通配监听调用 `node.UpdateUplinkIPv6(ip)`，传入当前可用的物理公网 IPv6，撤回时传 `netip.Addr{}`。`EndpointFromUplink` 同样受通告过滤和隐藏设置约束。用 `node.AdvertisedEndpoints()` 查看最近有效的签名通告。
 
@@ -177,11 +177,13 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 | 对端的一个虚拟主地址 | `ConnectPeer(ctx, primary)` 先查本机归属，未知时经已有认证邻居查询签名介绍，再与精确匹配该主地址的成员建链。 |
 | 对端的公钥指纹 | 用 `ConnectPeerID(ctx, id)` 等待与该身份的获准路径。要持续维护该邻居，在拓扑中为两端配置双向 `Links`。 |
 
-只有 `ConnectEndpoint` 可用 `Auth.TrustedEndpoints` 单独批准物理入口。其他直拨须通过 `Auth.TrustedEntrypoints`、拓扑成员或有效签名介绍批准身份。入口通过 TLS 身份和集群标记核对后才能接收本机授权，完成双方授权后才登记会话。
+发起端核对 TLS 身份和集群标记后，才向拓扑成员、有效签名介绍中的成员、`Auth.TrustedEntrypoints` 指定的成员或[固定上游](#选择直连或中继)披露授权。仅 `ConnectEndpoint` 还允许按 `Auth.TrustedEndpoints` 批准入口。固定上游时始终核对其身份。
 
 拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。`ConnectPeer` 和 `ConnectPeerID` 等到本机有获准路径即可返回，任一端均可发起连接。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
 
-用 `Options.KeepalivePeers` 指定要持续维护的远端主地址。常连成员与拓扑邻居共用拨号名额，见[中继示例](../examples/relay/main.go)。向成员主地址发包也会触发建链。维护物理入口时，将该端点上次认证返回的 ID 传给 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
+向成员主地址发包会触发建链。空闲时也要保持连接，可在 `Options.KeepalivePeers` 填写远端主地址。[中继示例](../examples/relay/main.go)
+
+维护物理入口时，向 `EndpointDialNeeded(peer, ep)` 传入该端点上次认证的 ID，判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
 ### 按地址发现成员和下游网关
 
@@ -210,10 +212,13 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 [`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认使用 `Auto`。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
 
+要[固定上游](serve.md#固定上游)，创建节点时用 `Options.UpstreamPeer` 指定上游身份，用 `Auth.TrustedEndpoints` 列出它的入口。调用 `ConnectPeerID(ctx, opts.UpstreamPeer)` 或 `ConnectEndpoint` 建立首跳。UDP 收发和 TCP 拨号限于这些入口，入站 TCP 核对入口 IP 和上游身份。[网关发现示例](../examples/discovery/main.go)
+
 中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
-- `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
+- 离线预览用 `policy.ModeFor(ipv4, ipv6).WithUpstream(peer, upstream)` 合并双栈规则与上游限制，`Blocked` 表示冲突。
+- 运行时用 `node.PeerPathPolicy(peer)` 对比配置策略和叠加上游、拓扑限制后的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
 
 ### 拨号、探活与容量参数
 
@@ -249,9 +254,9 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | 阶段 | 如何确认 |
 | --- | --- |
 | 入队 | 单播写入成功表示已复制入队。超过本机上限返回 `ErrPacketTooLarge`，队满返回 `ErrQueueFull`。[组投递](addressing.md#广播与组播)允许部分成功。 |
-| 排队 | `PathQueued` 统计单条路径的排队数，首选路径的 `PeerQueued` 汇总该成员的队列。`port.Stats().Queued` 汇总所有成员队列和等待地址发现的包。上述计数均不含在途包。频繁遇到 `ErrQueueFull` 时应降低发送速率。 |
+| 排队 | 用 `port.Stats().Queued` 核对待发总量，按[成员和路径](serve.md#排查卡顿与空闲断线)定位积压。频繁遇到 `ErrQueueFull` 时降低发送速率。 |
 | 提交 | `ObserveTransmit` 报告发现或转入成员队列时的失败，以及出队后的提交结果。未确定成员时 `Peer` 为零。超过对端上限时报告 `ErrPacketTooLarge`。回调应及时返回。 |
-| 过滤 | 发送时被拒绝会通过 `ObserveTransmit` 报告 `ErrFirewallDenied`。`FirewallInbound`、`FirewallOutbound` 分别统计本机入站、出站拒绝数，`FirewallForward` 合计下游两个方向的拒绝数。 |
+| 过滤 | 发送时被拒绝由 `ObserveTransmit` 报告 `ErrFirewallDenied`。[分方向排查拒绝计数](serve.md#读取状态) |
 
 直接入队失败或批量丢弃的包没有逐包回调。用 [`PortStats`](../ip_port.go) 的 `PeerQueueDrops`、`DiscoveryQueueDrops` 区分成员队列和地址发现队列溢出。两者均计入 `RejectedOutbound`，组投递按被拒成员计数。
 

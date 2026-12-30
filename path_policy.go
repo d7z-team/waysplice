@@ -61,6 +61,18 @@ func (m PathMode) intersect(other PathMode) PathMode {
 	}
 }
 
+// WithUpstream limits the mode for peer to a direct path to the configured
+// upstream or a relay path to any other peer. A zero upstream leaves m unchanged.
+func (m PathMode) WithUpstream(peer, upstream PeerID) PathMode {
+	if upstream == (PeerID{}) {
+		return m
+	}
+	if peer == upstream {
+		return m.intersect(DirectOnly)
+	}
+	return m.intersect(RelayOnly)
+}
+
 // PathPolicy sets the default endpoint mode and exceptions for certified
 // cluster primary addresses. Either primary applies to the entire member.
 // The zero value allows both direct and relayed paths.
@@ -152,11 +164,12 @@ func (n *Node) peerPathModesLocked(peer PeerID, addresses pki.Addresses) (config
 	if configured == Blocked || peer == (PeerID{}) || !n.memberOf(p) {
 		return configured, Blocked
 	}
+	effective = configured.WithUpstream(peer, n.o.UpstreamPeer)
 	m := p.members[n.id]
 	if (m.Restricted || p.members[peer].Restricted) && !slices.Contains(m.Links, peer) {
-		return configured, configured.intersect(RelayOnly)
+		effective = effective.intersect(RelayOnly)
 	}
-	return configured, configured
+	return configured, effective
 }
 
 // ApplyPathPolicy replaces the address-based policy and closes disallowed paths.
@@ -201,7 +214,7 @@ func (n *Node) SetPeerPathPolicy(peer PeerID, mode PathMode) error {
 }
 
 // PeerPathPolicy returns the combined local policy and the mode allowed by the
-// topology. It does not report whether a path is established.
+// topology and upstream restriction. It does not report whether a path is established.
 // The effective mode is Blocked for an invalid or local identity or a closed node.
 func (n *Node) PeerPathPolicy(peer PeerID) (configured, effective PathMode) {
 	n.mu.Lock()
@@ -348,17 +361,20 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 	if !ep.IsValid() {
 		return false
 	}
-	p := n.policy.Load()
-	restricted := !n.memberOf(p) || p.members[n.id].Restricted
+	key := Endpoint{Network: network, Address: ep}
 	tcpAccept := in && network == "tcp"
 	if tcpAccept {
-		// An ephemeral TCP source port cannot identify a listener behind the same NAT.
-		if !restricted {
-			return true
-		}
-		ep = netip.AddrPortFrom(ep.Addr(), 0)
+		key = key.tcpSourceKey()
 	}
-	key := Endpoint{Network: network, Address: ep}
+	pinned := n.o.UpstreamPeer != (PeerID{})
+	if pinned && (!n.upstreamEndpoints[key] || !n.peerPathModeLocked(n.o.UpstreamPeer).allowsDirect()) {
+		return false
+	}
+	p := n.policy.Load()
+	restricted := !n.memberOf(p) || p.members[n.id].Restricted
+	if tcpAccept && !restricted {
+		return true
+	}
 	allowed, denied := false, false
 	for _, a := range p.endpointOwners[key] {
 		if a == n.id {
@@ -384,7 +400,8 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 			denied = !mode.allowsDirect()
 		}
 	}
-	if !allowed {
+	// A forwarded address claim cannot displace an explicitly pinned endpoint.
+	if !allowed && !pinned {
 		for a, until := range n.introductions.byEndpoint[key] {
 			if now.Before(until) && !n.peerPathModeLocked(a).allowsDirect() {
 				denied = true

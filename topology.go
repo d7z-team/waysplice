@@ -25,6 +25,12 @@ func (e Endpoint) Valid() bool {
 		ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.Is4In6() && ip != limitedBroadcast
 }
 
+// Incoming TCP connections use ephemeral source ports.
+func (e Endpoint) tcpSourceKey() Endpoint {
+	e.Address = netip.AddrPortFrom(e.Address.Addr(), 0)
+	return e
+}
+
 // PeerID identifies a member by the SHA-256 digest of its node public key.
 type PeerID = pki.PeerID
 
@@ -260,8 +266,7 @@ func (s *topologyView) indexMember(m Member) error {
 		}
 		s.endpointOwners[ep] = append(s.endpointOwners[ep], id)
 		if ep.Network == "tcp" {
-			// Incoming TCP connections use ephemeral source ports.
-			ep.Address = netip.AddrPortFrom(ep.Address.Addr(), 0)
+			ep = ep.tcpSourceKey()
 			s.endpointOwners[ep] = append(s.endpointOwners[ep], id)
 		}
 	}

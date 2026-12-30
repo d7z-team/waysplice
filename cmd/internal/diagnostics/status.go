@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
@@ -25,11 +26,16 @@ func byteSize(n uint64) string {
 func formatStatus(s localapi.Snapshot, verbose bool) string {
 	var b strings.Builder
 	n, t, relay := s.Node, s.Traffic, s.Relay
-	id := n.Peer.String()
-	if !verbose {
-		id = id[:12]
+	peerID := func(id waysplice.PeerID) string {
+		if verbose {
+			return id.String()
+		}
+		return id.String()[:12]
 	}
-	fmt.Fprintf(&b, "Peer: %s  IPv4: %s  IPv6: %s\n", id, s.Addresses.IPv4, s.Addresses.IPv6)
+	fmt.Fprintf(&b, "Peer: %s  IPv4: %s  IPv6: %s\n", peerID(n.Peer), s.Addresses.IPv4, s.Addresses.IPv6)
+	if n.UpstreamPeer != (waysplice.PeerID{}) {
+		fmt.Fprintf(&b, "Upstream: %s\n", peerID(n.UpstreamPeer))
+	}
 	if len(n.Groups) > 0 {
 		fmt.Fprintf(&b, "Groups: %s\n", strings.Join(n.Groups, ","))
 	}

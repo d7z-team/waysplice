@@ -110,11 +110,7 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err := set.checkClusterCA(); err != nil {
 		return nil, err
 	}
-	c.identity = set.identity
-	c.cluster, err = pki.ReadClusterCA(set.clusterCA)
-	if err != nil {
-		return nil, err
-	}
+	c.identity, c.cluster = set.identity, set.cluster
 	if err := c.configure(profile, &set); err != nil {
 		return nil, err
 	}
@@ -133,6 +129,9 @@ func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 	}
 	if c.clusterTemplate {
 		c.identity.ID[0] = 1
+		if c.identity.ID == c.UpstreamPeer {
+			c.identity.ID[0]++
+		}
 		c.identity.Addresses = templateAddresses(c.cluster, c.Forwards, c.Routes.Accept, c.opts.PathPolicy, c.KeepalivePeers)
 	} else if err := c.checkAdvertisements(c.identity); err != nil {
 		return err

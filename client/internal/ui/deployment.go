@@ -191,7 +191,9 @@ func (c *client) deliveryText(d service.GroupDelivery) string {
 
 func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 	publication := endpointLines(s.Publication.List())
-	if s.Publication.Hide {
+	if s.UpstreamPeer != (pki.PeerID{}) {
+		publication = c.T("publish.hide")
+	} else if s.Publication.Hide {
 		publication = strings.TrimSpace(c.T("publish.hide") + "\n" + publication)
 	}
 	relay := ""
@@ -219,6 +221,7 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 		certs = append(certs, c.deniedCertificateText(pem))
 	}
 	return []settingDetail{
+		{"paths.upstream", peerIDText(s.UpstreamPeer), "label.none"},
 		{"paths.keepalive", addressLines(s.KeepalivePeers), "label.none"},
 		{"paths.listen", c.listenerText(s.Listen), "label.auto"},
 		{"publish.title", publication, "label.auto"},

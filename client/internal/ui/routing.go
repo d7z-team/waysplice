@@ -194,17 +194,23 @@ func (c *client) pathRuleRow(rule pathRule) fyne.CanvasObject {
 	return kvRow(c.translateLabel(rule.mode.String()), monoText(rule.ip.String()))
 }
 
-func (c *client) pathWarnings(rec profile.Record, next waysplice.PathPolicy) []string {
-	old := rec.Paths()
-	if old.Equal(next) {
+func (c *client) pathWarnings(rec, draft profile.Record) []string {
+	old, next := rec.Paths(), draft.Paths()
+	before, upstream := rec.Settings().UpstreamPeer, draft.Settings().UpstreamPeer
+	if before == upstream && old.Equal(next) {
 		return nil
 	}
 	var warnings []string
 	for _, peer := range c.knownPeers(rec.ID) {
 		v4, v6 := peer.Addresses.IPv4, peer.Addresses.IPv6
-		if next.ModeFor(v4, v6) == waysplice.Blocked && old.ModeFor(v4, v6) != waysplice.Blocked {
+		was := old.ModeFor(v4, v6).WithUpstream(peer.Peer, before)
+		now := next.ModeFor(v4, v6).WithUpstream(peer.Peer, upstream)
+		if now == waysplice.Blocked && was != waysplice.Blocked {
 			warnings = append(warnings, c.T("paths.conflict", v4.String(), v6.String()))
 		}
+	}
+	if upstream != (waysplice.PeerID{}) {
+		return warnings
 	}
 	for ip, mode := range next.Peers {
 		if mode == waysplice.RelayOnly && old.Peers[ip] != mode {
@@ -271,7 +277,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 	}
 	render()
 	e.submit.OnTapped = func() {
-		e.checkWarnings(c.pathWarnings(rec, draft.Paths()), func() { e.saveDraft(draft) })
+		e.checkWarnings(c.pathWarnings(rec, draft), func() { e.saveDraft(draft) })
 	}
 }
 

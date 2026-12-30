@@ -277,6 +277,9 @@ func (c *client) paths(id string) {
 				listeners = c.T("listen.outbound")
 			}
 			state = c.T("listen.bound") + "\n" + listeners
+			if upstream := peerIDText(snapshot.Node.UpstreamPeer); upstream != "" {
+				state += "\n" + c.T("paths.upstream") + "\n" + upstream
+			}
 			state += "\n" + c.T("paths.advertised") + "\n" + cmp.Or(endpointLines(snapshot.Advertised), c.T("label.none"))
 			if len(snapshot.Node.ListenerErrors) > 0 {
 				_, issues := c.diagnosticIssues(&sessionHistory{snapshot: snapshot})

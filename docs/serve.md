@@ -81,7 +81,7 @@ sudo ./waysplice run -c node.yml
 | Linux | `vpn` 自动设置[策略路由](serve-config.md#ip-接口与路由)。手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 绑定网卡，网卡停用、消失或索引变化后按名称重试。 |
 | macOS、Windows | `vpn` 和 `tun` 按地址族绑定物理默认接口。所选接口改变时重新绑定。 |
 
-IPv6 通配监听会在签名介绍中通告物理出口的公网 IPv6 和实际端口。服务启动时采样，之后每 15 秒复查。Linux 还监听链路、地址和路由变化。PPPoE 拨号后取得 IPv6、前缀更替或地址撤回时，服务会更新通告并保留可用的 IPv4 连接。需要隐藏物理地址时设置 [`transport.hide_endpoints`](serve-config.md#外层传输与探活)。
+使用 IPv6 通配监听时，服务每 15 秒复查物理出口，Linux 还监听网络变化。PPPoE 拨号后取得公网 IPv6、更换前缀或撤回地址时，节点会更新通告并保留可用的 IPv4 连接。[隐藏端点](serve-config.md#外层传输与探活)或[固定上游](#固定上游)时省略物理地址。
 
 需要重新绑定，或自动监听启动时跳过的地址族恢复可用时，`run` 关闭节点并重新加载部署。若出口仍不可用，每秒重试一次。设备清理失败时进程报错退出，需检查残留路由和策略规则。
 
@@ -98,12 +98,12 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 
 ### 读取状态
 
-先用 [`waysplice status`](cli.md#节点诊断) 检查本机。加 `--json` 可查看[完整状态](../service/localapi/api.go)，其中 `node.Peer` 标识成员，`node.Instance` 标识本次运行，`node.Groups` 列出授权分组。
+用 [`waysplice status --json`](cli.md#节点诊断) 查看[完整状态](../service/localapi/api.go)。`node.Peer` 标识成员，`node.Instance` 标识本次运行，`node.Groups` 列出授权分组，`node.UpstreamPeer` 标识已配置的[固定上游](#固定上游)。
 
 | 现象 | 检查项 |
 | --- | --- |
 | 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
-| 没有直连邻居 | 用 `status --verbose` 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
+| 没有直连邻居 | 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
 | 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
 | 建立中继电路失败 | 在中继上检查 `relay.Draining`，对照[电路上限](serve-config.md#连接与带宽上限)核对总占用 `node.Circuits` 和各直连邻居占用 `relay.InboundCircuits`。自动选路可跳过已满的中继，此时拒绝计数不会增加。 |
 
@@ -181,9 +181,17 @@ H 设置 `relay: true` 并[重启](serve-config.md#配置生效范围)后可提�
 
 要在空闲时维持连接，在 A 的 [`keepalive_peers`](serve-config.md#凭据与服务) 中填入 B 的主地址。若双方必须经中继互访，在路径策略中为彼此设置 [`relay-only`](serve-config.md#路径策略)。
 
+### 固定上游
+
+要让 A 只与 H 直连，在 H 开启中继，用 `waysplice status --verbose` 读取 H 的完整 PeerID。在 A 的 [`static_peers`](serve-config.md#凭据与服务) 中只保留 H 的入口，添加同级字段 `upstream_peer: "<H 的 PeerID>"` 后重启 A。
+
+A 自动隐藏端点。无论谁发起连接，A 与其他成员的电路都经过 H，之后可再经其他中继。防火墙仍按端到端身份匹配。在 A 上用 `waysplice lookup 对端主地址` 核对生效策略和首跳。
+
+H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥后须更新 A 上的 PeerID。此限制由 A 执行，作用于 Mesh 连接。宿主应用的流量仍由系统路由决定。
+
 ### 双路径发送
 
-两端独立选路。持续负载下，节点可按[路径策略](serve-config.md#路径策略)自动试用第二条路径，无需额外配置。两条直连分担流量时，对端 IP 须不同。两条中继电路分担流量时，中继节点须互不重叠。已有电路的各段连接固定。
+两端独立选路。持续负载下，节点可按[路径策略](serve-config.md#路径策略)自动试用第二条路径。两条直连须使用不同的对端 IP，两条中继电路须经过互不重叠的中继节点。
 
 - TCP 和 UDP 单播默认按流分担。同一 UDP 流连续发包时保持单路。
 - 两条路径类型相同、时延接近时，同一大流量 TCP 连接可逐包分配。重排超时会退回按流分担，持续没有吞吐收益时恢复单路。

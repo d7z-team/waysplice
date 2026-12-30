@@ -11,7 +11,7 @@ import (
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
-func (c *config) restartFields(next *settings) []string {
+func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]string, error) {
 	var fields []string
 	changed := func(name string, diff bool) {
 		if diff {
@@ -29,8 +29,10 @@ func (c *config) restartFields(next *settings) []string {
 	changed("bytes_per_second", c.BytesPerSecond != next.BytesPerSecond)
 	a, b := c.Transport, next.Transport
 	changed("transport.listen", !a.Listen.Equal(b.Listen))
-	changed("transport.advertise", !a.Advertise.SameAddresses(&b.Advertise))
-	changed("transport.hide_endpoints", a.HideEndpoints != b.HideEndpoints)
+	if c.UpstreamPeer == (waysplice.PeerID{}) && next.UpstreamPeer == (waysplice.PeerID{}) {
+		changed("transport.hide_endpoints", a.HideEndpoints != b.HideEndpoints)
+		changed("transport.advertise", !a.HideEndpoints && !b.HideEndpoints && !a.Advertise.SameAddresses(&b.Advertise))
+	}
 	changed("transport.interface", a.Interface != b.Interface)
 	changed("transport.socket_mark", a.SocketMark != b.SocketMark)
 	changed("transport.alpn", a.ALPN != b.ALPN)
@@ -46,7 +48,18 @@ func (c *config) restartFields(next *settings) []string {
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
 	changed("probe.failure_threshold", c.Probe.FailureThreshold != next.Probe.FailureThreshold)
 	changed("dial_timeout", c.DialTimeout != next.DialTimeout)
-	return fields
+
+	cluster, local := c.cluster, c.identity.ID
+	if set.identity.ID != (waysplice.PeerID{}) {
+		cluster, local = set.cluster, set.identity.ID
+	}
+	endpoints, err := next.staticEndpoints(cluster, local)
+	if err != nil {
+		return fields, err
+	}
+	changed("static_peers", !sets.Equal(c.opts.Auth.TrustedEndpoints, endpoints))
+	changed("upstream_peer", c.UpstreamPeer != next.UpstreamPeer)
+	return fields, nil
 }
 
 func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolicy) localapi.Report {
@@ -67,21 +80,14 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	}
 
 	var trustChanged bool
-	next, profile, err := c.host.readSettings(c.path)
-	if err != nil {
-		record("config", false, err)
+	next, profile, readErr := c.host.readSettings(c.path)
+	if readErr != nil {
+		record("config", false, readErr)
 		if c.host.Profile != nil {
 			return report
 		}
 		next = c.settings
 	} else {
-		report.Restart = c.restartFields(next)
-		endpoints, parseErr := staticEndpoints(next.StaticPeers, c.cluster)
-		if parseErr != nil {
-			record("static_peers", false, parseErr)
-		} else if !sets.Equal(c.opts.Auth.TrustedEndpoints, endpoints) {
-			report.Restart = append(report.Restart, "static_peers")
-		}
 		filter, err := profile.firewall(next)
 		changed := err == nil && !c.opts.Firewall.Equal(filter)
 		if changed {
@@ -107,6 +113,13 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 	set, err := next.loadCredentials(profile, c.host.KeyPassword)
 	if err == nil {
 		err = c.checkAdvertisements(set.identity)
+	}
+	if readErr == nil {
+		var restartErr error
+		report.Restart, restartErr = c.restartFields(next, &set)
+		if restartErr != nil {
+			report.Failed = append(report.Failed, restartErr.Error())
+		}
 	}
 	auth := &c.opts.Auth
 	active := &auth.Certificates

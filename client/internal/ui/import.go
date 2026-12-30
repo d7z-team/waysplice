@@ -284,11 +284,11 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 			}
 		}
 		warnings = slices.Concat(c.firewallWarnings(previous.Firewall(), draft.Firewall()),
-			c.defaultRouteWarnings(previous, draft), c.pathWarnings(previous, draft.Paths()))
+			c.defaultRouteWarnings(previous, draft), c.pathWarnings(previous, draft))
 		preview.Objects = c.deploymentChanges(previous, draft, warnings).Objects
 		preview.Refresh()
 		summary.Objects = c.deploymentSummary(draft).Objects
-		conflict = errors.Join(draft.ValidateListeners(), draft.ValidateAnnouncements())
+		conflict = errors.Join(draft.ValidateListeners(), draft.ValidateUpstream(), draft.ValidateAnnouncements())
 		if conflict != nil {
 			preview.Add(bodyText(c.Explain(conflict)))
 		}
@@ -304,6 +304,9 @@ func (c *client) reviewUpdate(previous, rec profile.Record, updating bool) {
 		}
 		if rec.ValidateListeners() != nil {
 			incoming = append(incoming, profile.Mode, profile.Listen, profile.Entrypoints)
+		}
+		if rec.ValidateUpstream() != nil {
+			incoming = append(incoming, profile.Upstream, profile.Entrypoints)
 		}
 		optional, conflicts := container.NewVBox(), container.NewVBox()
 		for _, category := range overrides {

@@ -16,7 +16,8 @@
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#密钥口令)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
 | `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
-| `keepalive_peers` | 空列表 | 填写其他成员的主地址，如 `[10.13.0.7, 'fd13::8']`。经可信入口或入站邻居发现成员，按[路径策略](#路径策略)建链。空闲时继续探活，断线后退避重试。认证后同一成员的双栈地址共用重试计时。 |
+| `upstream_peer` | 未设置 | [固定上游](serve.md#固定上游)的完整 PeerID（64 个十六进制字符，非全零）。须指定另一成员，`static_peers` 至少填一个入口且全部属于该成员。本机自动隐藏端点。 |
+| `keepalive_peers` | 空列表 | 填写其他成员的主地址，如 `[10.13.0.7, 'fd13::8']`。按[路径策略](#路径策略)建链，空闲时继续探活，断线后自动重试。同一成员填一个主地址即可。 |
 | `management` | Linux、macOS 的 CLI 为 `true`，[Go 宿主](integration.md#通过-service-运行节点)默认 `false` | 仅 Linux 和 macOS 支持[同用户 Unix 管理接口](serve.md#查询正在运行的节点)。显式 [`--socket`](cli.md#run) 优先。 |
 | `relay` | `false` | 允许本机为已认证的邻居[中转加密电路](serve.md#自动发现与中继)。本机访问其他成员时使用的路径由 [`path_policy`](#路径策略) 控制。 |
 | `firewall` | `{}` | [IP 防火墙](#防火墙)始终生效。默认允许本机出站，拒绝新入站和下游转发。 |
@@ -36,14 +37,14 @@
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `transport.advertise.udp`、`transport.advertise.tcp` | 无显式通告地址 | 填写成员网段和 VIP 池外可达的物理 IP 与非零端口。显式通告去重后最多 16 项。按剩余名额和帧容量依次补充具体监听地址、[通配监听对应的物理公网 IPv6](serve.md#物理出口与断线恢复) 和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。 |
-| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点。收到会合请求时跳过 UDP 打洞，收到中继首包时跳过反向 UDP 试拨。本机仍可主动直连，直连邻居能看到连接地址。限制直连用[路径策略](#路径策略)。 |
+| `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点。跳过响应会合请求的 UDP 打洞和中继首包触发的反向试拨。本机仍可主动直连，直连邻居能看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | Linux [物理出口网卡](serve.md#物理出口与断线恢复)。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
 | `transport.alpn` | `waysplice-mesh/1` | TLS 分流标识，留空采用默认值，自定义时为 1 至 255 字节。互联节点和[共享端口分流器](portshare.md)使用相同值。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
 | `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。控制请求从等待开流起计时。探活可按链路质量缩短等待，多次尝试或多跳建链的总耗时可超过此值。 |
 | `probe.interval` | 自动 | 路径探活的目标间隔。省略或写 `0s` 时，活跃路径为 2 秒，稳定空闲 1 分钟后延长至 10 秒。设为正值可固定间隔。签名介绍独立续期。 |
-| `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭路径，成功后重新计数。已有健康备线时，首次失败即可切换。低延迟 QUIC 首选路径应答迟到时，可能在原超时内复核一次，两次都失败只记一轮。填 `0` 使用默认值。 |
+| `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭路径，成功后重新计数。已有健康备线时首次失败即可切换。填 `0` 使用默认值。 |
 
 网卡绑定和 fwmark 同时用于外层 TCP、UDP、[物理路径跟踪](serve.md#跟踪物理路径与集群中继)、吊销请求及其 DNS 查询。
 
@@ -131,6 +132,7 @@ transport: {listen: {automatic: true}}
 | `overrides.forwarding` | 覆盖[端口转发](#端口转发)的 TCP 和 UDP 空闲超时。 |
 | `overrides.path_policy` | [路径策略](#路径策略)，`{}` 恢复自动选路。 |
 | `overrides.firewall` | [防火墙策略](#防火墙)，`{}` 使用节点默认策略。 |
+| `overrides.upstream_peer` | 覆盖固定上游。客户端用 64 个零表示清空继承值。 |
 | `overrides.keepalive_peers` | 覆盖 `keepalive_peers`，`[]` 清空常连成员。 |
 | `overrides.listen` | [`transport.listen`](#外层传输与探活)，`{}` 仅主动连接 TCP。 |
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
@@ -157,7 +159,7 @@ transport: {listen: {automatic: true}}
 | --- | --- |
 | 替换身份链和授权链、更改凭据路径或切换为内联 PEM | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
 | 更新 `trust`、`path_policy` 或 `firewall` | 各项独立重载。[防火墙](#防火墙)三个方向整体替换。 |
-| 更换身份或信任锚、增减常连成员、修改其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
+| 更换身份或信任锚、修改固定上游、增减常连成员或修改其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
@@ -266,16 +268,16 @@ path_policy:
     fd13::9: direct-only
 ```
 
-任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。`direct-only` 与 `relay-only` 冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
+任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。[固定上游](serve.md#固定上游)时，上游只允许直连，其他成员只允许中继。`direct-only` 与 `relay-only` 冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
 
 - `auto` 在直连和中继之间择优，可为近期有业务的成员试用中继。
-- `prefer-direct` 优先使用健康直连，直连与中继互为备选。直连失败或等待达到 `dial_timeout` 时可尝试中继。中继健康时，恢复的直连须通过三轮配对探测才回切。
+- `prefer-direct` 优先使用健康直连，直连与中继互为备选。直连失败或等待达到 `dial_timeout` 时可尝试中继，直连稳定恢复后回切。
 - `direct-only` 只允许 UDP 或 TCP 直连。
 - `relay-only` 只允许经中继到达目标，具体电路自动选择。两端仍须允许直连各自的相邻中继。
 
 [双路径发送](serve.md#双路径发送)也遵守上述策略。两条路径共享本机限速，每条中继电路单独占用[电路额度](#连接与带宽上限)。
 
-成员拨号优先尝试 UDP，同协议下先试 IPv6，再错峰尝试 IPv4。已建直连按往返时间、抖动和丢包择优。同协议连续三轮质量接近且能沿用[连接状态](#连接跟踪)时优先 IPv6。故障时可立即改用备线。
+成员拨号优先尝试 UDP，同协议下先试 IPv6，再错峰尝试 IPv4。已建直连按往返时间、抖动和丢包择优。同协议的路径质量持续接近且能沿用[连接状态](#连接跟踪)时优先 IPv6。故障时可立即改用备线。
 
 ## 吊销
 

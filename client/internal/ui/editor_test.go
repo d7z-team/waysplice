@@ -646,6 +646,52 @@ func TestForwardTimeoutEdits(t *testing.T) {
 	})
 }
 
+func TestUpstreamEditor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host, hub := demo.NewHost(2), demo.NewHost(3)
+		options, err := demo.NodeOptions(host)
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, options[0].Auth, "path_policy: {peers: {10.13.0.3: relay-only}}"), nil)
+		require.NoError(t, err)
+		c := editingStoredNetwork(t, &rec)
+		c.activeID = rec.ID
+		c.update.Result.Paths = []waysplice.PathStatus{{
+			Peer: hub.ID, Addresses: pki.Addresses{IPv4: hub.IPv4, IPv6: hub.IPv6}, AuthorizedUntil: time.Now().Add(time.Hour),
+		}}
+		c.paths(rec.ID)
+		open := func() *formEntry {
+			tapRow(t, c.page.content, c.T("identity.peers"))
+			return controls[*formEntry](c.page.content)[0]
+		}
+		field := open()
+		field.SetText(host.ID.String())
+		test.Tap(c.page.submit)
+		require.Equal(t, c.T("identity.invalidPeer"), c.page.message.Text)
+		controls[*widget.Select](c.page.content)[0].SetSelectedIndex(0)
+		require.Equal(t, hub.ID.String(), field.Text)
+		test.Tap(c.page.submit)
+		require.Equal(t, c.T("paths.upstreamRequired"), c.page.message.Text)
+		test.Tap(button(t, c.page.content, c.T("action.add")))
+		controls[*formEntry](c.page.content)[0].SetText("tcp://192.0.2.2:443")
+		submitPage(t, c)
+		submitPage(t, c)
+		dialog, ok := c.window.Canvas().Overlays().Top().(*modal)
+		require.True(t, ok)
+		require.Contains(t, labelText(dialog.scroll.Content), c.T("paths.conflict", "10.13.0.3", "fd13::3"))
+		test.Tap(dialog.submit)
+		synctest.Wait()
+		stored, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, hub.ID, stored[0].Settings().UpstreamPeer)
+		require.Equal(t, []string{"tcp://192.0.2.2:443"}, stored[0].Entrypoints())
+		field = open()
+		require.Equal(t, hub.ID.String(), field.Text)
+		field.SetText("")
+		submitPage(t, c)
+		require.Zero(t, c.records[0].Settings().UpstreamPeer)
+	})
+}
+
 func TestNodeEditorsPersistEffectiveDeployment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		host := demo.NewHost(2)
@@ -761,8 +807,10 @@ func TestUpdateResolvesListenerAndGrantConflicts(t *testing.T) {
 			return editorDeployment(t, nodes[0].Auth, config)
 		}
 		host.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
-		previous, err := profile.ImportProfile(t.Context(), issue("{}"), nil)
+		previous, err := profile.ImportProfile(t.Context(), issue("static_peers: [tcp://192.0.2.3:443]"), nil)
 		require.NoError(t, err)
+		upstream := demo.NewHost(3)
+		previous.Profile.Overrides.UpstreamPeer = &upstream.ID
 		previous.Profile.Overrides.Listen = &service.ListenerConfig{}
 		previous.Profile.Overrides.Announcements = &service.RouteAnnouncements{AnycastIPs: host.AnycastIPs}
 		previous.Profile.Forwards = []service.ForwardRule{{Direction: service.ForwardMeshToHost, Protocol: "tcp", Listen: "10.13.0.200:80", Target: "127.0.0.1:8080"}}
@@ -794,6 +842,7 @@ func TestUpdateResolvesListenerAndGrantConflicts(t *testing.T) {
 		require.Equal(t, previous.Profile.Key, saved[0].Profile.Key)
 		require.Equal(t, deployment.Grant, saved[0].Profile.Grant)
 		require.True(t, saved[0].Settings().Listen.Automatic)
+		require.Equal(t, upstream.ID, saved[0].Settings().UpstreamPeer)
 		require.Empty(t, saved[0].Profile.Forwards)
 		require.Empty(t, saved[0].Info.AnycastIPs)
 	})

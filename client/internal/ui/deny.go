@@ -69,16 +69,15 @@ func (c *client) denyPeers(rec profile.Record, peer waysplice.PeerID) {
 	body.Add(pick)
 	body.Add(field)
 	add := func() bool {
-		var id waysplice.PeerID
-		if err := id.UnmarshalText([]byte(strings.TrimSpace(field.Text))); err != nil || id == (waysplice.PeerID{}) || id == rec.Info.Member.ID {
-			e.fail(c.T("deny.invalid"))
+		id, ok := remotePeerID(field.Text, rec.Info.Member.ID)
+		if !ok {
+			e.fail(c.T("identity.invalidPeer"))
 			return false
 		}
 		if err := appendID(id); err != nil {
 			e.fail(err.Error())
 			return false
 		}
-		pick.ClearSelected()
 		field.SetText("")
 		return true
 	}

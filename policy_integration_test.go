@@ -347,6 +347,31 @@ func TestTLSAdmissionAndPeerIdentity(t *testing.T) {
 	require.Equal(t, tls.CurveP256, path.TLSGroup)
 }
 
+func TestUpstreamAuthenticatesBeforeGrant(t *testing.T) {
+	for _, transport := range []string{"tcp", "udp"} {
+		t.Run(transport, func(t *testing.T) {
+			f := newFixture(t, transport, transport, transport)
+			leaf, hub, other := f.cfg.Members[0], f.cfg.Members[1], f.cfg.Members[2]
+			f.opts[0].UpstreamPeer = hub.ID
+			f.opts[0].Auth.TrustedEndpoints = []Endpoint{other.Endpoints[0], hub.Endpoints[0]}
+			var disclosed atomic.Bool
+			f.opts[2].Auth.CheckChain = func(_ context.Context, c ChainCheck) (time.Time, error) {
+				if c.Member == leaf.ID && c.Purpose == ClusterGrant {
+					disclosed.Store(true)
+				}
+				return time.Time{}, nil
+			}
+			f.startDiscovery()
+			a := f.nodes[0]
+			_, err := a.ConnectEndpoint(t.Context(), other.Endpoints[0])
+			require.ErrorIs(t, err, ErrPathPolicy)
+			require.NoError(t, a.ConnectPeerID(t.Context(), hub.ID))
+			waitForSession(t, f.nodes[1], a.id)
+			require.False(t, disclosed.Load())
+		})
+	}
+}
+
 func TestAddressPairPolicyAndReassignment(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp")
 

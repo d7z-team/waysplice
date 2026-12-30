@@ -37,17 +37,19 @@ func (r Record) ChangeTo(next Record) Change {
 	}
 
 	a, b := r.Settings(), next.Settings()
-	if !a.Delivery.Multicast && !b.Delivery.Multicast {
-		a.Delivery.Groups, b.Delivery.Groups = nil, nil
-	}
-	if a.Publication.Hide && b.Publication.Hide {
-		a.Publication.Endpoints, b.Publication.Endpoints = service.Endpoints{}, service.Endpoints{}
+	for _, s := range []*service.NodeSettings{&a, &b} {
+		if !s.Delivery.Multicast {
+			s.Delivery.Groups = nil
+		}
+		if s.UpstreamPeer != (waysplice.PeerID{}) || s.Publication.Hide {
+			s.Publication = service.EndpointPolicy{Hide: true}
+		}
+		if next.Profile.Mode == service.ModeVPN {
+			s.Forwarding = service.Forwarding{}
+		}
 	}
 	if !sets.Equal(a.DenyPeers, b.DenyPeers) || !sets.Equal(a.DenyCertificates, b.DenyCertificates) {
 		return Reconnect
-	}
-	if next.Profile.Mode == service.ModeVPN {
-		a.Forwarding, b.Forwarding = service.Forwarding{}, service.Forwarding{}
 	}
 	for _, category := range nodeCategories {
 		if nodeDiffers(category, &a, &b) {
@@ -134,6 +136,7 @@ const (
 	Routes        Category = "network.routes"
 	Paths         Category = "lookup.pathPolicy"
 	Firewall      Category = "network.firewall"
+	Upstream      Category = "paths.upstream"
 	Keepalive     Category = "paths.keepalive"
 	Listen        Category = "paths.listen"
 	Publication   Category = "publish.title"
@@ -147,7 +150,7 @@ const (
 )
 
 var (
-	nodeCategories = []Category{Listen, Keepalive, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS, Forwarding}
+	nodeCategories = []Category{Listen, Upstream, Keepalive, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS, Forwarding}
 	categories     = slices.Concat([]Category{Mode, Forwards, Entrypoints, Routes, Paths, Firewall}, nodeCategories)
 )
 
@@ -164,6 +167,8 @@ func (r Record) categorySettings() service.NodeSettings {
 
 func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 	switch category {
+	case Upstream:
+		return a.UpstreamPeer != b.UpstreamPeer
 	case Keepalive:
 		return !sets.Equal(a.KeepalivePeers, b.KeepalivePeers)
 	case Listen:
@@ -234,6 +239,8 @@ func (r *Record) Restore(category Category) {
 		r.Profile.PathPolicy = nil
 	case Firewall:
 		r.Profile.Firewall = nil
+	case Upstream:
+		r.Profile.Overrides.UpstreamPeer = nil
 	case Keepalive:
 		r.Profile.Overrides.KeepalivePeers = nil
 	case Listen:
@@ -311,6 +318,9 @@ func (r *Record) checkedDeployment() (*service.Profile, error) {
 		if err := r.Profile.Overrides.Forwarding.Validate(); err != nil {
 			return nil, err
 		}
+	}
+	if err := r.ValidateUpstream(); err != nil {
+		return nil, err
 	}
 	p := r.Deployment()
 	data, err := p.ExportYAML()
@@ -399,6 +409,20 @@ func (r Record) ValidateAnnouncements() error {
 	info.AnycastIPs = a.AnycastIPs
 	if err := info.ValidateForwards(r.Profile.Forwards); err != nil {
 		return i18n.Problem{Code: "announce.forward", Value: err.Error()}
+	}
+	return nil
+}
+
+func (r Record) ValidateUpstream() error {
+	upstream := r.Settings().UpstreamPeer
+	if upstream == (waysplice.PeerID{}) {
+		return nil
+	}
+	if upstream == r.Info.Member.ID {
+		return i18n.Problem{Code: "identity.invalidPeer"}
+	}
+	if len(r.Entrypoints()) == 0 {
+		return i18n.Problem{Code: "paths.upstreamRequired"}
 	}
 	return nil
 }

@@ -118,6 +118,7 @@ func (c *config) prepareTransport() error {
 	t.AdvertiseEndpoints = c.Transport.Advertise.List()
 	t.HideEndpoints = c.Transport.HideEndpoints
 	t.ALPN = c.Transport.ALPN
+	c.opts.UpstreamPeer = c.UpstreamPeer
 	c.opts.KeepalivePeers = c.KeepalivePeers
 	c.opts.DialTimeout = c.DialTimeout
 	c.opts.Probe.Interval = c.Probe.Interval
@@ -155,17 +156,9 @@ func (c *config) prepareTransport() error {
 			seen[family] = true
 		}
 	}
-	peers, err := staticEndpoints(c.StaticPeers, c.cluster)
-	if err != nil {
-		return err
-	}
-	for _, ep := range peers {
-		if ep.Network == "udp" && !c.Transport.Listen.SupportsUDP(ep.Address.Addr()) {
-			return fmt.Errorf("static_peers: missing UDP listener for udp://%s", ep.Address)
-		}
-	}
-	c.opts.Auth.TrustedEndpoints = peers
-	return nil
+	var err error
+	c.opts.Auth.TrustedEndpoints, err = c.staticEndpoints(c.cluster, c.identity.ID)
+	return err
 }
 
 func socketNetwork(protocol string, ip netip.Addr) string {

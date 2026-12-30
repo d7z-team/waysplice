@@ -129,6 +129,6 @@ func RestrictTemplate(config []byte, member pki.Identity) ([]byte, []string, err
 		removed = append(removed, rule.Protocol+"://"+rule.Listen+" → "+rule.Target)
 		return true
 	})
-	data, err := c.marshalConfig(&p, credentialSources{})
+	data, err := c.marshalConfig(&p, nil)
 	return data, removed, err
 }

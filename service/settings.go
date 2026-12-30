@@ -38,12 +38,13 @@ type settings struct {
 type nodeFields struct {
 	Trust          DenyList `yaml:",omitempty"`
 	Capacity       `yaml:",inline"`
-	Management     *bool        `yaml:"management,omitempty"`
-	KeepalivePeers []netip.Addr `yaml:"keepalive_peers,omitempty"`
-	StaticPeers    []string     `yaml:"static_peers,omitempty"`
-	Relay          bool         `yaml:"relay,omitempty"`
-	AnycastIPs     []netip.Addr `yaml:"anycast_ips,omitempty"`
-	Broadcast      bool         `yaml:"broadcast,omitempty"`
+	Management     *bool            `yaml:"management,omitempty"`
+	KeepalivePeers []netip.Addr     `yaml:"keepalive_peers,omitempty"`
+	UpstreamPeer   waysplice.PeerID `yaml:"-"`
+	StaticPeers    []string         `yaml:"static_peers,omitempty"`
+	Relay          bool             `yaml:"relay,omitempty"`
+	AnycastIPs     []netip.Addr     `yaml:"anycast_ips,omitempty"`
+	Broadcast      bool             `yaml:"broadcast,omitempty"`
 	Multicast      struct {
 		Enabled bool         `yaml:",omitempty"`
 		Groups  []netip.Addr `yaml:",omitempty"`
@@ -138,7 +139,16 @@ func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 
 // staticEndpoints parses physical entry points in order, coalescing equal addresses.
 // A populated cluster also excludes its reserved mesh addresses.
-func staticEndpoints(entries []string, cluster pki.Cluster) ([]waysplice.Endpoint, error) {
+func (c *nodeFields) staticEndpoints(cluster pki.Cluster, local waysplice.PeerID) ([]waysplice.Endpoint, error) {
+	entries := c.StaticPeers
+	if c.UpstreamPeer != (waysplice.PeerID{}) {
+		if c.UpstreamPeer == local {
+			return nil, errors.New("upstream_peer: cannot be the local member")
+		}
+		if len(entries) == 0 {
+			return nil, errors.New("static_peers: upstream_peer requires at least one endpoint")
+		}
+	}
 	var peers []waysplice.Endpoint
 	seen := make(map[waysplice.Endpoint]bool, len(entries))
 	for i, raw := range entries {
@@ -148,6 +158,9 @@ func staticEndpoints(entries []string, cluster pki.Cluster) ([]waysplice.Endpoin
 		ip := ap.Addr().WithZone("")
 		if err != nil || !ep.Valid() || cluster.Contains(ip) {
 			return nil, fmt.Errorf("static_peers[%d]: expected physical tcp:// or udp:// endpoint", i)
+		}
+		if ep.Network == "udp" && !c.Transport.Listen.SupportsUDP(ip) {
+			return nil, fmt.Errorf("static_peers: missing UDP listener for udp://%s", ep.Address)
 		}
 		if !seen[ep] {
 			seen[ep] = true

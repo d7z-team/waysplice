@@ -1,6 +1,7 @@
 package waysplice
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ type peerAttempt struct {
 
 type endpointAttempt struct {
 	done    chan struct{}
+	retry   bool
 	err     error
 	session *session
 }
@@ -55,7 +57,7 @@ func (n *Node) ConnectPeerID(ctx context.Context, peer PeerID) error {
 // ConnectEndpoint connects to a physical TCP or UDP endpoint and returns the
 // authenticated member on the registered direct path. The peer must be known
 // through topology, TrustedEntrypoints or an authorized introduction, unless ep
-// is explicitly listed in Auth.TrustedEndpoints.
+// is explicitly listed in Auth.TrustedEndpoints. UpstreamPeer always applies.
 // Concurrent callers share the node's bounded dial. Canceling ctx ends the
 // caller's wait. If AllowOutboundEndpoint denies the endpoint, the returned
 // error matches ErrPathPolicy.
@@ -68,7 +70,7 @@ func (n *Node) ConnectEndpoint(ctx context.Context, ep Endpoint) (PeerID, error)
 }
 
 // ConnectPeerEndpoint connects to a physical address with the specified TLS peer pin.
-// Its identity must be approved by topology, TrustedEntrypoints or an authorized introduction.
+// The identity must be approved by UpstreamPeer, topology, TrustedEntrypoints or an authorized introduction.
 func (n *Node) ConnectPeerEndpoint(ctx context.Context, peer PeerID, ep Endpoint) error {
 	if peer == (PeerID{}) {
 		return errors.New("peer identity required")
@@ -350,8 +352,11 @@ func (n *Node) allowOutbound(e Endpoint) bool {
 }
 
 func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOwned bool) (*session, error) {
+	// A physical contact still needs server authentication, even when its
+	// upstream identity lets us share a dial with ConnectPeerID.
+	outgoingOnly := peer == (PeerID{})
+	peer = cmp.Or(peer, n.o.UpstreamPeer)
 	key := endpointDialKey{peer, e}
-	byEndpoint := peer == (PeerID{})
 	for {
 		allowed := ctx.Err() == nil && e.Valid() && n.allowOutbound(e)
 		n.mu.Lock()
@@ -371,11 +376,11 @@ func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOw
 			n.mu.Unlock()
 			return nil, errOutboundEndpointDenied
 		}
-		if !byEndpoint && !n.peerPathModeLocked(peer).allowsDirect() {
+		if !outgoingOnly && !n.peerPathModeLocked(peer).allowsDirect() {
 			n.mu.Unlock()
 			return nil, ErrPathPolicy
 		}
-		if s, _ := n.directEndpointLocked(peer, e, byEndpoint); s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
+		if s, _ := n.directEndpointLocked(peer, e, outgoingOnly); s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
 			n.mu.Unlock()
 			return s, nil
 		}
@@ -401,10 +406,9 @@ func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOw
 			if n.ctx.Err() != nil {
 				return nil, ErrNodeClosed
 			}
-			if byEndpoint || !errors.Is(a.err, context.Canceled) || ctx.Err() != nil {
+			if !a.retry || ctx.Err() != nil {
 				return a.session, a.err
 			}
-			// The originating peer dial won on its other transport. Try again.
 		}
 	}
 }
@@ -415,12 +419,14 @@ func (n *Node) runEndpointDial(ctx context.Context, key endpointDialKey, a *endp
 	if a.err != nil {
 		if err := ctx.Err(); err != nil {
 			a.err = err
+			// The originating peer dial may have won on its other transport.
+			a.retry = err == context.Canceled
 		} else {
 			n.dialFailures.Add(1)
 		}
 	}
 	n.mu.Lock()
-	if peer == (PeerID{}) && a.err != nil && n.ctx.Err() == nil {
+	if a.err != nil && ctx.Err() == nil && (peer == (PeerID{}) || peer == n.o.UpstreamPeer) {
 		n.lastConnectError = fmt.Sprintf("connect %s %s: %v", e.Network, e.Address, a.err)
 	}
 	delete(n.directDials, key)
@@ -431,8 +437,8 @@ func (n *Node) runEndpointDial(ctx context.Context, key endpointDialKey, a *endp
 func (n *Node) dialTransport(ctx context.Context, peer PeerID, e Endpoint) (*session, error) {
 	ctx, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
 	defer cancel()
-	disclose := peer == (PeerID{}) && slices.Contains(n.o.Auth.TrustedEndpoints, e)
 	if e.Network == "udp" {
+		disclose := peer == (PeerID{}) && slices.Contains(n.o.Auth.TrustedEndpoints, e)
 		transport := n.transports[e.Address.Addr().Is6()]
 		if transport == nil {
 			return nil, fmt.Errorf("%w: no UDP socket for address family of %s", ErrPeerUnavailable, e.Address.Addr())

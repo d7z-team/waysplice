@@ -111,6 +111,7 @@ type deploymentCredentials struct {
 	waysplice.LocalCertificates
 	rootCA, clusterCA, grantLeaf *x509.Certificate
 	identity                     pki.Identity
+	cluster                      pki.Cluster
 }
 
 func (c *settings) loadCredentials(profile *Profile, password func() (string, error)) (deploymentCredentials, error) {
@@ -141,7 +142,11 @@ func (set *deploymentCredentials) readMember(p *Profile) error {
 	if err != nil {
 		return fmt.Errorf("pki.grant: %w", err)
 	}
-	set.identity = member
+	cluster, err := pki.ReadClusterCA(set.clusterCA)
+	if err != nil {
+		return fmt.Errorf("pki.grant: %w", err)
+	}
+	set.identity, set.cluster = member, cluster
 	return nil
 }
 

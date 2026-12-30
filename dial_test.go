@@ -482,7 +482,7 @@ func TestConnectEndpointRecoveryAfterUDPBlackout(t *testing.T) {
 }
 
 func TestConnectEndpointSharesDial(t *testing.T) {
-	for _, action := range []string{"complete", "close"} {
+	for _, action := range []string{"complete", "upstream", "close"} {
 		t.Run(action, func(t *testing.T) {
 			f := newFixture(t, "", "tcp")
 			entered, release := make(chan struct{}, 1), make(chan struct{})
@@ -501,10 +501,16 @@ func TestConnectEndpointSharesDial(t *testing.T) {
 					return (&net.Dialer{}).DialContext(ctx, network, address)
 				}
 			}
-			f.opts[0].Auth.TrustedEntrypoints = []PeerID{f.cfg.Members[1].ID}
+			hub := f.cfg.Members[1]
+			if action == "upstream" {
+				f.opts[0].UpstreamPeer = hub.ID
+				f.opts[0].Auth.TrustedEndpoints = hub.Endpoints
+			} else {
+				f.opts[0].Auth.TrustedEntrypoints = []PeerID{hub.ID}
+			}
 			f.startDiscovery()
 			a, b := f.nodes[0], f.nodes[1]
-			ep := f.cfg.Members[1].Endpoints[0]
+			ep := hub.Endpoints[0]
 			waiter, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			canceled, stop := context.WithCancel(t.Context())
@@ -521,8 +527,12 @@ func TestConnectEndpointSharesDial(t *testing.T) {
 				t.Fatal("dial did not start")
 			}
 			result := make(chan error, 8)
-			for range cap(result) {
+			for i := range cap(result) {
 				go func() {
+					if action == "upstream" && i%2 == 0 {
+						result <- a.ConnectPeerID(t.Context(), b.ID())
+						return
+					}
 					id, err := a.ConnectEndpoint(t.Context(), ep)
 					if err == nil && id != b.ID() {
 						err = errors.New("unexpected endpoint identity")

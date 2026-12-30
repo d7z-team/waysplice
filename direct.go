@@ -29,6 +29,12 @@ func (n *Node) endpointsLocked(peer PeerID) []Endpoint {
 }
 
 func (n *Node) contactEndpoints(peer PeerID, learned []Endpoint) []Endpoint {
+	if upstream := n.o.UpstreamPeer; upstream != (PeerID{}) {
+		if peer != upstream {
+			return nil
+		}
+		return slices.Clone(n.o.Auth.TrustedEndpoints)
+	}
 	eps := slices.Concat(n.policy.Load().members[peer].Endpoints, learned)
 	seen := make(map[Endpoint]bool, len(eps))
 	return slices.DeleteFunc(eps, func(ep Endpoint) bool {
@@ -66,6 +72,10 @@ func prioritizeDialCandidates(eps []Endpoint) int {
 func (n *Node) EndpointDialNeeded(peer PeerID, ep Endpoint) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if upstream := n.o.UpstreamPeer; upstream != (PeerID{}) &&
+		(peer != upstream || !n.endpointAllowedLocked(ep.Network, ep.Address, false)) {
+		return false
+	}
 	matched, outgoing := n.directEndpointLocked(peer, ep, true)
 	return matched == nil && outgoing < maxDirectPerFamily
 }

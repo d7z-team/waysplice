@@ -91,10 +91,10 @@ waysplice config export -c node.yml --include-key --out portable.yml
 
 | 命令 | 用途 |
 | --- | --- |
-| `status` | 查看[本机状态](serve.md#读取状态)和实际监听端点。加 `--verbose` 查看签名通告的端点、完整成员 ID、证书序列号、吊销、端口映射和累计计数。 |
+| `status` | 查看[本机状态](serve.md#读取状态)、固定上游和监听端点。`--verbose` 显示完整 PeerID、通告端点、证书、吊销、端口映射和计数。 |
 | `paths [成员主地址]` | 默认列出[参与发送调度的路径](serve.md#核对路由与路径)，`--all` 包含备用路径。指定 IPv4 或 IPv6 主地址可查看该成员的全部路径、[最近切换和排队情况](serve.md#排查卡顿与空闲断线)。 |
 | `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
-| `lookup IP` | 按成员列出已建路径、外层地址族和目标授权，查看主地址归属、VIP 或下游网关的[候选状态与路径成本](serve.md#核对路由与路径)。加 `--verbose` 查看[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
+| `lookup IP` | 按成员核对[候选网关、已建路径和目标授权](serve.md#核对路由与路径)，查看外层地址族和生效策略。`--verbose` 显示[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
 | `traceroute 成员主地址` | 跟踪首选路径的[物理跃点](serve.md#跟踪物理路径与集群中继)，直连时到对端，经中继时到第一中继。 |
 
 `--json` 输出所选范围的完整数据，`--verbose` 只影响文本。`traceroute --json` 每行输出一个路径或跃点事件，错误写入标准错误。[核对路由与路径](serve.md#核对路由与路径) · [本机 HTTP 接口](serve.md#unix-http-api)
