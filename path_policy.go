@@ -146,31 +146,7 @@ func (n *Node) peerPathModesLocked(peer PeerID, addresses pki.Addresses) (config
 	p := n.policy.Load()
 	override := n.peerPathOverrides[peer]
 	if override != Blocked && len(n.pathPolicy.Peers) != 0 && addresses == (pki.Addresses{}) {
-		if member, ok := p.members[peer]; ok {
-			addresses = member.addresses()
-		} else {
-			now := time.Now()
-			if intro := n.introductions.byPeer[peer]; now.Before(intro.authorizedUntil) {
-				addresses = intro.Addresses
-			} else if paths := n.peers[peer]; paths != nil {
-				for _, s := range paths.sessions {
-					if !s.closed.Load() && now.Before(s.until) {
-						addresses = s.remoteIdentity.Addresses
-						break
-					}
-				}
-			}
-			// A confirmed conflict retains the binding after the last session closes.
-			if hold := n.conflicts[peer]; addresses == (pki.Addresses{}) && !hold.confirmedAt.IsZero() && len(hold.claims) > 0 {
-				addresses = hold.claims[0].identity.Addresses
-				for _, claim := range hold.claims {
-					if claim.instance == hold.keep {
-						addresses = claim.identity.Addresses
-						break
-					}
-				}
-			}
-		}
+		addresses = n.peerAddressesLocked(peer)
 	}
 	configured = n.pathPolicy.ModeFor(addresses.IPv4, addresses.IPv6).intersect(override)
 	if configured == Blocked || peer == (PeerID{}) || !n.memberOf(p) {
@@ -264,7 +240,7 @@ func (n *Node) enforcePathPolicy() {
 		if paths.split != nil && !n.canSplitLocked(paths.active, paths.split.secondary) {
 			paths.split = nil
 		}
-		if paths.active != nil && paths.active.lease != nil {
+		if paths.active != nil && !paths.active.healthy() {
 			pair := n.pathCandidatesLocked(paths, false, nil)
 			paths.selectPath(pair.preferred(paths.active), time.Now(), "policy")
 		}
@@ -284,6 +260,7 @@ type deniedEndpoint struct {
 func (n *Node) prunePaths() {
 	n.mu.Lock()
 	now := time.Now()
+	maps.DeleteFunc(n.withdrawnIPv6, func(_ netip.Addr, until time.Time) bool { return !now.Before(until) })
 	maps.DeleteFunc(n.observations, func(_ observer, entry observation) bool {
 		return !now.Before(entry.expires)
 	})

@@ -76,7 +76,7 @@ func TestUplinkResolution(t *testing.T) {
 	}}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	lookup := physicalResolver([]netip.AddrPort{addr})
+	lookup := uplinkLookup(resolverList{addr}.lookup)
 	_, port, err := net.SplitHostPort(target.Addr().String())
 	require.NoError(t, err)
 	conn, err := lookup.dialTCP(ctx, d, "tcp4", net.JoinHostPort("crl.example", port))

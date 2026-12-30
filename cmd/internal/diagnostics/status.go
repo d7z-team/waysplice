@@ -37,6 +37,14 @@ func formatStatus(s localapi.Snapshot, verbose bool) string {
 	for _, listener := range s.Listeners {
 		fmt.Fprintf(&b, "Listen: %s://%s\n", listener.Network, listener.Address)
 	}
+	if verbose {
+		if len(s.Advertised) == 0 {
+			b.WriteString("Advertised: none\n")
+		}
+		for _, ep := range s.Advertised {
+			fmt.Fprintf(&b, "Advertised: %s://%s\n", ep.Network, ep.Address)
+		}
+	}
 	fmt.Fprintf(&b, "Direct neighbors: %d  Direct paths: %d  Relay paths: %d\n", s.DirectNeighbors, s.DirectPaths, s.RelayPaths)
 	fmt.Fprintf(&b, "Transit enabled: %t  Transit circuits: %d  Draining: %t\n", relay.Enabled, relay.TransitCircuits, relay.Draining)
 	fmt.Fprintf(&b, "Traffic: sent=%s received=%s queued=%d\n", byteSize(t.SentBytes), byteSize(t.ReceivedBytes), t.Queued)

@@ -42,6 +42,7 @@ func (c *config) restartFields(next *settings) []string {
 	changed("routes", !slices.Equal(c.Routes.Advertise, next.Routes.Advertise) || len(c.Routes.Accept) != len(next.Routes.Accept) || !sets.Equal(c.Routes.Accept, next.Routes.Accept))
 	changed("forwards", !slices.Equal(c.Forwards, next.Forwards))
 	changed("forwarding", c.Forwarding != next.Forwarding)
+	changed("keepalive_peers", !sets.Equal(c.KeepalivePeers, next.KeepalivePeers))
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
 	changed("probe.failure_threshold", c.Probe.FailureThreshold != next.Probe.FailureThreshold)
 	changed("dial_timeout", c.DialTimeout != next.DialTimeout)

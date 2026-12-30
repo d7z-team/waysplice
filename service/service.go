@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"sync"
 	"syscall"
-	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/internal/ipdevice"
@@ -49,6 +48,11 @@ type Options struct {
 	// transport.socket_mark and transport.interface. On macOS and Windows it
 	// replaces automatic uplink binding and change detection for native TUN.
 	SocketControl func(network, address string, conn syscall.RawConn) error
+	// UplinkIPv6 supplies a public physical source for wildcard IPv6 bindings.
+	// Custom socket policies must provide their own source. A zero address
+	// withdraws the previous one. UplinkChanges requests an early resample.
+	UplinkIPv6    func() netip.Addr
+	UplinkChanges <-chan struct{}
 }
 
 // InterfaceConfig describes the verified addresses, enabled VIPs and effective
@@ -277,6 +281,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		logger.Printf("management socket %s", path)
 		tasks = append(tasks, func() error { return s.serveHTTP(l) })
 	}
+	c.initUplinkMonitor(ctx, node)
 	if err := node.Start(); err != nil {
 		return err
 	}
@@ -301,20 +306,8 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		return err
 	}
 	close(ready)
-	var poll <-chan time.Time
-	if c.checkUplink != nil {
-		timer := time.NewTicker(time.Second)
-		defer timer.Stop()
-		poll = timer.C
-	}
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-		case <-poll:
-			if err := c.checkUplink(); err != nil {
-				s.cancel(err)
-			}
-		}
+	if err := c.monitorUplink(ctx, node); err != nil {
+		s.cancel(err)
 	}
 	if cause := context.Cause(ctx); cause != errClosed {
 		return cause

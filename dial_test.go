@@ -161,7 +161,7 @@ func TestDirectProbeAcrossCertificateRotation(t *testing.T) {
 		a, b := f.nodes[0], f.nodes[1]
 		connectPipe(t, a, b)
 		synctest.Wait()
-		go a.probeDirect(a.ctx, b.id, false)
+		go a.probeDirect(a.ctx, b.id, alternateDirect)
 		synctest.Wait()
 		require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(b.Addresses().IPv4, pki.Scope{})))
 		b.exchangeHello(b.preferredSession(a.id, true))
@@ -169,9 +169,9 @@ func TestDirectProbeAcrossCertificateRotation(t *testing.T) {
 		synctest.Wait()
 
 		require.EqualValues(t, 1, a.ControlStatus().DialFailures)
-		a.probeDirect(a.ctx, b.id, false)
+		a.probeDirect(a.ctx, b.id, alternateDirect)
 		require.EqualValues(t, 2, a.ControlStatus().DialFailures)
-		a.probeDirect(a.ctx, b.id, false)
+		a.probeDirect(a.ctx, b.id, alternateDirect)
 		require.EqualValues(t, 2, a.ControlStatus().DialFailures)
 	})
 }

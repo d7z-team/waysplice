@@ -75,6 +75,21 @@ type RelayHop struct {
 	Endpoint  netip.AddrPort
 }
 
+// UnderlayFamily identifies the direct endpoint family or the first relay leg.
+func (p *PathStatus) UnderlayFamily() string {
+	target := p.Endpoint
+	if p.FirstHop != nil {
+		target = p.FirstHop.Endpoint
+	}
+	if target.Addr().Is6() {
+		return "IPv6"
+	}
+	if target.Addr().Is4() {
+		return "IPv4"
+	}
+	return ""
+}
+
 // Paths returns a snapshot ordered by peer, preferred path first, then transport.
 func (n *Node) Paths() []PathStatus {
 	n.mu.Lock()
@@ -96,19 +111,21 @@ func (n *Node) Paths() []PathStatus {
 		}
 		port.mu.Unlock()
 	}
-	slices.SortFunc(out, func(a, b PathStatus) int {
-		if c := comparePeer(a.Peer, b.Peer); c != 0 {
-			return c
-		}
-		if a.Active != b.Active {
-			if a.Active {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(a.Transport, b.Transport)
-	})
+	slices.SortFunc(out, comparePaths)
 	return out
+}
+
+func comparePaths(a, b PathStatus) int {
+	if c := comparePeer(a.Peer, b.Peer); c != 0 {
+		return c
+	}
+	if a.Active != b.Active {
+		if a.Active {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Or(cmp.Compare(a.Transport, b.Transport), a.Endpoint.Compare(b.Endpoint))
 }
 
 // PathCounts counts registered direct neighbors, direct paths and relayed paths.

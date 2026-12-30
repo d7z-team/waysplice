@@ -69,7 +69,9 @@ func formatLookup(d *localapi.Destination, verbose bool) string {
 		if len(p.Groups) > 0 {
 			fmt.Fprintf(&b, "Peer groups: %s\n", strings.Join(p.Groups, ","))
 		}
-		fmt.Fprintf(&b, "Preferred path: %s %s  RTT: %s\n", p.Transport, pathTarget(p, d.IP, nil), latency(p.RTT))
+		if len(d.Paths) == 0 {
+			fmt.Fprintf(&b, "Preferred path: %s %s  RTT: %s\n", pathTransport(p), pathTarget(p, d.IP, nil), latency(p.RTT))
+		}
 	case d.Owner != nil || d.Gateway != nil:
 		b.WriteString("Preferred path: no established path\n")
 	case d.Kind == "primary":
@@ -82,6 +84,33 @@ func formatLookup(d *localapi.Destination, verbose bool) string {
 		fmt.Fprintf(&b, "Anycast candidates: %d\n", len(d.Candidates))
 	case d.Kind == "broadcast" || d.Kind == "multicast":
 		b.WriteString("Delivery: group, no single path\n")
+	}
+	for i := 0; i < len(d.Paths); {
+		end := i + 1
+		for end < len(d.Paths) && d.Paths[end].Peer == d.Paths[i].Peer {
+			end++
+		}
+		fmt.Fprintf(&b, "Member: %s  Established paths: %d\n", d.Paths[i].Addresses.ForIP(d.IP), end-i)
+		for ; i < end; i++ {
+			row := &d.Paths[i]
+			p := &row.PathStatus
+			use := "eligible"
+			switch {
+			case !row.Eligible:
+				use = "not authorized"
+			case row.Selected:
+				use = "selected"
+			case row.Candidate:
+				use = "candidate"
+			}
+			fmt.Fprintf(&b, "  %s  %s  %s  %s  RTT: %s\n", pathState(p), use, pathTransport(p), pathTarget(p, d.IP, nil), latency(p.RTT))
+			if hop := p.FirstHop; hop != nil {
+				fmt.Fprintf(&b, "    First hop: %s://%s\n", hop.Transport, hop.Endpoint)
+			}
+			if !p.LastSwitch.IsZero() {
+				fmt.Fprintf(&b, "    Last switch: %s (%s)\n", timestamp(p.LastSwitch), p.SwitchReason)
+			}
+		}
 	}
 	for _, o := range d.Observations {
 		if o.RouteState == "" {

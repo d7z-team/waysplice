@@ -89,12 +89,6 @@ func (s *session) recordIPTrafficLocked(now time.Time) {
 }
 
 func (n *Node) scanProbes() {
-	n.mu.Lock()
-	connected := n.sessionCount > 0
-	n.mu.Unlock()
-	if !connected {
-		return
-	}
 	// Listener and advertisement callbacks run outside the node lock.
 	intro := n.localIntroduction(n.policy.Load())
 	n.mu.Lock()
@@ -238,6 +232,9 @@ func (n *Node) runProbe(work scheduledProbe) {
 		return
 	}
 	idle := paths.idle(now)
+	if idle && elapsed >= pathIdleAfter && (s.isKeepalivePeer() || s.isEntrypoint()) {
+		n.probeIPv6Locked(paths, now)
+	}
 	transit := !paths.hasRecentIPTraffic(now) && slices.ContainsFunc(paths.sessions, func(leg *session) bool {
 		return now.Sub(leg.lastCircuitTraffic) < pathIdleAfter
 	})
@@ -258,6 +255,7 @@ type alternateProbe uint8
 const (
 	alternatePaths alternateProbe = iota
 	alternateDirect
+	alternateIPv6
 	reverseUDP
 )
 
@@ -273,7 +271,7 @@ func (n *Node) scheduleAlternateLocked(s *session, now time.Time, probe alternat
 		if probe == alternatePaths {
 			n.probeAlternatePaths(ctx, s.peer)
 		} else {
-			n.probeDirect(ctx, s.peer, probe == reverseUDP)
+			n.probeDirect(ctx, s.peer, probe)
 		}
 		n.mu.Lock()
 		paths.cancelAlternate = nil
@@ -301,13 +299,51 @@ func (s *session) ping(ctx context.Context) (protocol.Pong, error) {
 	return pong, nil
 }
 
+// Both requests use the original deadline. Once a second stream is needed,
+// the result only confirms liveness and cannot advance a quality comparison.
+func probeRound(parent context.Context, timeout time.Duration, recheck bool, ping func(context.Context) (protocol.Pong, error)) (protocol.Pong, time.Duration, bool) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	start := time.Now()
+	var timer *time.Timer
+	var retry chan bool
+	if recheck {
+		retry = make(chan bool, 1)
+		timer = time.AfterFunc(timeout-timeout/4, func() {
+			_, err := ping(ctx)
+			if err == nil {
+				cancel()
+			}
+			retry <- err == nil
+		})
+	}
+	pong, err := ping(ctx)
+	if timer == nil || timer.Stop() {
+		return pong, max(time.Since(start), time.Nanosecond), err == nil
+	}
+	if err == nil {
+		cancel()
+	}
+	recovered := <-retry
+	return protocol.Pong{}, 0, err == nil || recovered
+}
+
 func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	s.refreshBudget()
-	ctx, cancel := context.WithTimeout(s.ctx, timeout)
+	recheck := false
+	if s.q != nil && timeout >= time.Second {
+		n.mu.Lock()
+		paths := n.peers[s.peer]
+		_, conflict := n.conflicts[s.peer]
+		if !conflict && paths != nil && paths.active == s && s.healthy() && s.rtt > 0 && s.rtt+s.jitter <= timeout/8 {
+			recheck = slices.ContainsFunc(paths.sessions, func(b *session) bool {
+				return b != s && b.healthy() && b.sharesBinding(s) && n.usableLocked(b)
+			})
+		}
+		n.mu.Unlock()
+	}
 	at := time.Now()
-	pong, err := s.ping(ctx)
-	cancel()
-	rtt := time.Since(at)
+	pong, rtt, success := probeRound(s.ctx, timeout, recheck, s.ping)
 	var sent, lost uint64
 	if s.q != nil {
 		q := s.q.ConnectionStats()
@@ -321,7 +357,6 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	now := time.Now()
 	wasFailing := s.failures > 0
 	// A pending Ping may have used the last ID. Count this round only once.
-	success := err == nil
 	if s.streamsExhausted.Load() {
 		s.lastProbe = now
 		success = false
@@ -332,13 +367,15 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		n.conflicts[s.peer] = c
 	}
 	paths := n.peers[s.peer]
-	if success {
-		s.recordDeliveryLocked(paths, now, pong)
+	if !success || rtt > 0 {
+		if success {
+			s.recordDeliveryLocked(paths, now, pong)
+		}
+		if len(paths.sessions) > 1 {
+			paths.recordProbe(n.pathCandidatesLocked(paths, false, nil), s, rtt, now)
+		}
+		n.reviewDataPathsLocked(paths, s, now)
 	}
-	if len(paths.sessions) > 1 {
-		paths.recordProbe(n.pathCandidatesLocked(paths, false, nil), s, rtt, now)
-	}
-	n.reviewDataPathsLocked(paths, s, now)
 	degraded := s.ipDegraded()
 	failures := s.failures
 	if failures > 0 {
@@ -358,12 +395,13 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 }
 
 func (s *session) updateProbeStats(now time.Time, rtt time.Duration, sent, lost uint64, success bool) {
-	if sent > s.sent {
-		var loss float64
+	// A liveness-only reply closes the QUIC window without scoring it.
+	s.windowLoss = 0
+	if (!success || rtt > 0) && sent > s.sent {
 		if lost > s.lost {
-			loss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
+			s.windowLoss = min(1.0, float64(lost-s.lost)/float64(sent-s.sent))
 		}
-		s.loss = (s.loss + loss) / 2
+		s.loss = (s.loss + s.windowLoss) / 2
 	}
 	s.sent, s.lost = sent, lost
 	if !success {
@@ -375,6 +413,9 @@ func (s *session) updateProbeStats(now time.Time, rtt time.Duration, sent, lost 
 	}
 	s.failures = 0
 	s.lastProbeSuccess = now
+	if rtt == 0 {
+		return
+	}
 	if s.ipDegraded() && !now.Before(s.traffic.retryAfter) {
 		s.traffic.retryAfter = time.Time{}
 	}
@@ -403,8 +444,8 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 	if paths.cancelRecovery != nil || failed == nil || failed.failures == 0 || failed.failures >= n.o.Probe.FailureThreshold {
 		return
 	}
-	hasIP := paths.hasRecentIPTraffic(now)
-	if !hasIP && now.Sub(failed.lastCircuitTraffic) >= pathIdleAfter {
+	demand := paths.hasRecentIPTraffic(now) || failed.isKeepalivePeer()
+	if !demand && now.Sub(failed.lastCircuitTraffic) >= pathIdleAfter {
 		return
 	}
 	peer := failed.peer
@@ -412,7 +453,7 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 	// The accepting endpoint can open the same route in reverse without
 	// colliding with the original circuit. It gets the first attempt.
 	direct := mode.allowsDirect()
-	relay := hasIP && mode.allowsRelay() && (failed.lease == nil || !failed.outgoing || failed.failures > 1)
+	relay := demand && mode.allowsRelay() && (failed.lease == nil || !failed.outgoing || failed.failures > 1)
 	if !relay && !direct {
 		return
 	}
@@ -420,9 +461,9 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 	if !n.tryTaskLocked(n.alternateProbeSlots, func() {
 		var wg sync.WaitGroup
 		if direct && relay {
-			wg.Go(func() { n.probeDirect(ctx, peer, false) })
+			wg.Go(func() { n.probeDirect(ctx, peer, alternateDirect) })
 		} else if direct {
-			n.probeDirect(ctx, peer, false)
+			n.probeDirect(ctx, peer, alternateDirect)
 		}
 		if relay && failed.lease != nil && !failed.outgoing {
 			// Give the intermediate nodes one round to switch transports.
@@ -451,7 +492,7 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 }
 
 func (n *Node) probeAlternatePaths(ctx context.Context, peer PeerID) {
-	n.probeDirect(ctx, peer, false)
+	n.probeDirect(ctx, peer, alternateDirect)
 	if ctx.Err() != nil {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -55,6 +56,57 @@ type cachedIntroduction struct {
 	candidates []Endpoint // Includes observations omitted from the signed record for size.
 }
 
+var globalIPv6 = netip.MustParsePrefix("2000::/3")
+
+// UpdateUplinkIPv6 supplies the current public physical IPv6 source for
+// wildcard listeners. Pass a zero address to withdraw the previous source.
+// The host is responsible for route selection and address readiness.
+func (n *Node) UpdateUplinkIPv6(ip netip.Addr) {
+	if !globalIPv6.Contains(ip) {
+		ip = netip.Addr{}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.state == closed || n.uplinkIPv6 == ip {
+		return
+	}
+	now := time.Now()
+	if old := n.uplinkIPv6; old.IsValid() {
+		if n.withdrawnIPv6 == nil {
+			n.withdrawnIPv6 = make(map[netip.Addr]time.Time)
+		}
+		n.withdrawnIPv6[old] = now.Add(introductionLifetime)
+		maps.DeleteFunc(n.observations, func(_ observer, o observation) bool { return o.endpoint.Addr() == old })
+	}
+	delete(n.withdrawnIPv6, ip)
+	n.uplinkIPv6 = ip
+	if n.state != running {
+		return
+	}
+	if ip.IsValid() {
+		n.wakeKeepaliveLocked(n.o.KeepalivePeers...)
+		for _, paths := range n.peers {
+			paths.resetDirectProbes()
+			n.probeIPv6Locked(paths, now)
+		}
+	}
+	select {
+	case n.uplinkChanged <- struct{}{}:
+	default:
+	}
+}
+
+// AdvertisedEndpoints returns a copy of the last unexpired signed list.
+// It never invokes transport callbacks or starts discovery.
+func (n *Node) AdvertisedEndpoints() []Endpoint {
+	n.introMu.Lock()
+	defer n.introMu.Unlock()
+	if !time.Now().Before(n.introCache.Expires) {
+		return nil
+	}
+	return slices.Clone(n.introCache.Endpoints)
+}
+
 func (n *Node) mayAdvertise(p *topologyView, c EndpointCandidate) bool {
 	allow := n.o.Transport.AllowAdvertiseEndpoint
 	return p.physicalEndpoint(c.Endpoint) && (allow == nil || allow(c))
@@ -86,14 +138,25 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 	if !includeDynamic || fixed == maxIntroductionEndpoints {
 		return endpoints, fixed, nil
 	}
-	for _, pc := range []net.PacketConn{n.o.Transport.UDP4, n.o.Transport.UDP6} {
-		if pc != nil && len(endpoints) < maxIntroductionEndpoints {
-			add(EndpointCandidate{Endpoint: Endpoint{"udp", addrPort(pc.LocalAddr())}, Source: EndpointFromListener})
+	var wildcard []Endpoint
+	listener := func(network string, addr net.Addr, ipv6 bool) {
+		ep := Endpoint{network, addrPort(addr)}
+		// A wildcard net.UDPAddr can have a nil IP on a host-provided stack.
+		ip := ep.Address.Addr()
+		if ipv6 && ep.Address.Port() != 0 && (ip == netip.IPv6Unspecified() || !ip.IsValid()) {
+			wildcard = append(wildcard, ep)
+		} else if len(endpoints) < maxIntroductionEndpoints {
+			add(EndpointCandidate{Endpoint: ep, Source: EndpointFromListener})
 		}
 	}
-	for _, l := range []net.Listener{n.o.Transport.TCP4, n.o.Transport.TCP6} {
-		if l != nil && len(endpoints) < maxIntroductionEndpoints {
-			add(EndpointCandidate{Endpoint: Endpoint{"tcp", addrPort(l.Addr())}, Source: EndpointFromListener})
+	for family, pc := range []net.PacketConn{n.o.Transport.UDP4, n.o.Transport.UDP6} {
+		if pc != nil {
+			listener("udp", pc.LocalAddr(), family == 1)
+		}
+	}
+	for family, l := range []net.Listener{n.o.Transport.TCP4, n.o.Transport.TCP6} {
+		if l != nil {
+			listener("tcp", l.Addr(), family == 1)
 		}
 	}
 	if len(endpoints) == maxIntroductionEndpoints {
@@ -106,6 +169,7 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 	}
 	var observed []mapping
 	n.mu.Lock()
+	uplink := n.uplinkIPv6
 	now := time.Now()
 	for source, entry := range n.observations {
 		if now.Before(entry.expires) {
@@ -117,6 +181,13 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 		}
 	}
 	n.mu.Unlock()
+	for _, ep := range wildcard {
+		if !uplink.IsValid() || len(endpoints) == maxIntroductionEndpoints {
+			break
+		}
+		ep.Address = netip.AddrPortFrom(uplink, ep.Address.Port())
+		add(EndpointCandidate{Endpoint: ep, Source: EndpointFromUplink})
+	}
 	slices.SortFunc(observed, func(a, b mapping) int {
 		if a.current != b.current {
 			if a.current {

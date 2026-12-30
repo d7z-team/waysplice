@@ -79,6 +79,11 @@ type Node struct {
 	directDials            map[endpointDialKey]*endpointAttempt
 	rendezvousCalls        map[PeerID]*rendezvousCall
 	observations           map[observer]observation
+	uplinkIPv6             netip.Addr
+	withdrawnIPv6          map[netip.Addr]time.Time
+	uplinkChanged          chan struct{}
+	keepalive              map[netip.Addr]*peerRetry
+	keepaliveWake          chan struct{}
 	deniedUDP              map[netip.AddrPort]deniedEndpoint
 	resolutions            map[netip.Addr]*ipResolution
 	queries                map[queryKey]seenQuery
@@ -202,6 +207,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 			byEndpoint: make(map[Endpoint]map[PeerID]time.Time),
 		},
 		observations:           make(map[observer]observation),
+		uplinkChanged:          make(chan struct{}, 1),
 		resolutions:            make(map[netip.Addr]*ipResolution),
 		queries:                make(map[queryKey]seenQuery),
 		handshakeSlots:         make(chan struct{}, o.MaxInboundHandshakes),
@@ -210,6 +216,13 @@ func New(parent context.Context, o Options) (*Node, error) {
 		alternateProbeSlots:    make(chan struct{}, 8),
 		neighborDialSlots:      make(chan struct{}, 4),
 		sharedAddressDialSlots: make(chan struct{}, 8),
+	}
+	if len(o.KeepalivePeers) > 0 {
+		n.keepalive = make(map[netip.Addr]*peerRetry, len(o.KeepalivePeers))
+		n.keepaliveWake = make(chan struct{}, 1)
+		for _, ip := range o.KeepalivePeers {
+			n.keepalive[ip] = &peerRetry{}
+		}
 	}
 	for n.instance == (InstanceID{}) {
 		rand.Read(n.instance[:])

@@ -78,6 +78,8 @@ return service.Check(ctx, "", opts)
 
 用 `SocketControl` 让外层连接、物理路径跟踪和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 时使用传入的拨号器保留这些策略。
 
+使用 `SocketControl` 时，由宿主通过 `service.Options.UplinkIPv6` 提供物理公网 IPv6。服务在通配监听启动时和运行期间定期采样，可用 `UplinkChanges` 通知服务提前刷新。地址失效时返回 `netip.Addr{}`。
+
 ## 从节点 API 接入
 
 `Options.Auth` 指定普通根、固定集群 CA、节点证书和同钥授权链。`Options.Topology` 指定本机及获准成员，`Network` 默认取自集群 CA，显式填写时须一致。[加载证书](#热加载与宿主授权) · [创建节点](../examples/demo/nodes.go)
@@ -122,7 +124,9 @@ opts.Firewall = cfg
 
 ### 只通告指定物理端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。[预检](pki.md#签发端预检与交付)通过后，节点按剩余名额和帧容量依次补充具体监听地址、物理出口和[邻居观测到的 UDP 端点](serve.md#排查-nat-直连)。
+
+宿主为 IPv6 通配监听调用 `node.UpdateUplinkIPv6(ip)`，传入当前可用的物理公网 IPv6，撤回时传 `netip.Addr{}`。`EndpointFromUplink` 同样受通告过滤和隐藏设置约束。用 `node.AdvertisedEndpoints()` 查看最近有效的签名通告。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -177,7 +181,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。`ConnectPeer` 和 `ConnectPeerID` 等到本机有获准路径即可返回，任一端均可发起连接。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
 
-向成员主地址发包也会触发建链。维护物理入口时，将该端点上次认证返回的 ID 传给 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
+用 `Options.KeepalivePeers` 指定要持续维护的远端主地址。常连成员与拓扑邻居共用拨号名额，见[中继示例](../examples/relay/main.go)。向成员主地址发包也会触发建链。维护物理入口时，将该端点上次认证返回的 ID 传给 `EndpointDialNeeded(peer, ep)` 判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
 ### 按地址发现成员和下游网关
 
@@ -210,7 +214,6 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
 - `PathPolicy.ModeFor(ipv4, ipv6)` 合并同一成员的双栈规则。在线查询用 `PeerPathPolicy` 查看叠加公钥限制后的配置策略和拓扑允许的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
-- `PreferredPath(peerID)` 读取当前首选路径，`Paths()` 返回所有已建路径。`Active` 标记首选，`Sending` 覆盖首选和[分担路径](serve.md#双路径发送)。直连看 `Endpoint`，中继首段看 [`FirstHop`](../examples/relay/main.go)。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
 
 ### 拨号、探活与容量参数
 
@@ -278,4 +281,6 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 1. 先查 [`ControlStatus()`](../status.go)。`Started` 表示收发已启动，`Ready` 表示本机授权有效，启动前也可能为真。实际授权期限看 `AuthorizedUntil`。
 2. 建链失败时，入站检查 `ListenerErrors` 和 `RejectedInboundHandshakes`，出站结合拨号错误、`LastError` 和 `DialFailures` 排查。
-3. 已建链时，用 `Paths()` 核对[首选路径](#选择直连或中继)，用 `DefaultRoutes()` 检查默认网关是否可用。对比两次 `PortStats()` 定位[排队与丢包](#ip-收发与网关)。
+3. 用 `InspectDestination(ip)` 在同一份本机快照中核对地址归属、网关和[各成员已有路径的授权](serve.md#核对路由与路径)。默认网关另查 `DefaultRoutes()`。
+4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 对照全部路径。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
+5. 对比两次 `PortStats()` 定位排队与丢包。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。

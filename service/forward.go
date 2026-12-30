@@ -112,7 +112,7 @@ func (listeners forwardListeners) reserve(b forwardBinding) bool {
 func (info *ProfileInfo) ValidateForwards(rules []ForwardRule) error {
 	local := info.Member.Addresses
 	if info.TemplateCluster != nil {
-		local = templateAddresses(*info.TemplateCluster, rules, info.Imports, info.PathPolicy)
+		local = templateAddresses(*info.TemplateCluster, rules, info.Imports, info.PathPolicy, info.Settings(NodeOverrides{}).KeepalivePeers)
 	}
 	_, err := parseForwardBindings(rules, local, info.AnycastIPs)
 	return err

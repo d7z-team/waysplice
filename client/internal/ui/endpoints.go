@@ -51,6 +51,7 @@ func (c *client) pathActions(rec profile.Record) *fyne.Container {
 	}
 	list := container.NewVBox()
 	newRowButton(c.T("identity.peers"), theme.LoginIcon(), func() { c.editEntrypoints(rec) }).addSummaryTo(list, cmp.Or(strings.Join(rec.Entrypoints(), "\n"), c.T("label.none")))
+	newRowButton(c.T("paths.keepalive"), theme.HistoryIcon(), func() { c.editKeepalive(rec) }).addSummaryTo(list, cmp.Or(addressLines(settings.KeepalivePeers), c.T("label.none")))
 	newRowButton(c.T("paths.listen"), theme.StorageIcon(), func() { c.editEndpoints(rec, profile.Listen) }).addSummaryTo(list, c.listenerText(settings.Listen))
 	newRowButton(c.T("publish.title"), theme.UploadIcon(), func() { c.editEndpoints(rec, profile.Publication) }).addSummaryTo(list, published)
 	newRowButton(c.T("lookup.pathPolicy"), theme.GridIcon(), func() { c.pathPolicy(rec) }).addSummaryTo(list, c.translateLabel(rec.Paths().Default.String()))
@@ -93,6 +94,59 @@ func (c *client) editEntrypoints(rec profile.Record) {
 		}))
 		if draft.Profile.Entrypoints != nil {
 			body.Add(e.restoreButton(&draft, profile.Entrypoints, render))
+		}
+		changed()
+	}
+	render()
+}
+
+func (e *page) editPeerAddress(rec profile.Record, old netip.Addr, taken func(netip.Addr) bool, apply func(netip.Addr), fields ...fyne.CanvasObject) {
+	c := e.c
+	ip := newFormEntry()
+	ip.SetPlaceHolder(c.T("lookup.placeholder"))
+	if old.IsValid() {
+		ip.SetText(old.String())
+	}
+	body := container.NewVBox(c.peerChoices(rec.ID, ip, false), ip)
+	for _, field := range fields {
+		body.Add(field)
+	}
+	child := c.edit(e.title.Text, body)
+	child.watch(append([]fyne.CanvasObject{ip}, fields...)...)
+	child.submit.OnTapped = func() {
+		addr, ok := parseIP(ip.Text)
+		switch {
+		case !ok || rec.Info.TemplateCluster != nil && !rec.Info.TemplateCluster.ValidPrimary(addr):
+			child.fail(c.T("lookup.invalid"))
+		case addr == rec.Info.Member.IPv4 || addr == rec.Info.Member.IPv6:
+			child.fail(c.T("lookup.local"))
+		case addr != old && taken(addr):
+			child.fail(c.T("error.duplicate"))
+		default:
+			c.popPages(e)
+			apply(addr)
+		}
+	}
+}
+
+func (c *client) editKeepalive(rec profile.Record) {
+	draft := rec
+	body := container.NewVBox()
+	e := c.edit(c.T("paths.keepalive"), body)
+	changed := e.bindDraft(rec, &draft)
+	edit := func(old netip.Addr, apply func(netip.Addr)) {
+		peers := draft.Settings().KeepalivePeers
+		e.editPeerAddress(rec, old, func(ip netip.Addr) bool { return slices.Contains(peers, ip) }, apply)
+	}
+	var render func()
+	render = func() {
+		body.RemoveAll()
+		body.Add(editList(e, "action.add", draft.Settings().KeepalivePeers, func(ip netip.Addr) fyne.CanvasObject { return monoText(ip.String()) }, edit, func(peers []netip.Addr) {
+			draft.Profile.Overrides.KeepalivePeers = &peers
+			render()
+		}))
+		if draft.Profile.Overrides.KeepalivePeers != nil {
+			body.Add(e.restoreButton(&draft, profile.Keepalive, render))
 		}
 		changed()
 	}

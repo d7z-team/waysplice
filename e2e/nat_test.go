@@ -464,23 +464,32 @@ func TestNATReverseDialAfterRelay(t *testing.T) {
 	roundTrip(t, c, d)
 }
 
-func TestDualStackDialWithSilentIPv4(t *testing.T) {
-	for _, network := range []string{"udp", "tcp", "both"} {
-		t.Run(network, func(t *testing.T) {
+func TestDualStackDialFallback(t *testing.T) {
+	for _, tc := range []struct {
+		network, want string
+		blockUDP      bool
+	}{
+		{"udp", "udp", false}, {"tcp", "tcp", false}, {"both", "udp", false}, {"both", "tcp", true},
+	} {
+		t.Run(tc.network+"-to-"+tc.want, func(t *testing.T) {
+			network := tc.network
 			l := newLab(t)
 			a := l.host("wan", "192.0.2.1", "", network, true)
 			b := l.host("wan", "192.0.2.2", "", network, true)
 			l.addUnderlay(a, "wan6", "2001:db8::1", "", network, true)
 			l.addUnderlay(b, "wan6", "2001:db8::2", "", network, true)
 			a.options.DialTimeout = waysplice.DefaultDialTimeout
-			l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.segment == "wan"} })
+			l.net.disturb(func(d datagram) disturbance {
+				return disturbance{drop: d.segment == "wan6" || tc.blockUDP && d.protocol == 17}
+			})
 			l.start()
 			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 			defer cancel()
 			require.NoError(t, a.node.ConnectPeer(ctx, b.ip))
 			path, ok := a.node.PreferredPath(b.node.ID())
 			require.True(t, ok)
-			require.Equal(t, netip.MustParseAddrPort("[2001:db8::2]:4242"), path.Endpoint)
+			require.Equal(t, tc.want, path.Transport)
+			require.Equal(t, netip.MustParseAddrPort("192.0.2.2:4242"), path.Endpoint)
 		})
 	}
 }

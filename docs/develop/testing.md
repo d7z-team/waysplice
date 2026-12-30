@@ -1,20 +1,20 @@
 # 构建、测试与故障重放
 
-从仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 `make chaos` 中的单个故障时，将 `7` 换为日志中的种子。[共享端口用例](../../e2e)在 `-extended` 后加 `-portshare`。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。要重放 `make chaos` 的端到端故障，把 `7` 换成日志中的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 ```
 
-按需单独验证中继容量、规模和 IP 收发性能。`tcp-burst32` 按 32 个包计时，其余按单包计时。
+[端到端测试](../../e2e)用 `-extended` 开启扩展场景，共享端口场景另加 `-portshare`。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
+
+中继容量、规模与 IP 收发性能可单独验证。
 
 ```sh
 go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity
 go test -count=1 -run '^TestRelayScale$' . -args -relay-scale
 go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
 ```
-
-[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)在 GitHub Actions 手动触发。
 
 ## 协议代码生成
 

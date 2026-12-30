@@ -347,8 +347,21 @@ func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
 		path, ok = a.PreferredPath(b.id)
 		require.True(t, ok)
 		require.Equal(t, time.Now(), path.LastProbeSuccess)
-		require.True(t, a.pingSession(direct, a.o.DialTimeout))
+		circuit := a.preferredSession(b.id, false)
+		for range pathDecisionRounds - 1 {
+			require.True(t, a.pingSession(direct, a.o.DialTimeout))
+			require.True(t, a.pingSession(circuit, a.o.DialTimeout))
+		}
+		require.False(t, a.pingSession(direct, 0))
+		synctest.Wait()
+		require.Zero(t, a.peers[b.id].comparison.switchRounds)
+		for range pathDecisionRounds {
+			require.Same(t, circuit, a.preferredSession(b.id, false))
+			require.True(t, a.pingSession(direct, a.o.DialTimeout))
+			require.True(t, a.pingSession(circuit, a.o.DialTimeout))
+		}
 		require.Same(t, direct, a.preferredSession(b.id, false))
+		require.Equal(t, "direct preference", a.peers[b.id].switchReason)
 	})
 }
 
@@ -637,12 +650,17 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 		connectPipe(t, a, b)
 		synctest.Wait()
 		direct := a.preferredSession(b.id, true)
-		require.Same(t, direct, a.preferredSession(b.id, false))
 		out := a.peers[b.id].sessions[0]
+		require.Same(t, out, a.preferredSession(b.id, false))
 		out.lastIPTraffic = time.Now().Add(-relayIdleTimeout)
 		a.prunePaths()
 		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
-		require.True(t, a.pingSession(direct, time.Second))
+		for range pathDecisionRounds {
+			require.NoError(t, a.SetPeerPathPolicy(b.id, PreferDirect))
+			require.Same(t, out, a.preferredSession(b.id, false))
+			require.True(t, a.pingSession(out, time.Second))
+			require.True(t, a.pingSession(direct, time.Second))
+		}
 		a.prunePaths()
 		synctest.Wait()
 		require.Zero(t, left.RelayStatus().TransitCircuits)
@@ -718,4 +736,46 @@ func TestChaosLastPathClosesDuringRecovery(t *testing.T) {
 		require.Empty(t, a.alternateProbeSlots)
 		require.Empty(t, a.attempts)
 	})
+}
+
+func TestIPv6PreferenceNeedsComparableSamples(t *testing.T) {
+	for _, kind := range []string{"tcp", "udp"} {
+		v4 := &session{kind: kind, rtt: 14 * time.Millisecond, endpoint: netip.MustParseAddrPort("192.0.2.3:4242")}
+		v6 := &session{kind: kind, rtt: 15 * time.Millisecond, endpoint: netip.MustParseAddrPort("[2001:db8::3]:4242")}
+		backup := &session{kind: kind, rtt: 13 * time.Millisecond, endpoint: netip.MustParseAddrPort("192.0.2.4:4242")}
+		require.True(t, v6.outranks(backup, v4, nil))
+		require.False(t, backup.outranks(v6, v4, nil))
+		paths := peerPaths{active: v4}
+		now := time.Now()
+		round := func(rtt time.Duration) {
+			now = now.Add(2 * time.Second)
+			pair := pathPair{direct: v6}
+			paths.recordProbe(pair, v4, v4.rtt, now)
+			paths.recordProbe(pair, v6, rtt, now)
+		}
+		for range 2 {
+			round(v6.rtt)
+		}
+		round(40 * time.Millisecond)
+		v6.firewallPeer.Binding[0]++
+		for range 3 {
+			round(v6.rtt)
+		}
+		v6.firewallPeer.Binding[0]--
+		v6.rtt = 70 * time.Millisecond
+		for range 3 {
+			round(14 * time.Millisecond)
+		}
+		v6.rtt = 15 * time.Millisecond
+		for range pathDecisionRounds {
+			require.Same(t, v4, paths.active)
+			round(v6.rtt)
+		}
+		require.Same(t, v6, paths.active)
+		require.Equal(t, "ipv6 preference", paths.switchReason)
+		v6.failures++
+		paths.recordProbe(pathPair{direct: v4}, v6, 0, now)
+		require.Same(t, v4, paths.active)
+		require.Equal(t, "failover", paths.switchReason)
+	}
 }

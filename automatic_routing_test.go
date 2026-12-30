@@ -52,6 +52,21 @@ func TestAutomaticGatewayQuality(t *testing.T) {
 		synctest.Wait()
 		vip := f.cfg.Members[1].AnycastIPs[1]
 		require.ElementsMatch(t, []PeerID{b.id, c.id, d.id}, a.AnycastMembers(vip))
+		for _, dst := range []netip.Addr{vip, netip.MustParseAddr("192.0.2.1")} {
+			status := a.InspectDestination(dst)
+			rule, gateway := a.DownstreamGateway(dst)
+			require.Equal(t, rule, status.Route)
+			require.Equal(t, gateway, status.Gateway)
+			require.Len(t, status.Paths, 3)
+			for _, row := range status.Paths {
+				require.True(t, row.Eligible)
+				require.True(t, row.Candidate)
+				require.False(t, row.Selected)
+				if row.Peer == d.id {
+					require.NotNil(t, row.FirstHop)
+				}
+			}
+		}
 		left, right, relay := a.preferredSession(b.id, false), a.preferredSession(c.id, false), a.preferredSession(d.id, false)
 		require.Equal(t, "relay", relay.kind)
 		pick := func(port uint32) PeerID {
@@ -178,8 +193,11 @@ func TestGatewaySessionGrants(t *testing.T) {
 		require.Equal(t, c.id, next())
 
 		dst := site.Prefix.Addr().Next()
-		_, gateway := a.DownstreamGateway(dst)
-		require.Equal(t, b.id, gateway)
+		status := a.InspectDestination(dst)
+		require.Equal(t, b.id, status.Gateway)
+		require.Len(t, status.Paths, 1)
+		require.Equal(t, b.id, status.Paths[0].Peer)
+		require.True(t, status.Paths[0].Selected)
 		routes := left.remoteIdentity.RoutedPrefixes
 		left.remoteIdentity.RoutedPrefixes = nil
 		def := f.cfg.AcceptRoutes[0].Prefix
@@ -189,6 +207,11 @@ func TestGatewaySessionGrants(t *testing.T) {
 		rule, gateway := a.DownstreamGateway(dst)
 		require.Equal(t, site, rule)
 		require.Zero(t, gateway)
+		status = a.InspectDestination(dst)
+		require.Zero(t, status.Gateway)
+		require.Len(t, status.Paths, 1)
+		require.False(t, status.Paths[0].Eligible)
+		require.False(t, status.Paths[0].Selected)
 		left.remoteIdentity.RoutedPrefixes = routes
 		require.NoError(t, a.ApplyPathPolicy(PathPolicy{Peers: map[netip.Addr]PathMode{
 			b.Addresses().IPv4: DirectOnly, b.Addresses().IPv6: RelayOnly,

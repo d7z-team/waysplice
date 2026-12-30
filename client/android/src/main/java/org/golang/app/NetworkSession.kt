@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
@@ -16,8 +17,10 @@ import android.net.VpnService
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.system.OsConstants
 import net.d7z.waysplice.R
 import java.lang.ref.WeakReference
+import java.net.Inet6Address
 import java.util.Locale
 
 class ForwardService : Service() {
@@ -71,6 +74,10 @@ internal class NetworkSession(private val service: Service) {
             update()
         }
 
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            if (network == uplink && session != 0) WayspliceActivity.event(session, 3)
+        }
+
         override fun onLost(network: Network) {
             networks.remove(network)
             update()
@@ -114,6 +121,18 @@ internal class NetworkSession(private val service: Service) {
             stop(id)
         }
         return Service.START_NOT_STICKY
+    }
+
+    fun uplinkIPv6(): String? {
+        val network = uplink ?: return null
+        if (manager.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) return null
+        val link = manager.getLinkProperties(network) ?: return null
+        if (link.routes.none { it.isDefaultRoute && it.destination.address is Inet6Address }) return null
+        val unavailable = OsConstants.IFA_F_TENTATIVE or OsConstants.IFA_F_DADFAILED or OsConstants.IFA_F_DEPRECATED
+        return link.linkAddresses.asSequence().filter {
+            it.address is Inet6Address && (it.address.address[0].toInt() and 0xe0) == 0x20 &&
+                (it.flags and unavailable) == 0
+        }.minByOrNull { it.flags and OsConstants.IFA_F_TEMPORARY }?.address?.hostAddress
     }
 
     fun refreshNotification() {

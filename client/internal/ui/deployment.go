@@ -219,6 +219,7 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 		certs = append(certs, c.deniedCertificateText(pem))
 	}
 	return []settingDetail{
+		{"paths.keepalive", addressLines(s.KeepalivePeers), "label.none"},
 		{"paths.listen", c.listenerText(s.Listen), "label.auto"},
 		{"publish.title", publication, "label.auto"},
 		{"relay.title", relay, "label.off"},

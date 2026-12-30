@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
+	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
 
@@ -353,7 +354,7 @@ func TestDegradedInboundTCPRedialsListener(t *testing.T) {
 	require.True(t, b.recoverIPWrite(inbound))
 	require.Eventually(t, func() bool {
 		path, ok := b.PreferredPath(a.id)
-		return ok && path.Endpoint == f.cfg.Members[0].Endpoints[0].Address && path.SwitchReason == "failover"
+		return ok && path.Endpoint == f.cfg.Members[0].Endpoints[0].Address && path.SwitchReason == "write failure"
 	}, 2*time.Second, time.Millisecond)
 }
 
@@ -884,4 +885,51 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 	require.False(t, n.usable(s))
 	require.NotNil(t, n.preferredSession(other.ID(), true))
 	require.Len(t, n.Paths(), 2)
+}
+
+func TestProbeRecheckSharesOneDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			name          string
+			first, second time.Duration
+			attempts      int32
+			elapsed       time.Duration
+			success       bool
+		}{
+			{"fast", 10, 0, 1, 10, true},
+			{"retry wins", 1500, 10, 2, 760, true},
+			{"original wins", 850, 400, 2, 850, true},
+			{"both lost", 1100, 1100, 2, 1000, false},
+		} {
+			var calls atomic.Int32
+			ping := func(ctx context.Context) (protocol.Pong, error) {
+				delay := tc.first
+				if calls.Add(1) == 2 {
+					delay = tc.second
+				}
+				select {
+				case <-time.After(delay * time.Millisecond):
+					return protocol.Pong{}, nil
+				case <-ctx.Done():
+					return protocol.Pong{}, ctx.Err()
+				}
+			}
+			start := time.Now()
+			_, rtt, success := probeRound(t.Context(), time.Second, true, ping)
+			require.Equal(t, tc.elapsed*time.Millisecond, time.Since(start), tc.name)
+			require.Equal(t, tc.attempts, calls.Load(), tc.name)
+			require.Equal(t, tc.success, success, tc.name)
+			s := session{rtt: 10 * time.Millisecond}
+			s.updateProbeStats(time.Now(), rtt, 100, 40, success)
+			require.Equal(t, 10*time.Millisecond, s.rtt)
+			require.Zero(t, s.jitter)
+			require.Equal(t, !tc.success, s.failures == 1)
+			if tc.attempts > 1 && tc.success {
+				require.Zero(t, s.loss)
+				s.updateProbeStats(time.Now(), 10*time.Millisecond, 200, 40, true)
+				require.Zero(t, s.windowLoss)
+				require.Zero(t, s.loss)
+			}
+		}
+	})
 }

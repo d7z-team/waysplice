@@ -225,28 +225,15 @@ func (c *client) pathPolicy(rec profile.Record) {
 		modes[mode] = c.translateLabel(mode.String())
 	}
 	edit := func(rule pathRule, apply func(pathRule)) {
-		ip := newFormEntry()
-		ip.SetPlaceHolder(c.T("lookup.placeholder"))
-		if rule.ip.IsValid() {
-			ip.SetText(rule.ip.String())
-		}
 		mode := widget.NewSelect(modes, nil)
 		mode.SetSelectedIndex(int(rule.mode))
-		child := c.edit(c.T("lookup.pathPolicy"), container.NewVBox(c.peerChoices(rec.ID, ip, false), ip, mode, bodyText(c.T("paths.both"))))
-		child.watch(ip, mode)
-		child.submit.OnTapped = func() {
-			addr, ok := parseIP(ip.Text)
-			if !ok {
-				child.fail(c.T("lookup.invalid"))
-				return
-			}
-			if _, exists := draft.Paths().Peers[addr]; exists && addr != rule.ip {
-				child.fail(c.T("error.duplicate"))
-				return
-			}
-			c.popPages(e)
-			apply(pathRule{addr, waysplice.PathMode(mode.SelectedIndex())})
-		}
+		peers := draft.Paths().Peers
+		e.editPeerAddress(rec, rule.ip, func(ip netip.Addr) bool {
+			_, exists := peers[ip]
+			return exists
+		}, func(ip netip.Addr) {
+			apply(pathRule{ip, waysplice.PathMode(mode.SelectedIndex())})
+		}, mode, bodyText(c.T("paths.both")))
 	}
 	var render func()
 	render = func() {

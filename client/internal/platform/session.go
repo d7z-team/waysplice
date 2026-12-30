@@ -137,7 +137,7 @@ func (s session) poll(ctx context.Context, exchange func(Request) (Result, error
 
 // In-process sessions pass immutable requests and snapshots directly. The host
 // keeps watching for link changes while the UI is between polls.
-func (s session) runLocal(parent context.Context, changes <-chan struct{}) (result error) {
+func (s session) runLocal(parent context.Context, opts service.Options, changes <-chan struct{}) (result error) {
 	ctx, cancel := context.WithCancel(parent)
 	requests := make(chan Request)
 	results := make(chan Result)
@@ -145,7 +145,7 @@ func (s session) runLocal(parent context.Context, changes <-chan struct{}) (resu
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h := host{mode: s.initial.Profile.Mode, changes: changes}
+		h := host{mode: s.initial.Profile.Mode, options: opts, changes: changes}
 		hostErr = h.serve(ctx, requests, func(r Result) error {
 			results <- r
 			return nil

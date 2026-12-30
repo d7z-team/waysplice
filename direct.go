@@ -40,33 +40,24 @@ func (n *Node) contactEndpoints(peer PeerID, learned []Endpoint) []Endpoint {
 	})
 }
 
-// Prefer UDP, then a different transport and address family. Preserve the
-// relative order of the remaining candidates.
-func prioritizeDialCandidates(eps []Endpoint) {
-	if len(eps) < 2 {
-		return
-	}
-	if first := slices.IndexFunc(eps, func(ep Endpoint) bool { return ep.Network == "udp" }); first > 0 {
-		ep := eps[first]
-		copy(eps[1:], eps[:first])
-		eps[0] = ep
-	}
-	backup, best := 1, 0
-	for i, ep := range eps[1:] {
-		score := 0
-		if ep.Network != eps[0].Network {
-			score += 2
-		}
-		if ep.Address.Addr().Is6() != eps[0].Address.Addr().Is6() {
-			score++
-		}
-		if score > best {
-			backup, best = i+1, score
+// Put one candidate of each available transport and family first and return
+// their count. Additional mappings share the same staggered dial budget.
+func prioritizeDialCandidates(eps []Endpoint) int {
+	placed := 0
+	for _, network := range []string{"udp", "tcp"} {
+		for _, ipv6 := range []bool{true, false} {
+			for i := placed; i < len(eps); i++ {
+				ep := eps[i]
+				if ep.Network == network && ep.Address.Addr().Is6() == ipv6 {
+					copy(eps[placed+1:], eps[placed:i])
+					eps[placed] = ep
+					placed++
+					break
+				}
+			}
 		}
 	}
-	ep := eps[backup]
-	copy(eps[2:], eps[1:backup])
-	eps[1] = ep
+	return placed
 }
 
 // EndpointDialNeeded reports whether to redial a configured physical contact.
@@ -144,7 +135,23 @@ func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) [
 	return candidates
 }
 
-func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
+// A fresh source or new remote endpoint can make a previously idle family reachable.
+func (n *Node) probeIPv6Locked(paths *peerPaths, now time.Time) {
+	s := paths.active
+	if s == nil || !n.usableLocked(s) || !n.peerPathModeLocked(s.peer).allowsDirect() {
+		return
+	}
+	// An existing IPv6 path can still belong to a previous prefix.
+	for _, ep := range n.probeCandidatesLocked(s.peer, n.endpointsLocked(s.peer), false) {
+		if ep.Address.Addr().Is6() {
+			n.scheduleAlternateLocked(s, now, alternateIPv6)
+			return
+		}
+	}
+}
+
+func (n *Node) probeDirect(ctx context.Context, peer PeerID, probe alternateProbe) {
+	reverse := probe == reverseUDP
 	n.mu.Lock()
 	paths := n.peers[peer]
 	now := time.Now()
@@ -165,6 +172,10 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 	known := now.Before(n.introductions.byPeer[peer].authorizedUntil)
 	eps := n.endpointsLocked(peer)
 	candidates := n.probeCandidatesLocked(peer, eps, failed)
+	if probe == alternateIPv6 {
+		candidates = slices.DeleteFunc(candidates, func(ep Endpoint) bool { return !ep.Address.Addr().Is6() })
+	}
+	prioritizeDialCandidates(candidates)
 	start, revision := paths.nextEndpoint, paths.directProbeRevision
 	// During UDP loss, try an advertised TCP listener before another UDP mapping.
 	if !reverse && direct != nil && direct.q != nil && direct.ipDegraded() {
@@ -194,7 +205,7 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 		if err == nil || errors.Is(err, ErrPathPolicy) || ctx.Err() != nil {
 			return
 		}
-		if !reverse && ep.Network == "udp" && n.retryUDPAfterRendezvous(ctx, peer, ep, eps) {
+		if !reverse && ep.Network == "udp" && n.retryUDPAfterRendezvous(ctx, peer, ep, eps, probe) {
 			return
 		}
 		n.mu.Lock()
@@ -207,13 +218,13 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 		n.mu.Unlock()
 		return
 	}
-	if reverse {
+	if reverse || probe == alternateIPv6 {
 		return
 	}
 	if recovering && failed {
 		ep := Endpoint{direct.kind, direct.contactEndpoint()}
 		if direct.q != nil {
-			n.retryUDPAfterRendezvous(ctx, peer, ep, eps)
+			n.retryUDPAfterRendezvous(ctx, peer, ep, eps, probe)
 		} else if direct.outgoing {
 			_, _ = n.dialEndpoint(ctx, peer, ep, false)
 		}
@@ -224,7 +235,7 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, reverse bool) {
 
 // Prefer a newly learned NAT mapping. The failed endpoint may also work once
 // both peers have opened their UDP filters.
-func (n *Node) retryUDPAfterRendezvous(ctx context.Context, peer PeerID, failed Endpoint, previous []Endpoint) bool {
+func (n *Node) retryUDPAfterRendezvous(ctx context.Context, peer PeerID, failed Endpoint, previous []Endpoint, probe alternateProbe) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -236,7 +247,7 @@ func (n *Node) retryUDPAfterRendezvous(ctx context.Context, peer PeerID, failed 
 	}
 	n.mu.Unlock()
 	for _, ep := range round.endpoints {
-		if n.outboundUDP(ep) == nil {
+		if n.outboundUDP(ep) == nil || probe == alternateIPv6 && !ep.Address.Addr().Is6() {
 			continue
 		}
 		if !slices.Contains(previous, ep) {

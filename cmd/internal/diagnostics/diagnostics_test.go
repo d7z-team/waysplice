@@ -73,3 +73,21 @@ func TestPathSelection(t *testing.T) {
 	require.Contains(t, details, "Last successful probe: 1970-01-01T00:00:02Z")
 	require.Contains(t, formatPaths(paths, member[1:], target.Addresses.IPv6), "No preferred path.")
 }
+
+func TestDestinationPathsAndAdvertisement(t *testing.T) {
+	ep := waysplice.Endpoint{Network: "udp", Address: netip.MustParseAddrPort("[2001:db8::3]:12345")}
+	st := localapi.Snapshot{Advertised: []waysplice.Endpoint{ep}}
+	require.NotContains(t, formatStatus(st, false), "Advertised:")
+	require.Contains(t, formatStatus(st, true), "Advertised: udp://[2001:db8::3]:12345")
+	d := localapi.Destination{IP: netip.MustParseAddr("10.13.0.2"), Kind: "primary"}
+	a := pki.Addresses{IPv4: d.IP}
+	d.Paths = []waysplice.DestinationPath{
+		{PathStatus: waysplice.PathStatus{Addresses: a, Transport: "relay", Active: true, Circuit: []waysplice.PeerID{{1}, {3}, {2}}, FirstHop: &waysplice.RelayHop{Addresses: a, Transport: "tcp", Endpoint: netip.MustParseAddrPort("192.0.2.3:4242")}}},
+		{PathStatus: waysplice.PathStatus{Addresses: a, Transport: ep.Network, Endpoint: ep.Address}, Eligible: true, Selected: true},
+	}
+	d.Path = &d.Paths[0].PathStatus
+	result := formatLookup(&d, false)
+	for _, want := range []string{"Established paths: 2", "preferred  not authorized  relay via tcp IPv4", "First hop: tcp://192.0.2.3:4242", "standby  selected  udp IPv6"} {
+		require.Contains(t, result, want)
+	}
+}

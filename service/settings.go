@@ -36,14 +36,15 @@ type settings struct {
 
 // Raw policy fields stay separate so reload can validate each one independently.
 type nodeFields struct {
-	Trust       DenyList `yaml:",omitempty"`
-	Capacity    `yaml:",inline"`
-	Management  *bool        `yaml:"management,omitempty"`
-	StaticPeers []string     `yaml:"static_peers,omitempty"`
-	Relay       bool         `yaml:"relay,omitempty"`
-	AnycastIPs  []netip.Addr `yaml:"anycast_ips,omitempty"`
-	Broadcast   bool         `yaml:"broadcast,omitempty"`
-	Multicast   struct {
+	Trust          DenyList `yaml:",omitempty"`
+	Capacity       `yaml:",inline"`
+	Management     *bool        `yaml:"management,omitempty"`
+	KeepalivePeers []netip.Addr `yaml:"keepalive_peers,omitempty"`
+	StaticPeers    []string     `yaml:"static_peers,omitempty"`
+	Relay          bool         `yaml:"relay,omitempty"`
+	AnycastIPs     []netip.Addr `yaml:"anycast_ips,omitempty"`
+	Broadcast      bool         `yaml:"broadcast,omitempty"`
+	Multicast      struct {
 		Enabled bool         `yaml:",omitempty"`
 		Groups  []netip.Addr `yaml:",omitempty"`
 	} `yaml:",omitempty"`

@@ -145,7 +145,7 @@ func (n *Node) receiveHello(s *session, a hello) {
 	key := observer{s.peer, a.Observed.Addr().Is6()}
 	mapping := n.observations[key]
 	now := time.Now()
-	if now.Before(mapping.expires) && s.registeredAt.Before(mapping.registered) {
+	if now.Before(n.withdrawnIPv6[a.Observed.Addr()]) || now.Before(mapping.expires) && s.registeredAt.Before(mapping.registered) {
 		return
 	}
 	if mapping.endpoint != a.Observed || !now.Before(mapping.expires) {

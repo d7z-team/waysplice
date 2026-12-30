@@ -31,10 +31,13 @@ func InspectClusterTemplate(data []byte, cluster pki.Cluster) (ProfileInfo, erro
 
 // A mesh listener can fix the future member's primary address. For unbound
 // families, choose a stand-in that cannot conflict with a gateway or peer.
-func templateAddresses(cluster pki.Cluster, rules []ForwardRule, imports waysplice.ImportedRoutes, policy waysplice.PathPolicy) pki.Addresses {
-	remote := make(map[netip.Addr]bool, len(imports)+len(policy.Peers))
+func templateAddresses(cluster pki.Cluster, rules []ForwardRule, imports waysplice.ImportedRoutes, policy waysplice.PathPolicy, keepalive []netip.Addr) pki.Addresses {
+	remote := make(map[netip.Addr]bool, len(imports)+len(policy.Peers)+len(keepalive))
 	for _, route := range imports {
 		remote[route.Via] = true
+	}
+	for _, ip := range keepalive {
+		remote[ip] = true
 	}
 	for ip := range policy.Peers {
 		remote[ip] = true

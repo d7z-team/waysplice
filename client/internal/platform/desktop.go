@@ -33,7 +33,7 @@ func Storage(dir string) (profile.Store, error) {
 
 func (s session) run(ctx context.Context) error {
 	if s.initial.Profile.Mode == service.ModeForward {
-		return s.runLocal(ctx, nil)
+		return s.runLocal(ctx, service.Options{}, nil)
 	}
 	conn, done, err := connectHelper(ctx)
 	if err != nil {
@@ -108,6 +108,11 @@ func connectHelper(ctx context.Context) (net.Conn, <-chan struct{}, error) {
 		return nil, nil, i18n.Problem{Code: "error.vpnIdentity"}
 	}
 	return conn, done, nil
+}
+
+// ServeVPN runs the privileged VPN host for a single desktop client.
+func ServeVPN(ctx context.Context, conn net.Conn) error {
+	return serveControl(ctx, conn, service.Options{}, nil)
 }
 
 // Keep reading while the service starts so UI exit cancels a pending operation.

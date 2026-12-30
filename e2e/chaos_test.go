@@ -27,6 +27,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 var (
@@ -967,4 +968,61 @@ func TestSeededChaos(t *testing.T) {
 		}
 		waitPath(t, a, b, "udp")
 	}
+}
+
+// Both UDP6 sockets predate the physical addresses. Neither peer has a
+// configured IPv6 contact and the original IPv4 application flow stays open.
+func TestChaosLateIPv6Uplink(t *testing.T) {
+	l := newLab(t)
+	a := l.host("wan4", "192.0.2.1", "", "udp", true)
+	b := l.host("wan4", "192.0.2.2", "", "udp", true)
+	var stacks []*stack.Stack
+	for _, h := range l.hosts {
+		s := newStack(t)
+		pc, err := gonet.DialUDP(s, &tcpip.FullAddress{Port: meshPort}, nil, ipv6.ProtocolNumber)
+		require.NoError(t, err)
+		t.Cleanup(func() { pc.Close() })
+		h.options.Transport.UDP6 = pc
+		stacks = append(stacks, s)
+	}
+	l.top.Automatic = true
+	l.start()
+	first := l.connect(a, b, "udp")
+	require.True(t, first.Endpoint.Addr().Is4())
+	left, right := tcpPair(t, l.business(a), l.business(b), b.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, left, right, 0)
+	ips := []netip.Addr{netip.MustParseAddr("2001:db8:1::1"), netip.MustParseAddr("2001:db8:2::2")}
+	for i, s := range stacks {
+		l.net.attach(t, s, 1, "wan6", ips[i].String(), "")
+		s.SetRouteTable([]tcpip.Route{route("::/0", "", 1)})
+		l.hosts[i].node.UpdateUplinkIPv6(ips[i])
+	}
+	advertised := func(ip netip.Addr) bool {
+		for _, o := range a.node.InspectIP(b.ip) {
+			if o.Source == "introduction" {
+				return slices.Contains(o.Advertised, waysplice.Endpoint{Network: "udp", Address: netip.AddrPortFrom(ip, meshPort)})
+			}
+		}
+		return false
+	}
+	require.Eventually(t, func() bool {
+		path, ok := a.node.PreferredPath(b.node.ID())
+		return ok && path.Endpoint.Addr() == ips[1] && advertised(ips[1])
+	}, 8*time.Second, 20*time.Millisecond)
+	receipt(t, left, right, 1)
+	l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.segment == "wan6"} })
+	b.node.UpdateUplinkIPv6(netip.Addr{})
+	require.Eventually(t, func() bool {
+		path, ok := a.node.PreferredPath(b.node.ID())
+		return ok && path.Endpoint == first.Endpoint && path.Instance == first.Instance && !advertised(ips[1])
+	}, 6*time.Second, 20*time.Millisecond)
+	receipt(t, left, right, 2)
+	l.net.disturb(nil)
+	b.node.UpdateUplinkIPv6(ips[1])
+	require.Eventually(t, func() bool {
+		return advertised(ips[1]) && slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Endpoint.Addr() == ips[1] && p.Failures == 0 && !p.LastProbeSuccess.IsZero()
+		})
+	}, 8*time.Second, 20*time.Millisecond)
+	receipt(t, left, right, 3)
 }

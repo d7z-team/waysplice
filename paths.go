@@ -2,8 +2,6 @@ package waysplice
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"slices"
 	"time"
 )
@@ -39,7 +37,7 @@ func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) 
 		return
 	}
 	if paths.active != nil && next != nil {
-		if !paths.active.healthy() && next.healthy() {
+		if paths.active.failures > 0 && next.healthy() {
 			reason = "failover"
 		}
 		paths.lastSwitch, paths.switchReason = now, reason
@@ -102,7 +100,11 @@ func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failove
 		n.removeSessionLocked(replaced)
 	}
 	pair := n.pathCandidatesLocked(paths, false, nil)
-	paths.selectPath(pair.preferred(paths.active), s.registeredAt, "new path")
+	reason := "new path"
+	if previous != nil && previous.ipDegraded() {
+		reason = previous.traffic.degradation
+	}
+	paths.selectPath(pair.preferred(paths.active), s.registeredAt, reason)
 	failover = previous != nil && !previous.healthy() && paths.active == s
 	if paths.cancelRecovery != nil && paths.active != nil && paths.active.failures == 0 {
 		paths.cancelRecovery()
@@ -191,7 +193,7 @@ func (n *Node) idleSessionLocked(now time.Time) *session {
 	before := now.Add(-pathIdleAfter)
 	var oldest *session
 	for id, paths := range n.peers {
-		if protected[id] || p.members[id].Transit || n.attempts[id] != nil {
+		if protected[id] || p.members[id].Transit || n.attempts[id] != nil || len(paths.sessions) == 1 && paths.sessions[0].isKeepalivePeer() {
 			continue
 		}
 		for _, candidate := range paths.sessions {
@@ -251,6 +253,15 @@ func (s *session) outranks(other, active, candidate *session) bool {
 	if (s.rtt == 0) != (other.rtt == 0) {
 		return s.rtt != 0
 	}
+	// A second IPv4 path must not displace a comparable IPv6 challenger.
+	if active != nil && active.kind != "relay" && s.kind == other.kind && s.kind == active.kind {
+		if v6, otherV6 := s.prefersIPv6Over(active), other.prefersIPv6Over(active); v6 != otherV6 {
+			candidate = other
+			if v6 {
+				candidate = s
+			}
+		}
+	}
 	// Nearly equal alternatives must not keep restarting a probe comparison.
 	if s == candidate {
 		return !other.improvesOn(s)
@@ -309,9 +320,6 @@ func (pair pathPair) preferred(active *session) *session {
 			}
 		}
 	}
-	if pair.preferDirect && active.kind == "relay" && direct.healthy() && direct.sharesBinding(active) {
-		return direct
-	}
 	return active
 }
 
@@ -369,6 +377,15 @@ func (s *session) improvesOn(current *session) bool {
 	return significantGain(current.pathCost(), s.pathCost())
 }
 
+// Use the same near-tie margin as returning to a direct connection.
+// The TCP transport penalty must not widen the family preference.
+func (s *session) prefersIPv6Over(active *session) bool {
+	return s != nil && active != nil && s != active && s.kind == active.kind && s.kind != "relay" &&
+		s.rtt > 0 && active.rtt > 0 && s.healthy() && active.healthy() && s.sharesBinding(active) &&
+		s.remoteEndpoint().Addr().Is6() && active.remoteEndpoint().Addr().Is4() &&
+		s.healthCost()-active.healthCost() <= pathMargin(active.healthCost())/2
+}
+
 // Prefer a clear improvement within the active transport family before
 // comparing direct and relayed paths. TCP's bias applies only to direct legs.
 func (pair pathPair) challenger(active *session) *session {
@@ -376,7 +393,10 @@ func (pair pathPair) challenger(active *session) *session {
 	if active.kind == "relay" {
 		same, other = other, same
 	}
-	if same != nil && same != active && same.improvesOn(active) {
+	if pair.preferDirect && active.kind == "relay" && other.healthy() && other.sharesBinding(active) {
+		return other
+	}
+	if same != nil && same != active && (same.improvesOn(active) || same.prefersIPv6Over(active)) {
 		return same
 	}
 	if pair.preferDirect {
@@ -430,6 +450,8 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	} else {
 		c.recoveryRounds = 0
 	}
+	preferIPv6 := next.prefersIPv6Over(active) && candidate-current <= pathMargin(current)/2
+	preferDirect := returnDirect && pair.preferDirect
 	if active.kind != "relay" && next.kind != "relay" {
 		a, b := active.transportPenalty(), next.transportPenalty()
 		current, candidate = current+a, candidate+b
@@ -438,7 +460,7 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	clearGain := significantGain(current, candidate) && significantGain(cost, nextCost)
 	// A nearly equal direct path can take over once the hold-down expires.
 	nearTie := returnDirect && candidate-current <= pathMargin(candidate)/2 && nextCost-cost <= pathMargin(nextCost)/2
-	if !clearGain && !nearTie {
+	if !clearGain && !nearTie && !preferDirect && !preferIPv6 {
 		c.switchRounds = 0
 		c.stableRounds++
 		return
@@ -446,107 +468,20 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	c.stableRounds = 0
 	c.switchRounds++
 	holding := now.Sub(paths.lastQualitySwitch) < pathHoldDown
-	if c.switchRounds < pathDecisionRounds || holding && c.recoveryRounds < pathDecisionRounds {
+	if c.switchRounds < pathDecisionRounds {
 		return
 	}
-	paths.selectPath(next, now, "quality")
+	if preferDirect {
+		paths.selectPath(next, now, "direct preference")
+		return
+	}
+	if holding && c.recoveryRounds < pathDecisionRounds {
+		return
+	}
+	reason := "quality"
+	if preferIPv6 && !clearGain {
+		reason = "ipv6 preference"
+	}
+	paths.selectPath(next, now, reason)
 	paths.lastQualitySwitch = now
-}
-
-// Return the first neighbor to reconsider when a dial slot becomes available.
-func (n *Node) dialNeighborsLocked(next int) int {
-	p := n.policy.Load()
-	if n.state != running || !n.ready(p) {
-		return next
-	}
-	targets := p.members[n.id].Links
-	for range targets {
-		next %= len(targets)
-		peer := targets[next]
-		if n.attempts[peer] == nil && n.peerPathModeLocked(peer) != Blocked && n.preferredSessionLocked(n.peers[peer], false, nil) == nil {
-			select {
-			case n.neighborDialSlots <- struct{}{}:
-				n.startDialLocked(peer, n.neighborDialSlots)
-			default:
-				return next
-			}
-		}
-		next++
-	}
-	return next
-}
-
-func (n *Node) maintain() {
-	maintenance := time.NewTicker(n.o.MaintenanceInterval)
-	defer maintenance.Stop()
-	probes := time.NewTicker(n.o.Probe.scanInterval())
-	defer probes.Stop()
-
-	nextNeighbor := 0
-	upkeep := func() {
-		n.prunePaths()
-		n.mu.Lock()
-		if n.port != nil {
-			n.port.tracker.Expire(time.Now())
-		}
-		nextNeighbor = n.dialNeighborsLocked(nextNeighbor)
-		n.mu.Unlock()
-	}
-	upkeep()
-	for {
-		select {
-		case <-n.ctx.Done():
-			return
-		case <-maintenance.C:
-			upkeep()
-		case <-probes.C:
-			n.scanProbes()
-		}
-	}
-}
-
-const (
-	// DefaultMTU is the preferred link MTU for a mesh adapter.
-	DefaultMTU = 1300
-	// MinMTU is the smallest MTU for a dual-stack adapter.
-	MinMTU = 1280
-)
-
-// LinkMTU resolves a dual-stack adapter's MTU against this node's receive limit.
-func (n *Node) LinkMTU(mtu uint32) (uint32, error) {
-	if n == nil {
-		return 0, errors.New("node is required")
-	}
-	if mtu == 0 {
-		mtu = min(DefaultMTU, uint32(n.MaxIPSize()))
-	}
-	if mtu < MinMTU || mtu > uint32(n.MaxIPSize()) {
-		return 0, fmt.Errorf("MTU must be between %d and %d", MinMTU, n.MaxIPSize())
-	}
-	return mtu, nil
-}
-
-// RecommendedMTU returns an MTU in bytes for the given inner address family.
-// A nonpositive limit selects MaxIPSize. The preferred path also caps the
-// result at its remote receive limit and QUIC budget, subject to the IPv6
-// minimum. Without a path only local limits apply. An IPv6 limit below 1280 yields zero.
-func (n *Node) RecommendedMTU(peer PeerID, ipv6 bool, limit int) int {
-	if limit <= 0 || limit > n.o.MaxIPSize {
-		limit = n.o.MaxIPSize
-	}
-	if ipv6 && limit < MinMTU {
-		return 0
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if s := n.preferredSessionLocked(n.peers[peer], false, nil); s != nil {
-		limit = min(limit, s.remoteIPLimit)
-		if b := int(s.budget.Load()); b > 0 {
-			if ipv6 {
-				b = max(MinMTU, b)
-			}
-			limit = min(limit, b)
-		}
-	}
-	return limit
 }

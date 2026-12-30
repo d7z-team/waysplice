@@ -13,11 +13,12 @@ import (
 
 // Uplink identifies the physical default path for one address family.
 type Uplink struct {
-	Index   int
-	Name    string
-	Gateway netip.Addr
-	Source  netip.Addr
+	Index int
+	Name  string
 }
+
+// SameBinding permits changes of address or gateway on the bound interface.
+func (u Uplink) SameBinding(next Uplink) bool { return u.Index == next.Index }
 
 // PhysicalUplinks reads the original IPv4 and IPv6 defaults. A lookup of a
 // public address would instead find our more specific pair of /1 routes.
@@ -62,10 +63,7 @@ func defaultUplinks(messages []route.Message, links []net.Interface) [2]Uplink {
 			if link.Index != r.Index || link.Flags&net.FlagUp == 0 || link.Flags&net.FlagLoopback != 0 || strings.HasPrefix(link.Name, "utun") {
 				continue
 			}
-			best[family] = Uplink{
-				Index: link.Index, Name: link.Name, Gateway: gateway,
-				Source: routeIP(r.Addrs[unix.RTAX_IFA]),
-			}
+			best[family] = Uplink{Index: link.Index, Name: link.Name}
 			scoped[family] = isScoped
 			break
 		}

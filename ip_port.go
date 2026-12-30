@@ -3,6 +3,7 @@ package waysplice
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -13,8 +14,52 @@ import (
 	"gopkg.d7z.net/waysplice/internal/protocol"
 )
 
-// MaxIPPacketSize is the largest inner packet accepted by a node, in bytes.
-const MaxIPPacketSize = 65535
+const (
+	// MaxIPPacketSize is the largest inner packet accepted by a node, in bytes.
+	MaxIPPacketSize = 65535
+	// DefaultMTU is the preferred link MTU for a mesh adapter.
+	DefaultMTU = 1300
+	// MinMTU is the smallest MTU for a dual-stack adapter.
+	MinMTU = 1280
+)
+
+// LinkMTU resolves a dual-stack adapter's MTU against this node's receive limit.
+func (n *Node) LinkMTU(mtu uint32) (uint32, error) {
+	if n == nil {
+		return 0, errors.New("node is required")
+	}
+	if mtu == 0 {
+		mtu = min(DefaultMTU, uint32(n.MaxIPSize()))
+	}
+	if mtu < MinMTU || mtu > uint32(n.MaxIPSize()) {
+		return 0, fmt.Errorf("MTU must be between %d and %d", MinMTU, n.MaxIPSize())
+	}
+	return mtu, nil
+}
+
+// RecommendedMTU caps limit by MaxIPSize and the preferred path's receive
+// and QUIC budgets. A nonpositive limit selects MaxIPSize. An IPv6 limit
+// below MinMTU yields zero.
+func (n *Node) RecommendedMTU(peer PeerID, ipv6 bool, limit int) int {
+	if limit <= 0 || limit > n.o.MaxIPSize {
+		limit = n.o.MaxIPSize
+	}
+	if ipv6 && limit < MinMTU {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if s := n.preferredSessionLocked(n.peers[peer], false, nil); s != nil {
+		limit = min(limit, s.remoteIPLimit)
+		if b := int(s.budget.Load()); b > 0 {
+			if ipv6 {
+				b = max(MinMTU, b)
+			}
+			limit = min(limit, b)
+		}
+	}
+	return limit
+}
 
 const (
 	maxPortQueue      = 512

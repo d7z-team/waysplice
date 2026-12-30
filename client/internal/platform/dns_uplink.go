@@ -4,12 +4,11 @@ package platform
 
 import (
 	"context"
-	"net/netip"
 
 	"gopkg.d7z.net/waysplice/internal/netlisten"
 )
 
-func uplinkDNS(ctx context.Context) ([]netip.AddrPort, error) {
+func uplinkDNS(ctx context.Context) (resolverList, error) {
 	links, err := netlisten.PhysicalUplinks("")
 	if err != nil {
 		return nil, err

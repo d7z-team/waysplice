@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -28,6 +29,7 @@ type config struct {
 	opts            waysplice.Options
 	bindings        []forwardBinding
 	listeners       []waysplice.Endpoint
+	skippedUDP      netip.AddrPort
 }
 
 // Read the profile once so settings and credentials always come from the same
@@ -131,7 +133,7 @@ func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 	}
 	if c.clusterTemplate {
 		c.identity.ID[0] = 1
-		c.identity.Addresses = templateAddresses(c.cluster, c.Forwards, c.Routes.Accept, c.opts.PathPolicy)
+		c.identity.Addresses = templateAddresses(c.cluster, c.Forwards, c.Routes.Accept, c.opts.PathPolicy, c.KeepalivePeers)
 	} else if err := c.checkAdvertisements(c.identity); err != nil {
 		return err
 	}

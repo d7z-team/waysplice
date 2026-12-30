@@ -19,7 +19,6 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/internal/localsocket"
-	"gopkg.d7z.net/waysplice/service"
 
 	"golang.org/x/sys/unix"
 )
@@ -77,8 +76,4 @@ func DialUI(ctx context.Context, addr, parent string) (net.Conn, error) {
 	return dialControlSocket(ctx, addr, pidText, uidText, func(conn net.Conn, pid int, uid uint32) bool {
 		return matchMacPeer(conn, pid, uid, macClient)
 	})
-}
-
-func ServeVPN(ctx context.Context, conn net.Conn) error {
-	return serveControl(ctx, conn, service.Options{}, nil)
 }

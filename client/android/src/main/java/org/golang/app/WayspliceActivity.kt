@@ -199,6 +199,7 @@ class WayspliceActivity : GoNativeActivity() {
             }
             "establish" -> return checkNotNull(NetworkSession.tunnel).open(JSONObject(data.decodeToString())).toString().toByteArray()
             "protect" -> check(checkNotNull(NetworkSession.tunnel).protect(data.decodeToString().toInt()))
+            "uplink6" -> return NetworkSession.active?.uplinkIPv6().orEmpty().toByteArray()
             "resolve" -> return checkNotNull(NetworkSession.active?.uplink).getAllByName(data.decodeToString())
                 .joinToString(" ") { it.hostAddress.orEmpty() }.toByteArray()
             else -> error("Invalid operation")

@@ -192,6 +192,19 @@ func TestUDPDeliveryFailover(t *testing.T) {
 		reply.Dropped += dropped
 		udp.recordDeliveryLocked(a.peers[b.id], now, reply)
 	}
+	// A 40% spike leaves the smoothed loss above the threshold in a clean window.
+	for i, lost := range []uint64{80, 80} {
+		a.mu.Lock()
+		udp.updateProbeStats(now, 3*time.Millisecond, uint64(i+1)*200, lost, true)
+		a.mu.Unlock()
+		sample(200, 0)
+	}
+	a.mu.Lock()
+	require.Greater(t, udp.loss, 0.08)
+	require.Zero(t, udp.windowLoss)
+	require.False(t, udp.traffic.impaired)
+	require.True(t, udp.healthy())
+	a.mu.Unlock()
 	sample(100, 100)
 	sample(150, 0)
 	require.Same(t, udp, a.preferredSession(b.id, false))
@@ -201,7 +214,7 @@ func TestUDPDeliveryFailover(t *testing.T) {
 	sample(150, 0)
 	require.Eventually(t, func() bool {
 		st, ok := a.PreferredPath(b.id)
-		return ok && st.Transport == "tcp" && st.SwitchReason == "failover"
+		return ok && st.Transport == "tcp" && st.SwitchReason == "delivery"
 	}, 2*time.Second, time.Millisecond)
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -210,8 +223,9 @@ func TestUDPDeliveryFailover(t *testing.T) {
 	tcp.rtt = 10 * time.Millisecond
 	require.False(t, udp.healthy())
 	now = now.Add(pathHoldDown)
-	udp.updateProbeStats(now, udp.rtt, 0, 0, true)
+	udp.updateProbeStats(now, udp.rtt, 600, 80, true)
 	for i := range pathDecisionRounds {
+		udp.updateProbeStats(now, udp.rtt, 800+uint64(i)*200, 80, true)
 		pair := a.pathCandidatesLocked(p, false, nil)
 		p.recordProbe(pair, tcp, tcp.rtt, now)
 		p.recordProbe(pair, udp, udp.rtt, now)

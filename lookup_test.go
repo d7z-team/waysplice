@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/x509"
 	"errors"
+	"net"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -236,7 +237,9 @@ func TestIntroductionSampleOrder(t *testing.T) {
 			if delay == 0 {
 				require.Equal(t, initial.record, got.record)
 			} else {
-				require.Empty(t, got.record)
+				// Maintenance also renews the signed list for disconnected status queries.
+				require.Greater(t, got.Revision, initial.Revision)
+				require.Equal(t, initial.Endpoints, got.Endpoints)
 			}
 		}
 
@@ -460,6 +463,43 @@ func TestNATObservationExpiry(t *testing.T) {
 	require.Equal(t, []Endpoint{{"udp", mapping}}, endpoints)
 }
 
+func TestUplinkAdvertisementPolicy(t *testing.T) {
+	f := newFixture(t, "")
+	l, err := net.Listen("tcp6", "[::]:0")
+	if err != nil {
+		t.Skip("TCP6 unavailable")
+	}
+	defer l.Close()
+	o := f.opts[0]
+	o.Topology = f.cfg
+	o.Transport.TCP6 = l
+	allowed := false
+	o.Transport.AllowAdvertiseEndpoint = func(c EndpointCandidate) bool {
+		return allowed && c.Source == EndpointFromUplink
+	}
+	n, err := New(t.Context(), o)
+	require.NoError(t, err)
+	defer n.Close()
+	ip := netip.MustParseAddr("2001:db8:1::1")
+	n.UpdateUplinkIPv6(ip)
+	require.Empty(t, n.localIntroduction(n.policy.Load()).Endpoints)
+	allowed = true
+	want := Endpoint{"tcp", netip.AddrPortFrom(ip, addrPort(l.Addr()).Port())}
+	record := n.localIntroduction(n.policy.Load())
+	require.Equal(t, []Endpoint{want}, record.Endpoints)
+	n.AdvertisedEndpoints()[0] = Endpoint{}
+	n.UpdateUplinkIPv6(ip)
+	require.Equal(t, record.record, n.localIntroduction(n.policy.Load()).record)
+	require.Equal(t, []Endpoint{want}, n.AdvertisedEndpoints())
+	for _, invalid := range []string{"192.0.2.1", "fe80::1", "fd13::1", "2001:db8::1%tun"} {
+		n.UpdateUplinkIPv6(netip.MustParseAddr(invalid))
+		require.Empty(t, n.localIntroduction(n.policy.Load()).Endpoints)
+	}
+	n.o.Transport.HideEndpoints = true
+	n.UpdateUplinkIPv6(ip)
+	require.Empty(t, n.localIntroduction(n.policy.Load()).Endpoints)
+}
+
 func TestHelloRetainsUsableNATMapping(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
 	mapping := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::1]:45001")}
@@ -559,6 +599,13 @@ func TestChaosNATObservationOrder(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return slices.Equal(n.localIntroduction(n.policy.Load()).Endpoints, []Endpoint{second, current})
 	}, time.Second, time.Millisecond)
+	n.UpdateUplinkIPv6(current.Address.Addr())
+	n.UpdateUplinkIPv6(netip.Addr{})
+	n.receiveHello(older, hello{Sequence: 502, Observed: current.Address})
+	require.Equal(t, []Endpoint{second}, n.localIntroduction(n.policy.Load()).Endpoints)
+	n.UpdateUplinkIPv6(current.Address.Addr())
+	n.receiveHello(older, hello{Sequence: 503, Observed: current.Address})
+	require.ElementsMatch(t, []Endpoint{second, current}, n.localIntroduction(n.policy.Load()).Endpoints)
 }
 
 func TestDownstreamDiscoveryAcrossBranches(t *testing.T) {

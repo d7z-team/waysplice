@@ -325,6 +325,33 @@ func (n *Node) addressConflictLocked(identity pki.Identity) bool {
 	return false
 }
 
+func (n *Node) peerAddressesLocked(peer PeerID) pki.Addresses {
+	if member, ok := n.policy.Load().members[peer]; ok {
+		return member.addresses()
+	}
+	now := time.Now()
+	if intro := n.introductions.byPeer[peer]; now.Before(intro.authorizedUntil) {
+		return intro.Addresses
+	}
+	if paths := n.peers[peer]; paths != nil {
+		for _, s := range paths.sessions {
+			if !s.closed.Load() && now.Before(s.until) {
+				return s.remoteIdentity.Addresses
+			}
+		}
+	}
+	// A confirmed conflict retains the binding after the last session closes.
+	if hold := n.conflicts[peer]; !hold.confirmedAt.IsZero() && len(hold.claims) > 0 {
+		for _, claim := range hold.claims {
+			if claim.instance == hold.keep {
+				return claim.identity.Addresses
+			}
+		}
+		return hold.claims[0].identity.Addresses
+	}
+	return pki.Addresses{}
+}
+
 func (n *Node) ownerLocked(addr netip.Addr) PeerID {
 	p := n.policy.Load()
 	if id, ok := p.owners[addr]; ok {

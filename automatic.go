@@ -86,16 +86,20 @@ func (n *Node) DownstreamGateway(dst netip.Addr) (ImportedRoute, PeerID) {
 	}
 	now := time.Now()
 	if rule.Via.IsValid() {
-		id := n.introductions.byAddress[rule.Via]
-		intro := n.introductions.byPeer[id]
-		ip := innerPacket{source: n.Addresses().ForIP(dst), destination: dst}
-		if prefix, _ := n.gatewayPathLocked(id, &intro, ip, now); prefix.IsValid() {
-			return rule, id
-		}
-		return rule, PeerID{}
+		return rule, n.inspectPinnedGatewayLocked(rule.Via, dst, now)
 	}
 	id, _ := n.selectGatewayLocked(flowKey{innerPacket: innerPacket{destination: dst}}, now, true)
 	return rule, id
+}
+
+func (n *Node) inspectPinnedGatewayLocked(via, dst netip.Addr, now time.Time) PeerID {
+	id := n.introductions.byAddress[via]
+	intro := n.introductions.byPeer[id]
+	ip := innerPacket{source: n.Addresses().ForIP(dst), destination: dst}
+	if prefix, _ := n.gatewayPathLocked(id, &intro, ip, now); prefix.IsValid() {
+		return id
+	}
+	return PeerID{}
 }
 
 // Packet authorization checks the pinned advertisement against the actual
@@ -206,6 +210,11 @@ func (n *Node) selectGatewayLocked(key flowKey, now time.Time, useQuality bool) 
 	case 1:
 		return candidates[0].peer, bits
 	}
+	return chooseGateway(candidates, key, useQuality), bits
+}
+
+// Diagnostics use the same ranked candidates for both the gateway and the path list.
+func chooseGateway(candidates []gatewayCandidate, key flowKey, useQuality bool) PeerID {
 	var tier string
 	if useQuality {
 		measured, unmeasured := rankGateways(candidates)
@@ -233,5 +242,5 @@ func (n *Node) selectGatewayLocked(key flowKey, now time.Time, useQuality bool) 
 			best, rank = c.peer, h
 		}
 	}
-	return best, bits
+	return best
 }

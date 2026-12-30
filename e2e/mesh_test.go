@@ -350,19 +350,19 @@ func TestDualUnderlayFamilyFailover(t *testing.T) {
 			l.start()
 			require.NoError(t, a.node.ConnectPeer(t.Context(), b.node.Addresses().IPv6))
 			first := waitPath(t, a, b, kind)
-			require.True(t, first.Endpoint.Addr().Is4())
+			require.True(t, first.Endpoint.Addr().Is6())
 			left, right := l.business(a), l.business(b)
 			c4, s4 := tcpPair(t, left, right, b.ip.String(), ipv4.ProtocolNumber)
 			c6, s6 := tcpPair(t, left, right, b.node.Addresses().IPv6.String(), ipv6.ProtocolNumber)
 			roundTrip(t, c4, s4)
 			roundTrip(t, c6, s6)
-			l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.segment == "wan4"} })
+			l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.segment == "wan6"} })
 			// These are on-demand peers. Send on the original flow so it can
-			// trigger a new dial even if the IPv4 session closed before a probe.
+			// trigger a new dial even if the IPv6 session closed before a probe.
 			receipt(t, c4, s4, 1)
 			require.Eventually(t, func() bool {
 				path, ok := a.node.PreferredPath(b.node.ID())
-				return ok && path.Transport == kind && path.Endpoint.Addr().Is6()
+				return ok && path.Transport == kind && path.Endpoint.Addr().Is4()
 			}, 12*time.Second, 20*time.Millisecond)
 			roundTrip(t, c6, s6)
 		})

@@ -34,6 +34,9 @@ type Options struct {
 	Transport TransportOptions
 	Topology  Topology
 	Probe     ProbeOptions
+	// KeepalivePeers maintains a path to each remote primary address even
+	// without IP traffic. This grants no additional trust or routing rights.
+	KeepalivePeers []netip.Addr
 	// PathPolicy limits direct and relayed paths to certified member addresses.
 	PathPolicy PathPolicy
 	// Firewall filters authenticated inner packets. By default only local
@@ -111,6 +114,7 @@ const (
 	EndpointFromTopology                          // The local Member.Endpoints.
 	EndpointFromListener                          // A local UDP socket or TCP listener.
 	EndpointFromObservation                       // A report from an authenticated QUIC neighbor.
+	EndpointFromUplink                            // The physical IPv6 source of a wildcard listener.
 )
 
 // EndpointCandidate describes a physical address considered for the local signed introduction.
@@ -280,6 +284,14 @@ func (o *Options) prepareDeployment(cluster pki.Cluster, member pki.Identity) (*
 	}
 	if err = o.PathPolicy.Validate(cluster, member.Addresses); err != nil {
 		return nil, nil, fmt.Errorf("path_policy: %w", err)
+	}
+	o.KeepalivePeers = slices.Clone(o.KeepalivePeers)
+	slices.SortFunc(o.KeepalivePeers, netip.Addr.Compare)
+	o.KeepalivePeers = slices.Compact(o.KeepalivePeers)
+	for _, ip := range o.KeepalivePeers {
+		if !cluster.ValidPrimary(ip) || ip == member.IPv4 || ip == member.IPv6 {
+			return nil, nil, fmt.Errorf("keepalive_peers: %s must be another member's cluster primary address", ip)
+		}
 	}
 	filter, err := firewall.Compile(o.Firewall)
 	if err != nil {

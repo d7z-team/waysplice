@@ -91,12 +91,12 @@ func (c *client) identityDetails(rec profile.Record) {
 	}
 }
 
-func (c *client) pathSummary(p *waysplice.PathStatus) string {
+func (c *client) pathTitle(p *waysplice.PathStatus, showAddress bool) string {
 	var kind string
 	if p.Transport == "relay" {
 		kind = c.T("count.hops", max(0, len(p.Circuit)-2))
 	} else {
-		kind = c.T("paths.direct", strings.ToUpper(p.Transport))
+		kind = c.T("paths.direct", strings.TrimSpace(strings.ToUpper(p.Transport)+" "+p.UnderlayFamily()))
 	}
 	rtt := "-"
 	if p.RTT >= time.Millisecond {
@@ -104,11 +104,28 @@ func (c *client) pathSummary(p *waysplice.PathStatus) string {
 	} else if p.RTT > 0 {
 		rtt = "<1ms"
 	}
-	summary := kind + "  ·  " + rtt
-	if p.Degraded {
-		summary += "  ·  " + c.T("paths.degraded")
+	title := kind + "  ·  " + rtt
+	if showAddress {
+		title = p.Addresses.IPv4.String() + "  ·  " + title
 	}
-	return summary
+	if p.Degraded {
+		title += "  ·  " + c.T("paths.degraded")
+	}
+	switch {
+	case p.Active:
+		return c.T("paths.preferred", title)
+	case p.Sending:
+		return c.T("paths.sending", title)
+	default:
+		return c.T("paths.standby", title)
+	}
+}
+
+func (c *client) lastSwitch(p *waysplice.PathStatus) string {
+	if p.LastSwitch.IsZero() {
+		return ""
+	}
+	return c.T("paths.lastSwitch", p.LastSwitch.Local().Format(time.DateTime), c.translateLabel(p.SwitchReason))
 }
 
 type pathRow struct {
@@ -176,7 +193,11 @@ func (c *client) pathRoute(p *waysplice.PathStatus, ip netip.Addr, addresses map
 		}
 		hops = append(hops, name)
 	}
-	return c.T("route.via", strings.Join(hops, " → ")), hops
+	route := c.T("route.via", strings.Join(hops, " → "))
+	if first := p.FirstHop; first != nil && first.Endpoint.IsValid() {
+		route += "\n" + c.T("paths.firstHop", strings.ToUpper(first.Transport)+" "+p.UnderlayFamily()+"  "+first.Endpoint.String())
+	}
+	return route, hops
 }
 
 func relayIDs(p *waysplice.PathStatus, hops []string) []fyne.CanvasObject {
@@ -212,6 +233,9 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 		details := c.T("paths.details", p.Addresses.IPv6, p.AuthorizedUntil.Local().Format(time.DateTime), groups)
 		if route != "" {
 			details += "\n" + route
+		}
+		if change := c.lastSwitch(p); change != "" {
+			details += "\n" + change
 		}
 		setLabelText(row.details, details)
 		if j >= 0 && row.route == route && row.path.NodeSerial == p.NodeSerial && row.path.GrantSerial == p.GrantSerial {
@@ -253,6 +277,7 @@ func (c *client) paths(id string) {
 				listeners = c.T("listen.outbound")
 			}
 			state = c.T("listen.bound") + "\n" + listeners
+			state += "\n" + c.T("paths.advertised") + "\n" + cmp.Or(endpointLines(snapshot.Advertised), c.T("label.none"))
 			if len(snapshot.Node.ListenerErrors) > 0 {
 				_, issues := c.diagnosticIssues(&sessionHistory{snapshot: snapshot})
 				state += "\n" + issues
@@ -297,7 +322,11 @@ func (c *client) paths(id string) {
 		// Most polls change only latency or counters. Keep the expanded widgets intact.
 		sameDetails := slices.EqualFunc(rows, paths, func(row *pathRow, p waysplice.PathStatus) bool {
 			old := &row.path
-			return row.matches(&p) && old.Addresses == p.Addresses && old.AuthorizedUntil.Equal(p.AuthorizedUntil) &&
+			if old.FirstHop != p.FirstHop && (old.FirstHop == nil || p.FirstHop == nil || *old.FirstHop != *p.FirstHop) {
+				return false
+			}
+			return old.LastSwitch.Equal(p.LastSwitch) && old.SwitchReason == p.SwitchReason &&
+				row.matches(&p) && old.Addresses == p.Addresses && old.AuthorizedUntil.Equal(p.AuthorizedUntil) &&
 				old.NodeSerial == p.NodeSerial && old.GrantSerial == p.GrantSerial && slices.Equal(old.Groups, p.Groups)
 		})
 		if !sameDetails {
@@ -320,14 +349,7 @@ func (c *client) paths(id string) {
 				continue
 			}
 			row.path = *p
-			title := p.Addresses.IPv4.String() + "  ·  " + c.pathSummary(p)
-			role := "paths.standby"
-			if p.Active {
-				role = "paths.preferred"
-			} else if p.Sending {
-				role = "paths.sending"
-			}
-			setLabelText(row.title, c.T(role, title))
+			setLabelText(row.title, c.pathTitle(p, true))
 			jitter := "-"
 			if p.RTT > 0 {
 				jitter = p.Jitter.Round(time.Microsecond).String()

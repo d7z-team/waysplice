@@ -134,6 +134,7 @@ const (
 	Routes        Category = "network.routes"
 	Paths         Category = "lookup.pathPolicy"
 	Firewall      Category = "network.firewall"
+	Keepalive     Category = "paths.keepalive"
 	Listen        Category = "paths.listen"
 	Publication   Category = "publish.title"
 	Relay         Category = "relay.title"
@@ -146,7 +147,7 @@ const (
 )
 
 var (
-	nodeCategories = []Category{Listen, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS, Forwarding}
+	nodeCategories = []Category{Listen, Keepalive, Publication, Relay, Announcements, Delivery, MTU, Timing, Limits, TLS, Forwarding}
 	categories     = slices.Concat([]Category{Mode, Forwards, Entrypoints, Routes, Paths, Firewall}, nodeCategories)
 )
 
@@ -163,6 +164,8 @@ func (r Record) categorySettings() service.NodeSettings {
 
 func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 	switch category {
+	case Keepalive:
+		return !sets.Equal(a.KeepalivePeers, b.KeepalivePeers)
 	case Listen:
 		return !a.Listen.Equal(b.Listen)
 	case Publication:
@@ -231,6 +234,8 @@ func (r *Record) Restore(category Category) {
 		r.Profile.PathPolicy = nil
 	case Firewall:
 		r.Profile.Firewall = nil
+	case Keepalive:
+		r.Profile.Overrides.KeepalivePeers = nil
 	case Listen:
 		r.Profile.Overrides.Listen = nil
 	case Publication:
@@ -260,6 +265,9 @@ func (r Record) Deployment() *service.Profile {
 	// JSON null would turn an explicitly cleared list into an inherited value.
 	if p.Entrypoints != nil && *p.Entrypoints == nil {
 		p.Entrypoints = &[]string{}
+	}
+	if p.Overrides.KeepalivePeers != nil && *p.Overrides.KeepalivePeers == nil {
+		p.Overrides.KeepalivePeers = &[]netip.Addr{}
 	}
 	if p.Imports != nil && *p.Imports == nil {
 		p.Imports = &waysplice.ImportedRoutes{}

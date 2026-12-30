@@ -122,7 +122,7 @@ type session struct {
 	confirmProbe                bool // An instance collision requires a fresh ping.
 	rtt, jitter                 time.Duration
 	failures                    int
-	loss                        float64
+	loss, windowLoss            float64
 	sent, lost                  uint64
 }
 
@@ -390,6 +390,9 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	}
 	s.ctx, s.cancel = context.WithCancel(n.ctx)
 	failover := n.addSessionLocked(paths, s, replaced)
+	if firstPath && (n.sessionCount == 1 || s.isEntrypoint()) {
+		n.wakeKeepaliveLocked(n.o.KeepalivePeers...)
+	}
 	if n.pathRegistered != nil {
 		close(n.pathRegistered)
 		n.pathRegistered = nil

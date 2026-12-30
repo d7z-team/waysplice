@@ -118,6 +118,7 @@ func (c *config) prepareTransport() error {
 	t.AdvertiseEndpoints = c.Transport.Advertise.List()
 	t.HideEndpoints = c.Transport.HideEndpoints
 	t.ALPN = c.Transport.ALPN
+	c.opts.KeepalivePeers = c.KeepalivePeers
 	c.opts.DialTimeout = c.DialTimeout
 	c.opts.Probe.Interval = c.Probe.Interval
 	c.opts.Probe.FailureThreshold = c.Probe.FailureThreshold
@@ -213,6 +214,7 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 			pc, err := lc.ListenPacket(ctx, family, ep.Address.String())
 			if err != nil {
 				if implicit && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+					c.skippedUDP = ep.Address
 					continue
 				}
 				return nil, err

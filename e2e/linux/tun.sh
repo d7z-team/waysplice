@@ -251,7 +251,8 @@ wait_log b '^connected '
 ping_from a 172.30.0.2
 ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
 grep -q '^Peer groups: site$' lookup.log
-grep -Eq '^Preferred path: (tcp|udp) ' lookup.log
+grep -Eq '^Member: 10[.]13[.]0[.]3  Established paths: [1-9]' lookup.log
+grep -Eq '^  preferred  selected  (tcp|udp) IPv4  192[.]0[.]2[.]3:4242 ' lookup.log
 ip netns exec a "$binary" status > status.log
 grep -q '^Groups: a$' status.log
 grep -q '^Firewall: inbound=1 outbound=allow (default) forward=0' status.log

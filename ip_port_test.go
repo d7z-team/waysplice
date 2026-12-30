@@ -154,7 +154,7 @@ func TestChaosStalledSubmissionFailover(t *testing.T) {
 		require.True(t, a.pingSession(first, a.o.DialTimeout))
 		next, ok = a.PreferredPath(b.id)
 		require.True(t, ok)
-		require.Equal(t, "failover", next.SwitchReason)
+		require.Equal(t, "write stalled", next.SwitchReason)
 		require.True(t, next.LastSwitch.After(start))
 		require.True(t, next.LastSwitch.Before(start.Add(a.o.DialTimeout)))
 		require.EqualValues(t, 8, port.Stats().SentPackets)

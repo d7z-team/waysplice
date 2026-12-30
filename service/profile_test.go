@@ -130,6 +130,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 		return profileWithCredentials(t, opts[0].Auth, "transport: {listen: {}}")
 	}
 	current := issue("Dev")
+	current.Overrides.KeepalivePeers = &[]netip.Addr{netip.MustParseAddr("10.13.0.3"), netip.MustParseAddr("fd13::3")}
 	password := "wrong"
 	var requests int
 	svc, err := Start(t.Context(), "", Options{
@@ -143,6 +144,7 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	require.Zero(t, requests)
 	defer func() { require.NoError(t, svc.Close()) }()
 	next := issue("Ops")
+	next.Overrides.KeepalivePeers = &[]netip.Addr{netip.MustParseAddr("fd13::3"), netip.MustParseAddr("10.13.0.3"), netip.MustParseAddr("10.13.0.3")}
 	key, err := pki.ParseKeyPEM(next.Key, "")
 	require.NoError(t, err)
 	next.Key, err = pki.EncodeKeyPEM(key, "secret")
@@ -171,23 +173,33 @@ func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
 	report, err = svc.Reload(t.Context())
 	require.NoError(t, err)
 	require.Contains(t, report.Applied, "credentials")
+	require.Empty(t, report.Restart)
 	status, err = svc.Status(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []string{"Ops"}, status.Node.Groups)
 	equivalent := *next
+	equivalent.Overrides.KeepalivePeers = nil
 	equivalent.Firewall = &firewall.Config{Inbound: []firewall.Rule{}, Outbound: []firewall.Rule{}}
 	current = &equivalent
 	report, err = svc.Reload(t.Context())
 	require.NoError(t, err)
 	require.Contains(t, report.Unchanged, "firewall")
+	require.Equal(t, []string{"keepalive_peers"}, report.Restart)
 }
 
 func TestProfileOverrides(t *testing.T) {
 	ctx := t.Context()
-	p := testProfile(t, "transport: {listen: {}}\nstatic_peers: ['tcp://192.0.2.1:443']\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}\n")
+	p := testProfile(t, `transport: {listen: {}}
+static_peers: ['tcp://192.0.2.1:443']
+keepalive_peers: [10.13.0.3, 'fd13::3']
+routes: {accept: [{prefix: 192.0.2.0/24}]}
+firewall: {}
+`)
 	base, err := InspectProfile(ctx, p)
 	require.NoError(t, err)
-	require.True(t, base.Settings(NodeOverrides{}).Listen.DialOnly())
+	settings := base.Settings(NodeOverrides{})
+	require.True(t, settings.Listen.DialOnly())
+	require.Len(t, settings.KeepalivePeers, 2)
 	p.Entrypoints = &[]string{}
 	p.Imports = &waysplice.ImportedRoutes{}
 	p.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly}
@@ -198,11 +210,19 @@ func TestProfileOverrides(t *testing.T) {
 	require.Empty(t, local.Imports)
 	require.Equal(t, []firewall.Rule{}, local.Firewall.Outbound)
 	require.Equal(t, waysplice.DirectOnly, local.PathPolicy.Default)
-	require.Equal(t, base.Settings(NodeOverrides{}), local.Settings(NodeOverrides{}))
+	require.Equal(t, settings, local.Settings(NodeOverrides{}))
+	p.Overrides.KeepalivePeers = &[]netip.Addr{}
 	p.Overrides.Relay = new(true)
 	updated, err := InspectProfile(ctx, p)
 	require.NoError(t, err)
 	require.True(t, updated.Settings(NodeOverrides{}).Relay)
+	require.Empty(t, updated.Settings(NodeOverrides{}).KeepalivePeers)
+	for _, ip := range []string{"10.13.0.2", "fd13::2", "10.13.0.200", "192.0.2.2", "fe80::1", "::ffff:10.13.0.3"} {
+		p.Overrides.KeepalivePeers = &[]netip.Addr{netip.MustParseAddr(ip)}
+		_, err = InspectProfile(ctx, p)
+		require.ErrorContains(t, err, "keepalive_peers", ip)
+	}
+	p.Overrides.KeepalivePeers = nil
 	p.Entrypoints = &[]string{"udp://192.0.2.1:53"}
 	_, err = InspectProfile(ctx, p)
 	require.ErrorContains(t, err, "missing UDP listener")

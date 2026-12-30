@@ -87,7 +87,7 @@ func (p *IPPort) enqueuePeerLocked(cfg *topologyView, peer PeerID, packet *outbo
 	if q != nil && paths != nil {
 		for i := range q.lanes {
 			if s := q.lanes[i].current.session; s.healthy() && s.writeStalled(now) && n.usableLocked(s) {
-				s.degradeIPLocked(paths, now)
+				s.degradeIPLocked(paths, now, "write stalled")
 				p.movePendingLocked(peer, q, paths.active)
 			}
 		}

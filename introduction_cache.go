@@ -129,6 +129,14 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *
 		paths.resetDirectProbes()
 	}
 	idx.store(peer, *intro)
+	if !sameSigner || !sameEndpoints {
+		n.wakeKeepaliveLocked(intro.IPv4, intro.IPv6)
+	}
+	if !sameEndpoints && paths != nil && slices.ContainsFunc(intro.Endpoints, func(ep Endpoint) bool {
+		return ep.Address.Addr().Is6() && !slices.Contains(old.Endpoints, ep)
+	}) {
+		n.probeIPv6Locked(paths, now)
+	}
 	return true
 }
 

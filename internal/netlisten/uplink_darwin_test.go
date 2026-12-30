@@ -19,8 +19,8 @@ func TestDefaultUplinks(t *testing.T) {
 		{Index: 4, Name: "utun0", Flags: net.FlagUp},
 	}
 	gw := &route.Inet4Addr{IP: [4]byte{192, 0, 2, 1}}
-	v4 := []route.Addr{&route.Inet4Addr{}, gw, &route.Inet4Addr{}, unix.RTAX_IFA: &route.Inet4Addr{IP: [4]byte{192, 0, 2, 2}}}
-	v6 := []route.Addr{&route.Inet6Addr{}, &route.Inet6Addr{IP: netip.MustParseAddr("fe80::1").As16()}, &route.Inet6Addr{}, unix.RTAX_IFA: nil}
+	v4 := []route.Addr{&route.Inet4Addr{}, gw, &route.Inet4Addr{}}
+	v6 := []route.Addr{&route.Inet6Addr{}, &route.Inet6Addr{IP: netip.MustParseAddr("fe80::1").As16()}, &route.Inet6Addr{}}
 	messages := []route.Message{
 		&route.RouteMessage{Index: 4, Flags: unix.RTF_UP, Addrs: v4},
 		&route.RouteMessage{Index: 3, Flags: unix.RTF_UP, Addrs: []route.Addr{&route.Inet4Addr{}, gw, &route.Inet4Addr{IP: [4]byte{128}}}},
@@ -29,10 +29,7 @@ func TestDefaultUplinks(t *testing.T) {
 		&route.RouteMessage{Index: 3, Flags: unix.RTF_UP, Addrs: v6},
 	}
 	best := defaultUplinks(messages, links)
-	require.Equal(t, "en0", best[0].Name)
-	require.Equal(t, netip.MustParseAddr("192.0.2.2"), best[0].Source)
-	require.Equal(t, "en1", best[1].Name)
-	require.Equal(t, netip.MustParseAddr("fe80::1"), best[1].Gateway)
+	require.Equal(t, [2]Uplink{{Index: 2, Name: "en0"}, {Index: 3, Name: "en1"}}, best)
 	links[0].Flags = 0
 	require.Equal(t, "en1", defaultUplinks(messages, links)[0].Name)
 	links[1].Flags = 0

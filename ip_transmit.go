@@ -130,7 +130,7 @@ func (n *Node) recoverIPWrite(s *session) bool {
 	reopen := !s.traffic.writeFailed || !now.Before(s.traffic.retryAfter)
 	s.traffic.writeFailed = true
 	paths := n.peers[s.peer]
-	s.degradeIPLocked(paths, now)
+	s.degradeIPLocked(paths, now, "write failure")
 	return reopen || paths.active != s && paths.active.healthy() && paths.active.sharesBinding(s)
 }
 

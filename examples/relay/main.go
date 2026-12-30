@@ -32,20 +32,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	options[0].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: b.ID.String()}}
-	options[2].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: a.ID.String()}}
+	for i, peer := range map[int]waysplice.Member{0: b.Member, 2: a.Member} {
+		options[i].Firewall.Inbound = []firewall.Rule{{Proto: "any", Peer: peer.ID.String()}}
+		options[i].PathPolicy = waysplice.PathPolicy{
+			Default: waysplice.PreferDirect,
+			Peers:   map[netip.Addr]waysplice.PathMode{peer.IPv4: waysplice.RelayOnly},
+		}
+	}
+	options[0].KeepalivePeers = []netip.Addr{b.IPv6}
 	options[1].Transport.HideEndpoints = true
 	options[1].InboundCircuitLimits.Default = 8
-	// The relay probes every five seconds and retries offline neighbors every two.
 	options[1].Probe.Interval = 5 * time.Second
-	options[0].PathPolicy = waysplice.PathPolicy{
-		Default: waysplice.PreferDirect,
-		Peers:   map[netip.Addr]waysplice.PathMode{b.IPv4: waysplice.RelayOnly},
-	}
-	options[2].PathPolicy = waysplice.PathPolicy{
-		Default: waysplice.PreferDirect,
-		Peers:   map[netip.Addr]waysplice.PathMode{a.IPv4: waysplice.RelayOnly},
-	}
 	nodes, err := demo.Listen(context.Background(), "udp", options)
 	if err != nil {
 		return err
@@ -60,31 +57,25 @@ func run() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	// R opens both authorized adjacencies. Either side can then open a circuit stream.
-	for _, neighbor := range []waysplice.PeerID{circuit[0], circuit[2]} {
+	for _, neighbor := range r.Links {
 		if err := nodes[1].ConnectPeerID(ctx, neighbor); err != nil {
 			return err
 		}
 	}
-	// The hidden relay has no dialable endpoint. Wait for its incoming
-	// connections to be registered at both ends before opening the circuit.
-	for _, edge := range []*waysplice.Node{nodes[0], nodes[2]} {
-		for {
-			if _, ok := edge.PreferredPath(r.ID); ok {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(10 * time.Millisecond):
-			}
+	// KeepalivePeers establishes the first circuit even before A writes an IP packet.
+	var path waysplice.PathStatus
+	for {
+		var ok bool
+		if path, ok = nodes[0].PreferredPath(b.ID); ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	if err := nodes[0].ConnectPeer(ctx, b.IPv6); err != nil {
-		return fmt.Errorf("connect A to B through R: %w", err)
-	}
-	path, ok := nodes[0].PreferredPath(nodes[2].ID())
-	if !ok || !slices.Equal(path.Circuit, circuit) || path.FirstHop == nil {
+	if !slices.Equal(path.Circuit, circuit) || path.FirstHop == nil {
 		return fmt.Errorf("unexpected path to B: %v", path)
 	}
 	next := path.Circuit[1]

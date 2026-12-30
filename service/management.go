@@ -82,7 +82,7 @@ func (s *Service) Status(ctx context.Context) (localapi.Snapshot, error) {
 	snapshot := localapi.Snapshot{
 		Node: node.ControlStatus(), Addresses: node.Addresses(), Relay: node.RelayStatus(),
 		Exits: node.DefaultRoutes(), Traffic: node.PortStats(),
-		Listeners: slices.Clone(s.config.listeners), Revocations: s.revocations(), Forwards: slices.Clone(s.forwards),
+		Advertised: node.AdvertisedEndpoints(), Listeners: slices.Clone(s.config.listeners), Revocations: s.revocations(), Forwards: slices.Clone(s.forwards),
 	}
 	snapshot.DirectNeighbors, snapshot.DirectPaths, snapshot.RelayPaths = node.PathCounts()
 	return snapshot, nil
@@ -112,7 +112,8 @@ func (s *Service) Lookup(ctx context.Context, ip netip.Addr) (*localapi.Destinat
 		return nil, err
 	}
 	node := s.node
-	d := &localapi.Destination{IP: ip, Observations: node.InspectIP(ip)}
+	snapshot := node.InspectDestination(ip)
+	d := &localapi.Destination{IP: ip, Observations: snapshot.Observations, Paths: snapshot.Paths}
 	cluster := node.Cluster()
 	v4, _ := cluster.MemberPrefixes()
 	switch {
@@ -122,44 +123,39 @@ func (s *Service) Lookup(ctx context.Context, ip netip.Addr) (*localapi.Destinat
 		d.Kind = "broadcast"
 	case cluster.ValidAnycast(ip):
 		d.Kind = "anycast"
-		for _, o := range d.Observations {
-			if o.RouteState != "" {
-				d.Candidates = append(d.Candidates, o.Peer)
-			}
-		}
 	case cluster.ValidPrimary(ip):
 		d.Kind = "primary"
-		id, configured, effective := node.PeerPathPolicyByIP(ip)
-		if id != (waysplice.PeerID{}) {
-			d.Owner = &id
+		if snapshot.Owner != (waysplice.PeerID{}) {
+			d.Owner = &snapshot.Owner
+			d.Local = snapshot.Owner == node.ID()
 		}
-		d.Local = id == node.ID()
-		if d.Local {
-			return d, nil
-		}
-		d.PathPolicy = pathPolicyStatus(id, configured, effective)
 	case cluster.Contains(ip) || ip.IsUnspecified() || ip.IsLoopback():
 		d.Kind = "reserved"
 	default:
 		d.Kind = "downstream"
-		rule, id := node.DownstreamGateway(ip)
-		if !rule.Prefix.IsValid() {
-			return d, nil
+		if snapshot.Route.Prefix.IsValid() {
+			d.Route = &snapshot.Route
 		}
-		d.Route = &rule
-		if id != (waysplice.PeerID{}) {
-			d.Gateway = &id
-			configured, effective := node.PeerPathPolicy(id)
-			d.PathPolicy = pathPolicyStatus(id, configured, effective)
-		} else if rule.Via.IsValid() {
-			id, configured, effective := node.PeerPathPolicyByIP(rule.Via)
-			d.PathPolicy = pathPolicyStatus(id, configured, effective)
+		if snapshot.Gateway != (waysplice.PeerID{}) {
+			d.Gateway = &snapshot.Gateway
 		}
 	}
-	if peer := cmp.Or(d.Owner, d.Gateway); peer != nil {
-		if p, ok := node.PreferredPath(*peer); ok {
-			d.Path = &p
+	for _, o := range d.Observations {
+		if o.RouteState != "" {
+			d.Candidates = append(d.Candidates, o.Peer)
 		}
+	}
+	if peer := cmp.Or(d.Owner, d.Gateway); peer != nil && !d.Local {
+		configured, effective := node.PeerPathPolicy(*peer)
+		d.PathPolicy = pathPolicyStatus(*peer, configured, effective)
+		for i := range d.Paths {
+			if p := &d.Paths[i]; p.Peer == *peer && p.Active {
+				d.Path = &p.PathStatus
+				break
+			}
+		}
+	} else if !d.Local && (d.Kind == "primary" || snapshot.Route.Via.IsValid()) {
+		d.PathPolicy = pathPolicyStatus(node.PeerPathPolicyByIP(cmp.Or(snapshot.Route.Via, ip)))
 	}
 	return d, nil
 }

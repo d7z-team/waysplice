@@ -380,9 +380,12 @@ func TestDeploymentMergeAndRestore(t *testing.T) {
 
 func TestClearedOverridesSurviveReopen(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}")
+	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443]\nkeepalive_peers: [10.13.0.3]\nroutes: {accept: [{prefix: 192.0.2.0/24}]}\nfirewall: {}")
 	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
+	rec.Profile.Overrides.KeepalivePeers = new([]netip.Addr)
+	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
+	require.Empty(t, *rec.Deployment().Overrides.KeepalivePeers)
 	rec.Profile.Entrypoints = new([]string)
 	rec.Profile.Imports = new(waysplice.ImportedRoutes)
 	rec.Profile.Firewall = &firewall.Config{Outbound: []firewall.Rule{}}
@@ -392,10 +395,11 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, records, 1)
 	got := records[0]
+	require.Empty(t, got.Settings().KeepalivePeers)
 	require.Empty(t, got.Info.Entrypoints)
 	require.Empty(t, got.Info.Imports)
 	require.Equal(t, []firewall.Rule{}, got.Info.Firewall.Outbound)
-	require.Equal(t, []Category{Entrypoints, Routes, Firewall}, got.Differences(got.Imported()))
+	require.Equal(t, []Category{Entrypoints, Routes, Firewall, Keepalive}, got.Differences(got.Imported()))
 	updated, err := got.Update(t.Context(), strings.NewReader("firewall: {inbound: [{proto: icmp, peer: any}]}"))
 	require.NoError(t, err)
 	require.NoError(t, updated.Inspect(t.Context()))
@@ -403,6 +407,8 @@ func TestClearedOverridesSurviveReopen(t *testing.T) {
 	updated.Restore(Firewall)
 	require.Len(t, updated.Firewall().Inbound, 1)
 	require.Nil(t, updated.Firewall().Outbound)
+	got.Restore(Keepalive)
+	require.Equal(t, []netip.Addr{netip.MustParseAddr("10.13.0.3")}, got.Settings().KeepalivePeers)
 	got.Restore(Routes)
 	require.Len(t, got.Imports(), 1)
 	require.Empty(t, got.Entrypoints())
@@ -745,7 +751,8 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	listen := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[::]:4242")}}
 	published := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.5:4242")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443")}}
 	rec.Profile.Overrides = service.NodeOverrides{
-		Listen: &service.ListenerConfig{Endpoints: listen}, Publication: &service.EndpointPolicy{Hide: true, Endpoints: published},
+		KeepalivePeers: &[]netip.Addr{netip.MustParseAddr("10.13.0.3")},
+		Listen:         &service.ListenerConfig{Endpoints: listen}, Publication: &service.EndpointPolicy{Hide: true, Endpoints: published},
 		Relay: new(false), MTU: new(uint32(1350)),
 		DenyList:      service.DenyList{DenyPeers: []waysplice.PeerID{local}, DenyCertificates: []string{inheritedCert, localCert}},
 		Announcements: &service.RouteAnnouncements{Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25")}, AnycastIPs: host.AnycastIPs},

@@ -20,6 +20,7 @@ type Snapshot struct {
 	DirectNeighbors int                     `json:"direct_neighbors"`
 	RelayPaths      int                     `json:"relay_paths"`
 	Relay           waysplice.RelayStatus   `json:"relay"`
+	Advertised      []waysplice.Endpoint    `json:"advertised"`
 	Listeners       []waysplice.Endpoint    `json:"listeners,omitempty"`
 	Forwards        []ForwardStatus         `json:"forwards,omitempty"`
 }
@@ -44,16 +45,17 @@ type ForwardStatus struct {
 
 // Destination describes local observations for one address.
 type Destination struct {
-	IP           netip.Addr                `json:"ip"`
-	Kind         string                    `json:"kind"`
-	Local        bool                      `json:"local,omitempty"`
-	Candidates   []waysplice.PeerID        `json:"candidates,omitempty"`
-	Route        *waysplice.ImportedRoute  `json:"route,omitempty"`
-	Gateway      *waysplice.PeerID         `json:"gateway,omitempty"`
-	Owner        *waysplice.PeerID         `json:"owner,omitempty"`
-	PathPolicy   *PathPolicy               `json:"path_policy,omitempty"`
-	Path         *waysplice.PathStatus     `json:"preferred_path,omitempty"`
-	Observations []waysplice.IPObservation `json:"observations"`
+	IP           netip.Addr                  `json:"ip"`
+	Kind         string                      `json:"kind"`
+	Local        bool                        `json:"local,omitempty"`
+	Candidates   []waysplice.PeerID          `json:"candidates,omitempty"`
+	Route        *waysplice.ImportedRoute    `json:"route,omitempty"`
+	Gateway      *waysplice.PeerID           `json:"gateway,omitempty"`
+	Owner        *waysplice.PeerID           `json:"owner,omitempty"`
+	PathPolicy   *PathPolicy                 `json:"path_policy,omitempty"`
+	Path         *waysplice.PathStatus       `json:"preferred_path,omitempty"`
+	Paths        []waysplice.DestinationPath `json:"paths,omitempty"`
+	Observations []waysplice.IPObservation   `json:"observations"`
 }
 
 // GatewayAddress returns the candidate's primary address when known.

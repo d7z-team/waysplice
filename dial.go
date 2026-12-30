@@ -236,7 +236,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 	n.mu.Lock()
 	pending := n.endpointsLocked(peer)
 	n.mu.Unlock()
-	prioritizeDialCandidates(pending)
+	limit := max(2, prioritizeDialCandidates(pending))
 	punchable := slices.ContainsFunc(pending, func(ep Endpoint) bool {
 		return ep.Network == "udp" && n.transports[ep.Address.Addr().Is6()] != nil
 	})
@@ -251,7 +251,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		err         error
 		beforePunch bool
 	}
-	results := make(chan outcome, 2)
+	results := make(chan outcome, 4)
 	inFlight := 0
 	tried := make(map[Endpoint]bool)
 	var rendezvous <-chan rendezvousResult
@@ -264,8 +264,8 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		workers.Go(func() { ch <- n.rendezvous(ctx, peer) })
 	}
 	// Leave room for handshake retransmissions after both NAT filters open.
-	timer := time.NewTimer(min(250*time.Millisecond, n.o.DialTimeout/4))
-	defer timer.Stop()
+	stagger := min(250*time.Millisecond, n.o.DialTimeout/4)
+	var nextSlot <-chan time.Time
 	slots := 1
 	var last error
 	for {
@@ -296,6 +296,10 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 				results <- outcome{ep, s, err, beforePunch}
 			})
 		}
+		// Start the stagger with the first dial, even if discovery took longer.
+		if nextSlot == nil && inFlight == slots && slots < limit {
+			nextSlot = time.After(stagger)
+		}
 		if inFlight == 0 && rendezvous == nil {
 			if queries > 0 {
 				return nil, errors.Join(ErrPeerUnavailable, last)
@@ -305,8 +309,9 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-timer.C:
-			slots = cap(results)
+		case <-nextSlot:
+			nextSlot = nil
+			slots++
 			if queries == 0 && punchable {
 				startRendezvous()
 			}
@@ -333,7 +338,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 			}
 			round = reply
 			pending = slices.Clone(round.endpoints)
-			prioritizeDialCandidates(pending)
+			limit = max(limit, prioritizeDialCandidates(pending))
 			pending = slices.DeleteFunc(pending, func(ep Endpoint) bool { return tried[ep] })
 		}
 	}

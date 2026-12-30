@@ -1,3 +1,5 @@
+//go:build !android
+
 package service
 
 import (
@@ -9,6 +11,9 @@ import (
 )
 
 func (c *config) prepareUplink() error {
+	if c.host.SocketControl == nil && c.host.UplinkIPv6 == nil {
+		c.host.UplinkIPv6 = c.physicalIPv6
+	}
 	name, mark := c.Transport.Interface, c.Transport.SocketMark
 	if name == "" && mark == 0 {
 		return nil

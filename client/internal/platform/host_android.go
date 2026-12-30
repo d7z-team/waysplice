@@ -101,9 +101,9 @@ func Storage(_ string) (profile.Store, error) {
 }
 
 type lifetime struct {
-	id             int32
-	ready, changes chan struct{}
-	cancel         context.CancelFunc
+	id                     int32
+	ready, changes, uplink chan struct{}
+	cancel                 context.CancelFunc
 }
 
 var (
@@ -123,6 +123,8 @@ func Java_org_golang_app_WayspliceActivity_event(env *C.JNIEnv, activity C.jobje
 		notify = l.ready
 	case 2:
 		notify = l.changes
+	case 3:
+		notify = l.uplink
 	default:
 		l.cancel()
 		return
@@ -135,7 +137,10 @@ func Java_org_golang_app_WayspliceActivity_event(env *C.JNIEnv, activity C.jobje
 
 func (s session) run(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
-	l := &lifetime{id: generation.Add(1), ready: make(chan struct{}, 1), changes: make(chan struct{}, 1), cancel: cancel}
+	l := &lifetime{
+		id: generation.Add(1), cancel: cancel,
+		ready: make(chan struct{}, 1), changes: make(chan struct{}, 1), uplink: make(chan struct{}, 1),
+	}
 	if !current.CompareAndSwap(nil, l) {
 		cancel()
 		return i18n.Problem{Code: "error.active"}
@@ -161,7 +166,15 @@ func (s session) run(parent context.Context) error {
 	case <-time.After(2 * time.Minute):
 		return i18n.Problem{Code: "error.timeout"}
 	}
-	return s.runLocal(ctx, l.changes)
+	opts := service.Options{
+		UplinkChanges: l.uplink,
+		UplinkIPv6: func() netip.Addr {
+			raw, _ := native("uplink6", nil)
+			ip, _ := netip.ParseAddr(string(raw))
+			return ip
+		},
+	}
+	return s.runLocal(ctx, opts, l.changes)
 }
 
 func configureVPN(_ context.Context, opts *service.Options, dns profile.DNS) error {

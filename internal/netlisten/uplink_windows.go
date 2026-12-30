@@ -14,6 +14,12 @@ type Uplink struct {
 	Metric uint32
 }
 
+// SameBinding requires a new default-route check when the physical metric
+// drops to the VPN metric or below.
+func (u Uplink) SameBinding(next Uplink) bool {
+	return u.Index == next.Index && !(u.Metric > 1 && next.Metric <= 1)
+}
+
 // PhysicalUplinks returns IPv4 and IPv6 default interfaces, excluding the overlay.
 func PhysicalUplinks(name string) ([2]Uplink, error) {
 	name = cmp.Or(name, "waysplice0")

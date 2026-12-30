@@ -37,7 +37,18 @@ func resolved(ctx context.Context) dbus.BusObject {
 	return bus.Object(name, "/org/freedesktop/resolve1")
 }
 
-func uplinkDNS(parent context.Context) ([]netip.AddrPort, error) {
+func mainDefault(r netlink.Route) bool {
+	if r.Table != unix.RT_TABLE_MAIN {
+		return false
+	}
+	if r.Dst == nil {
+		return true
+	}
+	bits, _ := r.Dst.Mask.Size()
+	return bits == 0
+}
+
+func uplinkDNS(parent context.Context) (resolverList, error) {
 	ctx, cancel := context.WithTimeout(parent, 4*time.Second)
 	defer cancel()
 	var servers resolverList

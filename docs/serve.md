@@ -12,7 +12,7 @@
 
 ## 升级集群
 
-从引入[双路径发送](#双路径发送)之前的版本升级时，**在同一维护窗口升级所有节点**，包括网关、中继、图形客户端和嵌入式应用。跨越这次协议变更的节点无法完成集群握手，证书和 ALPN 可沿用。
+引入[双路径发送](#双路径发送)的提交 `10dc09d` 更改了集群握手。更早的节点与新版无法互联。从这些版本升级时，**在同一维护窗口升级所有节点**，包括网关、中继、图形客户端和嵌入式应用。证书和 ALPN 可沿用。
 
 CLI 部署先用新版 [`waysplice run --check`](cli.md#run) 预检。升级后验证直连、中继和网关后的业务，用 [`paths` 和 `lookup`](#核对路由与路径) 核对路径和网关。图形客户端可查看[连接路径](client.md#连接状态)。
 
@@ -79,10 +79,11 @@ sudo ./waysplice run -c node.yml
 | 平台 | 外层连接与恢复条件 |
 | --- | --- |
 | Linux | `vpn` 自动设置[策略路由](serve-config.md#ip-接口与路由)。手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 绑定网卡，网卡停用、消失或索引变化后按名称重试。 |
-| macOS | `vpn` 和 `tun` 按地址族绑定物理默认接口。接口、网关或路由源地址改变时重新选择。 |
-| Windows | `vpn` 和 `tun` 按地址族绑定物理默认接口。接口或总跃点数改变时重新选择。 |
+| macOS、Windows | `vpn` 和 `tun` 按地址族绑定物理默认接口。所选接口改变时重新绑定。 |
 
-检测到上述变化后，`run` 关闭节点并重新加载部署。若出口仍不可用，每秒重试一次。设备清理失败时进程报错退出，需检查残留路由和策略规则。
+IPv6 通配监听会在签名介绍中通告物理出口的公网 IPv6 和实际端口。服务启动时采样，之后每 15 秒复查。Linux 还监听链路、地址和路由变化。PPPoE 拨号后取得 IPv6、前缀更替或地址撤回时，服务会更新通告并保留可用的 IPv4 连接。需要隐藏物理地址时设置 [`transport.hide_endpoints`](serve-config.md#外层传输与探活)。
+
+需要重新绑定，或自动监听启动时跳过的地址族恢复可用时，`run` 关闭节点并重新加载部署。若出口仍不可用，每秒重试一次。设备清理失败时进程报错退出，需检查残留路由和策略规则。
 
 ## 查询正在运行的节点
 
@@ -102,7 +103,7 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 | 现象 | 检查项 |
 | --- | --- |
 | 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
-| 没有直连邻居 | 从 `listeners` 核对实际监听端口，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
+| 没有直连邻居 | 用 `status --verbose` 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
 | 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
 | 建立中继电路失败 | 在中继上检查 `relay.Draining`，对照[电路上限](serve-config.md#连接与带宽上限)核对总占用 `node.Circuits` 和各直连邻居占用 `relay.InboundCircuits`。自动选路可跳过已满的中继，此时拒绝计数不会增加。 |
 
@@ -122,15 +123,16 @@ waysplice lookup 172.30.0.2
 waysplice paths 10.13.0.3
 ```
 
-1. 在 `routes` 中确认 `Accept` 覆盖目的地址。默认出口的 `advertised` 统计符合本机策略且通告有效的网关，`established` 统计其中已有会话获准承载该默认路由的网关。
-2. 用 `lookup` 核对匹配的路由和候选网关。有规则却没有候选时，检查 [`via` 限制](addressing.md#自动选路)、[双栈策略](serve-config.md#路径策略)和本机观测。`lookup --verbose` 中的 `session` 表示握手授权范围，`introduction` 表示签名通告范围。
-3. 用网关的主地址查 `paths`。若没有路径，先发起一次业务请求再查。
+1. 用 `routes` 确认 `Accept` 覆盖目的地址。默认出口的 `advertised` 统计有效通告，`established` 统计已有获准路径的网关。
+2. 用 `lookup` 核对匹配规则、网关和各成员的已建路径。未导入的网段只显示本机观测。缺少候选时，核对 [`via`](addressing.md#自动选路) 和[路径策略](serve-config.md#路径策略)，再用 `lookup --verbose` 对照握手授权（`session`）与签名通告（`introduction`）。
+3. 用网关主地址查 `paths`。尚未建链时，发起一次业务请求再查。
 
-`lookup` 中的 `preferred` 是[新流首选的成员](addressing.md#自动选路)，已有连接可能绑定其他成员。VIP 和自动网关还会标出备用 `standby`、未测量 `unmeasured`、降级 `degraded`。本机承载的 VIP 标为 `local`。到成员的路径成本 `cost` 越低越好。[查询结果](../service/localapi/api.go)的 `observations` 中，`RouteState` 表示候选状态，`RouteCost` 以纳秒计。
-
-`paths` 中的 `preferred` 是到同一成员的首选路径，`sending` 是参与[分担流量](#双路径发送)的第二条路径，`standby` 是备线。实际流量看[发送和交付速率](#排查卡顿与空闲断线)。[路径字段](../status.go)
-
-直连的 `Endpoint` 是对端地址。中继的 `Circuit` 依次列出本机、各中继和对端的成员 ID，`FirstHop` 给出该电路第一段的传输和端点。后续各段须在相应中继上检查。
+| 要确认的内容 | 如何判断 |
+| --- | --- |
+| 新流可能走哪个成员 | `lookup` 的 VIP 和自动网关候选中，`preferred` 表示[新流首选](addressing.md#自动选路)，`cost` 越低越好。已有流可能仍绑定其他成员。 |
+| 哪条路径能访问目标 | [`lookup --json`](../service/localapi/api.go) 的 `paths[].Eligible` 表示会话允许同族本机主地址访问目标。`Selected` 表示预计路径，任播或多网关时只标 `Candidate`。实际交付还受防火墙和流量调度影响。 |
+| 到同一成员的首选和备线 | `paths` 的 `preferred` 对应 `Active` 和 `lookup` 的 `preferred_path`。`sending` 是[分担流量](#双路径发送)的另一条路径，`standby` 是备线。 |
+| 外层走 IPv4 还是 IPv6 | 直连看 `Endpoint`，中继看 `FirstHop` 的实际端点。`Circuit` 列出本机、各中继和对端的成员 ID，后续各段须在相应中继上检查。 |
 
 ### Unix HTTP API
 
@@ -139,7 +141,7 @@ waysplice paths 10.13.0.3
 | `GET /status` | [节点状态](#读取状态)和实际转发端口。 |
 | `GET /paths` | 全部已建路径，包括备用路径。含[每条路径的速率与排队情况](#排查卡顿与空闲断线)。 |
 | `GET /routes` | 成员网段、已启用的 VIP、本机通告、导入规则和默认出口计数。 |
-| `GET /lookup?ip=10.13.0.8` | [地址归属与候选网关](#核对路由与路径)，含路径策略和本机观测 `observations`。 |
+| `GET /lookup?ip=10.13.0.8` | [地址归属与候选网关](#核对路由与路径)，含路径策略、已建路径 `paths` 和本机观测 `observations`。 |
 | `POST /traceroute?ip=10.13.0.8` | [跟踪远端成员](#跟踪物理路径与集群中继)。首行 `path`，随后每跳一行 `hop`。流中出错时末行为 `error`。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
 | `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
@@ -175,9 +177,9 @@ static_peers:
 
 A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。两端用 UDP 连接 H 时，可交换 H 看到的源地址和端口，尝试同时打洞。
 
-要让 H 提供中继，在 H 上设置 `relay: true` 并[重启](serve-config.md#配置生效范围)。多跳路径上每个中继都须开启中转并与相邻节点建立认证直连。若 A 和 B 必须经中继互访，对彼此设置 [`relay-only`](serve-config.md#路径策略)。
+H 设置 `relay: true` 并[重启](serve-config.md#配置生效范围)后可提供中继。多跳路径上每个中继都须开启中转并与相邻节点建立认证直连。默认先尝试直连，未及时连通时可先走中继。B 收到首个中继业务包后也可反向尝试 UDP 直连。
 
-默认先尝试直连，未及时连通时可先走中继。B 收到首个中继业务包后也可反向尝试 UDP 直连。
+要在空闲时维持连接，在 A 的 [`keepalive_peers`](serve-config.md#凭据与服务) 中填入 B 的主地址。若双方必须经中继互访，在路径策略中为彼此设置 [`relay-only`](serve-config.md#路径策略)。
 
 ### 双路径发送
 
@@ -195,7 +197,7 @@ A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。�
 | 现象 | 如何判断 |
 | --- | --- |
 | 空闲后首包卡住 | 查连续失败次数 `Failures` 和最近探测成功时间 `LastProbeSuccess`，首次成功前省略时间。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
-| 业务中途停顿 | 查首选路径的 `LastSwitch` 和 `SwitchReason`。`quality` 表示按质量改选，`failover` 表示故障切换。即使探活正常，持续丢包或写入阻塞也可能使路径降级（`Degraded`）。使用 TCP 备线时，确认对端[监听并通告](serve-config.md#外层传输与探活)了可达的 TCP 地址，或将它配置为静态入口。 |
+| 业务中途停顿 | 查首选路径的 `LastSwitch` 和 `SwitchReason`，区分质量改选、偏好回切和故障切换。若 `Degraded` 为真，检查持续丢包和写入阻塞。需要 TCP 备线时，确认对端[监听并通告](serve-config.md#外层传输与探活)了可达的 TCP 地址，或将它配置为静态入口。 |
 | 发送快、交付慢 | 对比各路径的 `PathQueued`、`SendBytesPerSecond` 和 `DeliveryBytesPerSecond`。速率按相邻成功探活之间的内层 IP 字节计算。短时差值可能是在途数据。`RemoteDrops` 增长表示对端拒收，结合[两端的队满和防火墙计数](#读取状态)排查。 |
 | 单条 TCP 连接提速不明显 | `StripedPackets` 增长表示正在跨路径分包。`ReorderTimeouts` 增长表示接收端重排超时或超限，检查两条路径的时延和带宽差异。 |
 | 路径恢复后仍慢 | 首选路径的 `PeerQueued` 只统计该成员尚未出队的包。新路径接手队列，已提交的包由上层协议负责重传。队列排空后检查 TCP 重传和网关出口。 |

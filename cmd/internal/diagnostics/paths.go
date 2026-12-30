@@ -27,6 +27,13 @@ func selectPaths(paths []waysplice.PathStatus, member netip.Addr, all bool) []*w
 	return selected
 }
 
+func pathTransport(p *waysplice.PathStatus) string {
+	if hop := p.FirstHop; hop != nil {
+		return strings.TrimSpace("relay via " + hop.Transport + " " + p.UnderlayFamily())
+	}
+	return strings.TrimSpace(p.Transport + " " + p.UnderlayFamily())
+}
+
 func pathState(p *waysplice.PathStatus) string {
 	state := "standby"
 	if p.Active {
@@ -80,7 +87,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tJITTER\tFAILURES\tQUEUE\tSENT/s\tDELIVERED/s\tENDPOINT / CIRCUIT")
 		for _, p := range selected {
 			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n",
-				p.Addresses.IPv4, pathState(p), p.Transport, latency(p.RTT), latency(p.Jitter), p.Failures, p.PathQueued,
+				p.Addresses.IPv4, pathState(p), pathTransport(p), latency(p.RTT), latency(p.Jitter), p.Failures, p.PathQueued,
 				byteSize(p.SendBytesPerSecond), byteSize(p.DeliveryBytesPerSecond), pathTarget(p, ip, names))
 		}
 		_ = table.Flush()
@@ -98,7 +105,7 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 		b.WriteString("No preferred path.\n")
 	}
 	for _, p := range selected {
-		fmt.Fprintf(&b, "\n%s  %s  %s\n", pathState(p), p.Transport, pathTarget(p, ip, names))
+		fmt.Fprintf(&b, "\n%s  %s  %s\n", pathState(p), pathTransport(p), pathTarget(p, ip, names))
 		if hop := p.FirstHop; hop != nil {
 			fmt.Fprintf(&b, "First relay: %s  %s://%s\n", hop.Addresses.ForIP(ip), hop.Transport, hop.Endpoint)
 			fmt.Fprintf(&b, "Circuit IDs: %v\n", p.Circuit)

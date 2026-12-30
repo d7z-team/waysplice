@@ -43,9 +43,7 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 		conclusion = c.T("lookup.unmatched")
 	case d.Route != nil && d.Gateway == nil:
 		conclusion = c.T("lookup.waiting")
-	case d.Path != nil:
-		conclusion = c.T("lookup.path", c.pathSummary(d.Path))
-	case d.Kind == "primary" || d.Kind == "downstream":
+	case len(d.Paths) == 0 && (d.Kind == "primary" || d.Kind == "downstream"):
 		conclusion = c.T("lookup.none")
 	}
 	view := container.NewVBox()
@@ -79,11 +77,30 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 		}
 		view.Add(kvRow(c.T("lookup.pathPolicy"), bodyText(mode)))
 	}
-	if d.Path != nil {
-		if route, hops := c.pathRoute(d.Path, d.IP, nil); route != "" {
-			view.Add(bodyText(route))
-			ids = append(ids, relayIDs(d.Path, hops)...)
+	for i := range d.Paths {
+		row := &d.Paths[i]
+		p := &row.PathStatus
+		if d.Kind != "primary" && (i == 0 || p.Peer != d.Paths[i-1].Peer) {
+			view.Add(heading(p.Addresses.ForIP(d.IP).String()))
 		}
+		use := "lookup.eligible"
+		switch {
+		case !row.Eligible:
+			use = "lookup.ineligible"
+		case row.Selected:
+			use = "lookup.target"
+		case row.Candidate:
+			use = "lookup.candidate"
+		}
+		line := c.pathTitle(p, false) + "  ·  " + c.T(use)
+		if route, hops := c.pathRoute(p, d.IP, nil); route != "" {
+			line += "\n" + route
+			ids = append(ids, relayIDs(p, hops)...)
+		}
+		if change := c.lastSwitch(p); change != "" {
+			line += "\n" + change
+		}
+		view.Add(bodyText(line))
 	}
 	if len(d.Observations) > 0 {
 		observations := container.NewVBox()

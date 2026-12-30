@@ -12,21 +12,22 @@ import (
 // NodeOverrides replaces whole settings groups. Nil inherits the deployment.
 // Local denials are added to the deployment's deny list.
 type NodeOverrides struct {
-	Listen        *ListenerConfig     `yaml:",omitempty"`
-	Publication   *EndpointPolicy     `yaml:",omitempty"`
-	Relay         *bool               `yaml:",omitempty"`
-	Announcements *RouteAnnouncements `yaml:",omitempty"`
-	Delivery      *GroupDelivery      `yaml:",omitempty"`
-	MTU           *uint32             `yaml:",omitempty"`
-	Timing        *Timing             `yaml:",omitempty"`
-	Limits        *Capacity           `yaml:",omitempty"`
-	TLS           *TLSOptions         `yaml:",omitempty"`
-	Forwarding    *Forwarding         `yaml:",omitempty"`
-	DenyList      `yaml:",inline"`
+	KeepalivePeers *[]netip.Addr       `yaml:"keepalive_peers,omitempty"`
+	Listen         *ListenerConfig     `yaml:",omitempty"`
+	Publication    *EndpointPolicy     `yaml:",omitempty"`
+	Relay          *bool               `yaml:",omitempty"`
+	Announcements  *RouteAnnouncements `yaml:",omitempty"`
+	Delivery       *GroupDelivery      `yaml:",omitempty"`
+	MTU            *uint32             `yaml:",omitempty"`
+	Timing         *Timing             `yaml:",omitempty"`
+	Limits         *Capacity           `yaml:",omitempty"`
+	TLS            *TLSOptions         `yaml:",omitempty"`
+	Forwarding     *Forwarding         `yaml:",omitempty"`
+	DenyList       `yaml:",inline"`
 }
 
 func (o NodeOverrides) Active() bool {
-	return o.Listen != nil || o.Publication != nil || o.Relay != nil ||
+	return o.KeepalivePeers != nil || o.Listen != nil || o.Publication != nil || o.Relay != nil ||
 		o.Announcements != nil || o.Delivery != nil || o.MTU != nil ||
 		o.Timing != nil || o.Limits != nil || o.TLS != nil || o.Forwarding != nil ||
 		len(o.DenyPeers) > 0 || len(o.DenyCertificates) > 0
@@ -74,6 +75,7 @@ type TLSOptions struct {
 
 // NodeSettings preserves automatic values (including zero) for editing and export.
 type NodeSettings struct {
+	KeepalivePeers []netip.Addr
 	// Nil selects DefaultUDPPort on each available address family.
 	Listen        *ListenerConfig
 	Publication   EndpointPolicy
@@ -89,6 +91,9 @@ type NodeSettings struct {
 }
 
 func (c *nodeFields) applyOverrides(o NodeOverrides) {
+	if v := o.KeepalivePeers; v != nil {
+		c.KeepalivePeers = *v
+	}
 	if v := o.Listen; v != nil {
 		c.Transport.Listen = v
 	}
@@ -145,16 +150,17 @@ func (info ProfileInfo) Settings(o NodeOverrides) NodeSettings {
 	}
 	c.applyOverrides(o)
 	return NodeSettings{
-		Listen:        c.Transport.Listen,
-		Publication:   EndpointPolicy{c.Transport.HideEndpoints, c.Transport.Advertise},
-		Relay:         c.Relay,
-		Announcements: RouteAnnouncements{c.Routes.Advertise, c.AnycastIPs},
-		Delivery:      GroupDelivery{c.Broadcast, c.Multicast.Enabled, c.Multicast.Groups},
-		MTU:           c.Interface.MTU,
-		Timing:        Timing{c.DialTimeout, c.Probe.Interval, c.Probe.FailureThreshold},
-		Limits:        c.Capacity,
-		TLS:           c.Transport.TLSOptions,
-		Forwarding:    c.Forwarding,
-		DenyList:      c.Trust,
+		KeepalivePeers: c.KeepalivePeers,
+		Listen:         c.Transport.Listen,
+		Publication:    EndpointPolicy{c.Transport.HideEndpoints, c.Transport.Advertise},
+		Relay:          c.Relay,
+		Announcements:  RouteAnnouncements{c.Routes.Advertise, c.AnycastIPs},
+		Delivery:       GroupDelivery{c.Broadcast, c.Multicast.Enabled, c.Multicast.Groups},
+		MTU:            c.Interface.MTU,
+		Timing:         Timing{c.DialTimeout, c.Probe.Interval, c.Probe.FailureThreshold},
+		Limits:         c.Capacity,
+		TLS:            c.Transport.TLSOptions,
+		Forwarding:     c.Forwarding,
+		DenyList:       c.Trust,
 	}
 }

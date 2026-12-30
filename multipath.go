@@ -26,6 +26,7 @@ type pathTraffic struct {
 	striped                      uint64
 	sendRate, deliveryRate       uint64
 	busy, impaired, writeFailed  bool
+	degradation                  string
 }
 
 func (s *session) ipDegraded() bool { return !s.traffic.retryAfter.IsZero() }
@@ -65,16 +66,20 @@ func (s *session) recordDeliveryLocked(paths *peerPaths, now time.Time, pong pro
 	d.busy = busy
 
 	// A Ping can overtake data in flight. Require two poor samples.
-	udpLoss := s.q != nil && (arrivals < sent-sent/8 || s.loss >= 0.08)
+	udpLoss := s.q != nil && (arrivals < sent-sent/8 || s.windowLoss >= 0.08)
 	impaired := sent >= 64 && (arrivals == 0 || udpLoss)
-	if impaired && d.impaired || s.writeStalled(now) {
-		s.degradeIPLocked(paths, now)
+	switch {
+	case s.writeStalled(now):
+		s.degradeIPLocked(paths, now, "write stalled")
+	case impaired && d.impaired:
+		s.degradeIPLocked(paths, now, "delivery")
 	}
 	d.impaired = impaired
 }
 
 // Data congestion does not invalidate control traffic on this session.
-func (s *session) degradeIPLocked(paths *peerPaths, now time.Time) {
+func (s *session) degradeIPLocked(paths *peerPaths, now time.Time, reason string) {
+	s.traffic.degradation = reason
 	n := s.n
 	first := !s.ipDegraded()
 	s.traffic.retryAfter = now.Add(pathHoldDown)
@@ -84,7 +89,7 @@ func (s *session) degradeIPLocked(paths *peerPaths, now time.Time) {
 	if paths.active != s {
 		return
 	}
-	paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(s), now, "failover")
+	paths.selectPath(n.pathCandidatesLocked(paths, false, nil).preferred(s), now, reason)
 	if first && paths.active == s {
 		if s.q != nil {
 			// A previous round may have put the advertised TCP listener on cooldown.

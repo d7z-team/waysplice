@@ -12,6 +12,7 @@ import (
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,9 +47,9 @@ func TestNativeHelperDisconnect(t *testing.T) {
 	require.True(t, result.Snapshot.Node.Ready)
 	link, err := net.InterfaceByName("waysplice0")
 	require.NoError(t, err)
-	if req.DNS != nil {
-		check := func() {
-			t.Helper()
+	checkDNS := func() {
+		t.Helper()
+		if req.DNS != nil {
 			for _, query := range []string{"dns", "domain", "default-route"} {
 				out, err := exec.Command("resolvectl", query, "waysplice0").CombinedOutput()
 				require.NoError(t, err, string(out))
@@ -65,20 +66,38 @@ func TestNativeHelperDisconnect(t *testing.T) {
 				}
 			}
 		}
-		check()
-		for _, args := range [][]string{{"link", "add", "uplink", "type", "dummy"}, {"link", "set", "uplink", "up"}, {"route", "add", "default", "dev", "uplink"}} {
-			require.NoError(t, exec.Command("ip", args...).Run())
-		}
-		require.Eventually(t, func() bool {
-			next, err := net.InterfaceByName("waysplice0")
-			return err == nil && next.Index != link.Index
-		}, 5*time.Second, 30*time.Millisecond)
-		require.NoError(t, send(conn, Request{}))
-		result = Result{}
-		require.NoError(t, receive(conn, &result))
-		require.True(t, result.Snapshot.Node.Ready, result.Error)
-		check()
 	}
+	checkDNS()
+	instance := result.Snapshot.Node.Instance
+	for _, args := range [][]string{
+		{"link", "add", "uplink", "type", "dummy"},
+		{"link", "set", "uplink", "up"},
+		{"route", "add", "default", "dev", "uplink"},
+		{"-6", "route", "add", "default", "dev", "uplink"},
+	} {
+		require.NoError(t, exec.Command("ip", args...).Run())
+	}
+	for _, op := range []string{"add", "del"} {
+		const addr = "2001:db8:1::1"
+		require.NoError(t, exec.Command("ip", "-6", "addr", op, addr+"/64", "dev", "uplink", "nodad").Run())
+		require.EventuallyWithT(t, func(ct *assert.CollectT) {
+			require.NoError(ct, send(conn, Request{}))
+			var next Result
+			require.NoError(ct, receive(conn, &next))
+			require.True(ct, next.Snapshot.Node.Ready, next.Error)
+			require.Equal(ct, instance, next.Snapshot.Node.Instance)
+			if op == "add" {
+				require.Len(ct, next.Snapshot.Advertised, 1)
+				require.Equal(ct, addr, next.Snapshot.Advertised[0].Address.Addr().String())
+			} else {
+				require.Empty(ct, next.Snapshot.Advertised)
+			}
+		}, 3*time.Second, 50*time.Millisecond)
+	}
+	next, err := net.InterfaceByName("waysplice0")
+	require.NoError(t, err)
+	require.Equal(t, link.Index, next.Index)
+	checkDNS()
 	require.NoError(t, conn.Close())
 	require.NoError(t, cmd.Wait())
 	out, err := exec.Command("ip", "rule", "show").Output()
