@@ -146,7 +146,7 @@ func TestCredentialBudget(t *testing.T) {
 	require.NoError(t, err)
 	opts.Auth.Certificates.Node.Certificate = [][]byte{nodeDER}
 	opts.Auth.Certificates.Grant = [][]byte{grantDER, f.ca.Raw}
-	_, err = prepareCertificates(opts.Auth.Certificates, f.cluster)
+	_, err = prepareCertificates(opts.Auth.Certificates, f.cluster, opts.Auth.RootCA)
 	require.NoError(t, err)
 	_, err = opts.ValidateDeployment(f.cluster, member)
 	require.ErrorIs(t, err, pki.ErrDocumentTooLarge)

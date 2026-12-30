@@ -12,7 +12,9 @@
 
 ## 升级集群
 
-引入[双路径发送](#双路径发送)的提交 `10dc09d` 更改了集群握手。更早的节点与新版无法互联。从这些版本升级时，**在同一维护窗口升级所有节点**，包括网关、中继、图形客户端和嵌入式应用。证书和 ALPN 可沿用。
+从 `10dc09d` 之前的版本升级时，因集群握手不同，须在同一维护窗口升级所有节点，包括网关、中继和客户端。
+
+滚动升级期间保留双方都能使用的 TCP 或 UDP 入口。所有节点支持 [ALPN 数组](serve-config.md#外层传输与探活)后，轮换标识时先让各节点接收新旧两项，再把新项移到首位。
 
 CLI 部署先用新版 [`waysplice run --check`](cli.md#run) 预检。升级后验证直连、中继和网关后的业务，用 [`paths` 和 `lookup`](#核对路由与路径) 核对路径和网关。图形客户端可查看[连接路径](client.md#连接状态)。
 
@@ -103,7 +105,7 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 | 现象 | 检查项 |
 | --- | --- |
 | 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
-| 没有直连邻居 | 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动拨出 TCP](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
+| 没有直连邻居 | 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动连接](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
 | 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
 | 建立中继电路失败 | 在中继上检查 `relay.Draining`，对照[电路上限](serve-config.md#连接与带宽上限)核对总占用 `node.Circuits` 和各直连邻居占用 `relay.InboundCircuits`。自动选路可跳过已满的中继，此时拒绝计数不会增加。 |
 
@@ -165,7 +167,7 @@ sudo waysplice status --socket "$sock" --json
 
 ## 自动发现与中继
 
-在主动加入的一侧配置可信入口。入口须监听相应的协议和端口。节点自动重拨断开的静态入口，按需连接其他成员。
+在主动加入的一侧配置可信入口。节点自动重拨断开的静态入口，按需连接其他成员。[WebSocket 入口](portshare.md#websocket-入口)每次重拨都会重新解析域名，优先尝试 IPv6，各候选地址共用一次 `dial_timeout`。
 
 ```yaml
 static_peers:
@@ -173,7 +175,7 @@ static_peers:
   - tcp://[2001:db8::10]:443
 ```
 
-入口通过 TLS 身份认证与集群标记核对后即可接收本机授权，双方授权校验通过后才成为邻居。使用 TCP 透传时，须核对隧道的实际出口。[双节点示例](quickstart.md)
+入口通过 TLS 身份认证与集群标记核对后即可接收本机授权，双方授权校验通过后才成为邻居。使用 TCP 透传或 WebSocket 代理时，须核对实际出口。[双节点示例](quickstart.md)
 
 A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。两端用 UDP 连接 H 时，可交换 H 看到的源地址和端口，尝试同时打洞。
 

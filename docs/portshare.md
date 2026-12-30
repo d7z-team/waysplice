@@ -1,33 +1,66 @@
-# 与网站共享 TCP 和 UDP 端口
+# 与网站共享端口或使用 WebSocket
 
-同一进程可在 TCP/443 接收 HTTPS 和 Mesh TLS，在 UDP/443 接收 HTTP/3 和 Mesh QUIC。分流器只处理物理端口。网站可按 SNI 选证书，Mesh 内的 IP 服务仍按[防火墙规则](serve-config.md#防火墙)放行。
+网站已经监听 443 时，可由它将指定路径[反代到节点](#websocket-入口)。需要同时提供原生 Mesh TCP、QUIC 和网站服务时，让节点监听公网端口并[转发网站流量](#转发给网站)。
 
-```sh
-go run ./examples/portshare
-# 指定回环监听端口和 mesh ALPN
-go run ./examples/portshare -port 8443 -alpn acme-mesh
+## 转发给网站
+
+将网站的 HTTPS 和 HTTP/3 监听改到回环地址的 8443。在本机 `node.yml` 中按需配置 TCP、UDP，重启节点。
+
+```yaml
+transport:
+  listen:
+    tcp: ['0.0.0.0:443']
+    udp: ['0.0.0.0:443']
+  tcp_fallback: '127.0.0.1:8443'
+  udp_fallback: '127.0.0.1:8443'
 ```
 
-示例打印协商的 mesh ALPN，并分别用 HTTP/2 和 HTTP/3 访问两个虚拟主机。需要调整节点的入站建链名额时，可另传 `-max-inbound-handshakes`。
+客户端只提供一个匹配的 [ALPN](serve-config.md#外层传输与探活) 时进入 Mesh，认证失败即结束握手。其余应用流量转给对应后端，由网站自行处理 TLS。未设置后端的协议由节点直接处理。
+
+**后端会接收未认证的公网流量**，看到的源地址是转发端。只接入适合对外开放的服务，UDP 后端应具备防放大保护。Mesh 防火墙只管内层 IP。
+
+ALPN 用于分流。知道任一有效标识的客户端可在提交自己的证书前看到节点身份链。网站和 Mesh 应使用不同标识。
+
+## WebSocket 入口
+
+在节点上绑定回环地址，向反向代理开放一个路径。
+
+```yaml
+transport:
+  listen:
+    ws: ['ws://127.0.0.1:8080/mesh']
+```
+
+在网站上将同一路径反代到该监听。例如在 Caddy 站点内添加以下规则。
+
+```caddyfile
+reverse_proxy /mesh 127.0.0.1:8080
+```
+
+发起端设置 `static_peers: ['wss://mesh.example.com/mesh']`。代理须支持 HTTP/1.1 Upgrade，证书须受客户端信任且匹配域名。填写最终路径，客户端不跟随重定向。WS 和 WSS 都保留节点间的双向 TLS，WSS 另有网站 TLS 的握手和封装开销。
 
 ## 接入与关闭
 
-双方节点和分流器使用相同的 ALPN，留空时采用 [`meshwire.ALPN`](../meshwire/transport.go)。网站使用其他 ALPN。绑定监听地址后，用 `portshare.NewTCP(listener, opts.Transport.ALPN)` 和 `portshare.NewUDP(socket, opts.Transport.ALPN)` 创建分流器。
+Go 宿主可直接接管网站分支。[完整示例](../examples/portshare/main.go)在回环地址验证 Mesh、HTTP/2 和 HTTP/3。
+
+```sh
+go run ./examples/portshare -alpn lab/2,lab/1
+```
+
+用 `meshwire.ResolveALPN(opts.Transport.ALPN, opts.Auth.ClusterCA)` 取得接收列表，传给 `portshare.NewTCP` 和 `portshare.NewUDP`。双栈按地址族分别创建分流器。
 
 ```go
 opts.Transport.TCP4, opts.Transport.UDP4 = tcp.Mesh(), udp.Mesh()
 httpsListener, http3Socket := tcp.Other(), udp.Other()
 ```
 
-- TCP 和 UDP 可独立启用。双栈按地址族分别创建分流器，IPv6 分支传给 `TCP6`、`UDP6`。
-- 构造成功后分流器接管物理套接字，失败时由调用方关闭。节点和网站各自管理所用分支。关闭一个分支不影响另一分支。已接收的 TCP 连接由接收方关闭。
-- 退出时等待 `node.Close()` 和网站服务关闭后，再关闭分流器，给 QUIC 留出发送关闭通知的机会。[完整示例](../examples/portshare/main.go)
-
-统计整个端口的流量时，在 `NewUDP` 前包装物理套接字。只统计 mesh 时，包装 `udp.Mesh()`，嵌入 [meshwire.SharedSocket](../meshwire/transport.go) 后覆盖 `ReadFrom` 或 `WriteTo`，保留节点调用的 `ConfigureMeshQUIC`。
+- 构造成功后分流器接管套接字，失败时由调用方关闭。两个分支可独立关闭。退出时先关闭节点和网站，再关闭分流器。
+- TCP 服务须由客户端先发送数据。分流和交付共限 2 秒。接收方从首字节开始读取，并负责关闭已接收的连接。
+- UDP 分支保留报文边界和原始源地址。单字节 `00` 保留给 NAT 打洞。需要按入站目的 IP 选择回包源地址时，分别绑定本地 IP。
 
 ## 自建 QUIC transport
 
-`waysplice.Node` 会自动配置分流。自建 transport 时，在监听或拨号前调用 `ConfigureMeshQUIC`，保留它设置的连接 ID 生成器和 Tracer。监听和拨号共用 QUIC 配置，TLS 的 `NextProtos` 只填分流器使用的 mesh 标识。
+`waysplice.Node` 自动配置共享套接字。包装 `udp.Mesh()` 时应保留 [meshwire.SharedSocket](../meshwire/transport.go) 接口。自行管理 QUIC 时，在监听或拨号前配置分流，并保留连接 ID 生成器和 Tracer。
 
 ```go
 socket := udp.Mesh()
@@ -35,11 +68,3 @@ transport := &quic.Transport{Conn: socket}
 config := &quic.Config{Versions: []quic.Version{quic.Version1}, EnableDatagrams: true}
 socket.ConfigureMeshQUIC(transport, config)
 ```
-
-## 部署边界
-
-- TCP 分流用于客户端先发数据的服务。客户端 ALPN 列表只含约定的 mesh 标识时进入 `Mesh()`，其他可识别的 TCP 流量进入 `Other()`。TCP 交付从第一个原始字节开始，由接收方握手。
-- mesh 使用 QUIC v1。网站可以独立使用 HTTP/3、QUIC v2、TLS 和客户端认证。mesh 认证及路径策略只影响 mesh 分支。UDP 单字节 `00` 保留给 NAT 打洞。
-- TCP 分类与交付的总时限为 2 秒。UDP 分支各自设置读写截止时间。某一分支队满时只丢弃发往该分支的新报文。物理监听或读取失败会通知两个仍打开的分支。
-- UDP 保留报文边界和源地址，支持零长度报文。`ReadFrom` 的缓冲区过小时，超出部分会被丢弃。逻辑分支不提供逐包目的地址或 ECN 信息。需要按入站目的 IP 选择回包源地址时，分别绑定本地 IP。内核缓冲在物理套接字上配置。
-- 节点入站容量使用 `MaxInboundHandshakes`。网站接收方负责自己的连接容量。[节点参数](integration.md#拨号探活与容量参数)

@@ -46,6 +46,8 @@ transport:
   listen:
     udp:
       - 127.0.0.1:0
+    ws:
+      - ws://127.0.0.1:0/mesh
 forwards:
   - direction: host_to_mesh
     protocol: tcp

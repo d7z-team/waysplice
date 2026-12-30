@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/portmap"
 	"gopkg.d7z.net/waysplice/service/localapi"
@@ -72,42 +73,6 @@ type forwardBinding struct {
 	Listen, Target netip.AddrPort
 }
 
-type listenPort struct {
-	port            uint16
-	mesh, udp, ipv6 bool
-}
-
-type listenAddresses struct {
-	first  netip.Addr
-	others map[netip.Addr]bool
-}
-
-type forwardListeners map[listenPort]listenAddresses
-
-// An unspecified address covers its entire family. Port zero requests
-// a free port from the socket implementation for each listener.
-func (listeners forwardListeners) reserve(b forwardBinding) bool {
-	if b.Listen.Port() == 0 {
-		return true
-	}
-	addr := b.Listen.Addr()
-	key := listenPort{b.Listen.Port(), b.ListenOnMesh, b.Protocol == "udp", addr.Is6()}
-	seen, used := listeners[key]
-	switch {
-	case !used:
-		seen.first = addr
-	case addr.IsUnspecified(), seen.first.IsUnspecified(), seen.first == addr, seen.others[addr]:
-		return false
-	default:
-		if seen.others == nil {
-			seen.others = make(map[netip.Addr]bool)
-		}
-		seen.others[addr] = true
-	}
-	listeners[key] = seen
-	return true
-}
-
 // ValidateForwards checks bind addresses against a member or a cluster template.
 func (info *ProfileInfo) ValidateForwards(rules []ForwardRule) error {
 	local := info.Member.Addresses
@@ -123,7 +88,7 @@ func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []ne
 		return nil, nil
 	}
 	bindings := make([]forwardBinding, 0, len(rules))
-	listeners := make(forwardListeners, len(rules))
+	hostListeners, meshListeners := netlisten.Bindings{}, netlisten.Bindings{}
 	for i, r := range rules {
 		mesh := r.Direction == ForwardMeshToHost
 		if !mesh && r.Direction != ForwardHostToMesh {
@@ -155,12 +120,15 @@ func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []ne
 		if err != nil || target.Port() == 0 || !unicast || ip.Is4In6() || !mesh && ip.Zone() != "" {
 			return nil, fmt.Errorf("forwards[%d].target: invalid service %q", i, r.Target)
 		}
+		listeners := hostListeners
+		if mesh {
+			listeners = meshListeners
+		}
 		for _, ap := range addrs {
-			b := forwardBinding{mesh, r.Protocol, ap, target}
-			if !listeners.reserve(b) {
+			if !listeners.Reserve(r.Protocol, ap) {
 				return nil, fmt.Errorf("forwards[%d].listen: duplicate %s", i, ap)
 			}
-			bindings = append(bindings, b)
+			bindings = append(bindings, forwardBinding{mesh, r.Protocol, ap, target})
 		}
 	}
 	return bindings, nil

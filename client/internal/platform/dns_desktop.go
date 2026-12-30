@@ -42,6 +42,7 @@ func configureVPN(ctx context.Context, opts *service.Options, dns profile.DNS) e
 		}
 		return current.lookup(ctx, d, host)
 	}
+	opts.LookupIP = lookup
 	opts.DialTCP = lookup.dialTCP
 	opts.ConfigureLink = func(index int, routes []netip.Prefix) (func() error, error) {
 		valid, err := dns.Validate(routes)

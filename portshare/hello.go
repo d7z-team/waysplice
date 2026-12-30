@@ -1,6 +1,7 @@
 package portshare
 
 import (
+	"slices"
 	"time"
 
 	"golang.org/x/crypto/cryptobyte"
@@ -13,7 +14,7 @@ const (
 )
 
 // offersOnlyALPN inspects the body of one complete ClientHello.
-func offersOnlyALPN(body cryptobyte.String, alpn string) bool {
+func offersOnlyALPN(body cryptobyte.String, alpn []string) bool {
 	var field, extensions cryptobyte.String
 	if !body.Skip(34) || !body.ReadUint8LengthPrefixed(&field) ||
 		!body.ReadUint16LengthPrefixed(&field) || !body.ReadUint8LengthPrefixed(&field) ||
@@ -31,7 +32,7 @@ func offersOnlyALPN(body cryptobyte.String, alpn string) bool {
 		}
 		var list, name cryptobyte.String
 		if matched || !field.ReadUint16LengthPrefixed(&list) || !field.Empty() ||
-			!list.ReadUint8LengthPrefixed(&name) || !list.Empty() || string(name) != alpn {
+			!list.ReadUint8LengthPrefixed(&name) || !list.Empty() || !slices.Contains(alpn, string(name)) {
 			return false
 		}
 		matched = true

@@ -32,7 +32,7 @@ const (
 // and preserve datagram boundaries and sources. A full branch drops incoming
 // datagrams independently. A terminal socket read error reaches both open branches.
 type UDP struct {
-	alpn      string
+	alpn      []string
 	raw       net.PacketConn
 	mesh      *meshSocket
 	other     *packetConn
@@ -66,9 +66,9 @@ type flight struct {
 }
 
 // NewUDP takes ownership of socket on success. New QUIC v1 clients
-// offering only alpn go to Mesh. An empty alpn selects meshwire.ALPN.
-func NewUDP(socket net.PacketConn, alpn string) (*UDP, error) {
-	alpn, err := meshwire.ResolveALPN(alpn)
+// offering a single accepted protocol go to Mesh. Empty selects meshwire.ALPN.
+func NewUDP(socket net.PacketConn, alpn []string) (*UDP, error) {
+	alpn, err := meshwire.ResolveALPN(alpn, nil)
 	if err != nil {
 		return nil, err
 	}

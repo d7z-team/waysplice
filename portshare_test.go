@@ -31,7 +31,9 @@ import (
 func (f *fixture) shareUDP(i int) *portshare.UDP {
 	f.t.Helper()
 	transport := &f.opts[i].Transport
-	shared, err := portshare.NewUDP(transport.UDP4, transport.ALPN)
+	protocols, err := meshwire.ResolveALPN(transport.ALPN, f.opts[i].Auth.ClusterCA)
+	require.NoError(f.t, err)
+	shared, err := portshare.NewUDP(transport.UDP4, protocols)
 	require.NoError(f.t, err)
 	f.t.Cleanup(func() { shared.Close() })
 	transport.UDP4 = shared.Mesh()
@@ -41,7 +43,9 @@ func (f *fixture) shareUDP(i int) *portshare.UDP {
 func (f *fixture) shareTCP(i int) *portshare.TCP {
 	f.t.Helper()
 	transport := &f.opts[i].Transport
-	shared, err := portshare.NewTCP(transport.TCP4, transport.ALPN)
+	protocols, err := meshwire.ResolveALPN(transport.ALPN, f.opts[i].Auth.ClusterCA)
+	require.NoError(f.t, err)
+	shared, err := portshare.NewTCP(transport.TCP4, protocols)
 	require.NoError(f.t, err)
 	f.t.Cleanup(func() { shared.Close() })
 	transport.TCP4 = shared.Mesh()
@@ -118,7 +122,10 @@ func TestShareSitesAndPolicy(t *testing.T) {
 	socks := make([]*portshare.UDP, 2)
 	tcp := make([]*portshare.TCP, 2)
 	for i := range f.opts {
-		f.opts[i].Transport.ALPN = alpn
+		f.opts[i].Transport.ALPN = []string{alpn, "next"}
+		if i == 1 {
+			slices.Reverse(f.opts[i].Transport.ALPN)
+		}
 		f.sockets[i].limit = 0
 		socks[i], tcp[i] = f.shareUDP(i), f.shareTCP(i)
 	}

@@ -66,7 +66,11 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session)
 			return old, nil
 		}
 		previous := old.contactEndpoint()
-		if s.outgoing && previous == remote {
+		sameContact := previous == remote
+		if s.webSocket != nil {
+			sameContact = s.webSocket == old.webSocket
+		}
+		if s.outgoing && sameContact {
 			if old.failures > 0 && paths.cancelRecovery != nil {
 				return nil, old
 			}
@@ -201,7 +205,7 @@ func (n *Node) idleSessionLocked(now time.Time) *session {
 			if candidate.lease != nil || candidate.closed.Load() || !last.Before(before) {
 				continue
 			}
-			if candidate.outgoing && slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{candidate.kind, candidate.contactEndpoint()}) {
+			if candidate.outgoing && (candidate.webSocket != nil || slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{candidate.kind, candidate.contactEndpoint()})) {
 				continue
 			}
 			before, oldest = last, candidate
@@ -216,7 +220,7 @@ func (s *session) healthCost() time.Duration {
 
 // The TCP penalty ranks direct paths only. Relay comparisons use healthCost.
 func (s *session) transportPenalty() time.Duration {
-	if s.kind == "tcp" {
+	if s.kind == "tcp" || s.kind == "ws" || s.kind == "wss" {
 		return 25 * time.Millisecond
 	}
 	return 0
@@ -443,7 +447,7 @@ func (paths *peerPaths) recordProbe(pair pathPair, measured *session, rtt time.D
 	c.currentRTT, c.candidateRTT = 0, 0
 	cost, nextCost := active.healthCost(), next.healthCost()
 	returnDirect := active.kind == "relay" && next.kind != "relay"
-	returnUDP := active.kind == "tcp" && next.kind == "udp"
+	returnUDP := active.transportPenalty() > 0 && next.kind == "udp"
 	// Only a sustained gain before transport penalties can end a hold-down early.
 	if (returnDirect || returnUDP) && significantGain(current, candidate) && significantGain(cost, nextCost) {
 		c.recoveryRounds++

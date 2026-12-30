@@ -51,12 +51,12 @@ func (c *client) advanced(rec profile.Record) {
 		rate.set(int64(s.Limits.BytesPerSecond))
 	})
 
-	alpn := newFormEntry()
-	alpn.SetPlaceHolder(protocol.DefaultALPN)
+	alpn := c.valueField(protocol.DefaultALPN, nil, nil)
+	alpn.ordered = true
 	groups := widget.NewCheckGroup(service.TLSGroups(), nil)
-	tls := container.NewVBox(bodyText(c.T("advanced.tlsHint")), widget.NewLabel("ALPN"), alpn, bodyText(c.T("advanced.groups")), groups)
+	tls := container.NewVBox(bodyText(c.T("advanced.tlsHint")), widget.NewLabel("ALPN"), alpn.Container, bodyText(c.T("advanced.groups")), groups)
 	bind(tls, profile.TLS, func(s *service.NodeSettings) {
-		alpn.SetText(s.TLS.ALPN)
+		alpn.reset(s.TLS.ALPN)
 		groups.SetSelected(slices.Clone(s.TLS.CurvePreferences))
 	})
 	body.Add(widget.NewAccordion(
@@ -84,7 +84,7 @@ func (c *client) advanced(rec profile.Record) {
 			CircuitsPerNeighbor: int(neighbor.parsed), BytesPerSecond: int(rate.parsed),
 		}
 		neighbor.value.SetPlaceHolder(strconv.Itoa(o.Limits.DefaultPerNeighbor()))
-		o.TLS = &service.TLSOptions{ALPN: alpn.Text, CurvePreferences: slices.Clone(groups.Selected)}
+		o.TLS = &service.TLSOptions{ALPN: alpn.values(), CurvePreferences: slices.Clone(groups.Selected)}
 	}
 	dial.bindDuration(waysplice.DefaultDialTimeout, update)
 	interval.bindDuration(0, update)
@@ -92,7 +92,7 @@ func (c *client) advanced(rec profile.Record) {
 		field.value.OnChanged = update
 	}
 	rate.unit.OnChanged = update
-	alpn.OnChanged = update
+	alpn.changed = func() { update("") }
 	groups.OnChanged = func([]string) { update("") }
 	e.submit.OnTapped = func() {
 		if problem != "" {

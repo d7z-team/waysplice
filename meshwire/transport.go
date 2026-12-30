@@ -2,8 +2,11 @@
 package meshwire
 
 import (
-	"errors"
+	"crypto/sha256"
+	"crypto/x509"
+	"fmt"
 	"net"
+	"slices"
 
 	"gopkg.d7z.net/waysplice/internal/protocol"
 
@@ -13,16 +16,28 @@ import (
 // ALPN is the default TLS application protocol identifier for mesh connections.
 const ALPN = protocol.DefaultALPN
 
-// ResolveALPN returns ALPN for an empty identifier. A custom identifier may
-// contain up to 255 bytes, as specified by RFC 7301.
-func ResolveALPN(id string) (string, error) {
-	if id == "" {
-		return ALPN, nil
+// ResolveALPN validates and copies an ordered protocol list. With no explicit
+// list, a cluster CA adds its fingerprint to the standard protocol.
+func ResolveALPN(ids []string, cluster *x509.Certificate) ([]string, error) {
+	if len(ids) == 0 {
+		ids = []string{ALPN}
+		if cluster != nil {
+			sum := sha256.Sum256(cluster.Raw)
+			ids = append(ids, fmt.Sprintf("%x", sum[:8]))
+		}
+		return ids, nil
 	}
-	if len(id) > 255 {
-		return "", errors.New("ALPN identifier exceeds 255 bytes")
+	seen := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		if len(id) == 0 || len(id) > 255 {
+			return nil, fmt.Errorf("ALPN[%d]: expected 1 to 255 bytes", i)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("ALPN[%d]: duplicate protocol", i)
+		}
+		seen[id] = true
 	}
-	return id, nil
+	return slices.Clone(ids), nil
 }
 
 // SharedSocket is the mesh branch of a shared UDP socket.

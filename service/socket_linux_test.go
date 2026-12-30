@@ -14,7 +14,7 @@ import (
 func TestBoundTransport(t *testing.T) {
 	c := &config{settings: &settings{}}
 	c.Transport.Interface = "lo"
-	require.NoError(t, c.prepareTransport())
+	require.NoError(t, c.prepareTransport(nil))
 	link, err := net.InterfaceByName("lo")
 	require.NoError(t, err)
 	require.NoError(t, c.prepareUplink())
@@ -36,7 +36,7 @@ func TestBoundTransport(t *testing.T) {
 	require.ErrorIs(t, err, ErrInterfaceUnavailable)
 	_, err = d.Resolver.Dial(t.Context(), "udp4", "127.0.0.1:53")
 	require.ErrorIs(t, err, ErrInterfaceUnavailable)
-	require.ErrorContains(t, c.prepareTransport(), "SocketControl")
+	require.ErrorContains(t, c.prepareTransport(nil), "SocketControl")
 }
 
 func TestPhysicalSourceOnPPP(t *testing.T) {

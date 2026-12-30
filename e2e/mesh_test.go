@@ -139,12 +139,14 @@ func (l *lab) addUnderlay(h *host, segment, physical, via, transport string, pub
 	s.SetRouteTable([]tcpip.Route{route(defaultRoute, via, 1)})
 	m := &l.top.Members[h.index]
 	bind := tcpip.FullAddress{Addr: gvisorAddr(a), Port: meshPort}
+	protocols, err := meshwire.ResolveALPN(h.options.Transport.ALPN, h.options.Auth.ClusterCA)
+	require.NoError(l.t, err)
 	if transport != "tcp" {
 		pc, err := gonet.DialUDP(s, &bind, nil, proto)
 		require.NoError(l.t, err)
 		var input net.PacketConn = pc
 		if *sharedPorts {
-			share, err := portshare.NewUDP(pc, "")
+			share, err := portshare.NewUDP(pc, protocols)
 			require.NoError(l.t, err)
 			l.t.Cleanup(func() { share.Close() })
 			input = share.Mesh()
@@ -165,7 +167,7 @@ func (l *lab) addUnderlay(h *host, segment, physical, via, transport string, pub
 		require.NoError(l.t, err)
 		var input net.Listener = listener
 		if *sharedPorts {
-			share, err := portshare.NewTCP(listener, "")
+			share, err := portshare.NewTCP(listener, protocols)
 			require.NoError(l.t, err)
 			l.t.Cleanup(func() { share.Close() })
 			input = share.Mesh()

@@ -69,6 +69,20 @@ func TestDNSBatchAndInvalidModeSwitch(t *testing.T) {
 	require.False(t, e.dirty())
 }
 
+func tapIcon(t *testing.T, body fyne.CanvasObject, icon fyne.Resource, index int) {
+	t.Helper()
+	for _, b := range controls[*widget.Button](body) {
+		if b.Icon != nil && b.Icon.Name() == icon.Name() {
+			if index == 0 {
+				test.Tap(b)
+				return
+			}
+			index--
+		}
+	}
+	t.Fatalf("missing action %s", icon.Name())
+}
+
 func TestDNSOrderAndPendingInput(t *testing.T) {
 	c := editingClient(t)
 	rec := c.records[0]
@@ -79,34 +93,21 @@ func TestDNSOrderAndPendingInput(t *testing.T) {
 	draft := rec
 	body, validate := c.dnsFields(&draft, func() []netip.Prefix { return rec.Info.Routes }, func() {})
 	c.edit("DNS", body)
-	tap := func(icon fyne.Resource, index int) {
-		t.Helper()
-		for _, b := range controls[*widget.Button](body) {
-			if b.Icon != nil && b.Icon.Name() == icon.Name() {
-				if index == 0 {
-					test.Tap(b)
-					return
-				}
-				index--
-			}
-		}
-		t.Fatalf("missing action %s", icon.Name())
-	}
-	tap(theme.MoveDownIcon(), 0)
+	tapIcon(t, body, theme.MoveDownIcon(), 0)
 	require.Equal(t, []string{"fd13::4", "10.13.0.3", "10.13.0.5"}, draft.DNS.Servers)
 	require.Equal(t, profile.Reconnect, rec.ChangeTo(draft))
-	tap(theme.MoveUpIcon(), 0)
+	tapIcon(t, body, theme.MoveUpIcon(), 0)
 	require.False(t, rec.Edited(draft))
-	tap(theme.MoveDownIcon(), 2)
+	tapIcon(t, body, theme.MoveDownIcon(), 2)
 	require.Equal(t, []string{"two.example", "one.example"}, draft.DNS.Search)
 	require.Equal(t, profile.Reconnect, rec.ChangeTo(draft))
 
 	input := controls[*formEntry](body)[0]
 	input.SetText("10.13.0.6，fd13:0::4")
-	tap(theme.MoveUpIcon(), 1)
-	tap(theme.DeleteIcon(), 0)
+	tapIcon(t, body, theme.MoveUpIcon(), 1)
+	tapIcon(t, body, theme.DeleteIcon(), 0)
 	require.Equal(t, "10.13.0.6，fd13:0::4", input.Text)
-	tap(theme.ContentAddIcon(), 0)
+	tapIcon(t, body, theme.ContentAddIcon(), 0)
 	require.NoError(t, validate())
 	require.Equal(t, []string{"10.13.0.5", "fd13::4", "10.13.0.6"}, draft.DNS.Servers)
 	require.Equal(t, []string{"10.13.0.3", "fd13::4", "10.13.0.5"}, rec.DNS.Servers)
@@ -672,7 +673,17 @@ func TestUpstreamEditor(t *testing.T) {
 		test.Tap(c.page.submit)
 		require.Equal(t, c.T("paths.upstreamRequired"), c.page.message.Text)
 		test.Tap(button(t, c.page.content, c.T("action.add")))
-		controls[*formEntry](c.page.content)[0].SetText("tcp://192.0.2.2:443")
+		fields := controls[*formEntry](c.page.content)
+		fields[0].SetText("tcp://192.0.2.2:443")
+		protocol := controls[*widget.RadioGroup](c.page.content)[0]
+		protocol.SetSelected("WSS")
+		require.Equal(t, "wss://192.0.2.2:443", fields[0].Text)
+		protocol.SetSelected("TCP")
+		require.Equal(t, "192.0.2.2", fields[0].Text)
+		require.Equal(t, "443", fields[1].Text)
+		submitPage(t, c)
+		test.Tap(button(t, c.page.content, c.T("action.add")))
+		controls[*formEntry](c.page.content)[0].SetText("wss://example.test/mesh")
 		submitPage(t, c)
 		submitPage(t, c)
 		dialog, ok := c.window.Canvas().Overlays().Top().(*modal)
@@ -683,7 +694,7 @@ func TestUpstreamEditor(t *testing.T) {
 		stored, err := c.store.Load(t.Context())
 		require.NoError(t, err)
 		require.Equal(t, hub.ID, stored[0].Settings().UpstreamPeer)
-		require.Equal(t, []string{"tcp://192.0.2.2:443"}, stored[0].Entrypoints())
+		require.Equal(t, []string{"tcp://192.0.2.2:443", "wss://example.test/mesh"}, stored[0].Entrypoints())
 		field = open()
 		require.Equal(t, hub.ID.String(), field.Text)
 		field.SetText("")
@@ -724,7 +735,7 @@ probe: {interval: 2s}`), nil)
 		test.Tap(c.page.submit)
 		require.Equal(t, c.T("paths.udp"), c.page.message.Text)
 		mode.SetSelected(c.T("listen.explicit"))
-		for _, text := range []string{"udp://0.0.0.0:0", "tcp://[2001:db8::1]:4242"} {
+		for _, text := range []string{"udp://0.0.0.0:0", "tcp://[2001:db8::1]:4242", "ws://127.0.0.1:8080/mesh"} {
 			tap("action.add")
 			controls[*formEntry](c.page.content)[0].SetText(text)
 			submitPage(t, c)
@@ -773,6 +784,14 @@ probe: {interval: 2s}`), nil)
 		controls[*widget.Select](accordion.Items[1].Detail)[0].SetSelected("KiB/s")
 		accordion.Open(2)
 		controls[*widget.CheckGroup](accordion.Items[2].Detail)[0].SetSelected([]string{"X25519"})
+		tls := accordion.Items[2].Detail
+		for _, id := range []string{"waysplice-mesh/1", "lab 1,2"} {
+			fields := controls[*formEntry](tls)
+			require.Len(t, fields, 1)
+			fields[0].SetText(id)
+			tapIcon(t, tls, theme.ContentAddIcon(), 0)
+		}
+		tapIcon(t, tls, theme.MoveUpIcon(), 0)
 		submitPage(t, c)
 		saved, err := c.store.Load(t.Context())
 		require.NoError(t, err)
@@ -792,6 +811,8 @@ probe: {interval: 2s}`), nil)
 		require.Zero(t, s.Timing.Interval)
 		require.Equal(t, 3072, s.Limits.BytesPerSecond)
 		require.Equal(t, []string{"X25519"}, s.TLS.CurvePreferences)
+		require.Equal(t, []string{"ws://127.0.0.1:8080/mesh"}, s.Listen.WS)
+		require.Equal(t, service.ALPNList{"lab 1,2", "waysplice-mesh/1"}, s.TLS.ALPN)
 	})
 }
 

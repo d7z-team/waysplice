@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -16,7 +17,7 @@ import (
 
 // TCP owns a physical listener and delivers original, unhandshaken connections to two listeners.
 type TCP struct {
-	alpn        string
+	alpn        []string
 	done        chan struct{}
 	raw         net.Listener
 	mesh, other *listener
@@ -32,10 +33,10 @@ type listener struct {
 	once sync.Once
 }
 
-// NewTCP takes ownership of l on success. Clients offering only alpn
+// NewTCP takes ownership of l on success. Clients offering one accepted protocol
 // go to Mesh. An empty alpn selects meshwire.ALPN.
-func NewTCP(l net.Listener, alpn string) (*TCP, error) {
-	alpn, err := meshwire.ResolveALPN(alpn)
+func NewTCP(l net.Listener, alpn []string) (*TCP, error) {
+	alpn, err := meshwire.ResolveALPN(alpn, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -104,6 +105,13 @@ type replayConn struct {
 }
 
 func (c *replayConn) Read(b []byte) (int, error) { return c.reader.Read(b) }
+
+func (c *replayConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
 
 func (t *TCP) dispatch(c net.Conn) {
 	timer := time.NewTimer(classifyTimeout)

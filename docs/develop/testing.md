@@ -1,24 +1,21 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 `make chaos` 故障时将 `7` 换成日志中的种子。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[端到端测试](../../e2e)用 `-extended` 开启扩展场景，共享端口另加 `-portshare`。重放 `make chaos` 故障时将 `7` 换成日志中的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
 ```
 
-[端到端测试](../../e2e)用 `-extended` 开启扩展场景，共享端口另加 `-portshare`。[共享 UDP 模糊测试](../../.github/workflows/fuzz.yml)可手动触发。
-
-单独验证中继容量、规模和 IP 性能可执行以下命令。
-
-```sh
-go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity
-go test -count=1 -run '^TestRelayScale$' . -args -relay-scale
-go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .
-```
+| 专项检查 | 运行方式 |
+| --- | --- |
+| 共享 UDP 模糊测试 | 手动触发 [fuzz](../../.github/workflows/fuzz.yml) 工作流 |
+| 中继容量 | `go test -count=1 -run '^TestRelayCapacity$' . -args -full-relay-capacity` |
+| 中继规模 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |
+| IP 收发性能 | `go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .` |
 
 ## 协议代码生成
 
-修改 [mesh.proto](../../internal/protocol/mesh.proto) 后执行 `make proto`（依赖 `protoc`），一同提交 `mesh.pb.go`。
+修改 [mesh.proto](../../internal/protocol/mesh.proto) 后用 `make proto` 生成并提交 `mesh.pb.go`。需安装 `protoc`。
 
 ## 联调与发布 yamux
 
@@ -44,7 +41,7 @@ GOWORK="$work/go.work" make race
 | `make client-linux` | C 编译器、`pkg-config` 和 [CI 中的图形开发库](../../.github/workflows/test.yml)。 |
 | [`make client-macos`](../../client/macos.sh) | Go ≥ 1.27.5、`zip`。macOS 需 Xcode 命令行工具，Linux 交叉构建另备 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain`。 |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
-| [`make client-android`](../../client/android/build.sh) | Linux x86_64、与[插件](../../client/android/build.gradle.kts)匹配的 JDK 和 Gradle。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
+| [`make client-android`](../../client/android/build.sh) | Linux x86_64、与[构建插件](../../client/android/build.gradle.kts)匹配的 JDK 和 Gradle。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
 
 Android Lint 用 `bash client/android/build.sh lintDebug lintRelease`。修改 [SVG](../../logos/waysplice.svg) 后执行 `make logos`（依赖 `rsvg-convert`）。
 

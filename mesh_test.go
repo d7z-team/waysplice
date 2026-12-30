@@ -661,7 +661,7 @@ func TestNodeOptionLimits(t *testing.T) {
 		{"MaxInboundHandshakes", Options{MaxInboundHandshakes: -1}},
 		{"MaxSessions", Options{MaxSessions: -1}},
 		{"MaxCircuits", Options{MaxCircuits: -1}},
-		{"ALPN", Options{Transport: TransportOptions{ALPN: strings.Repeat("a", 256)}}},
+		{"ALPN", Options{Transport: TransportOptions{ALPN: []string{strings.Repeat("a", 256)}}}},
 	} {
 		t.Run(tc.field, func(t *testing.T) {
 			tc.opts.Auth, tc.opts.Topology = opts.Auth, opts.Topology

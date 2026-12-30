@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"math/rand/v2"
 	"net"
+	"net/http"
 	"net/netip"
 	"path/filepath"
 	"runtime"
@@ -18,86 +20,16 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/meshwire"
+	"gopkg.d7z.net/waysplice/portmap"
+	"gopkg.d7z.net/waysplice/portshare"
+
+	"golang.org/x/net/netutil"
 )
 
 // ErrInterfaceUnavailable indicates that the physical interface or default
 // route changed or became unavailable. Restart the service to select an uplink.
 var ErrInterfaceUnavailable = errors.New("transport interface unavailable")
-
-// Endpoints groups physical addresses by transport protocol.
-type Endpoints struct {
-	UDP, TCP []netip.AddrPort `yaml:",omitempty"`
-}
-
-// SameAddresses compares bindings in protocol order.
-func (e *Endpoints) SameAddresses(other *Endpoints) bool {
-	if e == nil || other == nil {
-		return e == other
-	}
-	return slices.Equal(e.UDP, other.UDP) && slices.Equal(e.TCP, other.TCP)
-}
-
-// List returns UDP addresses followed by TCP addresses.
-func (e Endpoints) List() []waysplice.Endpoint {
-	all := make([]waysplice.Endpoint, 0, len(e.UDP)+len(e.TCP))
-	for _, ap := range e.UDP {
-		all = append(all, waysplice.Endpoint{Network: "udp", Address: ap})
-	}
-	for _, ap := range e.TCP {
-		all = append(all, waysplice.Endpoint{Network: "tcp", Address: ap})
-	}
-	return all
-}
-
-// DefaultUDPPort is used on available address families when transport.listen is omitted.
-const DefaultUDPPort = 4242
-
-// ListenerConfig selects automatic UDP or explicit bindings. A nil listener
-// uses [DefaultUDPPort]. An empty ListenerConfig permits outbound TCP only.
-type ListenerConfig struct {
-	Automatic bool `yaml:",omitempty"`
-	Endpoints `yaml:",inline"`
-}
-
-func (l *ListenerConfig) validate() error {
-	if l != nil && l.Automatic && len(l.UDP)+len(l.TCP) > 0 {
-		return errors.New("transport.listen: automatic listeners cannot contain addresses")
-	}
-	return nil
-}
-
-// Equal compares the listener mode and explicit bindings.
-func (l *ListenerConfig) Equal(other *ListenerConfig) bool {
-	if l == nil || other == nil {
-		return l == other
-	}
-	return l.Automatic == other.Automatic && l.SameAddresses(&other.Endpoints)
-}
-
-// DialOnly reports whether the node can only initiate outbound TCP connections.
-func (l *ListenerConfig) DialOnly() bool {
-	return l != nil && !l.Automatic && len(l.UDP)+len(l.TCP) == 0
-}
-
-// SupportsUDP reports whether an entrypoint has a matching listener family.
-func (l *ListenerConfig) SupportsUDP(ip netip.Addr) bool {
-	return l == nil || l.Automatic || slices.ContainsFunc(l.UDP, func(ap netip.AddrPort) bool { return ap.Addr().Is4() == ip.Is4() })
-}
-
-// Only implicit bindings may skip an unavailable address family.
-func (l *ListenerConfig) bindings() (endpoints []waysplice.Endpoint, implicit bool) {
-	if l != nil && !l.Automatic {
-		return l.List(), false
-	}
-	var port uint16
-	if l == nil {
-		port = DefaultUDPPort
-	}
-	return []waysplice.Endpoint{
-		{Network: "udp", Address: netip.AddrPortFrom(netip.IPv4Unspecified(), port)},
-		{Network: "udp", Address: netip.AddrPortFrom(netip.IPv6Unspecified(), port)},
-	}, true
-}
 
 var tlsGroups = []tls.CurveID{
 	tls.CurveP256, tls.CurveP384, tls.CurveP521, tls.X25519,
@@ -113,11 +45,15 @@ func TLSGroups() []string {
 	return names
 }
 
-func (c *config) prepareTransport() error {
+func (c *config) prepareTransport(forwards []forwardBinding) error {
 	t := &c.opts.Transport
 	t.AdvertiseEndpoints = c.Transport.Advertise.List()
 	t.HideEndpoints = c.Transport.HideEndpoints
-	t.ALPN = c.Transport.ALPN
+	protocols, err := meshwire.ResolveALPN(c.Transport.ALPN, c.opts.Auth.ClusterCA)
+	if err != nil {
+		return fmt.Errorf("transport.alpn: %w", err)
+	}
+	t.ALPN = protocols
 	c.opts.UpstreamPeer = c.UpstreamPeer
 	c.opts.KeepalivePeers = c.KeepalivePeers
 	c.opts.DialTimeout = c.DialTimeout
@@ -143,29 +79,17 @@ func (c *config) prepareTransport() error {
 			return errors.New("transport.interface: invalid Linux interface name")
 		}
 	}
-	if c.Transport.Listen != nil {
-		seen := map[string]bool{}
-		for _, ep := range c.Transport.Listen.List() {
-			family := socketNetwork(ep.Network, ep.Address.Addr())
-			if !ep.Address.IsValid() || ep.Address.Addr().Is4In6() || ep.Address.Addr().IsMulticast() || seen[family] {
-				return fmt.Errorf("transport.listen: invalid or duplicate %s listener", family)
-			}
-			if c.vpn && ep.Address.Port() != 0 && ep.Address.Port() < 1024 {
-				return errors.New("VPN listener port must be zero or at least 1024")
-			}
-			seen[family] = true
-		}
+	if err := c.prepareListeners(forwards); err != nil {
+		return err
 	}
-	var err error
-	c.opts.Auth.TrustedEndpoints, err = c.staticEndpoints(c.cluster, c.identity.ID)
-	return err
-}
-
-func socketNetwork(protocol string, ip netip.Addr) string {
-	if ip.Is4() {
-		return protocol + "4"
+	contacts, err := c.parseStaticPeers(c.cluster, c.identity.ID)
+	if err != nil {
+		return err
 	}
-	return protocol + "6"
+	c.StaticPeers = contacts.ordered
+	c.opts.Auth.TrustedEndpoints = contacts.endpoints
+	c.opts.Auth.TrustedWebSockets = contacts.webSockets
+	return nil
 }
 
 func (c *config) hostDialer() *net.Dialer {
@@ -174,6 +98,11 @@ func (c *config) hostDialer() *net.Dialer {
 		d.Resolver = &net.Resolver{PreferGo: true, Dial: (&net.Dialer{Control: d.Control}).DialContext}
 	}
 	return d
+}
+
+type transportServer struct {
+	io.Closer
+	serve func(*Service) error
 }
 
 // newNode owns the transport sockets until New succeeds.
@@ -192,7 +121,13 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 		opts.Auth.RevocationCacheDir = filepath.Join(filepath.Dir(c.path), ".waysplice", "revocation")
 	}
 	dialer := c.hostDialer()
-	lc := net.ListenConfig{Control: dialer.Control}
+	if c.host.LookupIP != nil {
+		opts.Transport.LookupIP = func(ctx context.Context, _, host string) ([]netip.Addr, error) {
+			return c.host.LookupIP(ctx, dialer, host)
+		}
+	} else if dialer.Resolver != nil {
+		opts.Transport.LookupIP = dialer.Resolver.LookupNetIP
+	}
 	if c.host.DialTCP != nil {
 		opts.Transport.DialTCP = func(ctx context.Context, network, address string) (net.Conn, error) {
 			return c.host.DialTCP(ctx, dialer, network, address)
@@ -200,40 +135,30 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 	} else if dialer.Control != nil {
 		opts.Transport.DialTCP = dialer.DialContext
 	}
-	bindings, implicit := c.Transport.Listen.bindings()
-	for _, ep := range bindings {
-		family := socketNetwork(ep.Network, ep.Address.Addr())
-		if ep.Network == "udp" {
-			pc, err := lc.ListenPacket(ctx, family, ep.Address.String())
-			if err != nil {
-				if implicit && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
-					c.skippedUDP = ep.Address
-					continue
-				}
+	lc := net.ListenConfig{Control: dialer.Control}
+	implicit := c.Transport.Listen == nil || c.Transport.Listen.Automatic
+	for _, b := range c.transportBindings {
+		server, err := b.listen(ctx, &lc, &opts.Transport)
+		if err != nil {
+			// Only implicit UDP listeners can skip an unavailable family.
+			if implicit && (errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+				c.skippedUDP = b.Address
+				continue
+			}
+			return nil, fmt.Errorf("transport.listen.%s: %w", b.Network, err)
+		}
+		owned = append(owned, server.Closer)
+		if server.serve != nil {
+			c.servers = append(c.servers, server)
+		}
+		// A dynamically assigned port can coincide with the fallback.
+		if b.fallback.IsValid() {
+			if err := b.checkFallback(); err != nil {
 				return nil, err
-			}
-			owned = append(owned, pc)
-			ep.Address = pc.LocalAddr().(*net.UDPAddr).AddrPort()
-			if ep.Address.Addr().Is4() {
-				opts.Transport.UDP4 = pc
-			} else {
-				opts.Transport.UDP6 = pc
-			}
-		} else {
-			l, err := lc.Listen(ctx, family, ep.Address.String())
-			if err != nil {
-				return nil, err
-			}
-			owned = append(owned, l)
-			ep.Address = l.Addr().(*net.TCPAddr).AddrPort()
-			if ep.Address.Addr().Is4() {
-				opts.Transport.TCP4 = l
-			} else {
-				opts.Transport.TCP6 = l
 			}
 		}
-		c.logger.Printf("transport %s %s", ep.Network, ep.Address)
-		c.listeners = append(c.listeners, ep)
+		c.listeners = append(c.listeners, b.Endpoint)
+		c.logger.Printf("transport %s %s%s", b.Network, b.Address, b.path)
 	}
 	if implicit && len(owned) == 0 {
 		return nil, errors.New("no supported UDP address family")
@@ -245,31 +170,112 @@ func (c *config) newNode(ctx context.Context, check bool) (*waysplice.Node, erro
 	return node, err
 }
 
-type contactNode interface {
-	EndpointDialNeeded(waysplice.PeerID, waysplice.Endpoint) bool
-	ConnectEndpoint(context.Context, waysplice.Endpoint) (waysplice.PeerID, error)
+// listen records the actual port. Plain sockets pass to the node, while
+// shared sockets and HTTP listeners also need a service task.
+func (b *transportBinding) listen(ctx context.Context, lc *net.ListenConfig, t *waysplice.TransportOptions) (transportServer, error) {
+	var dial portmap.Dial
+	if target := b.fallback; target.IsValid() {
+		dialContext := (&net.Dialer{Control: lc.Control}).DialContext
+		if target.Addr().IsLoopback() {
+			dialContext = (&net.Dialer{}).DialContext
+		} else if b.Network == "tcp" && t.DialTCP != nil {
+			dialContext = t.DialTCP
+		}
+		network, address := socketNetwork(b.Network, target.Addr()), target.String()
+		dial = func(ctx context.Context) (net.Conn, error) { return dialContext(ctx, network, address) }
+	}
+
+	ip := b.Address.Addr()
+	var server transportServer
+	if b.Network == "udp" {
+		pc, err := lc.ListenPacket(ctx, socketNetwork("udp", ip), b.Address.String())
+		if err != nil {
+			return server, err
+		}
+		b.Address = pc.LocalAddr().(*net.UDPAddr).AddrPort()
+		server.Closer = pc
+		if dial != nil {
+			share, err := portshare.NewUDP(pc, t.ALPN)
+			if err != nil {
+				pc.Close()
+				return server, err
+			}
+			pc, server.Closer = share.Mesh(), share
+			server.serve = func(s *Service) error { return portmap.ServeUDP(s.ctx, share.Other(), dial, portmap.UDPOptions{}) }
+		}
+		if ip.Is4() {
+			t.UDP4 = pc
+		} else {
+			t.UDP6 = pc
+		}
+		return server, nil
+	}
+
+	l, err := lc.Listen(ctx, socketNetwork("tcp", ip), b.Address.String())
+	if err != nil {
+		return server, err
+	}
+	b.Address = l.Addr().(*net.TCPAddr).AddrPort()
+	server.Closer = l
+	if b.Network == "ws" {
+		server.serve = func(s *Service) error { return s.serveWebSocket(l, b.path) }
+		return server, nil
+	}
+	if dial != nil {
+		share, err := portshare.NewTCP(l, t.ALPN)
+		if err != nil {
+			l.Close()
+			return server, err
+		}
+		l, server.Closer = share.Mesh(), share
+		server.serve = func(s *Service) error { return portmap.ServeTCP(s.ctx, share.Other(), dial, portmap.TCPOptions{}) }
+	}
+	if ip.Is4() {
+		t.TCP4 = l
+	} else {
+		t.TCP6 = l
+	}
+	return server, nil
+}
+
+func (s *Service) serveWebSocket(l net.Listener, path string) error {
+	timeout := cmp.Or(s.config.DialTimeout, waysplice.DefaultDialTimeout)
+	srv := &http.Server{
+		ReadHeaderTimeout: timeout, WriteTimeout: timeout, IdleTimeout: timeout, MaxHeaderBytes: 16 << 10,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.EscapedPath() != path || r.URL.RawQuery != "" || r.URL.ForceQuery {
+				http.NotFound(w, r)
+				return
+			}
+			s.node.ServeWebSocket(w, r)
+		}),
+	}
+	stop := context.AfterFunc(s.ctx, func() { srv.Close() })
+	defer stop()
+	defer srv.Close()
+	return srv.Serve(netutil.LimitListener(l, cmp.Or(s.config.MaxSessions, waysplice.DefaultMaxSessions)))
 }
 
 // maintainContact reconnects a configured physical contact after a partition.
-func maintainContact(ctx context.Context, node contactNode, ep waysplice.Endpoint, logger *log.Logger) {
+func maintainContact[T any](ctx context.Context, logger *log.Logger, address string, contact T,
+	needed func(waysplice.PeerID, T) bool, connect func(context.Context, T) (waysplice.PeerID, error),
+) {
 	var peer waysplice.PeerID
 	delay := time.Second
 	for ctx.Err() == nil {
 		wait := time.Second
-		if peer != (waysplice.PeerID{}) && !node.EndpointDialNeeded(peer, ep) {
-			delay = time.Second
-		} else {
-			id, err := node.ConnectEndpoint(ctx, ep)
+		if peer == (waysplice.PeerID{}) || needed(peer, contact) {
+			id, err := connect(ctx, contact)
 			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
-				logger.Printf("connect %s://%s: %v", ep.Network, ep.Address, err)
+				logger.Printf("connect %s: %v", address, err)
 				delay = min(30*time.Second, delay*2)
 				wait = delay*3/4 + rand.N(delay/4)
 			} else {
 				if peer != id || delay > time.Second {
-					logger.Printf("connected %s at %s://%s", id, ep.Network, ep.Address)
+					logger.Printf("connected %s at %s", id, address)
 				}
 				peer = id
 				delay = time.Second

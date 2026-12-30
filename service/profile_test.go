@@ -66,7 +66,7 @@ func TestProfileDeployment(t *testing.T) {
 func TestUpstreamProfile(t *testing.T) {
 	const entries = "static_peers: [tcp://192.0.2.1:443]\n"
 	hub := waysplice.PeerID{3}
-	p := testProfile(t, entries+"transport: {alpn: &hub "+hub.String()+"}\nupstream_peer: *hub")
+	p := testProfile(t, entries+"transport: {alpn: [&hub "+hub.String()+"]}\nupstream_peer: *hub")
 	data, err := p.ExportTemplate(nil)
 	require.NoError(t, err)
 	p.Config = data
@@ -546,7 +546,7 @@ func TestPrivateKeyCannotBeSharedWithPublicSettings(t *testing.T) {
 	data, err := p.ExportYAML()
 	require.NoError(t, err)
 	data = bytes.Replace(data, []byte("key: |"), []byte("key: &secret |"), 1)
-	data = append(data, "transport: {alpn: *secret}\n"...)
+	data = append(data, "transport: {alpn: [*secret]}\n"...)
 	path := filepath.Join(t.TempDir(), "node.yml")
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 	_, err = ReadProfile(bytes.NewReader(data))

@@ -2,11 +2,15 @@ package service
 
 import (
 	"cmp"
+	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // NodeOverrides replaces whole settings groups. Nil inherits the deployment.
@@ -70,8 +74,25 @@ func (c Capacity) DefaultPerNeighbor() int {
 	return total/2 + total%2
 }
 
+// ALPNList keeps the first protocol as the outbound choice.
+type ALPNList []string
+
+func (a *ALPNList) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind != yaml.SequenceNode {
+		return errors.New("alpn: expected a list of protocols")
+	}
+	// The YAML decoder silently drops nulls from []string, which can
+	// change the outbound protocol.
+	for i, entry := range n.Content {
+		if entry.ShortTag() == "!!null" {
+			return fmt.Errorf("alpn[%d]: expected a protocol", i)
+		}
+	}
+	return n.Decode((*[]string)(a))
+}
+
 type TLSOptions struct {
-	ALPN             string   `yaml:",omitempty"`
+	ALPN             ALPNList `yaml:",omitempty"`
 	CurvePreferences []string `yaml:"curve_preferences,omitempty"`
 }
 

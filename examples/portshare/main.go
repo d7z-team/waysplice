@@ -15,10 +15,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/examples/demo"
+	"gopkg.d7z.net/waysplice/meshwire"
 	"gopkg.d7z.net/waysplice/portshare"
 
 	"github.com/quic-go/quic-go/http3"
@@ -26,7 +28,7 @@ import (
 
 func main() {
 	port := flag.Uint("port", 0, "loopback TCP and UDP port (0 selects an available port)")
-	alpn := flag.String("alpn", "", "mesh ALPN (empty uses the node default)")
+	alpn := flag.String("alpn", "", "comma-separated mesh ALPNs (empty uses node defaults)")
 	maxHandshakes := flag.Int("max-inbound-handshakes", 0, "mesh node concurrent inbound handshakes (0 uses the node default)")
 	flag.Parse()
 	if err := run(*port, *maxHandshakes, *alpn); err != nil {
@@ -39,30 +41,40 @@ func run(port uint, maxHandshakes int, alpn string) error {
 	if err != nil {
 		return err
 	}
-	tcp, err := portshare.NewTCP(listener, alpn)
-	if err != nil {
-		listener.Close()
-		return err
-	}
-	defer tcp.Close()
+	defer listener.Close()
 	addr := listener.Addr().(*net.TCPAddr).AddrPort()
-	socket, err := net.ListenPacket("udp4", addr.String())
-	if err != nil {
-		return err
-	}
-	udp, err := portshare.NewUDP(socket, alpn)
-	if err != nil {
-		socket.Close()
-		return err
-	}
-	defer udp.Close()
-
 	server, client := demo.NewHost(1), demo.NewHost(2)
 	server.Endpoints = []waysplice.Endpoint{{Network: "udp", Address: addr}, {Network: "tcp", Address: addr}}
 	options, err := demo.NodeOptions(server, client)
 	if err != nil {
 		return err
 	}
+
+	var ids []string
+	if alpn != "" {
+		ids = strings.Split(alpn, ",")
+	}
+	protocols, err := meshwire.ResolveALPN(ids, options[0].Auth.ClusterCA)
+	if err != nil {
+		return err
+	}
+	tcp, err := portshare.NewTCP(listener, protocols)
+	if err != nil {
+		return err
+	}
+	defer tcp.Close()
+
+	socket, err := net.ListenPacket("udp4", addr.String())
+	if err != nil {
+		return err
+	}
+	udp, err := portshare.NewUDP(socket, protocols)
+	if err != nil {
+		socket.Close()
+		return err
+	}
+	defer udp.Close()
+
 	options[0].Transport.UDP4, options[0].Transport.TCP4 = udp.Mesh(), tcp.Mesh()
 	options[0].MaxInboundHandshakes = maxHandshakes
 	options[1].Transport.UDP4, err = net.ListenPacket("udp4", "127.0.0.1:0")
@@ -74,7 +86,7 @@ func run(port uint, maxHandshakes int, alpn string) error {
 	defer cancel()
 	var peer *waysplice.Node
 	for _, o := range options {
-		o.Transport.ALPN = alpn
+		o.Transport.ALPN = protocols
 		peer, err = waysplice.New(ctx, o)
 		if err != nil {
 			return err

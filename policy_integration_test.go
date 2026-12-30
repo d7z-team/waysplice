@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	randv2 "math/rand/v2"
+	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -310,10 +312,65 @@ func TestRestrictedEndpointUpdates(t *testing.T) {
 	require.True(t, n.endpointAllowed("tcp", next, true))
 }
 
+func TestMeshTLSDisclosure(t *testing.T) {
+	f := newFixture(t, "both", "both")
+	auth := &f.opts[1].Auth
+	original := auth.Certificates
+	unrelated := newFixture(t, "").root.Chain[0]
+	original.Node.Certificate = append(original.Node.Certificate, auth.RootCA.Raw, unrelated.Raw)
+	auth.Certificates = original
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	check := func(proto string, expected int) {
+		t.Helper()
+		cfg := a.tlsConfig(b.ID(), true, a.cred.Load())
+		cfg.NextProtos = []string{proto}
+		cfg.Certificates = nil
+		var presented []*x509.Certificate
+		verify := cfg.VerifyConnection
+		cfg.VerifyConnection = func(st tls.ConnectionState) error { presented = st.PeerCertificates; return verify(st) }
+		raw, err := net.Dial("tcp", f.opts[1].Transport.TCP4.Addr().String())
+		require.NoError(t, err)
+		defer raw.Close()
+		require.NoError(t, raw.SetDeadline(time.Now().Add(2*time.Second)))
+		conn := tls.Client(raw, cfg)
+		if err = conn.Handshake(); err == nil {
+			_, err = conn.Read(make([]byte, 1))
+		}
+		require.Error(t, err)
+		require.NotErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Len(t, presented, expected)
+		if expected > 0 {
+			require.Equal(t, original.Node.Certificate[0], presented[0].Raw)
+		}
+		require.Empty(t, b.Paths())
+	}
+	check("http/1.1", 0)
+	cfg := a.tlsConfig(b.ID(), true, a.cred.Load())
+	cfg.NextProtos = []string{"h3"}
+	var disclosed atomic.Bool
+	cfg.VerifyConnection = func(tls.ConnectionState) error {
+		disclosed.Store(true)
+		return ErrPathPolicy
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	transport := a.transports[false]
+	_, err := transport.Dial(ctx, f.sockets[1].LocalAddr(), cfg, transport.config)
+	require.Error(t, err)
+	require.NoError(t, ctx.Err())
+	require.False(t, disclosed.Load())
+
+	check("waysplice-mesh/1", 1)
+	require.NoError(t, b.ReloadCertificates(t.Context(), original))
+	check("waysplice-mesh/1", 1)
+	require.Len(t, original.Node.Certificate, 3)
+}
+
 func TestTLSAdmissionAndPeerIdentity(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp", "tcp")
 	f.opts[1].Transport.CurvePreferences = []tls.CurveID{tls.CurveP256}
-	f.opts[2].Transport.ALPN = "other-app"
+	f.opts[2].Transport.ALPN = []string{"other-app"}
 	f.opts[3].Transport.CurvePreferences = []tls.CurveID{tls.X25519}
 	f.start()
 	// New owns its copy even when the caller reuses the options.
@@ -322,7 +379,7 @@ func TestTLSAdmissionAndPeerIdentity(t *testing.T) {
 	t.Run("alpn", func(t *testing.T) {
 		_, err := f.nodes[2].ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[0])
 		require.Error(t, err)
-		for _, protos := range [][]string{nil, {a.o.Transport.ALPN, "h2"}, {a.o.Transport.ALPN, a.o.Transport.ALPN}} {
+		for _, protos := range [][]string{nil, {a.o.Transport.ALPN[0], "h2"}, {a.o.Transport.ALPN[0], a.o.Transport.ALPN[0]}} {
 			cfg := a.tlsConfig(b.id, true, a.cred.Load())
 			cfg.NextProtos = protos
 			conn, err := tls.Dial("tcp", f.opts[1].Transport.TCP4.Addr().String(), cfg)

@@ -30,7 +30,7 @@ func listenUDP(t *testing.T) net.PacketConn {
 
 func shareUDP(t *testing.T, socket net.PacketConn) *UDP {
 	t.Helper()
-	shared, err := NewUDP(socket, "")
+	shared, err := NewUDP(socket, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { shared.Close() })
 	return shared
@@ -72,13 +72,13 @@ func TestInvalidALPNLeavesSocketsWithCaller(t *testing.T) {
 	invalid := strings.Repeat("x", 256)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	_, err = NewTCP(listener, invalid)
+	_, err = NewTCP(listener, []string{invalid})
 	require.Error(t, err)
 	require.NoError(t, listener.Close())
 
 	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	_, err = NewUDP(socket, invalid)
+	_, err = NewUDP(socket, []string{invalid})
 	require.Error(t, err)
 	require.NoError(t, socket.Close())
 }
@@ -87,7 +87,7 @@ func TestTCPByteReplay(t *testing.T) {
 	const alpn = "lab-mesh"
 	raw, e := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, e)
-	p, e := NewTCP(raw, alpn)
+	p, e := NewTCP(raw, []string{alpn})
 	require.NoError(t, e)
 	defer p.Close()
 	for _, protos := range [][]string{nil, {meshwire.ALPN}, {"h2", alpn}, {alpn}} {

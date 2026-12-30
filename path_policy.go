@@ -361,13 +361,19 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 	if !ep.IsValid() {
 		return false
 	}
+	// Only an explicit WebSocket contact can authorize a DNS result for a
+	// pinned upstream. Check its physical TCP destination against path policy.
+	webSocket := !in && network == "ws"
+	if webSocket {
+		network = "tcp"
+	}
 	key := Endpoint{Network: network, Address: ep}
 	tcpAccept := in && network == "tcp"
 	if tcpAccept {
 		key = key.tcpSourceKey()
 	}
 	pinned := n.o.UpstreamPeer != (PeerID{})
-	if pinned && (!n.upstreamEndpoints[key] || !n.peerPathModeLocked(n.o.UpstreamPeer).allowsDirect()) {
+	if pinned && (!webSocket && !n.upstreamEndpoints[key] || !n.peerPathModeLocked(n.o.UpstreamPeer).allowsDirect()) {
 		return false
 	}
 	p := n.policy.Load()

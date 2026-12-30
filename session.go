@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/internal/protocol"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/yamux"
@@ -94,6 +95,7 @@ type session struct {
 	localEndpoint                 netip.AddrPort
 	forwardedContact              netip.AddrPort // Configured TCP contact when the host dialer remaps it.
 	kind                          string
+	webSocket                     *netlisten.WebSocket
 	endpoint                      netip.AddrPort
 	path                          []PeerID
 	state                         tls.ConnectionState
@@ -261,7 +263,14 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 		return nil, err
 	}
 	s := &session{n: n, kind: "tcp", state: t.ConnectionState(), endpoint: addrPort(raw.RemoteAddr()), path: path, peer: peer, outgoing: out, lease: lease}
-	if dialAddress.IsValid() {
+	if ws, ok := raw.(*webSocketConn); ok {
+		s.kind = "ws"
+		if out {
+			s.webSocket = ws.contact
+			s.kind = ws.contact.Scheme
+			s.discloseToEndpoint = true
+		}
+	} else if dialAddress.IsValid() {
 		s.discloseToEndpoint = peer == (PeerID{}) && slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{"tcp", dialAddress})
 		if dialAddress != s.endpoint {
 			s.forwardedContact = dialAddress

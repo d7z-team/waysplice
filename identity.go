@@ -45,10 +45,10 @@ type ChainCheck struct {
 	Chain   []*x509.Certificate
 }
 
-func prepareCertificates(c LocalCertificates, cluster pki.Cluster) (*credentials, error) {
+func prepareCertificates(c LocalCertificates, cluster pki.Cluster, root *x509.Certificate) (*credentials, error) {
 	c.Node.Certificate = cloneBytesList(c.Node.Certificate)
 	c.Grant = cloneBytesList(c.Grant)
-	cred, err := c.parseChains(cluster)
+	cred, err := c.parseChains(cluster, root)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func prepareCertificates(c LocalCertificates, cluster pki.Cluster) (*credentials
 	return cred, nil
 }
 
-func (c LocalCertificates) parseChains(cluster pki.Cluster) (*credentials, error) {
+func (c LocalCertificates) parseChains(cluster pki.Cluster, root *x509.Certificate) (*credentials, error) {
 	nodes, err := pki.ParseChain(c.Node.Certificate)
 	if err != nil {
 		return nil, err
@@ -72,6 +72,41 @@ func (c LocalCertificates) parseChains(cluster pki.Cluster) (*credentials, error
 	}
 	if err := cluster.CheckPinnedCA(nodes, grants); err != nil {
 		return nil, errors.Join(ErrPathPolicy, err)
+	}
+	// A PEM bundle can contain unrelated issuers and the trust anchor. Only
+	// the verified leaf and intermediates belong in TLS and signed introductions.
+	if root != nil {
+		at := time.Now()
+		_, paths, err := pki.VerifyNode(nodes, root, x509.ExtKeyUsageServerAuth, at)
+		if err != nil {
+			// A past or future chain is valid for offline inspection. Its
+			// first valid instant belongs to an issuer or the leaf, not
+			// necessarily the newest certificate in the bundle.
+			for _, cert := range nodes {
+				at = cert.NotBefore
+				if at.Before(root.NotBefore) {
+					at = root.NotBefore
+				}
+				if at.Before(nodes[0].NotBefore) || at.After(nodes[0].NotAfter) || at.After(root.NotAfter) {
+					continue
+				}
+				_, paths, err = pki.VerifyNode(nodes, root, x509.ExtKeyUsageServerAuth, at)
+				if err == nil {
+					break
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		nodes = paths[0][:len(paths[0])-1]
+		if _, _, err := pki.VerifyNode(nodes, root, x509.ExtKeyUsageClientAuth, at); err != nil {
+			return nil, err
+		}
+		c.Node.Certificate = make([][]byte, len(nodes))
+		for i, cert := range nodes {
+			c.Node.Certificate[i] = cert.Raw
+		}
 	}
 	id, err := pki.ReadIdentity(grants[0])
 	if err != nil {
@@ -236,24 +271,14 @@ func (n *Node) validateCredentialStructure(view *topologyView, c *credentials) e
 	if c.identity.ID != n.id || !view.acceptsIdentity(c.identity) {
 		return ErrPathPolicy
 	}
-	for i, chain := range [][]*x509.Certificate{c.nodeChain, c.grantChain} {
-		at := n.o.Auth.RootCA.NotBefore
-		for _, cert := range chain {
-			if cert.NotBefore.After(at) {
-				at = cert.NotBefore
-			}
-		}
-		if i == 0 {
-			for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth} {
-				if _, _, err := pki.VerifyNode(chain, n.o.Auth.RootCA, usage, at); err != nil {
-					return err
-				}
-			}
-		} else if _, err := pki.VerifyGrant(chain, n.roots, view.cluster, n.id, at); err != nil {
-			return err
+	at := n.o.Auth.RootCA.NotBefore
+	for _, cert := range c.grantChain {
+		if cert.NotBefore.After(at) {
+			at = cert.NotBefore
 		}
 	}
-	return nil
+	_, err := pki.VerifyGrant(c.grantChain, n.roots, view.cluster, c.identity.ID, at)
+	return err
 }
 
 // A session may keep its original, narrower grant after a local expansion.
@@ -281,7 +306,7 @@ func (c *credentials) coversGrant(old pki.Identity) bool {
 // and signatures use the new credentials. Paths reports the certificates
 // actually used by established sessions.
 func (n *Node) ReloadCertificates(ctx context.Context, in LocalCertificates) error {
-	c, err := prepareCertificates(in, n.Cluster())
+	c, err := prepareCertificates(in, n.Cluster(), n.o.Auth.RootCA)
 	if err != nil {
 		return err
 	}

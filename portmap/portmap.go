@@ -205,19 +205,13 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 					mu.Unlock()
 					c.Close()
 				}()
-				var reply [65535]byte
-				for {
-					length, err := c.Read(reply[:])
-					if err != nil {
-						return
+				forwardReplies(c, func(packet []byte) error {
+					if err := c.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
+						return err
 					}
-					if err = c.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
-						return
-					}
-					if _, err = listener.WriteTo(reply[:length], udp); err != nil {
-						return
-					}
-				}
+					_, err := listener.WriteTo(packet, udp)
+					return err
+				})
 			})
 		}
 		if err := c.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
@@ -226,6 +220,16 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 		}
 		if _, err := c.Write(buf[:n]); err != nil {
 			c.Close()
+		}
+	}
+}
+
+func copyReplies(c net.Conn, send func([]byte) error) {
+	var reply [65535]byte
+	for {
+		n, err := c.Read(reply[:])
+		if err != nil || send(reply[:n]) != nil {
+			return
 		}
 	}
 }

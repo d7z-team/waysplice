@@ -30,6 +30,8 @@ type Options struct {
 	// DialTCP overrides physical TCP dialing, including hostname resolution
 	// for revocation requests. The dialer carries the host socket policy.
 	DialTCP func(context.Context, *net.Dialer, string, string) (net.Conn, error)
+	// LookupIP resolves WebSocket names using the physical network's DNS.
+	LookupIP func(context.Context, *net.Dialer, string) ([]netip.Addr, error)
 	// ConfigureLink applies host settings to a native TUN device.
 	ConfigureLink waysplicetun.ConfigureLink
 	// DefaultManagement enables the local socket when file YAML omits management.
@@ -218,11 +220,15 @@ func (s *Service) run(ready chan struct{}) (result error) {
 	if err != nil {
 		return err
 	}
+	var tasks []func() error
+	for _, server := range c.servers {
+		defer server.Close()
+		tasks = append(tasks, func() error { return server.serve(s) })
+	}
 	defer node.Close()
 	logger := c.logger
 
 	s.node, s.trust = node, revoked
-	var tasks []func() error
 	var network *waysplicegvisor.Network
 	var device interface {
 		io.Closer
@@ -262,7 +268,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 			resource.Close()
 		}
 	}()
-	for _, b := range c.bindings {
+	for _, b := range c.forwardBindings {
 		forward, err := c.Forwarding.open(ctx, b, network)
 		if err != nil {
 			return fmt.Errorf("bind %s %s: %w", b.Protocol, b.Listen, err)
@@ -287,7 +293,12 @@ func (s *Service) run(ready chan struct{}) (result error) {
 	}
 	var wg sync.WaitGroup
 	for _, ep := range c.opts.Auth.TrustedEndpoints {
-		wg.Go(func() { maintainContact(ctx, node, ep, logger) })
+		wg.Go(func() {
+			maintainContact(ctx, logger, ep.Network+"://"+ep.Address.String(), ep, node.EndpointDialNeeded, node.ConnectEndpoint)
+		})
+	}
+	for _, raw := range c.opts.Auth.TrustedWebSockets {
+		wg.Go(func() { maintainContact(ctx, logger, raw, raw, node.WebSocketDialNeeded, node.ConnectWebSocket) })
 	}
 	for _, task := range tasks {
 		wg.Go(func() {

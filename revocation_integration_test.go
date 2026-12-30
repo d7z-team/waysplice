@@ -99,7 +99,7 @@ func TestChaosIdentityIssuerWithdrawal(t *testing.T) {
 		auth.Certificates.Grant = [][]byte{grant.Raw, f.ca.Raw}
 		auth.Certificates.Node.Certificate = [][]byte{leaf.Raw}
 		if i == 1 {
-			auth.Certificates.Node.Certificate = append(auth.Certificates.Node.Certificate, inter.Raw)
+			auth.Certificates.Node.Certificate = append(auth.Certificates.Node.Certificate, inter.Raw, auth.RootCA.Raw)
 		}
 		auth.Certificates.Node.Leaf = leaf
 	}

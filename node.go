@@ -1,4 +1,4 @@
-// Package waysplice carries IP packets between authenticated peers over QUIC or TLS over TCP.
+// Package waysplice carries IP packets between authenticated peers over QUIC, TCP and WebSockets.
 package waysplice
 
 import (
@@ -70,6 +70,7 @@ type Node struct {
 	introCache             cachedIntroduction
 	transports             map[bool]*udpTransport
 	upstreamEndpoints      map[Endpoint]bool
+	webSockets             map[string]*netlisten.WebSocket
 	peers                  map[PeerID]*peerPaths
 	sessionCount           int
 	peerPathOverrides      map[PeerID]PathMode
@@ -131,7 +132,7 @@ func (s lifecycle) runningError() error {
 
 // New creates a node with the supplied credentials and topology. On success,
 // the node owns the supplied sockets and listeners. Close releases them even before Start.
-// With no sockets or listeners the node can still dial outbound TCP.
+// With no sockets or listeners the node can still dial TCP and WebSocket contacts.
 // Structurally valid expired credentials allow recovery; ControlStatus().Ready reports authorization.
 // Canceling parent shuts down a started node.
 func New(parent context.Context, o Options) (*Node, error) {
@@ -163,7 +164,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		return nil, errors.New("cluster CA must be issued directly by root")
 	}
 	fingerprint := sha256.Sum256(o.Auth.ClusterCA.Raw)
-	c, err := prepareCertificates(o.Auth.Certificates, cluster)
+	c, err := prepareCertificates(o.Auth.Certificates, cluster, root)
 	if err != nil {
 		return nil, err
 	}
@@ -217,6 +218,10 @@ func New(parent context.Context, o Options) (*Node, error) {
 		alternateProbeSlots:    make(chan struct{}, 8),
 		neighborDialSlots:      make(chan struct{}, 4),
 		sharedAddressDialSlots: make(chan struct{}, 8),
+	}
+	if err := n.prepareWebSockets(cluster); err != nil {
+		cancel()
+		return nil, err
 	}
 	if o.UpstreamPeer != (PeerID{}) {
 		n.upstreamEndpoints = make(map[Endpoint]bool, len(o.Auth.TrustedEndpoints))

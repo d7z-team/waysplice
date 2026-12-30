@@ -1,4 +1,4 @@
-// Command discovery finds a gateway and exchanges IP packets through a pinned upstream.
+// Command discovery finds a gateway and exchanges IP packets through a pinned WebSocket upstream.
 package main
 
 import (
@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"time"
@@ -53,9 +55,14 @@ func run() error {
 	}
 	defer entrance[0].Close()
 	ep := options[0].Topology.Members[0].Endpoints[0]
-	for i := 1; i < len(options); i++ {
-		options[i].Auth.TrustedEndpoints = []waysplice.Endpoint{ep}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return err
 	}
+	defer listener.Close()
+	entry := "ws://" + listener.Addr().String() + "/mesh"
+	options[1].Auth.TrustedWebSockets = []string{entry}
+	options[2].Auth.TrustedEndpoints = []waysplice.Endpoint{ep}
 	joining, err := demo.Listen(ctx, "udp", options[1:])
 	if err != nil {
 		return err
@@ -69,13 +76,24 @@ func run() error {
 			return err
 		}
 	}
-	for _, node := range joining {
-		id, err := node.ConnectEndpoint(ctx, ep)
-		if err != nil {
-			return err
+	mux := http.NewServeMux()
+	mux.HandleFunc("/mesh", entrance[0].ServeWebSocket)
+	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	defer server.Close()
+	go func() {
+		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			cancel()
 		}
+	}()
+	if _, err := nodes[1].ConnectWebSocket(ctx, entry); err != nil {
+		return err
+	}
+	if _, err := nodes[2].ConnectEndpoint(ctx, ep); err != nil {
+		return err
+	}
+	for _, node := range joining {
 		neighbors, direct, relayed := node.PathCounts()
-		fmt.Printf("%s connected to %s (%d neighbors, %d direct paths, %d relayed paths)\n", node.ID(), id, neighbors, direct, relayed)
+		fmt.Printf("%s connected to %s (%d neighbors, %d direct paths, %d relayed paths)\n", node.ID(), neighbor.ID, neighbors, direct, relayed)
 	}
 	dst := netip.MustParseAddr("172.30.0.42")
 	for {

@@ -134,7 +134,10 @@ func TestRelaySearchAfterLastCandidate(t *testing.T) {
 	f.link(1, 2)
 	f.cfg.Members[1].Transit = true
 	for i := range f.opts {
-		f.opts[i].Transport.ALPN = "lab-mesh"
+		f.opts[i].Transport.ALPN = []string{"lab-mesh", "next"}
+		if i != 0 {
+			slices.Reverse(f.opts[i].Transport.ALPN)
+		}
 		f.opts[i].MaintenanceInterval = time.Hour
 	}
 	// The only transit node initially declines the canary's one candidate.
@@ -151,7 +154,7 @@ func TestRelaySearchAfterLastCandidate(t *testing.T) {
 	path, ok := a.PreferredPath(b.id)
 	require.True(t, ok)
 	require.Equal(t, []PeerID{a.id, relay.id, b.id}, path.Circuit)
-	require.Equal(t, f.opts[0].Transport.ALPN, path.ALPN)
+	require.Equal(t, f.opts[0].Transport.ALPN[0], path.ALPN)
 }
 
 func TestIntroductionLookupAndAuthorization(t *testing.T) {

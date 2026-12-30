@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
@@ -153,6 +154,7 @@ func ExportConfig(path string, includeKey bool) ([]byte, error) {
 	if err := c.inlineDeniedCertificates(); err != nil {
 		return nil, err
 	}
+	c.Transport.TCPFallback, c.Transport.UDPFallback = netip.AddrPort{}, netip.AddrPort{}
 	return c.marshalConfig(p, &set)
 }
 
@@ -195,7 +197,7 @@ func (c *settings) marshalConfig(p *Profile, set *deploymentCredentials) ([]byte
 		cluster, local = set.cluster, set.identity.ID
 	}
 	if c.UpstreamPeer != (waysplice.PeerID{}) {
-		if _, err := c.staticEndpoints(cluster, local); err != nil {
+		if _, err := c.parseStaticPeers(cluster, local); err != nil {
 			return nil, err
 		}
 	}

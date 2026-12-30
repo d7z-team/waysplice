@@ -75,7 +75,7 @@ Unix 下可发送 SIGHUP 触发[在线重载](serve.md#在线重载)。[物理�
 
 ## config export
 
-读取 `--config`（`-c`，默认 `node.yml`），将凭据和证书拒绝名单中的文件引用展开为 PEM，写入 `--out` 指定的新文件。导出保留宿主设置，交给客户端前须核对[宿主专用字段和大小限制](serve-config.md#单文件配置)。
+读取 `--config`（`-c`，默认 `node.yml`），将凭据和证书拒绝名单中的文件引用展开为 PEM，写入 `--out` 指定的新文件。导出会省略[共享端口后端](portshare.md#转发给网站)。交给客户端前须核对其余[宿主专用字段和大小限制](serve-config.md#单文件配置)。
 
 ```sh
 waysplice config export -c node.yml --out signed.yml

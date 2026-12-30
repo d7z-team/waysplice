@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice"
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/pki"
 	"gopkg.d7z.net/waysplice/waysplicetun"
 
@@ -67,6 +68,8 @@ type nodeFields struct {
 		HideEndpoints bool            `yaml:"hide_endpoints,omitempty"`
 		Interface     string          `yaml:",omitempty"`
 		SocketMark    uint32          `yaml:"socket_mark,omitempty"`
+		TCPFallback   netip.AddrPort  `yaml:"tcp_fallback,omitempty"`
+		UDPFallback   netip.AddrPort  `yaml:"udp_fallback,omitempty"`
 		TLSOptions    `yaml:",inline"`
 	} `yaml:",omitempty"`
 	Probe struct {
@@ -137,34 +140,58 @@ func (c *settings) topology(id pki.Identity) (waysplice.Topology, error) {
 	return topology, nil
 }
 
-// staticEndpoints parses physical entry points in order, coalescing equal addresses.
-// A populated cluster also excludes its reserved mesh addresses.
-func (c *nodeFields) staticEndpoints(cluster pki.Cluster, local waysplice.PeerID) ([]waysplice.Endpoint, error) {
-	entries := c.StaticPeers
+type staticPeers struct {
+	ordered    []string
+	endpoints  []waysplice.Endpoint
+	webSockets []string
+}
+
+func (c *nodeFields) parseStaticPeers(cluster pki.Cluster, local waysplice.PeerID) (staticPeers, error) {
+	var peers staticPeers
 	if c.UpstreamPeer != (waysplice.PeerID{}) {
 		if c.UpstreamPeer == local {
-			return nil, errors.New("upstream_peer: cannot be the local member")
+			return peers, errors.New("upstream_peer: cannot be the local member")
 		}
-		if len(entries) == 0 {
-			return nil, errors.New("static_peers: upstream_peer requires at least one endpoint")
+		if len(c.StaticPeers) == 0 {
+			return peers, errors.New("static_peers: upstream_peer requires at least one endpoint")
 		}
 	}
-	var peers []waysplice.Endpoint
-	seen := make(map[waysplice.Endpoint]bool, len(entries))
-	for i, raw := range entries {
+	seen := make(map[string]bool, len(c.StaticPeers))
+	for i, raw := range c.StaticPeers {
+		var ep waysplice.Endpoint
+		var key string
 		proto, address, _ := strings.Cut(raw, "://")
-		ap, err := netip.ParseAddrPort(address)
-		ep := waysplice.Endpoint{Network: proto, Address: ap}
-		ip := ap.Addr().WithZone("")
-		if err != nil || !ep.Valid() || cluster.Contains(ip) {
-			return nil, fmt.Errorf("static_peers[%d]: expected physical tcp:// or udp:// endpoint", i)
+		if strings.EqualFold(proto, "ws") || strings.EqualFold(proto, "wss") {
+			u, err := netlisten.ParseWebSocket(raw, false)
+			if err != nil {
+				return peers, fmt.Errorf("static_peers[%d]: %w", i, err)
+			}
+			if u.IP.IsValid() && cluster.Contains(u.IP.WithZone("")) {
+				return peers, fmt.Errorf("static_peers[%d]: WebSocket host inside the mesh", i)
+			}
+			key = u.String()
+		} else {
+			ap, err := netip.ParseAddrPort(address)
+			ep = waysplice.Endpoint{Network: proto, Address: ap}
+			ip := ap.Addr().WithZone("")
+			if err != nil || !ep.Valid() || cluster.Contains(ip) {
+				return peers, fmt.Errorf("static_peers[%d]: expected physical tcp://, udp://, ws:// or wss:// endpoint", i)
+			}
+			if ep.Network == "udp" && !c.Transport.Listen.SupportsUDP(ip) {
+				return peers, fmt.Errorf("static_peers[%d]: missing UDP listener for udp://%s", i, ep.Address)
+			}
+			raw = proto + "://" + ap.String()
+			key = raw
 		}
-		if ep.Network == "udp" && !c.Transport.Listen.SupportsUDP(ip) {
-			return nil, fmt.Errorf("static_peers: missing UDP listener for udp://%s", ep.Address)
+		if seen[key] {
+			continue
 		}
-		if !seen[ep] {
-			seen[ep] = true
-			peers = append(peers, ep)
+		seen[key] = true
+		peers.ordered = append(peers.ordered, raw)
+		if ep.Address.IsValid() {
+			peers.endpoints = append(peers.endpoints, ep)
+		} else {
+			peers.webSockets = append(peers.webSockets, raw)
 		}
 	}
 	return peers, nil

@@ -28,15 +28,17 @@ func (n *Node) tlsConfig(peer PeerID, outgoing bool, c *credentials) *tls.Config
 	cfg := &tls.Config{
 		RootCAs: n.roots, ClientCAs: n.roots, ClientAuth: tls.RequireAndVerifyClientCert,
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
-		NextProtos: []string{n.o.Transport.ALPN}, CurvePreferences: n.o.Transport.CurvePreferences,
+		NextProtos: n.o.Transport.ALPN, CurvePreferences: n.o.Transport.CurvePreferences,
 		SessionTicketsDisabled: true,
 	}
 	if c != nil {
 		cfg.Certificates = []tls.Certificate{c.Node}
 	}
-	if !outgoing {
+	if outgoing {
+		cfg.NextProtos = cfg.NextProtos[:1:1]
+	} else {
 		cfg.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
-			if !slices.Equal(hello.SupportedProtos, cfg.NextProtos) {
+			if len(hello.SupportedProtos) != 1 || !slices.Contains(cfg.NextProtos, hello.SupportedProtos[0]) {
 				return nil, ErrPathPolicy
 			}
 			if c != nil {
@@ -52,7 +54,7 @@ func (n *Node) tlsConfig(peer PeerID, outgoing bool, c *credentials) *tls.Config
 	// The node profile uses an explicit root and public key rather than a DNS name.
 	cfg.InsecureSkipVerify = outgoing
 	cfg.VerifyConnection = func(st tls.ConnectionState) error {
-		if st.NegotiatedProtocol != n.o.Transport.ALPN || !n.ready(n.policy.Load()) {
+		if !slices.Contains(cfg.NextProtos, st.NegotiatedProtocol) || !n.ready(n.policy.Load()) {
 			return ErrPathPolicy
 		}
 		if err := CheckCredentialSize(st.PeerCertificates, nil); err != nil {

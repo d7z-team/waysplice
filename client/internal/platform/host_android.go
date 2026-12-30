@@ -183,6 +183,7 @@ func configureVPN(_ context.Context, opts *service.Options, dns profile.DNS) err
 		err := conn.Control(func(fd uintptr) { _, failure = native("protect", []byte(strconv.FormatUint(uint64(fd), 10))) })
 		return errors.Join(err, failure)
 	}
+	opts.LookupIP = lookupAndroid
 	opts.DialTCP = uplinkLookup(lookupAndroid).dialTCP
 	opts.OpenInterface = func(ctx context.Context, plan service.InterfaceConfig) (io.ReadWriteCloser, error) {
 		if err := ctx.Err(); err != nil {

@@ -276,6 +276,22 @@ func TestExplicitListenersSurviveDeploymentUpdate(t *testing.T) {
 	require.Equal(t, Reconnect, base.ChangeTo(updated))
 }
 
+func TestEditWebSocketListener(t *testing.T) {
+	const current = "ws://127.0.0.1:8080/mesh"
+	var r Record
+	r.Profile.Overrides.Listen = &service.ListenerConfig{
+		Endpoints: service.Endpoints{TCP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:8000")}},
+		WS:        []string{current},
+	}
+	conflict := i18n.Problem{Code: "listen.conflict"}
+	require.ErrorIs(t, r.ValidateEndpoint(Listen, "", "ws://127.0.0.1:8080/other"), conflict)
+	require.ErrorIs(t, r.ValidateEndpoint(Listen, current, "ws://127.0.0.1:8000/mesh"), conflict)
+	require.ErrorIs(t, r.ValidateEndpoint(Listen, "tcp://0.0.0.0:8000", "tcp://0.0.0.0:8080"), conflict)
+	require.NoError(t, r.ValidateEndpoint(Listen, current, "ws://127.0.0.1:8080/other"))
+	require.NoError(t, r.ValidateEndpoint(Listen, "", "ws://127.0.0.2:8080/mesh"))
+	require.NoError(t, r.ValidateEndpoint(Listen, "", "udp://0.0.0.0:8080"))
+}
+
 func TestLocalOverrideOrder(t *testing.T) {
 	files := deploymentFiles(t)
 	files["node.yml"] = []byte("static_peers: [tcp://192.0.2.1:443, 'tcp://[2001:db8::1]:443']")
@@ -762,7 +778,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	listen := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("0.0.0.0:0")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[::]:4242")}}
 	published := service.Endpoints{UDP: []netip.AddrPort{netip.MustParseAddrPort("198.51.100.5:4242")}, TCP: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8::1]:443")}}
-	rec.Profile.Entrypoints = &[]string{"tcp://192.0.2.1:443"}
+	rec.Profile.Entrypoints = &[]string{"wss://mesh.example/mesh", "tcp://192.0.2.1:443"}
 	rec.Profile.Overrides = service.NodeOverrides{
 		UpstreamPeer:   &waysplice.PeerID{3},
 		KeepalivePeers: &[]netip.Addr{netip.MustParseAddr("10.13.0.3")},
@@ -774,7 +790,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 		Timing:        &service.Timing{DialTimeout: time.Second * 5, Interval: 1500 * time.Millisecond, FailureThreshold: 5},
 		Forwarding:    &service.Forwarding{TCPIdleTimeout: time.Hour, UDPIdleTimeout: 45 * time.Second},
 		Limits:        &service.Capacity{MaxSessions: 128, MaxCircuits: 64, CircuitsPerNeighbor: 8, BytesPerSecond: 4 << 20},
-		TLS:           &service.TLSOptions{ALPN: "lab/1", CurvePreferences: []string{"X25519MLKEM768", "X25519"}},
+		TLS:           &service.TLSOptions{ALPN: []string{"lab/1"}, CurvePreferences: []string{"X25519MLKEM768", "X25519"}},
 	}
 	require.NoError(t, rec.Inspect(ctx))
 	require.Equal(t, Reconnect, rec.Imported().ChangeTo(rec))
@@ -794,6 +810,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 	exported, err := Import(ctx, bytes.NewReader(data), nil)
 	require.NoError(t, err)
 	require.Equal(t, rec.Settings(), exported.Settings())
+	require.Equal(t, rec.Entrypoints(), exported.Info.Entrypoints)
 	require.Equal(t, SaveOnly, rec.ChangeTo(exported))
 	require.False(t, exported.Profile.Overrides.Active())
 	// An incoming block must not erase a local block on the same key.
@@ -812,7 +829,7 @@ func TestNodeOverridesRoundTrip(t *testing.T) {
 
 func TestDormantSubscriptionsAndClearedSettings(t *testing.T) {
 	files := deploymentFiles(t)
-	files["node.yml"] = []byte("relay: true\ntransport: {listen: {udp: ['0.0.0.0:4242']}, alpn: 'test/1'}\ninterface: {mtu: 1400}\nprobe: {interval: 5s}")
+	files["node.yml"] = []byte("relay: true\ntransport: {listen: {udp: ['0.0.0.0:4242']}, alpn: ['test/1']}\ninterface: {mtu: 1400}\nprobe: {interval: 5s}")
 	rec, err := Import(t.Context(), deploymentYAML(t, files), nil)
 	require.NoError(t, err)
 	rec.Profile.Overrides = service.NodeOverrides{Listen: &service.ListenerConfig{}, Relay: new(false), MTU: new(uint32(0)), Timing: &service.Timing{}, TLS: &service.TLSOptions{}}

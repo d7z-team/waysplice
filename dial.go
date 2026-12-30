@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 )
 
 // Node.mu guards the attempt. Registration and completion both wake waiters.
@@ -27,8 +29,9 @@ type endpointAttempt struct {
 }
 
 type endpointDialKey struct {
-	peer     PeerID
-	endpoint Endpoint
+	peer      PeerID
+	endpoint  Endpoint
+	webSocket *netlisten.WebSocket
 }
 
 // Canaries can skip this candidate without spending their network attempt.
@@ -239,6 +242,10 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 	pending := n.endpointsLocked(peer)
 	n.mu.Unlock()
 	limit := max(2, prioritizeDialCandidates(pending))
+	var webSockets []string
+	if peer == n.o.UpstreamPeer {
+		webSockets = n.o.Auth.TrustedWebSockets
+	}
 	punchable := slices.ContainsFunc(pending, func(ep Endpoint) bool {
 		return ep.Network == "udp" && n.transports[ep.Address.Addr().Is6()] != nil
 	})
@@ -287,15 +294,19 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 		if queries == 1 && round.answered && n.needsRendezvousRefresh(peer, round) {
 			startRendezvous()
 		}
-		for path == nil && inFlight < slots && len(pending) > 0 {
-			ep := pending[0]
-			pending = pending[1:]
-			tried[ep] = true
+		for path == nil && inFlight < slots && len(pending)+len(webSockets) > 0 {
+			key := endpointDialKey{peer: peer}
+			if len(pending) > 0 {
+				key.endpoint, pending = pending[0], pending[1:]
+				tried[key.endpoint] = true
+			} else {
+				key.webSocket, webSockets = n.webSockets[webSockets[0]], webSockets[1:]
+			}
 			inFlight++
 			beforePunch := !round.answered
 			workers.Go(func() {
-				s, err := n.dialEndpoint(ctx, peer, ep, false)
-				results <- outcome{ep, s, err, beforePunch}
+				s, err := n.dialContact(ctx, key, false)
+				results <- outcome{key.endpoint, s, err, beforePunch}
 			})
 		}
 		// Start the stagger with the first dial, even if discovery took longer.
@@ -352,13 +363,15 @@ func (n *Node) allowOutbound(e Endpoint) bool {
 }
 
 func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOwned bool) (*session, error) {
-	// A physical contact still needs server authentication, even when its
-	// upstream identity lets us share a dial with ConnectPeerID.
-	outgoingOnly := peer == (PeerID{})
-	peer = cmp.Or(peer, n.o.UpstreamPeer)
-	key := endpointDialKey{peer, e}
+	return n.dialContact(ctx, endpointDialKey{peer: peer, endpoint: e}, nodeOwned)
+}
+
+func (n *Node) dialContact(ctx context.Context, key endpointDialKey, nodeOwned bool) (*session, error) {
+	outgoingOnly := key.peer == (PeerID{})
+	key.peer = cmp.Or(key.peer, n.o.UpstreamPeer)
+	peer, e := key.peer, key.endpoint
 	for {
-		allowed := ctx.Err() == nil && e.Valid() && n.allowOutbound(e)
+		allowed := key.webSocket == nil && ctx.Err() == nil && e.Valid() && n.allowOutbound(e)
 		n.mu.Lock()
 		if err := ctx.Err(); err != nil {
 			n.mu.Unlock()
@@ -368,19 +381,22 @@ func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOw
 			n.mu.Unlock()
 			return nil, err
 		}
-		if nodeOwned && !n.policy.Load().physicalEndpoint(e) {
-			n.mu.Unlock()
-			return nil, errors.New("invalid physical endpoint")
+		if key.webSocket == nil {
+			if nodeOwned && !n.policy.Load().physicalEndpoint(e) {
+				n.mu.Unlock()
+				return nil, errors.New("invalid physical endpoint")
+			}
+			if !allowed || !n.endpointAllowedLocked(e.Network, e.Address, false) {
+				n.mu.Unlock()
+				return nil, errOutboundEndpointDenied
+			}
 		}
-		if !allowed || !n.endpointAllowedLocked(e.Network, e.Address, false) {
-			n.mu.Unlock()
-			return nil, errOutboundEndpointDenied
-		}
-		if !outgoingOnly && !n.peerPathModeLocked(peer).allowsDirect() {
+		if peer != (PeerID{}) && !n.peerPathModeLocked(peer).allowsDirect() {
 			n.mu.Unlock()
 			return nil, ErrPathPolicy
 		}
-		if s, _ := n.directEndpointLocked(peer, e, outgoingOnly); s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
+		s, _ := n.directContactLocked(key, outgoingOnly)
+		if s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
 			n.mu.Unlock()
 			return s, nil
 		}
@@ -415,7 +431,11 @@ func (n *Node) dialEndpoint(ctx context.Context, peer PeerID, e Endpoint, nodeOw
 
 func (n *Node) runEndpointDial(ctx context.Context, key endpointDialKey, a *endpointAttempt) {
 	e, peer := key.endpoint, key.peer
-	a.session, a.err = n.dialTransport(ctx, peer, e)
+	if key.webSocket != nil {
+		a.session, a.err = n.dialWebSocket(ctx, peer, key.webSocket)
+	} else {
+		a.session, a.err = n.dialTransport(ctx, peer, e)
+	}
 	if a.err != nil {
 		if err := ctx.Err(); err != nil {
 			a.err = err
@@ -427,7 +447,11 @@ func (n *Node) runEndpointDial(ctx context.Context, key endpointDialKey, a *endp
 	}
 	n.mu.Lock()
 	if a.err != nil && ctx.Err() == nil && (peer == (PeerID{}) || peer == n.o.UpstreamPeer) {
-		n.lastConnectError = fmt.Sprintf("connect %s %s: %v", e.Network, e.Address, a.err)
+		if key.webSocket != nil {
+			n.lastConnectError = fmt.Sprintf("connect %s: %v", key.webSocket.Raw, a.err)
+		} else {
+			n.lastConnectError = fmt.Sprintf("connect %s %s: %v", e.Network, e.Address, a.err)
+		}
 	}
 	delete(n.directDials, key)
 	close(a.done)
@@ -450,13 +474,17 @@ func (n *Node) dialTransport(ctx context.Context, peer PeerID, e Endpoint) (*ses
 		}
 		return n.attachQUIC(ctx, q, peer, true, snapshot, disclose)
 	}
-	network := "tcp4"
-	if e.Address.Addr().Is6() {
-		network = "tcp6"
-	}
-	c, err := n.o.Transport.DialTCP(ctx, network, e.Address.String())
+	c, err := n.dialTCP(ctx, e.Address)
 	if err != nil {
 		return nil, err
 	}
 	return n.attachTLS(ctx, c, peer, nil, true, nil, e.Address)
+}
+
+func (n *Node) dialTCP(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
+	network := "tcp4"
+	if address.Addr().Is6() {
+		network = "tcp6"
+	}
+	return n.o.Transport.DialTCP(ctx, network, address.String())
 }

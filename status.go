@@ -22,7 +22,7 @@ type PathStatus struct {
 	Peer                        PeerID
 	// Instance identifies the authenticated remote run.
 	Instance InstanceID
-	// Transport is "udp" (QUIC), "tcp" (TLS), or "relay" (an end-to-end circuit).
+	// Transport is "udp" (QUIC), "tcp", "ws", "wss", or "relay" (an end-to-end circuit).
 	Transport string
 	// ALPN is the TLS application protocol negotiated on this path.
 	ALPN                          string

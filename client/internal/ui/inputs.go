@@ -170,6 +170,13 @@ type valueList struct {
 }
 
 func (l *valueList) values() []string {
+	if l.normalize == nil {
+		values := slices.Clone(l.items)
+		if l.pending.Text != "" {
+			values = append(values, l.pending.Text)
+		}
+		return values
+	}
 	var values []string
 	seen := map[string]bool{}
 	for _, text := range slices.Concat(l.items, []string{l.pending.Text}) {
@@ -240,6 +247,9 @@ func (l *valueList) renderRows() {
 			content = field
 		}
 		rows = append(rows, container.NewBorder(nil, nil, nil, centerY(buttons), content))
+		if l.normalize == nil {
+			continue
+		}
 		if _, err := l.normalize(value); err != nil {
 			warning = bodyText(l.c.Explain(err))
 			warning.Importance = widget.DangerImportance

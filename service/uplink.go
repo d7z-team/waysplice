@@ -13,7 +13,7 @@ import (
 // Subscribe before sampling so a change during startup triggers another read.
 func (c *config) initUplinkMonitor(ctx context.Context, node *waysplice.Node) {
 	if !slices.ContainsFunc(c.listeners, func(ep waysplice.Endpoint) bool {
-		return ep.Address.Addr() == netip.IPv6Unspecified()
+		return ep.Network != "ws" && ep.Address.Addr() == netip.IPv6Unspecified()
 	}) {
 		c.host.UplinkIPv6 = nil
 	}

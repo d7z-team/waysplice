@@ -241,7 +241,7 @@ func (c *client) nodeDetails(s service.NodeSettings) []settingDetail {
 		{"advanced.circuits", number(s.Limits.MaxCircuits), "label.auto"},
 		{"advanced.neighbor", number(s.Limits.CircuitsPerNeighbor), "label.auto"},
 		{"advanced.rate", rate, "advanced.unlimited"},
-		{"ALPN", s.TLS.ALPN, "label.auto"},
+		{"ALPN", strings.Join(s.TLS.ALPN, "\n"), "label.auto"},
 		{"advanced.groups", strings.Join(s.TLS.CurvePreferences, " · "), "label.auto"},
 	}
 }

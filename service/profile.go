@@ -69,6 +69,8 @@ func (c *settings) configureProfile(p *Profile) error {
 		{"interface.route_table", c.Interface.RouteTable != 0},
 		{"transport.interface", c.Transport.Interface != ""},
 		{"transport.socket_mark", c.Transport.SocketMark != 0},
+		{"transport.tcp_fallback", c.Transport.TCPFallback.IsValid()},
+		{"transport.udp_fallback", c.Transport.UDPFallback.IsValid()},
 	} {
 		if field.set {
 			return fmt.Errorf("%s is managed by the host and cannot be set in a profile", field.name)
@@ -155,6 +157,10 @@ func (c *config) inspectDeployment(p *Profile, set *deploymentCredentials) (Prof
 	if err := c.configure(p, set); err != nil {
 		return ProfileInfo{}, err
 	}
+	// A profile can be edited before choosing the host's forwarding ports.
+	if err := c.prepareTransport(nil); err != nil {
+		return ProfileInfo{}, err
+	}
 	if _, err := c.Trust.deniedPeers(); err != nil {
 		return ProfileInfo{}, err
 	}
@@ -166,16 +172,17 @@ func (c *config) inspectDeployment(p *Profile, set *deploymentCredentials) (Prof
 	vips := slices.Clone(c.AnycastIPs)
 	slices.SortFunc(vips, netip.Addr.Compare)
 	info := ProfileInfo{
-		Mode:       ModeVPN,
-		Forwards:   c.Forwards,
-		Member:     c.identity,
-		PathPolicy: c.opts.PathPolicy,
-		AnycastIPs: slices.Compact(vips),
-		MTU:        cmp.Or(c.Interface.MTU, waysplice.DefaultMTU),
-		Routes:     routes,
-		Imports:    c.Routes.Accept,
-		Firewall:   c.opts.Firewall,
-		fields:     &fields,
+		Mode:        ModeVPN,
+		Forwards:    c.Forwards,
+		Member:      c.identity,
+		Entrypoints: c.StaticPeers,
+		PathPolicy:  c.opts.PathPolicy,
+		AnycastIPs:  slices.Compact(vips),
+		MTU:         cmp.Or(c.Interface.MTU, waysplice.DefaultMTU),
+		Routes:      routes,
+		Imports:     c.Routes.Accept,
+		Firewall:    c.opts.Firewall,
+		fields:      &fields,
 	}
 	if c.Interface.Mode == "netstack" {
 		info.Mode = ModeForward
@@ -184,9 +191,6 @@ func (c *config) inspectDeployment(p *Profile, set *deploymentCredentials) (Prof
 		info.Root = fmt.Sprintf("%x", sha256.Sum256(set.rootCA.Raw))
 		info.Cluster = fmt.Sprintf("%x", sha256.Sum256(set.clusterCA.Raw))
 		info.NodeExpires, info.GrantExpires = set.Node.Leaf.NotAfter, set.grantLeaf.NotAfter
-	}
-	for _, ep := range c.opts.Auth.TrustedEndpoints {
-		info.Entrypoints = append(info.Entrypoints, ep.Network+"://"+ep.Address.String())
 	}
 	return info, nil
 }

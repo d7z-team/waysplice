@@ -1,6 +1,7 @@
 package portmap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -71,6 +72,14 @@ func TestUDPClientAssociations(t *testing.T) {
 		n, err := clients[i].Read(packet[:])
 		require.NoError(t, err)
 		require.Equal(t, []byte{byte(i)}, packet[:n])
+	}
+	var buf [65535]byte
+	for _, reply := range [][]byte{{}, bytes.Repeat([]byte{1, 2, 3, 4}, 8192)} {
+		_, err = target.WriteTo(reply, peers[0])
+		require.NoError(t, err)
+		n, err := clients[0].Read(buf[:])
+		require.NoError(t, err)
+		require.Equal(t, reply, buf[:n])
 	}
 	_, err = clients[2].Write([]byte("third"))
 	require.NoError(t, err)

@@ -35,7 +35,9 @@ func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]st
 	}
 	changed("transport.interface", a.Interface != b.Interface)
 	changed("transport.socket_mark", a.SocketMark != b.SocketMark)
-	changed("transport.alpn", a.ALPN != b.ALPN)
+	changed("transport.tcp_fallback", a.TCPFallback != b.TCPFallback)
+	changed("transport.udp_fallback", a.UDPFallback != b.UDPFallback)
+	changed("transport.alpn", !slices.Equal(a.ALPN, b.ALPN))
 	changed("transport.curve_preferences", !slices.Equal(a.CurvePreferences, b.CurvePreferences))
 	changed("interface.mode", c.Interface.Mode != next.Interface.Mode || c.vpn != next.vpn)
 	changed("interface.name", c.Interface.Name != next.Interface.Name)
@@ -53,11 +55,11 @@ func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]st
 	if set.identity.ID != (waysplice.PeerID{}) {
 		cluster, local = set.cluster, set.identity.ID
 	}
-	endpoints, err := next.staticEndpoints(cluster, local)
+	contacts, err := next.parseStaticPeers(cluster, local)
 	if err != nil {
 		return fields, err
 	}
-	changed("static_peers", !sets.Equal(c.opts.Auth.TrustedEndpoints, endpoints))
+	changed("static_peers", !sets.Equal(c.StaticPeers, contacts.ordered))
 	changed("upstream_peer", c.UpstreamPeer != next.UpstreamPeer)
 	return fields, nil
 }

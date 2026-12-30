@@ -15,7 +15,7 @@
 | `pki.root_ca` | `pki/root.pem` | 普通根 CA。 |
 | `pki.cert`、`pki.key` | `pki/node.pem`、`pki/node.key` | 身份链与 PKCS#8 节点私钥（`PRIVATE KEY` 或 `ENCRYPTED PRIVATE KEY`）。`pki.key` 禁用 YAML 锚点和别名，避免私钥进入公开字段。加密密钥的[口令由启动方提供](cli.md#密钥口令)。 |
 | `pki.grant` | `pki/grant.pem` | 同钥授权链，末张证书固定集群 CA。 |
-| `static_peers` | 空列表 | 主动拨号并持续重试的可信入口，如 `udp://192.0.2.1:4242` 或 `tcp://[2001:db8::1]:443`。使用成员网段及任播池外的具体单播地址和非零端口。支持同一成员的多个端点。[入口信任边界](serve.md#自动发现与中继) |
+| `static_peers` | 空列表 | 主动拨号并持续重试的可信入口。TCP、UDP 填物理 IP 和非零端口，如 `udp://192.0.2.1:4242`、`tcp://[2001:db8::1]:443`。WS、WSS 也支持域名，如 `wss://mesh.example.com/mesh`。目标须在成员网段与任播池外。[入口信任边界](serve.md#自动发现与中继) |
 | `upstream_peer` | 未设置 | [固定上游](serve.md#固定上游)的完整 PeerID（64 个十六进制字符，非全零）。须指定另一成员，`static_peers` 至少填一个入口且全部属于该成员。本机自动隐藏端点。 |
 | `keepalive_peers` | 空列表 | 填写其他成员的主地址，如 `[10.13.0.7, 'fd13::8']`。按[路径策略](#路径策略)建链，空闲时继续探活，断线后自动重试。同一成员填一个主地址即可。 |
 | `management` | Linux、macOS 的 CLI 为 `true`，[Go 宿主](integration.md#通过-service-运行节点)默认 `false` | 仅 Linux 和 macOS 支持[同用户 Unix 管理接口](serve.md#查询正在运行的节点)。显式 [`--socket`](cli.md#run) 优先。 |
@@ -30,9 +30,10 @@
 | 省略 | 在可用的 IPv4 和 IPv6 通配地址监听 UDP 4242。 |
 | `{automatic: true}` | 在可用地址族上自动分配 UDP 端口。不能同时指定地址。 |
 | `{udp: ['0.0.0.0:4242'], tcp: ['[::]:8443']}` | 按 `udp`、`tcp` 列表逐项绑定。端口 0 由系统分配。每种协议在每个地址族最多绑定一次，所列地址族均须可用。 |
-| `{}` | 仅主动连接 TCP。 |
+| `{ws: ['ws://127.0.0.1:8080/mesh']}` | WS 填本机 IP、端口和可选路径。端口 0 由系统分配。可与 UDP、TCP 并用，每条 WS 监听独占一个 TCP 地址和端口。WSS 由[反向代理](portshare.md#websocket-入口)终止。 |
+| `{}` | 仅主动连接 TCP、WS 或 WSS。 |
 
-静态 UDP 入口要求同地址族的 UDP 监听。启动后可查询[实际绑定端口](serve.md#读取状态)。
+UDP 入口需要同地址族的 UDP 监听。WS、WSS 入口默认端口分别为 80、443，路径默认为 `/`。URL 只包含协议、主机、可选端口和路径。WebSocket 地址仅作静态入口，节点只通告 UDP 和 TCP 端点。启动后可查询[实际绑定端口](serve.md#读取状态)。
 
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
@@ -40,13 +41,14 @@
 | `transport.hide_endpoints` | `false` | 签名介绍省略所有物理端点。跳过响应会合请求的 UDP 打洞和中继首包触发的反向试拨。本机仍可主动直连，直连邻居能看到连接地址。限制直连用[路径策略](#路径策略)。 |
 | `transport.interface` | 空 | Linux [物理出口网卡](serve.md#物理出口与断线恢复)。 |
 | `transport.socket_mark` | `0` | Linux 外层套接字的 fwmark，用于[策略路由](serve.md#配置默认路由)。 |
-| `transport.alpn` | `waysplice-mesh/1` | TLS 分流标识，留空采用默认值，自定义时为 1 至 255 字节。互联节点和[共享端口分流器](portshare.md)使用相同值。 |
+| `transport.alpn` | `waysplice-mesh/1`、集群 CA 指纹前缀 | 有序数组，如 `[lab/2, lab/1]`。非空数组替换默认值。主动连接只发首项，入站要求对方只提供一个数组内的标识。每项 1 至 255 字节，不能重复。指纹前缀取集群 CA 证书 DER 的 SHA-256 前 16 个小写十六进制字符。 |
+| `transport.tcp_fallback`、`transport.udp_fallback` | 关闭 | [共享物理端口](portshare.md)的后端 IP 与非零端口。分别对应 TCP、UDP 监听，目标须在 Mesh 地址范围外并避开自身监听。仅限本机节点文件，导出时省略。 |
 | `transport.curve_preferences` | Go TLS 默认 | TLS 密钥交换组名列表，可用名称为 CurveP256、CurveP384、CurveP521、X25519、X25519MLKEM768、SecP256r1MLKEM768、SecP384r1MLKEM1024、MLKEM1024，拼写和大小写与 Go 的 `tls.CurveID.String()` 一致。 |
 | `dial_timeout` | `4s` | 单次拨号、握手、控制交换和流写入的基础超时。控制请求从等待开流起计时。探活可按链路质量缩短等待，多次尝试或多跳建链的总耗时可超过此值。 |
 | `probe.interval` | 自动 | 路径探活的目标间隔。省略或写 `0s` 时，活跃路径为 2 秒，稳定空闲 1 分钟后延长至 10 秒。设为正值可固定间隔。签名介绍独立续期。 |
 | `probe.failure_threshold` | `3` | 连续探测失败达到此次数时关闭路径，成功后重新计数。已有健康备线时首次失败即可切换。填 `0` 使用默认值。 |
 
-网卡绑定和 fwmark 同时用于外层 TCP、UDP、[物理路径跟踪](serve.md#跟踪物理路径与集群中继)、吊销请求及其 DNS 查询。
+网卡绑定和 fwmark 同时用于外层 TCP、UDP、WebSocket 及域名解析、[物理路径跟踪](serve.md#跟踪物理路径与集群中继)、吊销请求及其 DNS 查询。
 
 自动探活时，空闲后恢复收发会在后台补做已到期的探测。UDP 探测间隔应短于 NAT 映射期限和 QUIC 空闲超时（默认 30 秒）。探活只维护节点路径，业务连接另有[空闲期限](serve.md#排查卡顿与空闲断线)。
 
@@ -116,7 +118,7 @@ interface: {mode: vpn}
 transport: {listen: {automatic: true}}
 ```
 
-客户端和内存部署由宿主管理接口和物理出口，省略 `interface.name`、`interface.route_table`、`transport.interface` 和 `transport.socket_mark`。`management` 可省略或设为 `false`。[证书拒绝名单](#吊销)须内联 PEM。[VPN DNS](client.md#vpn-dns) 留在本机。
+客户端和内存部署由宿主管理接口、物理出口和共享端口后端。配置中省略 `interface.name`、`interface.route_table`、`transport.interface`、`transport.socket_mark`、`transport.tcp_fallback` 和 `transport.udp_fallback`。`management` 可省略或设为 `false`。[证书拒绝名单](#吊销)须内联 PEM。[VPN DNS](client.md#vpn-dns) 留在本机。
 
 ## 客户端本机设置
 
@@ -134,13 +136,13 @@ transport: {listen: {automatic: true}}
 | `overrides.firewall` | [防火墙策略](#防火墙)，`{}` 使用节点默认策略。 |
 | `overrides.upstream_peer` | 覆盖固定上游。客户端用 64 个零表示清空继承值。 |
 | `overrides.keepalive_peers` | 覆盖 `keepalive_peers`，`[]` 清空常连成员。 |
-| `overrides.listen` | [`transport.listen`](#外层传输与探活)，`{}` 仅主动连接 TCP。 |
+| `overrides.listen` | [`transport.listen`](#外层传输与探活)，`{}` 仅主动连接 TCP、WS 或 WSS。 |
 | `overrides.publication`、`overrides.relay` | 前者用 `udp`、`tcp` 列表和 `hide` 设置端点通告。后者为中继服务开关。 |
 | `overrides.announcements` | `prefixes` 和 `anycast_ips` 分别选择本机通告的网段和 VIP。 |
 | `overrides.delivery` | `broadcast`、`multicast` 为开关。`groups` 保存[组播订阅](#ip-接口与路由)，关闭组播时仍校验地址。 |
 | `overrides.mtu`、`overrides.timing` | 接口 MTU。计时设置中的 `dial_timeout`、`interval`、`failure_threshold` 分别对应[拨号超时、探测间隔和失败阈值](#外层传输与探活)。 |
 | `overrides.limits` | `max_sessions`、`max_circuits`、`circuits_per_neighbor` 和 `bytes_per_second`。 |
-| `overrides.tls` | `alpn` 和 `curve_preferences`。 |
+| `overrides.tls` | [`alpn` 和 `curve_preferences`](#外层传输与探活)，均为数组。 |
 | `overrides.deny_peers`、`overrides.deny_certificates` | 本机额外拒绝的 PeerID 和单张 PEM 证书，分别与部署名单取并集。 |
 
 ## 集群配置模板
@@ -159,7 +161,7 @@ transport: {listen: {automatic: true}}
 | --- | --- |
 | 替换身份链和授权链、更改凭据路径或切换为内联 PEM | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
 | 更新 `trust`、`path_policy` 或 `firewall` | 各项独立重载。[防火墙](#防火墙)三个方向整体替换。 |
-| 更换身份或信任锚、修改固定上游、增减常连成员或修改其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
+| 更换身份或信任锚，修改固定上游、常连成员、监听、ALPN、后备地址或其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
@@ -189,7 +191,7 @@ forwards:
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
 | `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |
 
-固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。冲突时按 `forwards[索引].listen` 定位，索引从 0 开始。[查看实际监听端口](serve.md#用户态端口映射)
+固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。`out` 监听还须避开[物理监听](#外层传输与探活)，WS 占用 TCP 端口。[查看实际监听端口](serve.md#用户态端口映射)
 
 所有映射共用以下空闲超时。任一方向有数据转发就重新计时。拨号超时为 15 秒。
 
@@ -272,7 +274,7 @@ path_policy:
 
 - `auto` 在直连和中继之间择优，可为近期有业务的成员试用中继。
 - `prefer-direct` 优先使用健康直连，直连与中继互为备选。直连失败或等待达到 `dial_timeout` 时可尝试中继，直连稳定恢复后回切。
-- `direct-only` 只允许 UDP 或 TCP 直连。
+- `direct-only` 只允许 UDP、TCP 或 WebSocket 直连。
 - `relay-only` 只允许经中继到达目标，具体电路自动选择。两端仍须允许直连各自的相邻中继。
 
 [双路径发送](serve.md#双路径发送)也遵守上述策略。两条路径共享本机限速，每条中继电路单独占用[电路额度](#连接与带宽上限)。

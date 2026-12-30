@@ -34,7 +34,7 @@ type Options struct {
 	Transport TransportOptions
 	Topology  Topology
 	Probe     ProbeOptions
-	// UpstreamPeer limits direct mesh traffic to this identity at Auth.TrustedEndpoints.
+	// UpstreamPeer limits direct mesh traffic to this identity at trusted physical or WebSocket entrypoints.
 	// All other peers require a relay circuit. A nonzero value hides local endpoints.
 	UpstreamPeer PeerID
 	// KeepalivePeers maintains a path to each remote primary address even
@@ -53,7 +53,7 @@ type Options struct {
 	// hops. Zero selects four seconds.
 	DialTimeout time.Duration
 	// MaxInboundHandshakes limits concurrent inbound direct session setup across
-	// both address families. TCP reserves a slot before TLS, QUIC after TLS.
+	// both address families. TCP and WebSockets reserve a slot before mesh TLS, QUIC after TLS.
 	// The slot is released when setup finishes. Zero selects 256.
 	MaxInboundHandshakes int
 	// MaxSessions caps registered direct and relayed paths. At capacity, a new
@@ -96,6 +96,9 @@ type AuthOptions struct {
 	// TrustedEndpoints approves physical contacts for ConnectEndpoint after TLS
 	// identity verification. With UpstreamPeer, only that peer can use these addresses.
 	TrustedEndpoints []Endpoint
+	// TrustedWebSockets authorizes explicit ws and wss entrypoints. These
+	// URLs stay local and never become signed contact addresses.
+	TrustedWebSockets []string
 	// RootCA is the ordinary, self-signed trust anchor for identity and grant chains.
 	RootCA *x509.Certificate
 	// ClusterCA pins the certificate defining this mesh under RootCA.
@@ -130,12 +133,11 @@ type EndpointCandidate struct {
 
 // TransportOptions configures mesh handshakes, physical transports and advertised endpoints.
 type TransportOptions struct {
-	// ALPN is the TLS application protocol for TCP, QUIC and end-to-end relay
-	// sessions. Empty selects meshwire.ALPN. Peers and port sharers must use
-	// the same identifier (1 to 255 bytes).
-	ALPN string
+	// ALPN lists accepted mesh protocols. Dialers offer only the first.
+	// Empty selects meshwire.ALPN and the cluster CA fingerprint prefix.
+	ALPN []string
 	// CurvePreferences is the set of TLS key exchange groups allowed for inbound
-	// and outbound TCP, QUIC and end-to-end relay sessions. An empty set uses
+	// and outbound TCP, WebSocket, QUIC and end-to-end relay sessions. An empty set uses
 	// the crypto/tls defaults. Go chooses the group in its own preference order.
 	CurvePreferences []tls.CurveID
 	// UDP sockets carry QUIC and hole punches for their respective address families.
@@ -146,6 +148,8 @@ type TransportOptions struct {
 	// DialTCP opens outbound TCP connections. Each connection must support
 	// setting and clearing deadlines. The default is net.Dialer.DialContext.
 	DialTCP func(context.Context, string, string) (net.Conn, error)
+	// LookupIP resolves WebSocket hosts on the physical network.
+	LookupIP func(context.Context, string, string) ([]netip.Addr, error)
 	// AdvertiseEndpoints adds reachable physical addresses outside the certified
 	// member subnets and anycast pools to signed introductions.
 	AdvertiseEndpoints []Endpoint
@@ -154,7 +158,7 @@ type TransportOptions struct {
 	// Nil accepts all valid candidates. HideEndpoints takes precedence.
 	AllowAdvertiseEndpoint func(EndpointCandidate) bool
 	// AllowOutboundEndpoint permits active physical contact for ConnectEndpoint,
-	// automatic TCP and QUIC dials, path probes and UDP hole punches. Nil permits
+	// WebSocket destinations, automatic dials, path probes and UDP hole punches. Nil permits
 	// all destinations allowed by path policy. Existing sessions keep their paths.
 	// Both endpoint callbacks may run concurrently and should return promptly.
 	AllowOutboundEndpoint func(Endpoint) bool
@@ -212,7 +216,7 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.MaxIPSize < MinMTU || o.MaxIPSize > MaxIPPacketSize {
 		return errors.New("invalid IP size")
 	}
-	alpn, err := meshwire.ResolveALPN(o.Transport.ALPN)
+	alpn, err := meshwire.ResolveALPN(o.Transport.ALPN, o.Auth.ClusterCA)
 	if err != nil {
 		return err
 	}
@@ -221,6 +225,10 @@ func (o *Options) prepareRuntime(view *topologyView) error {
 	if o.Transport.DialTCP == nil {
 		o.Transport.DialTCP = (&net.Dialer{}).DialContext
 	}
+	if o.Transport.LookupIP == nil {
+		o.Transport.LookupIP = net.DefaultResolver.LookupNetIP
+	}
+	o.Auth.TrustedWebSockets = slices.Clone(o.Auth.TrustedWebSockets)
 	for _, field := range []struct {
 		name      string
 		endpoints []Endpoint
@@ -251,9 +259,12 @@ func (o Options) ValidateDeployment(cluster pki.Cluster, member pki.Identity) ([
 		return nil, err
 	}
 	n := Node{id: member.ID, o: o}
+	if err := n.prepareWebSockets(cluster); err != nil {
+		return nil, err
+	}
 	certs := o.Auth.Certificates
 	if len(certs.Grant)+len(certs.Node.Certificate) > 0 {
-		cred, err := certs.parseChains(cluster)
+		cred, err := certs.parseChains(cluster, o.Auth.RootCA)
 		if err != nil {
 			return nil, err
 		}
@@ -307,7 +318,7 @@ func (o *Options) prepareDeployment(cluster pki.Cluster, member pki.Identity) (*
 		if upstream == member.ID {
 			return nil, nil, errors.New("upstream_peer: cannot be the local member")
 		}
-		if len(o.Auth.TrustedEndpoints) == 0 {
+		if len(o.Auth.TrustedEndpoints)+len(o.Auth.TrustedWebSockets) == 0 {
 			return nil, nil, errors.New("upstream_peer: at least one trusted endpoint is required")
 		}
 		o.Transport.HideEndpoints = true

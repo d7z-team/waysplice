@@ -76,26 +76,51 @@ func (n *Node) EndpointDialNeeded(peer PeerID, ep Endpoint) bool {
 		(peer != upstream || !n.endpointAllowedLocked(ep.Network, ep.Address, false)) {
 		return false
 	}
-	matched, outgoing := n.directEndpointLocked(peer, ep, true)
+	matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, endpoint: ep}, true)
 	return matched == nil && outgoing < maxDirectPerFamily
 }
 
-// directEndpointLocked returns a reusable connection, or the number of usable
-// outgoing alternatives in the same transport and address family.
-func (n *Node) directEndpointLocked(peer PeerID, ep Endpoint, outgoingOnly bool) (*session, int) {
+// WebSocketDialNeeded checks a previously authenticated URL before retrying.
+// DNS names share the standby budget of their transport across address families.
+func (n *Node) WebSocketDialNeeded(peer PeerID, raw string) bool {
+	contact := n.webSockets[raw]
+	if contact == nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.peerPathModeLocked(peer).allowsDirect() {
+		return false
+	}
+	matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, webSocket: contact}, true)
+	return matched == nil && outgoing < maxDirectPerFamily
+}
+
+// directContactLocked returns a reusable connection or the number of usable
+// outgoing alternatives for a configured contact.
+func (n *Node) directContactLocked(key endpointDialKey, outgoingOnly bool) (*session, int) {
+	peer, ep := key.peer, key.endpoint
+	kind, family := ep.Network, ep.Address.Addr().BitLen()
+	if ws := key.webSocket; ws != nil {
+		kind, family = ws.Scheme, ws.IP.BitLen()
+	}
 	match := func(paths *peerPaths) (*session, int) {
 		outgoing := 0
 		for _, s := range paths.sessions {
-			if s.kind != ep.Network || s.closed.Load() || !n.sessionAllowedLocked(s) {
+			if s.kind != kind || s.closed.Load() || !n.sessionAllowedLocked(s) {
 				continue
 			}
 			remote := s.contactEndpoint()
-			// A physical endpoint dial authenticates a server. An inbound QUIC
-			// path authenticated the remote client and can serve a known peer.
-			if remote == ep.Address && (s.outgoing || !outgoingOnly && s.q != nil) {
+			// A WebSocket contact is identified by its URL even after DNS
+			// changes. Only inbound QUIC can serve a known endpoint dial.
+			if key.webSocket != nil {
+				if s.webSocket == key.webSocket {
+					return s, 0
+				}
+			} else if remote == ep.Address && (s.outgoing || !outgoingOnly && s.q != nil) {
 				return s, 0
 			}
-			if s.outgoing && remote.Addr().BitLen() == ep.Address.Addr().BitLen() {
+			if s.outgoing && (family == 0 || remote.Addr().BitLen() == family) {
 				outgoing++
 			}
 		}
@@ -130,7 +155,7 @@ func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) [
 		if ep.Network == "udp" && n.transports[ip.Is6()] == nil {
 			continue
 		}
-		matched, outgoing := n.directEndpointLocked(peer, ep, false)
+		matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, endpoint: ep}, false)
 		if matched != nil || !failed && outgoing >= maxDirectPerFamily {
 			continue
 		}
@@ -235,6 +260,8 @@ func (n *Node) probeDirect(ctx context.Context, peer PeerID, probe alternateProb
 		ep := Endpoint{direct.kind, direct.contactEndpoint()}
 		if direct.q != nil {
 			n.retryUDPAfterRendezvous(ctx, peer, ep, eps, probe)
+		} else if direct.webSocket != nil {
+			_, _ = n.dialContact(ctx, endpointDialKey{peer: peer, webSocket: direct.webSocket}, false)
 		} else if direct.outgoing {
 			_, _ = n.dialEndpoint(ctx, peer, ep, false)
 		}

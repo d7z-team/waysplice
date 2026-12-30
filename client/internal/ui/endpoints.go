@@ -3,11 +3,14 @@ package ui
 import (
 	"cmp"
 	"net/netip"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/service"
 
 	"fyne.io/fyne/v2"
@@ -18,12 +21,16 @@ import (
 
 func endpointText(ep waysplice.Endpoint) string { return ep.Network + "://" + ep.Address.String() }
 
-func endpointLines(items []waysplice.Endpoint) string {
+func endpointStrings(items []waysplice.Endpoint) []string {
 	lines := make([]string, len(items))
 	for i, ep := range items {
 		lines[i] = endpointText(ep)
 	}
-	return strings.Join(lines, "\n")
+	return lines
+}
+
+func endpointLines(items []waysplice.Endpoint) string {
+	return strings.Join(endpointStrings(items), "\n")
 }
 
 func (c *client) listenerText(l *service.ListenerConfig) string {
@@ -36,7 +43,7 @@ func (c *client) listenerText(l *service.ListenerConfig) string {
 	if l.DialOnly() {
 		return c.T("listen.outbound")
 	}
-	return endpointLines(l.List())
+	return strings.Join(slices.Concat(endpointStrings(l.List()), l.WS), "\n")
 }
 
 func (c *client) pathActions(rec profile.Record) *fyne.Container {
@@ -127,7 +134,7 @@ func (c *client) editEntrypoints(rec profile.Record) {
 		bodyText(c.T("paths.upstreamHint")), pick, field, restore))
 
 	edit := func(value string, apply func(string)) {
-		c.editEndpoint(draft, profile.Entrypoints, value, func(ep waysplice.Endpoint) { apply(endpointText(ep)) })
+		c.editEndpoint(draft, profile.Entrypoints, value, apply)
 	}
 	var render func()
 	render = func() {
@@ -221,14 +228,8 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 	e := c.edit(c.T(string(category)), body)
 	changed := e.bindDraft(rec, &draft)
 	listing := container.NewVBox()
-	var items []waysplice.Endpoint
-	edit := func(ep waysplice.Endpoint, apply func(waysplice.Endpoint)) {
-		var value string
-		if ep.Address.IsValid() {
-			value = endpointText(ep)
-		}
-		c.editEndpoint(draft, category, value, apply)
-	}
+	var items []string
+	edit := func(value string, apply func(string)) { c.editEndpoint(draft, category, value, apply) }
 	var mode *widget.RadioGroup
 	var hide *widget.Check
 	var defaultUDP, automatic, explicit string
@@ -236,18 +237,20 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 	refresh = func() {
 		listing.RemoveAll()
 		var addresses service.Endpoints
+		var ws []string
 		if hide != nil || mode.Selected == explicit {
-			listing.Add(editList(e, "action.add", items, func(ep waysplice.Endpoint) fyne.CanvasObject {
-				return monoText(endpointText(ep))
-			}, edit, func(next []waysplice.Endpoint) {
-				items = next
-				refresh()
-			}))
-			for _, ep := range items {
-				if ep.Network == "udp" {
-					addresses.UDP = append(addresses.UDP, ep.Address)
+			listing.Add(editList(e, "action.add", items, func(value string) fyne.CanvasObject { return monoText(value) }, edit, func(next []string) { items = next; refresh() }))
+			for _, value := range items {
+				scheme, addr, _ := strings.Cut(value, "://")
+				if strings.EqualFold(scheme, "ws") {
+					ws = append(ws, value)
+					continue
+				}
+				ap := netip.MustParseAddrPort(addr)
+				if scheme == "udp" {
+					addresses.UDP = append(addresses.UDP, ap)
 				} else {
-					addresses.TCP = append(addresses.TCP, ep.Address)
+					addresses.TCP = append(addresses.TCP, ap)
 				}
 			}
 		}
@@ -257,7 +260,7 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 		case mode.Selected == defaultUDP:
 			draft.Restore(profile.Listen)
 		default:
-			draft.Profile.Overrides.Listen = &service.ListenerConfig{Automatic: mode.Selected == automatic, Endpoints: addresses}
+			draft.Profile.Overrides.Listen = &service.ListenerConfig{Automatic: mode.Selected == automatic, Endpoints: addresses, WS: ws}
 		}
 		changed()
 	}
@@ -275,7 +278,7 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 			listen := draft.Settings().Listen
 			items = nil
 			if listen != nil {
-				items = listen.List()
+				items = slices.Concat(endpointStrings(listen.List()), listen.WS)
 			}
 			mode.OnChanged = nil
 			if len(items) == 0 {
@@ -303,7 +306,7 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 		body.Add(bodyText(c.T("publish.hint")))
 		reset = func() {
 			s := draft.Settings().Publication
-			items = s.List()
+			items = endpointStrings(s.List())
 			hide.OnChanged = nil
 			hide.SetChecked(s.Hide)
 			hide.OnChanged = func(bool) { refresh() }
@@ -315,9 +318,15 @@ func (c *client) editEndpoints(rec profile.Record, category profile.Category) {
 	reset()
 }
 
-func (c *client) editEndpoint(rec profile.Record, category profile.Category, value string, apply func(waysplice.Endpoint)) {
+func (c *client) editEndpoint(rec profile.Record, category profile.Category, value string, apply func(string)) {
 	binding := category == profile.Listen
-	protocol := widget.NewRadioGroup([]string{"TCP", "UDP"}, nil)
+	choices := []string{"TCP", "UDP"}
+	if binding {
+		choices = append(choices, "WS")
+	} else if category == profile.Entrypoints {
+		choices = append(choices, "WS", "WSS")
+	}
+	protocol := widget.NewRadioGroup(choices, nil)
 	protocol.Required, protocol.Horizontal = true, true
 	endpoint := newAddressInput()
 	body := container.NewVBox(protocol)
@@ -353,20 +362,79 @@ func (c *client) editEndpoint(rec profile.Record, category profile.Category, val
 	if category == profile.Entrypoints {
 		body.Add(bodyText(c.T("paths.trusted")))
 	}
+	socketAddress := func() (netip.AddrPort, bool) {
+		host := strings.TrimSpace(endpoint.ip.Text)
+		if binding && scope.SelectedIndex() != 2 {
+			host = scope.Selected
+		}
+		ip, err := netip.ParseAddr(host)
+		port, ok := portNumber(endpoint.port.Text)
+		if binding && random.Checked {
+			port, ok = 0, true
+		}
+		return netip.AddrPortFrom(ip, port), err == nil && ok
+	}
+	protocol.OnChanged = func(name string) {
+		scheme := strings.ToLower(name)
+		raw := strings.TrimSpace(endpoint.ip.Text)
+		previous, suffix, full := strings.Cut(raw, "://")
+		if name == "WS" || name == "WSS" {
+			if binding {
+				scope.Hide()
+				random.Hide()
+				endpoint.ip.Show()
+				endpoint.ip.SetPlaceHolder("ws://127.0.0.1:8080/mesh")
+			} else {
+				endpoint.ip.SetPlaceHolder(scheme + "://example.com/mesh")
+			}
+			endpoint.port.Hide()
+			if full {
+				if !strings.EqualFold(previous, scheme) {
+					endpoint.ip.SetText(scheme + "://" + suffix)
+				}
+			} else if addr, ok := socketAddress(); ok {
+				endpoint.ip.SetText((&url.URL{Scheme: scheme, Host: addr.String()}).String())
+			}
+			return
+		}
+		if u, err := netlisten.ParseWebSocket(raw, binding); full && err == nil {
+			endpoint.ip.SetText(u.Hostname())
+			endpoint.port.SetText(strconv.Itoa(int(u.PortNumber)))
+			if binding {
+				scope.SetSelectedIndex(2)
+				random.SetChecked(u.PortNumber == 0)
+			}
+		}
+		endpoint.ip.SetPlaceHolder("IPv4 / IPv6")
+		endpoint.port.Show()
+		if binding {
+			scope.Show()
+			random.Show()
+			scope.OnChanged(scope.Selected)
+			random.OnChanged(random.Checked)
+		}
+	}
 	endpoint.ip.OnChanged = func(s string) {
 		address := strings.TrimSpace(s)
 		if scheme, host, found := strings.Cut(address, "://"); found {
 			scheme = strings.ToUpper(scheme)
-			if scheme != "TCP" && scheme != "UDP" {
+			if !slices.Contains(choices, scheme) {
 				return
 			}
-			protocol.SetSelected(scheme)
+			if protocol.Selected != scheme {
+				protocol.SetSelected(scheme)
+			}
 			address = host
+		}
+		if protocol.Selected == "WS" || protocol.Selected == "WSS" {
+			return
 		}
 		if port, ok := endpoint.splitAddress(address); ok && binding {
 			random.SetChecked(port == 0)
 			if endpoint.ip.Text == "0.0.0.0" || endpoint.ip.Text == "::" {
 				scope.SetSelected(endpoint.ip.Text)
+			} else {
+				scope.SetSelectedIndex(2)
 			}
 		}
 	}
@@ -374,50 +442,31 @@ func (c *client) editEndpoint(rec profile.Record, category profile.Category, val
 	e := c.edit(c.T(string(category)), body)
 	e.watch(body.Objects...)
 	e.submit.OnTapped = func() {
-		address := strings.TrimSpace(endpoint.ip.Text)
-		if binding && scope.SelectedIndex() != 2 {
-			address = scope.Selected
-		}
-		ip, err := netip.ParseAddr(address)
-		port, ok := portNumber(endpoint.port.Text)
-		if binding && random.Checked {
-			port, ok = 0, true
-		}
-		ep := waysplice.Endpoint{Network: strings.ToLower(protocol.Selected), Address: netip.AddrPortFrom(ip, port)}
-		if err != nil || !ok || ip.Is4In6() || ip.IsMulticast() || !binding && !ep.Valid() {
-			e.fail(c.T("error.endpoint"))
-			return
-		}
-		settings := rec.Settings()
-		switch category {
-		case profile.Entrypoints:
-			text := endpointText(ep)
-			if text != value && slices.Contains(rec.Entrypoints(), text) {
-				e.fail(c.T("error.duplicate"))
-				return
-			}
-			if ep.Network == "udp" && !settings.Listen.SupportsUDP(ip) {
-				e.fail(c.T("paths.udp"))
-				return
-			}
-		case profile.Listen:
-			if rec.Profile.Mode == service.ModeVPN && port != 0 && port < 1024 {
-				e.fail(c.T("listen.port"))
-				return
-			}
-			for _, other := range settings.Listen.List() {
-				if ep.Network == other.Network && ip.Is4() == other.Address.Addr().Is4() && value != endpointText(other) {
-					e.fail(c.T("listen.family"))
+		scheme := strings.ToLower(protocol.Selected)
+		var text string
+		if scheme == "ws" || scheme == "wss" {
+			host := strings.TrimSpace(endpoint.ip.Text)
+			if prev, suffix, full := strings.Cut(host, "://"); full {
+				if !strings.EqualFold(prev, scheme) {
+					e.fail(c.T("error.websocket"))
 					return
 				}
+				host = suffix
 			}
-		case profile.Publication:
-			if value != endpointText(ep) && slices.Contains(settings.Publication.List(), ep) {
-				e.fail(c.T("error.duplicate"))
+			text = scheme + "://" + host
+		} else {
+			addr, ok := socketAddress()
+			if !ok {
+				e.fail(c.T("error.endpoint"))
 				return
 			}
+			text = scheme + "://" + addr.String()
+		}
+		if err := rec.ValidateEndpoint(category, value, text); err != nil {
+			e.fail(c.Explain(err))
+			return
 		}
 		c.popPages(e.parent)
-		apply(ep)
+		apply(text)
 	}
 }

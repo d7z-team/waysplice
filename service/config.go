@@ -21,15 +21,17 @@ import (
 type config struct {
 	logger *log.Logger
 	*settings
-	host            Options
-	checkUplink     func() error
-	cluster         pki.Cluster
-	clusterTemplate bool
-	identity        pki.Identity
-	opts            waysplice.Options
-	bindings        []forwardBinding
-	listeners       []waysplice.Endpoint
-	skippedUDP      netip.AddrPort
+	host              Options
+	checkUplink       func() error
+	cluster           pki.Cluster
+	clusterTemplate   bool
+	identity          pki.Identity
+	opts              waysplice.Options
+	forwardBindings   []forwardBinding
+	listeners         []waysplice.Endpoint
+	skippedUDP        netip.AddrPort
+	transportBindings []transportBinding
+	servers           []transportServer
 }
 
 // Read the profile once so settings and credentials always come from the same
@@ -114,6 +116,9 @@ func loadConfig(path string, opts Options) (*config, error) {
 	if err := c.configure(profile, &set); err != nil {
 		return nil, err
 	}
+	if err := c.prepareTransport(c.forwardBindings); err != nil {
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -144,11 +149,6 @@ func (c *config) configure(profile *Profile, set *deploymentCredentials) error {
 		return err
 	}
 	c.Firewall, c.PathPolicy = yaml.Node{}, yaml.Node{}
-	if err := c.prepareTransport(); err != nil {
-		return err
-	}
-	if c.bindings, err = parseForwardBindings(c.Forwards, c.identity.Addresses, c.AnycastIPs); err != nil {
-		return err
-	}
-	return nil
+	c.forwardBindings, err = parseForwardBindings(c.Forwards, c.identity.Addresses, c.AnycastIPs)
+	return err
 }

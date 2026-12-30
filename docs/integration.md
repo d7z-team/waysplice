@@ -54,7 +54,7 @@ return service.Check(ctx, "", opts)
 
 ### 预览和导出部署
 
-`info, err := service.InspectProfile(ctx, profile)` 离线检查证书链、部署设置和明文私钥。加密私钥只检查封装格式，用 `service.Check` 和 `Options.KeyPassword` 解锁并核对密钥。[完整示例](../examples/vpn/main.go) · [签发前预检集群模板与成员部署](pki.md#签发端预检与交付)
+`info, err := service.InspectProfile(ctx, profile)` 离线检查证书链、部署设置和明文私钥。部署到本机前用 `service.Check` 核对物理监听和端口映射是否冲突。加密私钥需同时提供 `Options.KeyPassword` 才能核对密钥。[完整示例](../examples/vpn/main.go) · [签发前预检集群模板与成员部署](pki.md#签发端预检与交付)
 
 - `Profile` 可覆盖入口、接收路由、路径策略和防火墙。`Firewall == nil` 继承部署，`&firewall.Config{}` 恢复节点默认策略。
 - [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`UpstreamPeer` 指向零值时清空继承的上游。`DenyList` 与部署名单合并，证书逐张提供 PEM。
@@ -66,7 +66,7 @@ return service.Check(ctx, "", opts)
 | `profile.ExportYAML()` | 生效设置、证书和原始私钥。 |
 | `profile.ExportSigned()` | 公开凭据和可选的部署设置。 |
 | `profile.ExportTemplate(nil)` | 仅设置，包含合并后的拒绝名单。传入 `*service.DenyList` 时，非 nil 切片替换对应名单，空切片清空该名单。 |
-| `service.ExportConfig(path, includeKey)` | 展开本地文件中的凭据和拒绝名单路径。仅用于可信配置。 |
+| `service.ExportConfig(path, includeKey)` | 展开可信配置中的凭据和拒绝名单路径，省略共享端口后端。 |
 
 导出带凭据的部署时会读取证书链，固定上游须使用集群地址范围外的物理入口。设置与 PEM 合计、格式化后的 YAML 各限 2 MiB。超限用 `errors.Is(err, service.ErrProfileTooLarge)` 判断。
 
@@ -76,7 +76,7 @@ return service.Check(ctx, "", opts)
 
 使用原生 TUN 时，可在 `ConfigureLink` 里追加 DNS 等设置。服务在释放设备前调用返回的清理函数，即使回调同时返回错误。
 
-用 `SocketControl` 让外层连接、物理路径跟踪和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 时使用传入的拨号器保留这些策略。
+用 `SocketControl` 让外层连接、物理路径跟踪和吊销查询（含 DNS）走物理网络，例如 Android 的 `VpnService.protect`。它与 Linux 网卡绑定及套接字 mark 互斥，在 macOS 和 Windows 上会接管[物理出口选择和变化检测](serve.md#物理出口与断线恢复)。自定义 `DialTCP` 和 WebSocket 域名解析 `LookupIP` 时使用传入的拨号器保留这些策略。
 
 使用 `SocketControl` 时，由宿主通过 `service.Options.UplinkIPv6` 提供物理公网 IPv6。服务在通配监听启动时和运行期间定期采样，可用 `UplinkChanges` 通知服务提前刷新。地址失效时返回 `netip.Addr{}`。
 
@@ -166,24 +166,25 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 ## 跨机器连接
 
-`Transport.UDP4`、`UDP6` 用于 QUIC 监听、拨号和打洞，`TCP4`、`TCP6` 接收入站 TCP。只需出站 TCP 时可沿用默认 `net.Dialer`。自定义 `DialTCP` 返回的连接须支持设置和清除读写截止时间。[共享监听端口](portshare.md#接入与关闭)
+`Transport.UDP4`、`UDP6` 用于 QUIC 监听、拨号和打洞，`TCP4`、`TCP6` 接收入站 TCP。出站 TCP 和 WebSocket 默认使用 `net.Dialer`。自定义 `DialTCP` 返回的连接须支持设置和清除读写截止时间。
 
-两端及分流器使用相同的 `Transport.ALPN`，留空采用 [`meshwire.ALPN`](../meshwire/transport.go)。`CurvePreferences` 留空采用 Go 默认组。要求混合密钥交换可设 `opts.Transport.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}`。中继各跳与端到端分别协商，用 `PathStatus.ALPN` 和 `TLSGroup` 核对结果。
+`Transport.ALPN` 按[配置规则](serve-config.md#外层传输与探活)接收有序的 `[]string`。[共享端口](portshare.md#接入与关闭)时用 `meshwire.ResolveALPN` 取得接收列表。`CurvePreferences` 留空采用 Go 默认组。中继各跳与端到端分别协商，用 `PathStatus.ALPN` 和 `TLSGroup` 核对结果。
 
 | 已知信息 | 连接方式 |
 | --- | --- |
 | 入口的物理地址和端口 | 用 `ConnectEndpoint(ctx, ep)` 连接，`ep.Network` 填 `udp` 或 `tcp`。成功后返回该端点通过认证的成员 ID。 |
+| 可信 WebSocket 入口 | 将完整 URL 加入 `Auth.TrustedWebSockets`，用同一字符串调用 `ConnectWebSocket(ctx, rawURL)`。可通过 `Transport.LookupIP` 指定物理网络的 DNS。服务端将 `node.ServeWebSocket` 挂到[指定路径](portshare.md#websocket-入口)。 |
 | 入口指纹和物理地址 | `ConnectPeerEndpoint(ctx, id, ep)` 在 TLS 握手中固定预期身份。外层可经 TCP 字节透传。目标仍须获准接收本机授权。 |
 | 对端的一个虚拟主地址 | `ConnectPeer(ctx, primary)` 先查本机归属，未知时经已有认证邻居查询签名介绍，再与精确匹配该主地址的成员建链。 |
 | 对端的公钥指纹 | 用 `ConnectPeerID(ctx, id)` 等待与该身份的获准路径。要持续维护该邻居，在拓扑中为两端配置双向 `Links`。 |
 
-发起端核对 TLS 身份和集群标记后，才向拓扑成员、有效签名介绍中的成员、`Auth.TrustedEntrypoints` 指定的成员或[固定上游](#选择直连或中继)披露授权。仅 `ConnectEndpoint` 还允许按 `Auth.TrustedEndpoints` 批准入口。固定上游时始终核对其身份。
+发起端核对 TLS 身份和集群标记后，才向拓扑成员、有效签名介绍中的成员、`Auth.TrustedEntrypoints` 指定的成员或[固定上游](#选择直连或中继)披露授权。也可用 `Auth.TrustedEndpoints` 和 `Auth.TrustedWebSockets` 按入口授权。
 
 拨号和通告使用成员网段及 VIP 池外的具体单播地址与非零端口。`ConnectPeer` 和 `ConnectPeerID` 等到本机有获准路径即可返回，任一端均可发起连接。对端可能仍在登记会话，此时经它查询其他成员可能返回 `ErrPeerUnavailable`。[发现示例](../examples/discovery/main.go)展示如何在期限内重试查询。
 
 向成员主地址发包会触发建链。空闲时也要保持连接，可在 `Options.KeepalivePeers` 填写远端主地址。[中继示例](../examples/relay/main.go)
 
-维护物理入口时，向 `EndpointDialNeeded(peer, ep)` 传入该端点上次认证的 ID，判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
+维护物理入口时，向 `EndpointDialNeeded(peer, ep)` 或 `WebSocketDialNeeded(peer, rawURL)` 传入该端点上次认证的 ID，判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
 ### 按地址发现成员和下游网关
 
@@ -212,7 +213,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 [`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认使用 `Auto`。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
 
-要[固定上游](serve.md#固定上游)，创建节点时用 `Options.UpstreamPeer` 指定上游身份，用 `Auth.TrustedEndpoints` 列出它的入口。调用 `ConnectPeerID(ctx, opts.UpstreamPeer)` 或 `ConnectEndpoint` 建立首跳。UDP 收发和 TCP 拨号限于这些入口，入站 TCP 核对入口 IP 和上游身份。[网关发现示例](../examples/discovery/main.go)
+[固定上游](serve.md#固定上游)时，用 `Options.UpstreamPeer` 指定身份，用 `Auth.TrustedEndpoints` 或 `Auth.TrustedWebSockets` 指定入口。出站仅连接这些入口。入站 UDP 匹配配置的地址和端口，入站 TCP 匹配配置的 TCP 入口 IP。双向均校验上游身份。[网关发现示例](../examples/discovery/main.go)
 
 中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
 

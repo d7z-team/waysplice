@@ -10,6 +10,7 @@ import (
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/client/internal/i18n"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/internal/packet"
 	"gopkg.d7z.net/waysplice/internal/sets"
 	"gopkg.d7z.net/waysplice/service"
@@ -188,7 +189,7 @@ func nodeDiffers(category Category, a, b *service.NodeSettings) bool {
 	case Limits:
 		return a.Limits != b.Limits
 	case TLS:
-		return a.TLS.ALPN != b.TLS.ALPN || !slices.Equal(a.TLS.CurvePreferences, b.TLS.CurvePreferences)
+		return !slices.Equal(a.TLS.ALPN, b.TLS.ALPN) || !slices.Equal(a.TLS.CurvePreferences, b.TLS.CurvePreferences)
 	case Forwarding:
 		return a.Forwarding != b.Forwarding
 	}
@@ -427,18 +428,107 @@ func (r Record) ValidateUpstream() error {
 	return nil
 }
 
-func (r Record) ValidateListeners() error {
+// ValidateEndpoint checks a single draft entry before replacing the old value.
+func (r Record) ValidateEndpoint(category Category, old, text string) error {
+	scheme, address, _ := strings.Cut(text, "://")
+	if strings.EqualFold(scheme, "ws") || strings.EqualFold(scheme, "wss") {
+		u, err := netlisten.ParseWebSocket(text, category == Listen)
+		if err != nil || category == Publication {
+			return i18n.Problem{Code: "error.websocket"}
+		}
+		if category == Listen {
+			return r.validateBindings(old, waysplice.Endpoint{Network: "ws", Address: netip.AddrPortFrom(u.IP, u.PortNumber)})
+		}
+		for _, other := range r.Entrypoints() {
+			if other == old {
+				continue
+			}
+			if v, err := netlisten.ParseWebSocket(other, false); err == nil && v.String() == u.String() {
+				return i18n.Problem{Code: "error.duplicate"}
+			}
+		}
+		return nil
+	}
+
+	addr, err := netip.ParseAddrPort(address)
+	ep := waysplice.Endpoint{Network: scheme, Address: addr}
+	if category == Listen {
+		if err != nil || scheme != "tcp" && scheme != "udp" || addr.Addr().Is4In6() || addr.Addr().IsMulticast() {
+			return i18n.Problem{Code: "error.endpoint"}
+		}
+		return r.validateBindings(old, ep)
+	}
+	if err != nil || !ep.Valid() {
+		return i18n.Problem{Code: "error.endpoint"}
+	}
+	settings := r.Settings()
+	switch category {
+	case Entrypoints:
+		if scheme == "udp" && !settings.Listen.SupportsUDP(addr.Addr()) {
+			return i18n.Problem{Code: "paths.udp"}
+		}
+		if text != old && slices.Contains(r.Entrypoints(), text) {
+			return i18n.Problem{Code: "error.duplicate"}
+		}
+	case Publication:
+		if text != old && slices.Contains(settings.Publication.List(), ep) {
+			return i18n.Problem{Code: "error.duplicate"}
+		}
+	}
+	return nil
+}
+
+func (r Record) validateBindings(old string, candidate waysplice.Endpoint) error {
+	occupied := netlisten.Bindings{}
+	reserve := func(network string, addr netip.AddrPort) error {
+		if port := addr.Port(); r.Profile.Mode == service.ModeVPN && port != 0 && port < 1024 {
+			return i18n.Problem{Code: "listen.port"}
+		}
+		if !occupied.Reserve(network, addr) {
+			return i18n.Problem{Code: "listen.conflict"}
+		}
+		return nil
+	}
+	if candidate.Address.IsValid() {
+		if err := reserve(candidate.Network, candidate.Address); err != nil {
+			return err
+		}
+	}
 	l := r.Settings().Listen
 	if l == nil || l.Automatic {
 		return nil
 	}
-	if r.Profile.Mode == service.ModeVPN {
-		for _, ep := range l.List() {
-			if p := ep.Address.Port(); p > 0 && p < 1024 {
-				return i18n.Problem{Code: "listen.port"}
-			}
+	for _, ep := range l.List() {
+		if old == ep.Network+"://"+ep.Address.String() {
+			continue
+		}
+		if ep.Network == candidate.Network && ep.Address.Addr().Is4() == candidate.Address.Addr().Is4() {
+			return i18n.Problem{Code: "listen.family"}
+		}
+		if err := reserve(ep.Network, ep.Address); err != nil {
+			return err
 		}
 	}
+	for _, raw := range l.WS {
+		if old == raw {
+			continue
+		}
+		u, err := netlisten.ParseWebSocket(raw, true)
+		if err != nil {
+			return i18n.Problem{Code: "error.websocket"}
+		}
+		if err := reserve("tcp", netip.AddrPortFrom(u.IP, u.PortNumber)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r Record) ValidateListeners() error {
+	if err := r.validateBindings("", waysplice.Endpoint{}); err != nil {
+		return err
+	}
+	l := r.Settings().Listen
 	for _, entry := range r.Entrypoints() {
 		if raw, udp := strings.CutPrefix(entry, "udp://"); udp {
 			ap, err := netip.ParseAddrPort(raw)
