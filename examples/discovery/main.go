@@ -1,4 +1,5 @@
-// Command discovery finds a gateway and exchanges IP packets through a pinned WebSocket upstream.
+// Command discovery connects a client and gateway through a pinned WebSocket
+// upstream on the client and a preferred static entry on the gateway.
 package main
 
 import (
@@ -63,6 +64,7 @@ func run() error {
 	entry := "ws://" + listener.Addr().String() + "/mesh"
 	options[1].Auth.TrustedWebSockets = []string{entry}
 	options[2].Auth.TrustedEndpoints = []waysplice.Endpoint{ep}
+	options[2].PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{neighbor.IPv4: waysplice.PreferStatic}
 	joining, err := demo.Listen(ctx, "udp", options[1:])
 	if err != nil {
 		return err
@@ -91,9 +93,8 @@ func run() error {
 	if _, err := nodes[2].ConnectEndpoint(ctx, ep); err != nil {
 		return err
 	}
-	for _, node := range joining {
-		neighbors, direct, relayed := node.PathCounts()
-		fmt.Printf("%s connected to %s (%d neighbors, %d direct paths, %d relayed paths)\n", node.ID(), neighbor.ID, neighbors, direct, relayed)
+	if path, ok := nodes[2].PreferredPath(neighbor.ID); ok {
+		fmt.Printf("Gateway connected to %s via %s (%s preference)\n", neighbor.ID, path.Transport, path.Preference)
 	}
 	dst := netip.MustParseAddr("172.30.0.42")
 	for {

@@ -504,7 +504,7 @@ func TestMixedRelayOnlyAndTopologyWithdrawal(t *testing.T) {
 	require.Eventually(t, func() bool { return a.preferredSession(b.id, false) == nil }, 2*time.Second, 10*time.Millisecond)
 }
 
-func TestRelayOnlyEnforcesUnderlayPolicy(t *testing.T) {
+func TestPathPolicyFiltersDiscoveredEndpoints(t *testing.T) {
 	f := newFixture(t, "both", "both")
 	var tcpDials atomic.Int64
 	f.opts[0].Transport.DialTCP = func(context.Context, string, string) (net.Conn, error) {
@@ -513,11 +513,13 @@ func TestRelayOnlyEnforcesUnderlayPolicy(t *testing.T) {
 	}
 	f.start()
 	a, b := f.nodes[0], f.nodes[1]
-	require.NoError(t, a.SetPeerPathPolicy(b.ID(), RelayOnly))
-	require.Error(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
-	a.punch(b.ID(), nil)
-	require.Zero(t, tcpDials.Load())
-	require.Zero(t, f.sockets[0].count(f.cfg.Members[1].Endpoints[0].Address))
+	for _, mode := range []PathMode{RelayOnly, StaticOnly} {
+		require.NoError(t, a.SetPeerPathPolicy(b.ID(), mode))
+		require.Error(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
+		a.punch(b.ID(), nil)
+		require.Zero(t, tcpDials.Load())
+		require.Zero(t, f.sockets[0].count(f.cfg.Members[1].Endpoints[0].Address))
+	}
 }
 
 func TestParallelCircuitFailover(t *testing.T) {

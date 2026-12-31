@@ -179,6 +179,9 @@ func TestIdleClearsLoadedCostAfterSwitch(t *testing.T) {
 
 func TestQualityAfterNATRebind(t *testing.T) {
 	f := newFixture(t, "udp", "udp")
+	entry := f.cfg.Members[1].Endpoints[0]
+	f.opts[0].Auth.TrustedEndpoints = []Endpoint{entry}
+	f.opts[0].PathPolicy.Peers = map[netip.Addr]PathMode{f.ips[1]: PreferStatic}
 	for i := range f.opts {
 		f.opts[i].MaintenanceInterval = time.Hour
 	}
@@ -197,6 +200,80 @@ func TestQualityAfterNATRebind(t *testing.T) {
 	defer a.mu.Unlock()
 	samplePath(s, time.Now(), 10, 0)
 	require.Equal(t, 10*time.Millisecond, s.pathStatusLocked(true).QualityCost)
+	require.Equal(t, "static", s.pathStatusLocked(true).Preference)
+
+	// A connection that migrated onto the entry address did not dial it.
+	s.endpoint = netip.MustParseAddrPort("192.0.2.1:45001")
+	require.Empty(t, s.pathStatusLocked(true).Preference)
+	reuse, _ := a.directContactLocked(endpointDialKey{peer: b.id, endpoint: entry}, PreferStatic, true)
+	require.Nil(t, reuse)
+	a.peerPathOverrides[b.id] = StaticOnly
+	require.False(t, a.usableLocked(s))
+}
+
+func TestStaticPreferenceDuringQualityChange(t *testing.T) {
+	for _, entryRTT := range []int{90, 0} {
+		p := newTestPaths(t, "udp", "udp", "tcp")
+		primary, fast, entry := p.sessions[0], p.sessions[1], p.sessions[2]
+		entry.outgoing, entry.endpoint = true, netip.MustParseAddrPort("192.0.2.1:443")
+		entry.n.staticEndpoints = map[Endpoint]bool{{"tcp", entry.endpoint}: true}
+		entry.n.peerPathOverrides[entry.peer] = PreferStatic
+
+		// The faster ordinary path has one round's head start.
+		now := time.Now()
+		samplePath(primary, now, 80, 0)
+		samplePath(fast, now, 10, 0)
+		round := func(ms int) {
+			now = now.Add(2 * time.Second)
+			samplePath(primary, now, 80, 0)
+			samplePath(fast, now, 10, 0)
+			samplePath(entry, now, ms, 0)
+		}
+		round(90)
+		round(entryRTT)
+		if entryRTT == 0 {
+			require.Same(t, fast, p.active)
+			continue
+		}
+		require.Same(t, primary, p.active)
+		round(90)
+		require.Same(t, entry, p.active)
+	}
+}
+
+func TestStaticPreferenceAndDataRecovery(t *testing.T) {
+	p := newTestPaths(t, "udp", "tcp", "tcp")
+	ordinary, first, second := p.sessions[0], p.sessions[1], p.sessions[2]
+	n := first.n
+	n.peerPathOverrides[first.peer] = PreferStatic
+	ordinary.endpoint = netip.MustParseAddrPort("192.0.2.1:4242")
+	first.outgoing, first.endpoint = true, netip.MustParseAddrPort("192.0.2.2:443")
+	second.outgoing, second.endpoint = true, netip.MustParseAddrPort("192.0.2.3:443")
+	n.staticEndpoints = map[Endpoint]bool{{"tcp", first.endpoint}: true, {"tcp", second.endpoint}: true}
+	now := time.Now()
+	round := func() {
+		now = now.Add(2 * time.Second)
+		samplePath(ordinary, now, 5, 0)
+		samplePath(second, now, 90, 0)
+		samplePath(first, now, 40, 0)
+	}
+	round()
+	round()
+	require.Same(t, ordinary, p.active)
+	round()
+	require.Same(t, first, p.active)
+	require.True(t, n.canSplitLocked(first, second))
+	require.False(t, n.canSplitLocked(first, ordinary))
+	first.degradeIPLocked(p, now, "delivery")
+	require.Same(t, second, p.active)
+	second.degradeIPLocked(p, now, "delivery")
+	require.Same(t, ordinary, p.active)
+	until := now.Add(pathHoldDown)
+	for now.Before(until) {
+		require.Same(t, ordinary, p.active)
+		round()
+	}
+	require.Same(t, first, p.active)
 }
 
 func TestRelayCompetesWithAllPaths(t *testing.T) {

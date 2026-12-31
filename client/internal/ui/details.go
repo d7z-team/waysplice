@@ -98,6 +98,14 @@ func (c *client) pathTitle(p *waysplice.PathStatus, showAddress bool) string {
 	} else {
 		kind = c.T("paths.direct", strings.TrimSpace(strings.ToUpper(p.Transport)+" "+p.UnderlayFamily()))
 	}
+	if p.Outgoing {
+		kind += "  ·  " + c.T("paths.outgoing")
+	} else {
+		kind += "  ·  " + c.T("paths.incoming")
+	}
+	if p.Preference != "" {
+		kind += "  ·  " + c.translateLabel(p.Preference+" preference")
+	}
 	rtt := "-"
 	if p.RTT >= time.Millisecond {
 		rtt = p.RTT.Round(time.Millisecond).String()
@@ -121,6 +129,13 @@ func (c *client) pathTitle(p *waysplice.PathStatus, showAddress bool) string {
 	}
 }
 
+func (c *client) pathTraffic(p *waysplice.PathStatus) string {
+	if !p.Sending && p.PathQueued == 0 && p.SendBytesPerSecond == 0 && p.ReceiveBytesPerSecond == 0 && p.DeliveryBytesPerSecond == 0 {
+		return ""
+	}
+	return "\n" + c.T("paths.traffic", formatBytes(p.SendBytesPerSecond), formatBytes(p.ReceiveBytesPerSecond), formatBytes(p.DeliveryBytesPerSecond), p.PathQueued)
+}
+
 func (c *client) lastSwitch(p *waysplice.PathStatus) string {
 	if p.LastSwitch.IsZero() {
 		return ""
@@ -137,7 +152,7 @@ type pathRow struct {
 }
 
 func (r *pathRow) matches(p *waysplice.PathStatus) bool {
-	return r.path.Transport == p.Transport && r.path.Peer == p.Peer &&
+	return r.path.Transport == p.Transport && r.path.Peer == p.Peer && r.path.Outgoing == p.Outgoing &&
 		r.path.Endpoint == p.Endpoint && slices.Equal(r.path.Circuit, p.Circuit)
 }
 
@@ -347,6 +362,7 @@ func (c *client) paths(id string) {
 			p := &paths[i]
 			old := &row.path
 			if sameDetails && old.Active == p.Active && old.Sending == p.Sending && old.Degraded == p.Degraded &&
+				old.Preference == p.Preference && old.ReceiveBytesPerSecond == p.ReceiveBytesPerSecond &&
 				old.RTT == p.RTT && old.Jitter == p.Jitter && old.Failures == p.Failures &&
 				old.PathQueued == p.PathQueued && old.SendBytesPerSecond == p.SendBytesPerSecond && old.DeliveryBytesPerSecond == p.DeliveryBytesPerSecond {
 				continue
@@ -357,11 +373,7 @@ func (c *client) paths(id string) {
 			if p.RTT > 0 {
 				jitter = p.Jitter.Round(time.Microsecond).String()
 			}
-			health := c.T("paths.health", jitter, p.Failures)
-			if p.Sending || p.PathQueued > 0 || p.SendBytesPerSecond != 0 || p.DeliveryBytesPerSecond != 0 {
-				health += "\n" + c.T("paths.traffic", formatBytes(p.SendBytesPerSecond), formatBytes(p.DeliveryBytesPerSecond), p.PathQueued)
-			}
-			setLabelText(row.health, health)
+			setLabelText(row.health, c.T("paths.health", jitter, p.Failures)+c.pathTraffic(p))
 		}
 	})
 }

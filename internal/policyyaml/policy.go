@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/firewall"
@@ -12,8 +13,8 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-func parsePathMode(value string) (waysplice.PathMode, bool) {
-	for mode := waysplice.Auto; mode <= waysplice.RelayOnly; mode++ {
+func parsePathMode(value string, modes []waysplice.PathMode) (waysplice.PathMode, bool) {
+	for _, mode := range modes {
 		if mode.String() == value {
 			return mode, true
 		}
@@ -42,9 +43,10 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 			return policy, fmt.Errorf("invalid or duplicate field %q", key)
 		}
 	}
+	defaultModes, peerModes := waysplice.PathPolicyModes()
 	if defaultMode != "" {
-		mode, ok := parsePathMode(defaultMode)
-		if !ok || mode == waysplice.RelayOnly {
+		mode, ok := parsePathMode(defaultMode, defaultModes)
+		if !ok {
 			return policy, errors.New("default must be auto, prefer-direct or direct-only")
 		}
 		policy.Default = mode
@@ -62,9 +64,9 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 		if _, exists := policy.Peers[ip]; exists {
 			return policy, fmt.Errorf("peers: duplicate address %s", ip)
 		}
-		mode, ok := parsePathMode(value.Value)
+		mode, ok := parsePathMode(value.Value, peerModes)
 		if !ok || !scalar(value) {
-			return policy, fmt.Errorf("peers: %s must use auto, prefer-direct, direct-only or relay-only", ip)
+			return policy, fmt.Errorf("peers: invalid path mode %q for %s", value.Value, ip)
 		}
 		policy.Peers[ip] = mode
 	}
@@ -74,7 +76,8 @@ func DecodePaths(node yaml.Node) (waysplice.PathPolicy, error) {
 type PathPolicy waysplice.PathPolicy
 
 func (p PathPolicy) MarshalYAML() (any, error) {
-	if p.Default >= waysplice.RelayOnly {
+	defaultModes, peerModes := waysplice.PathPolicyModes()
+	if !slices.Contains(defaultModes, p.Default) {
 		return nil, errors.New("path_policy: default must be auto, prefer-direct or direct-only")
 	}
 	out := struct {
@@ -82,7 +85,7 @@ func (p PathPolicy) MarshalYAML() (any, error) {
 		Peers   map[string]string `yaml:",omitempty"`
 	}{Default: p.Default.String(), Peers: make(map[string]string, len(p.Peers))}
 	for ip, mode := range p.Peers {
-		if !ip.IsValid() || mode > waysplice.RelayOnly {
+		if !ip.IsValid() || !slices.Contains(peerModes, mode) {
 			return nil, fmt.Errorf("path_policy: invalid peer %s with mode %s", ip, mode)
 		}
 		out.Peers[ip.String()] = mode.String()

@@ -113,9 +113,9 @@ func (s *session) updateProbeStatsLocked(now time.Time, rtt time.Duration, sent,
 	}
 }
 
-// Callers walk the peer's registered sessions or use its retained rollback path.
-func (s *session) eligibleBackupLocked(primary *session, now time.Time) bool {
-	return s != primary && s.healthy() && s.sharesBinding(primary) && s.measuredRecently(now) &&
+// A recovering entry can build a probe history during its delivery cooldown.
+func (s *session) comparableBackupLocked(primary *session, now time.Time) bool {
+	return s != primary && s.failures == 0 && s.sharesBinding(primary) && s.measuredRecently(now) &&
 		!s.closed.Load() && s.n.sessionAllowedLocked(s)
 }
 
@@ -160,6 +160,7 @@ func (paths *peerPaths) pathMigrated(s *session, now time.Time) {
 	s.rtt, s.jitter, s.loadedCost = 0, 0, 0
 	s.loss, s.windowLoss, s.poorRounds = 0, 0, 0
 	s.traffic.baseRTT, s.traffic.impaired = 0, false
+	s.traffic.remote.Preferred = false
 }
 
 func (paths *peerPaths) observeLoadLocked(now time.Time) {
@@ -202,7 +203,7 @@ func (paths *peerPaths) observeLoadLocked(now time.Time) {
 		return
 	}
 	baseline, offer := load.baseline, load.offer
-	if significantGain(primary.loadedCost, max(baseline, old.sample.cost)) && old.eligibleBackupLocked(primary, now) {
+	if significantGain(primary.loadedCost, max(baseline, old.sample.cost)) && !old.ipDegraded() && old.comparableBackupLocked(primary, now) {
 		paths.selectPath(old, now, switchRollback)
 	}
 	load.baseline, load.offer = min(baseline, primary.loadedCost), offer
@@ -215,10 +216,19 @@ func (paths *peerPaths) resetComparisons() {
 	}
 }
 
+// Pending comparisons and load rollbacks belong to the previous preference group.
+func (paths *peerPaths) resetPreferenceHistory() {
+	paths.resetComparisons()
+	paths.resetLoad()
+}
+
 func (paths *peerPaths) candidateLeads(s *session, mode PathMode) bool {
 	primary := paths.active
-	if mode == PreferDirect && (primary.lease == nil) != (s.lease == nil) {
-		return s.lease == nil
+	if preference := s.preference(mode); preference != primary.preference(mode) {
+		return preference != ""
+	}
+	if s.ipDegraded() {
+		return false
 	}
 	current, smoothed := max(s.sample.cost, s.loadedCost), max(s.smoothedCost(), s.loadedCost)
 	if !significantGain(primary.sample.cost, current) || !significantGain(primary.smoothedCost(), smoothed) {
@@ -237,7 +247,7 @@ func (paths *peerPaths) candidateLeads(s *session, mode PathMode) bool {
 // pending observation for the next pair, even when probes finish out of order.
 func (paths *peerPaths) pairSamplesLocked(s *session, mode PathMode, now time.Time) {
 	primary, c := paths.active, &s.comparison
-	if !s.eligibleBackupLocked(primary, now) {
+	if !s.comparableBackupLocked(primary, now) {
 		*c = pathComparison{}
 		return
 	}
@@ -263,10 +273,10 @@ func (n *Node) reviewPathQualityLocked(paths *peerPaths, measured *session, now 
 	if primary != paths.active || primary == nil {
 		return
 	}
-	valid := measured.healthy() && !measured.sample.at.IsZero()
-	_, mode := n.peerPathModesLocked(primary.peer, primary.remoteIdentity.Addresses)
+	valid := measured.failures == 0 && !measured.sample.at.IsZero()
+	mode := primary.pathModeLocked()
 	if measured == primary {
-		if !valid {
+		if !valid || measured.ipDegraded() {
 			paths.resetComparisons()
 			return
 		}
@@ -295,48 +305,54 @@ func (n *Node) reviewPathQualityLocked(paths *peerPaths, measured *session, now 
 			}
 			return
 		}
-		contender := c.wins >= pathDecisionRounds-1
+		contender := c.wins > 0
 		paths.pairSamplesLocked(measured, mode, now)
 		if !contender {
 			return
 		}
 	}
-	if paths.load.previous != nil || now.Sub(paths.lastSwitch) < pathHoldDown {
-		return
+	if paths.load.previous == nil && now.Sub(paths.lastSwitch) >= pathHoldDown {
+		paths.selectChallengerLocked(mode, now)
 	}
+}
 
+func (paths *peerPaths) selectChallengerLocked(mode PathMode, now time.Time) {
+	primary := paths.active
 	var best *session
 	var bestCost time.Duration
+	var preference string
+	waiting := false
 	for _, s := range paths.sessions {
 		c := s.comparison
-		if c.wins < pathDecisionRounds-1 || !s.eligibleBackupLocked(primary, now) {
+		if c.wins == 0 || now.Before(s.traffic.retryAfter) || !s.comparableBackupLocked(primary, now) {
 			continue
 		}
-		// Wait only for live contenders that can still win this round.
-		if c.paired != paths.probeRound {
-			return
+		// A quality switch between fallbacks would restart the hold-down
+		// while a preferred path is already winning consecutive rounds.
+		if pref := s.preference(mode); pref != preference {
+			if pref == "" {
+				continue
+			}
+			preference, best, waiting = pref, nil, false
 		}
-		if c.wins < pathDecisionRounds {
+		if c.paired != paths.probeRound {
+			waiting = waiting || c.wins >= pathDecisionRounds-1
+			continue
+		}
+		if c.wins < pathDecisionRounds || s.ipDegraded() {
 			continue
 		}
 		cost := max(s.smoothedCost(), s.loadedCost)
-		if best != nil {
-			if mode == PreferDirect && (s.lease == nil) != (best.lease == nil) {
-				if s.lease != nil {
-					continue
-				}
-			} else if cost >= bestCost {
-				continue
-			}
+		if best == nil || cost < bestCost {
+			best, bestCost = s, cost
 		}
-		best, bestCost = s, cost
 	}
-	if best == nil {
+	if waiting || best == nil {
 		return
 	}
 	reason := switchQuality
-	if mode == PreferDirect && primary.lease != nil && best.lease == nil {
-		reason = "direct preference"
+	if preference != "" && primary.preference(mode) == "" {
+		reason = preference + " preference"
 	}
 	verify := reason == switchQuality && paths.load.count >= pathDecisionRounds && paths.load.changed == 0
 	paths.selectPath(best, now, reason)

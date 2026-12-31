@@ -52,18 +52,25 @@ func TestPathSelection(t *testing.T) {
 			Transport: "tcp", Endpoint: netip.MustParseAddrPort("192.0.2.4:4242"),
 		},
 	}
-	standby := waysplice.PathStatus{Peer: target.Peer, Addresses: target.Addresses, Transport: "tcp", Degraded: true}
-	paths := []waysplice.PathStatus{target, standby, relay}
+	paths := []waysplice.PathStatus{
+		target,
+		{Peer: target.Peer, Addresses: target.Addresses, Transport: "tcp", Degraded: true},
+		relay,
+	}
+	standby := &paths[1]
 	require.Equal(t, []*waysplice.PathStatus{&target, &relay}, selectPaths(paths, netip.Addr{}, false))
 	all := selectPaths(paths, netip.Addr{}, true)
-	require.Equal(t, []*waysplice.PathStatus{&target, &standby, &relay}, all)
+	require.Equal(t, []*waysplice.PathStatus{&target, standby, &relay}, all)
 	require.Contains(t, formatPaths(paths, all, netip.Addr{}), "standby (degraded)")
 	standby.Degraded = false
-	standby.Sending, standby.PathQueued, standby.DeliveryBytesPerSecond = true, 2, 2048
-	paths[1] = standby
-	require.Equal(t, []*waysplice.PathStatus{&target, &standby, &relay}, selectPaths(paths, netip.Addr{}, false))
+	standby.Sending = true
+	require.Equal(t, all, selectPaths(paths, netip.Addr{}, false))
+	standby.Sending, standby.ReceiveBytesPerSecond = false, 1024
+	require.Equal(t, all, selectPaths(paths, netip.Addr{}, false))
+	standby.Sending, standby.Preference = true, "peer"
+	standby.PathQueued, standby.DeliveryBytesPerSecond = 2, 2048
 	member := selectPaths(paths, target.Addresses.IPv6, false)
-	require.Equal(t, []*waysplice.PathStatus{&target, &standby}, member)
+	require.Equal(t, []*waysplice.PathStatus{&target, standby}, member)
 	details := formatPaths(paths, member, target.Addresses.IPv6)
 	require.Contains(t, details, "local -> fd13::4 -> fd13::1 -> fd13::2")
 	require.Contains(t, details, "tcp://192.0.2.4:4242")
@@ -73,7 +80,8 @@ func TestPathSelection(t *testing.T) {
 	require.Contains(t, details, "Last split exit: low demand")
 	require.Contains(t, details, "Quality hold until: 1970-01-01T00:00:31Z")
 	require.Contains(t, details, "sending  tcp")
-	require.Contains(t, details, "queue=2 sent=0 B/s delivered=2.0 KiB/s")
+	require.Contains(t, details, "inbound (peer preference)")
+	require.Contains(t, details, "queue=2 sent=0 B/s received=1.0 KiB/s delivered=2.0 KiB/s")
 	require.Contains(t, details, "Last path switch: 1970-01-01T00:00:01Z (failover)")
 	require.Contains(t, details, "Last successful probe: 1970-01-01T00:00:02Z")
 	require.Contains(t, formatPaths(paths, member[1:], target.Addresses.IPv6), "No preferred path.")

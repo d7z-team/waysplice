@@ -119,6 +119,8 @@ func TestPathPolicyReload(t *testing.T) {
 		"null",
 		"{default: null}",
 		"{default: ''}",
+		"{default: prefer-static}",
+		"{default: static-only}",
 		"{peers: null}",
 		"{peers: {'fd13::2': auto, 'fd13:0::2': direct-only}}",
 		"{unknown: auto}",
@@ -140,6 +142,14 @@ func TestPathPolicyReload(t *testing.T) {
 	require.Contains(t, report.Failed[0], "firewall")
 	require.Contains(t, report.Applied, "path_policy")
 	require.Equal(t, &localapi.PathPolicy{Configured: "direct-only"}, pathPolicy())
+
+	for _, mode := range []string{"prefer-static", "static-only"} {
+		write("path_policy:\n  peers:\n    fd13::2: " + mode + "\n")
+		report, err := svc.Reload(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, report.Failed)
+		require.Equal(t, &localapi.PathPolicy{Configured: mode}, pathPolicy())
+	}
 
 	write("path_policy:\n  peers:\n    fd13::1: relay-only\n")
 	require.ErrorContains(t, Check(t.Context(), path, Options{}), "must be another member's cluster primary address")

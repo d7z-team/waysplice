@@ -69,7 +69,7 @@ type Node struct {
 	introMu                sync.Mutex
 	introCache             cachedIntroduction
 	transports             map[bool]*udpTransport
-	upstreamEndpoints      map[Endpoint]bool
+	staticEndpoints        map[Endpoint]bool
 	webSockets             map[string]*netlisten.WebSocket
 	peers                  map[PeerID]*peerPaths
 	sessionCount           int
@@ -223,12 +223,12 @@ func New(parent context.Context, o Options) (*Node, error) {
 		cancel()
 		return nil, err
 	}
-	if o.UpstreamPeer != (PeerID{}) {
-		n.upstreamEndpoints = make(map[Endpoint]bool, len(o.Auth.TrustedEndpoints))
+	if len(o.Auth.TrustedEndpoints) != 0 {
+		n.staticEndpoints = make(map[Endpoint]bool, len(o.Auth.TrustedEndpoints))
 		for _, ep := range o.Auth.TrustedEndpoints {
-			n.upstreamEndpoints[ep] = true
-			if ep.Network == "tcp" {
-				n.upstreamEndpoints[ep.tcpSourceKey()] = true
+			n.staticEndpoints[ep] = true
+			if o.UpstreamPeer != (PeerID{}) && ep.Network == "tcp" {
+				n.staticEndpoints[ep.tcpSourceKey()] = true
 			}
 		}
 	}

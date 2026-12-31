@@ -25,7 +25,11 @@ func (n *Node) endpointsLocked(peer PeerID) []Endpoint {
 	if a := n.introductions.byPeer[peer]; time.Now().Before(a.authorizedUntil) {
 		learned = a.Endpoints
 	}
-	return n.contactEndpoints(peer, learned)
+	eps := n.contactEndpoints(peer, learned)
+	if n.peerPathModeLocked(peer) == StaticOnly {
+		eps = slices.DeleteFunc(eps, func(ep Endpoint) bool { return !n.staticEndpoints[ep] })
+	}
+	return eps
 }
 
 func (n *Node) contactEndpoints(peer PeerID, learned []Endpoint) []Endpoint {
@@ -67,60 +71,64 @@ func prioritizeDialCandidates(eps []Endpoint) int {
 }
 
 // EndpointDialNeeded reports whether to redial a configured physical contact.
-// Pass the last identity authenticated at that address. Existing outgoing paths
-// in the same family and transport take precedence when all slots are in use.
+// Pass the last identity authenticated at that address. A preferred contact
+// can displace an ordinary standby after successful authentication.
 func (n *Node) EndpointDialNeeded(peer PeerID, ep Endpoint) bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if upstream := n.o.UpstreamPeer; upstream != (PeerID{}) &&
-		(peer != upstream || !n.endpointAllowedLocked(ep.Network, ep.Address, false)) {
-		return false
-	}
-	matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, endpoint: ep}, true)
-	return matched == nil && outgoing < maxDirectPerFamily
+	return n.contactDialNeeded(endpointDialKey{peer: peer, endpoint: ep})
 }
 
 // WebSocketDialNeeded checks a previously authenticated URL before retrying.
 // DNS names share the standby budget of their transport across address families.
 func (n *Node) WebSocketDialNeeded(peer PeerID, raw string) bool {
 	contact := n.webSockets[raw]
-	if contact == nil {
-		return false
-	}
+	return contact != nil && n.contactDialNeeded(endpointDialKey{peer: peer, webSocket: contact})
+}
+
+func (n *Node) contactDialNeeded(key endpointDialKey) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if !n.peerPathModeLocked(peer).allowsDirect() {
+	ep := key.endpoint
+	mode := n.peerPathModeLocked(key.peer)
+	if !n.contactAllowed(mode, ep, key.webSocket != nil) {
 		return false
 	}
-	matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, webSocket: contact}, true)
+	if key.webSocket == nil && n.o.UpstreamPeer != (PeerID{}) && !n.endpointAllowedLocked(ep.Network, ep.Address, false) {
+		return false
+	}
+	matched, outgoing := n.directContactLocked(key, mode, true)
 	return matched == nil && outgoing < maxDirectPerFamily
 }
 
-// directContactLocked returns a reusable connection or the number of usable
-// outgoing alternatives for a configured contact.
-func (n *Node) directContactLocked(key endpointDialKey, outgoingOnly bool) (*session, int) {
+// directContactLocked returns a reusable connection or the number of
+// outgoing slots unavailable to this contact.
+func (n *Node) directContactLocked(key endpointDialKey, mode PathMode, outgoingOnly bool) (*session, int) {
 	peer, ep := key.peer, key.endpoint
 	kind, family := ep.Network, ep.Address.Addr().BitLen()
 	if ws := key.webSocket; ws != nil {
 		kind, family = ws.Scheme, ws.IP.BitLen()
 	}
+	static := key.webSocket != nil || n.staticEndpoints[ep]
+	preferred := static && (mode == PreferStatic || mode == StaticOnly)
 	match := func(paths *peerPaths) (*session, int) {
 		outgoing := 0
 		for _, s := range paths.sessions {
 			if s.kind != kind || s.closed.Load() || !n.sessionAllowedLocked(s) {
 				continue
 			}
-			remote := s.contactEndpoint()
-			// A WebSocket contact is identified by its URL even after DNS
-			// changes. Only inbound QUIC can serve a known endpoint dial.
-			if key.webSocket != nil {
-				if s.webSocket == key.webSocket {
+			// Only inbound QUIC can serve a known endpoint dial.
+			if !s.outgoing {
+				if !outgoingOnly && !preferred && s.q != nil && s.remoteEndpoint() == ep.Address {
 					return s, 0
 				}
-			} else if remote == ep.Address && (s.outgoing || !outgoingOnly && s.q != nil) {
+				continue
+			}
+			if s.matchesContact(ep.Address, key.webSocket, static) {
 				return s, 0
 			}
-			if s.outgoing && (family == 0 || remote.Addr().BitLen() == family) {
+			if preferred && paths.canReplaceDirect(s, mode) {
+				continue
+			}
+			if family == 0 || s.contactEndpoint().Addr().BitLen() == family {
 				outgoing++
 			}
 		}
@@ -143,6 +151,7 @@ func (n *Node) directContactLocked(key endpointDialKey, outgoingOnly bool) (*ses
 // A healthy inbound TCP connection covers the sole listener at that IP.
 // Multiple listeners in a family can represent distinct paths.
 func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) []Endpoint {
+	mode := n.peerPathModeLocked(peer)
 	listeners := make(map[int]int)
 	for _, ep := range eps {
 		if ep.Network == "tcp" {
@@ -155,11 +164,12 @@ func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) [
 		if ep.Network == "udp" && n.transports[ip.Is6()] == nil {
 			continue
 		}
-		matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, endpoint: ep}, false)
+		matched, outgoing := n.directContactLocked(endpointDialKey{peer: peer, endpoint: ep}, mode, false)
 		if matched != nil || !failed && outgoing >= maxDirectPerFamily {
 			continue
 		}
-		if ep.Network == "tcp" && listeners[ip.BitLen()] == 1 && slices.ContainsFunc(n.peers[peer].sessions, func(s *session) bool {
+		preferred := mode == PreferStatic && n.staticEndpoints[ep]
+		if !preferred && ep.Network == "tcp" && listeners[ip.BitLen()] == 1 && slices.ContainsFunc(n.peers[peer].sessions, func(s *session) bool {
 			return s.kind == "tcp" && !s.outgoing && s.endpoint.Addr() == ip &&
 				s.healthy() && !s.closed.Load() && n.sessionAllowedLocked(s)
 		}) {
@@ -173,7 +183,7 @@ func (n *Node) probeCandidatesLocked(peer PeerID, eps []Endpoint, failed bool) [
 // A fresh source or new remote endpoint can make a previously idle family reachable.
 func (n *Node) probeIPv6Locked(paths *peerPaths, now time.Time) {
 	s := paths.active
-	if s == nil || !n.usableLocked(s) || !n.peerPathModeLocked(s.peer).allowsDirect() {
+	if s == nil || !n.usableLocked(s) || !s.pathModeLocked().allowsDirect() {
 		return
 	}
 	// An existing IPv6 path can still belong to a previous prefix.

@@ -33,6 +33,10 @@ type PathStatus struct {
 	GrantExpires                  time.Time
 	// Endpoint is the physical peer address for a direct path. It is zero for a relay.
 	Endpoint netip.AddrPort
+	// Outgoing is true if the local node opened the session.
+	Outgoing bool
+	// Preference is the local selection bias ("static", "peer", "direct" or empty).
+	Preference string `json:",omitempty"`
 	// Circuit lists the local endpoint, intermediate relays and peer on a relayed path.
 	Circuit []PeerID
 	// FirstHop is the direct session carrying this circuit, even if another
@@ -58,7 +62,7 @@ type PathStatus struct {
 	// Degraded reports IP delivery problems even if probes still succeed.
 	Degraded bool
 	// Rates count inner IP bytes during the latest successful probe interval.
-	SendBytesPerSecond, DeliveryBytesPerSecond uint64
+	SendBytesPerSecond, ReceiveBytesPerSecond, DeliveryBytesPerSecond uint64
 	// StripedPackets counts sequenced IP packets sent over this path.
 	StripedPackets uint64
 	// The peer reports cumulative rejections and reorder window expirations or overflows.
@@ -207,8 +211,9 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 	}
 	paths := s.n.peers[s.peer]
 	st := PathStatus{
+		Outgoing: s.outgoing, Preference: s.preference(s.pathModeLocked()),
 		Active: active, Sending: active || paths.isSecondary(s), Degraded: s.ipDegraded(),
-		SendBytesPerSecond: s.traffic.sendRate, DeliveryBytesPerSecond: s.traffic.deliveryRate,
+		SendBytesPerSecond: s.traffic.sendRate, ReceiveBytesPerSecond: s.traffic.receiveRate, DeliveryBytesPerSecond: s.traffic.deliveryRate,
 		StripedPackets: s.traffic.striped, RemoteDrops: s.traffic.remote.Dropped, ReorderTimeouts: s.traffic.remote.ReorderTimeouts,
 		Addresses: s.remoteIdentity.Addresses,
 		Peer:      s.peer, Instance: s.instance,

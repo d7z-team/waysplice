@@ -12,9 +12,8 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-// PathMode limits which paths the local node may use for a peer.
-// Auto compares end-to-end probes. PreferDirect favors healthy direct
-// connections while allowing relay fallback.
+// PathMode controls which paths the local node can use and prefer for a peer.
+// Static paths are outbound connections through configured entrypoints.
 // Member.Transit controls relaying for others.
 type PathMode uint8
 
@@ -24,10 +23,30 @@ const (
 	PreferDirect
 	RelayOnly
 	Blocked
+	PreferStatic
+	StaticOnly
 )
 
-func (m PathMode) allowsDirect() bool { return m == Auto || m == PreferDirect || m == DirectOnly }
-func (m PathMode) allowsRelay() bool  { return m == Auto || m == PreferDirect || m == RelayOnly }
+var (
+	defaultPathModes = []PathMode{Auto, DirectOnly, PreferDirect}
+	memberPathModes  = slices.Concat(defaultPathModes, []PathMode{RelayOnly, PreferStatic, StaticOnly})
+)
+
+// PathPolicyModes returns the choices for PathPolicy.Default and PathPolicy.Peers.
+// Blocked is reserved for identity overrides and conflicting restrictions.
+func PathPolicyModes() (defaults, peers []PathMode) {
+	return slices.Clone(defaultPathModes), slices.Clone(memberPathModes)
+}
+
+func (m PathMode) allowsDirect() bool { return m == StaticOnly || m.allowsDynamicDirect() }
+
+func (m PathMode) allowsDynamicDirect() bool {
+	return m == Auto || m == PreferDirect || m == DirectOnly || m == PreferStatic
+}
+
+func (m PathMode) allowsRelay() bool {
+	return m == Auto || m == PreferDirect || m == RelayOnly || m == PreferStatic
+}
 
 func (m PathMode) String() string {
 	switch m {
@@ -41,24 +60,32 @@ func (m PathMode) String() string {
 		return "relay-only"
 	case Blocked:
 		return "blocked"
+	case PreferStatic:
+		return "prefer-static"
+	case StaticOnly:
+		return "static-only"
 	default:
 		return fmt.Sprintf("PathMode(%d)", m)
 	}
 }
 
 func (m PathMode) intersect(other PathMode) PathMode {
-	switch {
-	case m == Auto:
-		return other
-	case other == Auto || m == other:
+	if m == other {
 		return m
-	case m == PreferDirect:
-		return other
-	case other == PreferDirect:
-		return m
-	default:
-		return Blocked
 	}
+	// Preferences yield to stronger preferences and to all hard restrictions.
+	for _, mode := range [...]PathMode{Auto, PreferDirect, PreferStatic} {
+		if m == mode {
+			return other
+		}
+		if other == mode {
+			return m
+		}
+	}
+	if m == StaticOnly && other == DirectOnly || m == DirectOnly && other == StaticOnly {
+		return StaticOnly
+	}
+	return Blocked
 }
 
 // WithUpstream limits the mode for peer to a direct path to the configured
@@ -88,15 +115,15 @@ func (p PathPolicy) Equal(other PathPolicy) bool {
 
 // Validate checks the policy against the cluster's primary address plan.
 func (p PathPolicy) Validate(cluster pki.Cluster, local pki.Addresses) error {
-	if !p.Default.allowsDirect() {
+	if !slices.Contains(defaultPathModes, p.Default) {
 		return errors.New("default must be auto, prefer-direct or direct-only")
 	}
 	for ip, mode := range p.Peers {
 		if !cluster.ValidPrimary(ip) || ip == local.IPv4 || ip == local.IPv6 {
 			return fmt.Errorf("peers: %s must be another member's cluster primary address", ip)
 		}
-		if mode > RelayOnly {
-			return fmt.Errorf("peers: %s must use auto, prefer-direct, direct-only or relay-only", ip)
+		if !slices.Contains(memberPathModes, mode) {
+			return fmt.Errorf("peers: invalid path mode %s for %s", mode, ip)
 		}
 	}
 	return nil
@@ -141,12 +168,37 @@ func (n *Node) pathAllowedLocked(s *session) bool {
 	return s.transportAllowedLocked() && (len(s.path) == 0 || s.lease != nil && s.lease.allowedLocked())
 }
 
-func (s *session) transportAllowedLocked() bool {
+func (s *session) pathModeLocked() PathMode {
 	_, mode := s.n.peerPathModesLocked(s.peer, s.remoteIdentity.Addresses)
-	if len(s.path) == 0 {
-		return mode.allowsDirect()
+	return mode
+}
+
+func (s *session) transportAllowedLocked() bool {
+	mode := s.pathModeLocked()
+	if len(s.path) != 0 {
+		return mode.allowsRelay()
 	}
-	return mode.allowsRelay()
+	return mode.allowsDynamicDirect() || mode == StaticOnly && s.usesStaticEntry()
+}
+
+// Only an accepted direct session can carry a peer's request for return traffic.
+func (s *session) preference(mode PathMode) string {
+	if s.lease != nil || len(s.path) != 0 {
+		return ""
+	}
+	switch mode {
+	case PreferDirect:
+		return "direct"
+	case PreferStatic, StaticOnly:
+		if s.usesStaticEntry() {
+			return "static"
+		}
+	case Auto:
+		if !s.outgoing && s.traffic.remote.Preferred {
+			return "peer"
+		}
+	}
+	return ""
 }
 
 func (n *Node) peerPathModeLocked(peer PeerID) PathMode {
@@ -185,6 +237,12 @@ func (n *Node) ApplyPathPolicy(policy PathPolicy) error {
 		return err
 	}
 	policy.Peers = maps.Clone(policy.Peers)
+	for peer, paths := range n.peers {
+		a := n.peerAddressesLocked(peer)
+		if policy.ModeFor(a.IPv4, a.IPv6) != n.pathPolicy.ModeFor(a.IPv4, a.IPv6) {
+			paths.resetPreferenceHistory()
+		}
+	}
 	n.pathPolicy = policy
 	n.mu.Unlock()
 	n.enforcePathPolicy()
@@ -195,13 +253,16 @@ func (n *Node) ApplyPathPolicy(policy PathPolicy) error {
 // disallowed paths. A valid remote identity may be configured before discovery
 // or Start. Auto clears its override.
 func (n *Node) SetPeerPathPolicy(peer PeerID, mode PathMode) error {
-	if peer == n.id || mode > Blocked || peer == (PeerID{}) {
+	if peer == n.id || peer == (PeerID{}) || mode != Blocked && !slices.Contains(memberPathModes, mode) {
 		return ErrPathPolicy
 	}
 	n.mu.Lock()
 	if n.state == closed {
 		n.mu.Unlock()
 		return ErrNodeClosed
+	}
+	if paths := n.peers[peer]; paths != nil && n.peerPathOverrides[peer] != mode {
+		paths.resetPreferenceHistory()
 	}
 	if mode == Auto {
 		delete(n.peerPathOverrides, peer)
@@ -279,7 +340,7 @@ func (n *Node) prunePaths() {
 	n.introductions.prune(now)
 	for ep, entry := range n.deniedUDP {
 		_, mode := n.peerPathModesLocked(entry.peer, entry.addresses)
-		if !now.Before(entry.expires) || mode.allowsDirect() {
+		if !now.Before(entry.expires) || n.contactAllowed(mode, Endpoint{"udp", ep}, false) {
 			delete(n.deniedUDP, ep)
 		}
 	}
@@ -356,12 +417,19 @@ func (n *Node) endpointAllowed(network string, ep netip.AddrPort, in bool) bool 
 	return n.endpointAllowedLocked(network, ep, in)
 }
 
+// Only configured WebSockets can supply a DNS result. A TCP source key
+// (port zero) identifies an inbound host, never an outbound entry.
+func (n *Node) contactAllowed(mode PathMode, ep Endpoint, webSocket bool) bool {
+	if mode == StaticOnly {
+		return webSocket || ep.Address.Port() != 0 && n.staticEndpoints[ep]
+	}
+	return mode.allowsDynamicDirect()
+}
+
 func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool) bool {
 	if !ep.IsValid() {
 		return false
 	}
-	// Only an explicit WebSocket contact can authorize a DNS result for a
-	// pinned upstream. Check its physical TCP destination against path policy.
 	webSocket := !in && network == "ws"
 	if webSocket {
 		network = "tcp"
@@ -372,7 +440,7 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 		key = key.tcpSourceKey()
 	}
 	pinned := n.o.UpstreamPeer != (PeerID{})
-	if pinned && (!webSocket && !n.upstreamEndpoints[key] || !n.peerPathModeLocked(n.o.UpstreamPeer).allowsDirect()) {
+	if pinned && (!webSocket && !n.staticEndpoints[key] || !n.peerPathModeLocked(n.o.UpstreamPeer).allowsDirect()) {
 		return false
 	}
 	p := n.policy.Load()
@@ -385,11 +453,10 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 		if a == n.id {
 			continue
 		}
-		mode := n.peerPathModeLocked(a)
-		if !mode.allowsDirect() {
-			denied = true
-		} else {
+		if n.contactAllowed(n.peerPathModeLocked(a), key, webSocket) {
 			allowed = true
+		} else {
+			denied = true
 		}
 	}
 	if tcpAccept {
@@ -402,13 +469,13 @@ func (n *Node) endpointAllowedLocked(network string, ep netip.AddrPort, in bool)
 	if network == "udp" {
 		if entry, ok := n.deniedUDP[ep]; ok && now.Before(entry.expires) {
 			_, mode := n.peerPathModesLocked(entry.peer, entry.addresses)
-			denied = !mode.allowsDirect()
+			denied = !n.contactAllowed(mode, key, webSocket)
 		}
 	}
 	// A forwarded address claim cannot displace an explicitly pinned endpoint.
 	if !allowed && !pinned {
 		for a, until := range n.introductions.byEndpoint[key] {
-			if now.Before(until) && !n.peerPathModeLocked(a).allowsDirect() {
+			if now.Before(until) && !n.contactAllowed(n.peerPathModeLocked(a), key, webSocket) {
 				denied = true
 				break
 			}

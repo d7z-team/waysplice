@@ -164,7 +164,7 @@ type rendezvousCall struct {
 
 func (n *Node) rendezvous(ctx context.Context, target PeerID) rendezvousResult {
 	n.mu.Lock()
-	if ctx.Err() != nil || !n.peerPathModeLocked(target).allowsDirect() || len(n.peers) == 0 {
+	if ctx.Err() != nil || !n.peerPathModeLocked(target).allowsDynamicDirect() || len(n.peers) == 0 {
 		n.mu.Unlock()
 		return rendezvousResult{}
 	}
@@ -220,7 +220,7 @@ func (n *Node) outboundUDP(ep Endpoint) *udpTransport {
 }
 
 func (n *Node) punch(peer PeerID, learned []Endpoint) []Endpoint {
-	if _, mode := n.PeerPathPolicy(peer); !mode.allowsDirect() {
+	if _, mode := n.PeerPathPolicy(peer); !mode.allowsDynamicDirect() {
 		return nil
 	}
 	eps := n.contactEndpoints(peer, learned)

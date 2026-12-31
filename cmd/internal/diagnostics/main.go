@@ -65,7 +65,7 @@ func Commands() []*cobra.Command {
 	})
 	status.Flags().BoolVar(&verboseStatus, "verbose", false, "include credentials, revocation evidence, forwards and counters")
 
-	paths := newCommand("paths [member-IP]", "List sending paths or inspect all paths to a member", func(ctx context.Context, q query) error {
+	paths := newCommand("paths [member-IP]", "List sending and receiving paths or inspect all paths to a member", func(ctx context.Context, q query) error {
 		established, err := q.client.Paths(ctx)
 		if err != nil {
 			return err
@@ -74,7 +74,7 @@ func Commands() []*cobra.Command {
 		return q.print(selected, func() string { return formatPaths(established, selected, q.ip) })
 	})
 	paths.Args = cobra.MaximumNArgs(1)
-	paths.Flags().BoolVar(&allPaths, "all", false, "include standby paths in the member list")
+	paths.Flags().BoolVar(&allPaths, "all", false, "include idle standby paths in the member list")
 	paths.Example = "  waysplice paths --all\n  waysplice paths fd13::2"
 
 	routes := newCommand("routes", "Show local routes and default gateway availability", func(ctx context.Context, q query) error {

@@ -259,25 +259,31 @@ firewall:
 | 字段 | 缺省值 | 用法 |
 | --- | --- | --- |
 | `path_policy.default` | `auto` | 本机到其他成员的默认连接方式，可选 `auto`、`prefer-direct` 或 `direct-only`。 |
-| `path_policy.peers` | 空映射 | 按其他成员的集群主地址配置例外，另可选 `relay-only`。同一 IP 只能配置一次。 |
+| `path_policy.peers` | 空映射 | 按其他成员的集群主地址配置例外，另可选 `prefer-static`、`static-only` 和 `relay-only`。同一 IP 只能配置一次。 |
 
 ```yaml
+static_peers:
+  - tcp://192.0.2.7:443
 path_policy:
   default: auto
   peers:
-    10.13.0.7: prefer-direct
+    10.13.0.7: prefer-static
     10.13.0.8: relay-only
     fd13::9: direct-only
 ```
 
-任一主地址的规则覆盖该成员的默认方式，可离线预配。双栈规则取交集，硬限制优先于偏好。[固定上游](serve.md#固定上游)时，上游只允许直连，其他成员只允许中继。`direct-only` 与 `relay-only` 冲突时该成员不可达，确认地址归属后[查询结果](serve.md#核对路由与路径)显示 `blocked`。
+上例中，本机主动拨号到 [`static_peers`](#凭据与服务) 中的 `192.0.2.7:443`，确认对端是成员 `10.13.0.7` 后才优先使用这条直连。同一成员的多个静态入口同级。
 
 - `auto` 按[端到端质量](serve.md#主线选择)比较直连和中继，质量接近时保持原路。
 - `prefer-direct` 优先使用健康直连，直连失败或等待达到 `dial_timeout` 时可尝试中继，直连稳定恢复后回切。
+- `prefer-static` 优先走静态入口，建链期间或故障时可用其他直连或中继。对端保持 `auto` 可[双向复用](serve.md#主线选择)。
+- `static-only` 只允许本机向静态入口拨号，断线后等待重连。**双方都设置此限制将无法建链。**
 - `direct-only` 只允许 UDP、TCP 或 WebSocket 直连。
 - `relay-only` 只允许经中继到达目标。两端仍须允许直连各自的相邻中继。
 
-[双路径发送](serve.md#双路径发送)也遵守上述策略。两条路径共享本机限速，每条中继电路单独占用[电路额度](#连接与带宽上限)。
+成员的任一主地址均可预配规则，对双栈生效。两条规则同时存在时取交集，硬限制优先于偏好，`prefer-static` 优先于 `prefer-direct`。
+
+[固定上游](serve.md#固定上游)时，上游只允许直连，其他成员只允许中继。`relay-only` 与 `direct-only` 或 `static-only` 冲突时，该成员不可达，[查询结果](serve.md#核对路由与路径)显示 `blocked`。
 
 ## 吊销
 

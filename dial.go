@@ -314,7 +314,7 @@ func (n *Node) dialDirect(ctx context.Context, peer PeerID) (*session, error) {
 			nextSlot = time.After(stagger)
 		}
 		if inFlight == 0 && rendezvous == nil {
-			if queries > 0 {
+			if queries > 0 || mode == StaticOnly {
 				return nil, errors.Join(ErrPeerUnavailable, last)
 			}
 			startRendezvous()
@@ -391,11 +391,15 @@ func (n *Node) dialContact(ctx context.Context, key endpointDialKey, nodeOwned b
 				return nil, errOutboundEndpointDenied
 			}
 		}
-		if peer != (PeerID{}) && !n.peerPathModeLocked(peer).allowsDirect() {
-			n.mu.Unlock()
-			return nil, ErrPathPolicy
+		mode := Auto
+		if peer != (PeerID{}) {
+			mode = n.peerPathModeLocked(peer)
+			if !n.contactAllowed(mode, e, key.webSocket != nil) {
+				n.mu.Unlock()
+				return nil, ErrPathPolicy
+			}
 		}
-		s, _ := n.directContactLocked(key, outgoingOnly)
+		s, _ := n.directContactLocked(key, mode, outgoingOnly)
 		if s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
 			n.mu.Unlock()
 			return s, nil
@@ -462,7 +466,7 @@ func (n *Node) dialTransport(ctx context.Context, peer PeerID, e Endpoint) (*ses
 	ctx, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
 	defer cancel()
 	if e.Network == "udp" {
-		disclose := peer == (PeerID{}) && slices.Contains(n.o.Auth.TrustedEndpoints, e)
+		disclose := peer == (PeerID{}) && n.staticEndpoints[e]
 		transport := n.transports[e.Address.Addr().Is6()]
 		if transport == nil {
 			return nil, fmt.Errorf("%w: no UDP socket for address family of %s", ErrPeerUnavailable, e.Address.Addr())

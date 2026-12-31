@@ -259,12 +259,38 @@ func TestRoutingEditsAndNavigation(t *testing.T) {
 	require.Contains(t, c.page.message.Text, "192.0.2.4")
 	test.Tap(c.page.undo)
 	require.False(t, c.page.dirty())
-	c.popPages(nil)
-	c.pathPolicy(rec)
-	controls[*widget.Select](c.page.content)[0].SetSelectedIndex(1)
-	require.True(t, c.page.dirty())
-	test.Tap(button(t, c.page.content, c.T("action.restore", c.T("lookup.pathPolicy"))))
-	require.False(t, c.page.dirty())
+}
+
+func TestEditPathPolicy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opts, err := demo.NodeOptions(demo.NewHost(2))
+		require.NoError(t, err)
+		rec, err := profile.ImportProfile(t.Context(), editorDeployment(t, opts[0].Auth, "{}"), nil)
+		require.NoError(t, err)
+		c := editingStoredNetwork(t, &rec)
+		c.pathPolicy(rec)
+		controls[*widget.Select](c.page.content)[0].SetSelected(c.T("label.direct-only"))
+		require.True(t, c.page.dirty())
+		test.Tap(button(t, c.page.content, c.T("action.restore", c.T("lookup.pathPolicy"))))
+		require.False(t, c.page.dirty())
+
+		want := waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{
+			netip.MustParseAddr("10.13.0.3"): waysplice.PreferStatic,
+			netip.MustParseAddr("fd13::4"):   waysplice.StaticOnly,
+		}}
+		for ip, mode := range want.Peers {
+			test.Tap(button(t, c.page.content, c.T("action.add")))
+			controls[*formEntry](c.page.content)[0].SetText(ip.String())
+			selectors := controls[*widget.Select](c.page.content)
+			selectors[len(selectors)-1].SetSelected(c.translateLabel(mode.String()))
+			submitPage(t, c)
+		}
+		submitPage(t, c)
+		saved, err := c.store.Load(t.Context())
+		require.NoError(t, err)
+		require.Len(t, saved, 1)
+		require.Equal(t, want, saved[0].Paths())
+	})
 }
 
 func TestDefaultRouteStatusWhileEditing(t *testing.T) {

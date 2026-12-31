@@ -231,6 +231,58 @@ func TestChaosRelayAfterGrantRotation(t *testing.T) {
 	require.Zero(t, a.node.ControlStatus().Firewall.DroppedInbound)
 }
 
+func TestChaosStaticEntryFailover(t *testing.T) {
+	extended(t)
+	l := newLab(t)
+	a := l.host("wan", "192.0.2.1", "", "both", true)
+	b := l.host("wan", "192.0.2.2", "", "both", true)
+	entry := l.top.Members[b.index].Endpoints[1]
+	a.options.Auth.TrustedEndpoints = []waysplice.Endpoint{entry}
+	a.options.PathPolicy.Peers = map[netip.Addr]waysplice.PathMode{b.ip: waysplice.PreferStatic}
+	for _, h := range l.hosts {
+		h.options.DialTimeout = 2 * time.Second
+		h.options.Probe.Interval = 250 * time.Millisecond
+	}
+	l.net.disturb(slowerTCP)
+	l.start()
+	l.connect(b, a, "udp")
+	_, err := a.node.ConnectEndpoint(t.Context(), entry)
+	require.NoError(t, err)
+	out, in := waitPath(t, a, b, "tcp"), waitPath(t, b, a, "tcp")
+	require.True(t, out.Outgoing)
+	require.False(t, in.Outgoing)
+	require.Equal(t, "static", out.Preference)
+	require.Equal(t, "peer", in.Preference)
+
+	// The application initiates in the opposite direction to the static dial.
+	client, server := tcpPair(t, l.business(b), l.business(a), a.ip.String(), ipv4.ProtocolNumber)
+	receipt(t, client, server, 0)
+	require.Eventually(t, func() bool {
+		p, ok := a.node.PreferredPath(b.node.ID())
+		return ok && p.Transport == "tcp" && p.ReceiveBytesPerSecond > 0
+	}, 3*time.Second, 10*time.Millisecond)
+	l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.protocol == 6} })
+	fallback := waitPath(t, a, b, "udp")
+	waitPath(t, b, a, "udp")
+	receipt(t, server, client, 1)
+
+	l.net.disturb(slowerTCP)
+	require.Eventually(t, func() bool {
+		_, err := a.node.ConnectEndpoint(t.Context(), entry)
+		return err == nil && slices.ContainsFunc(a.node.Paths(), func(p waysplice.PathStatus) bool {
+			return p.Preference == "static" && p.LastProbeSuccess.After(fallback.LastSwitch)
+		})
+	}, 12*time.Second, 250*time.Millisecond)
+	require.Equal(t, fallback.LastSwitch, waitPath(t, a, b, "udp").LastSwitch)
+	receipt(t, client, server, 2)
+	// A second outage must bypass the hold-down on both ends.
+	require.True(t, time.Now().Before(fallback.QualityHoldUntil))
+	l.net.disturb(func(d datagram) disturbance { return disturbance{drop: d.protocol == 17} })
+	waitPath(t, a, b, "tcp")
+	waitPath(t, b, a, "tcp")
+	receipt(t, server, client, 3)
+}
+
 func TestChaosFailoverAndReload(t *testing.T) {
 	extended(t)
 	l := newLab(t)

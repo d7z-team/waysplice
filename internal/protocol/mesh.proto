@@ -21,6 +21,8 @@ message Pong {
   uint64 bytes_received = 3;
   uint64 dropped = 4;
   uint64 reorder_timeouts = 5;
+  // The dialer requests return traffic on this session. Omission clears the request.
+  bool preferred = 6;
 }
 
 message SessionGrant {

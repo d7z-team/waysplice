@@ -36,6 +36,7 @@ func TestWebSocketSession(t *testing.T) {
 			url := "ws" + strings.TrimPrefix(endpoint, "http") + "/mesh"
 			f.opts[0].Auth.TrustedWebSockets = []string{url, url + "/redirect"}
 			f.opts[0].UpstreamPeer = f.cfg.Members[1].ID
+			f.opts[0].PathPolicy.Peers = map[netip.Addr]PathMode{f.ips[1]: StaticOnly}
 			f.opts[1].Transport.ALPN = []string{"alternate", "waysplice-mesh/1"}
 			f.start()
 			hub := f.nodes[1]
@@ -58,6 +59,8 @@ func TestWebSocketSession(t *testing.T) {
 			path, ok := a.PreferredPath(id)
 			require.True(t, ok)
 			require.Equal(t, scheme, path.Transport)
+			require.True(t, path.Outgoing)
+			require.Equal(t, "static", path.Preference)
 			require.Equal(t, strings.TrimPrefix(strings.TrimPrefix(endpoint, "https://"), "http://"), path.Endpoint.String())
 			require.Equal(t, "waysplice-mesh/1", path.ALPN)
 			in := make(chan []byte, 1)

@@ -103,7 +103,8 @@ func formatLookup(d *localapi.Destination, verbose bool) string {
 			case row.Candidate:
 				use = "candidate"
 			}
-			fmt.Fprintf(&b, "  %s  %s  %s  %s  RTT: %s  Cost: %s\n", pathState(p), use, pathTransport(p), pathTarget(p, d.IP, nil), latency(p.RTT), latency(p.QualityCost))
+			fmt.Fprintf(&b, "  %s  %s  %s  %s  RTT: %s  Cost: %s  %s\n",
+				pathState(p), use, pathTransport(p), pathTarget(p, d.IP, nil), latency(p.RTT), latency(p.QualityCost), pathRates(p))
 			if hop := p.FirstHop; hop != nil {
 				fmt.Fprintf(&b, "    First hop: %s://%s\n", hop.Transport, hop.Endpoint)
 			}

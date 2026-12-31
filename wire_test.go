@@ -268,6 +268,15 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
+func TestPongFrameBudget(t *testing.T) {
+	const maxCounter = ^uint64(0)
+	pong := protocol.Pong{
+		Nonce: make([]byte, maxPingFrame), Packets: maxCounter, BytesReceived: maxCounter,
+		Dropped: maxCounter, ReorderTimeouts: maxCounter, Preferred: true,
+	}
+	require.LessOrEqual(t, pong.SizeVT(), maxPongFrame)
+}
+
 func TestHelloWithExtension(t *testing.T) {
 	// Sequence comes first, with an unknown field between the address and port.
 	body, err := hex.DecodeString("280730011204c0000201782a1892212202fbff")

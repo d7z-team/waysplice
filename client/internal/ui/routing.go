@@ -226,27 +226,44 @@ func (c *client) pathPolicy(rec profile.Record) {
 	body := container.NewVBox()
 	e := c.edit(c.T("lookup.pathPolicy"), body)
 	changed := e.bindDraft(rec, &draft)
-	modes := make([]string, waysplice.RelayOnly+1)
-	for mode := waysplice.Auto; mode <= waysplice.RelayOnly; mode++ {
-		modes[mode] = c.translateLabel(mode.String())
+	defaultModes, peerModes := waysplice.PathPolicyModes()
+	modeLabels := func(modes []waysplice.PathMode) []string {
+		labels := make([]string, len(modes))
+		for i, mode := range modes {
+			labels[i] = c.translateLabel(mode.String())
+		}
+		return labels
 	}
 	edit := func(rule pathRule, apply func(pathRule)) {
-		mode := widget.NewSelect(modes, nil)
-		mode.SetSelectedIndex(int(rule.mode))
+		mode := widget.NewSelect(modeLabels(peerModes), nil)
+		hint := bodyText("")
+		mode.OnChanged = func(string) {
+			rule.mode = peerModes[mode.SelectedIndex()]
+			switch rule.mode {
+			case waysplice.StaticOnly:
+				hint.SetText(c.T("paths.staticOnly"))
+			case waysplice.PreferStatic:
+				hint.SetText(c.T("paths.preferStatic"))
+			default:
+				hint.SetText(c.T("paths.both"))
+			}
+		}
+		mode.SetSelectedIndex(slices.Index(peerModes, rule.mode))
 		peers := draft.Paths().Peers
 		e.editPeerAddress(rec, rule.ip, func(ip netip.Addr) bool {
 			_, exists := peers[ip]
 			return exists
 		}, func(ip netip.Addr) {
-			apply(pathRule{ip, waysplice.PathMode(mode.SelectedIndex())})
-		}, mode, bodyText(c.T("paths.both")))
+			rule.ip = ip
+			apply(rule)
+		}, mode, hint)
 	}
 	var render func()
 	render = func() {
 		policy := draft.Paths()
 		body.RemoveAll()
-		defaults := widget.NewSelect(modes[:waysplice.RelayOnly], nil)
-		defaults.SetSelectedIndex(int(policy.Default))
+		defaults := widget.NewSelect(modeLabels(defaultModes), nil)
+		defaults.SetSelectedIndex(slices.Index(defaultModes, policy.Default))
 		set := func(p waysplice.PathPolicy) {
 			draft.Profile.PathPolicy = &p
 			if p.Equal(draft.Base.PathPolicy) {
@@ -257,7 +274,7 @@ func (c *client) pathPolicy(rec profile.Record) {
 		defaults.OnChanged = func(string) {
 			e.undo.Hide()
 			next := policy
-			next.Default = waysplice.PathMode(defaults.SelectedIndex())
+			next.Default = defaultModes[defaults.SelectedIndex()]
 			set(next)
 		}
 		body.Add(widget.NewLabel(c.T("paths.default")))

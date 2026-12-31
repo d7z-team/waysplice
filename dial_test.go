@@ -232,6 +232,145 @@ func TestCrossedPeerDials(t *testing.T) {
 	})
 }
 
+func TestChaosCrossedStaticDials(t *testing.T) {
+	f := newFixture(t, "tcp", "tcp")
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+		f.opts[i].Probe.Interval = 40 * time.Millisecond
+		f.opts[i].Auth.TrustedEndpoints = f.cfg.Members[1-i].Endpoints
+		f.opts[i].Topology = Topology{Automatic: true, Members: []Member{f.cfg.Members[i]}}
+	}
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	done := make(chan error, 2)
+	for i, n := range f.nodes {
+		go func() {
+			_, err := n.ConnectEndpoint(ctx, f.cfg.Members[1-i].Endpoints[0])
+			done <- err
+		}()
+	}
+	for range 2 {
+		require.NoError(t, <-done)
+	}
+	require.Eventually(t, func() bool {
+		return len(a.Paths()) == 2 && len(b.Paths()) == 2
+	}, time.Second, time.Millisecond)
+
+	setMode := func(mode PathMode) {
+		t.Helper()
+		require.NoError(t, a.ApplyPathPolicy(PathPolicy{Peers: map[netip.Addr]PathMode{b.Addresses().IPv6: mode}}))
+	}
+	setMode(PreferStatic)
+	require.Eventually(t, func() bool {
+		out, _ := a.PreferredPath(b.id)
+		in, _ := b.PreferredPath(a.id)
+		return out.Outgoing && out.Preference == "static" && !in.Outgoing && in.Preference == "peer"
+	}, 3*time.Second, 5*time.Millisecond)
+	require.NoError(t, b.SetPeerPathPolicy(a.id, DirectOnly))
+	for _, path := range b.Paths() {
+		require.Empty(t, path.Preference)
+	}
+	require.NoError(t, b.SetPeerPathPolicy(a.id, Auto))
+	for _, step := range []struct {
+		mode PathMode
+		want string
+	}{{Auto, ""}, {PreferStatic, "peer"}, {Auto, ""}} {
+		setMode(step.mode)
+		require.Eventually(t, func() bool {
+			for _, path := range b.Paths() {
+				if !path.Outgoing {
+					return path.Preference == step.want
+				}
+			}
+			return false
+		}, time.Second, 5*time.Millisecond)
+	}
+	setMode(StaticOnly)
+	require.Len(t, a.Paths(), 1)
+	require.True(t, a.Paths()[0].Outgoing)
+	require.Eventually(t, func() bool { return len(b.Paths()) == 1 }, time.Second, time.Millisecond)
+	_, err := b.ConnectEndpoint(ctx, f.cfg.Members[0].Endpoints[0])
+	require.Error(t, err)
+	require.NoError(t, b.ConnectPeerID(ctx, a.id))
+	require.NoError(t, b.SetPeerPathPolicy(a.id, StaticOnly))
+	require.Empty(t, b.Paths())
+}
+
+func TestStaticEntryAtCapacity(t *testing.T) {
+	p := newTestPaths(t, "tcp", "tcp")
+	primary, standby := p.sessions[0], p.sessions[1]
+	n, peer := primary.n, primary.peer
+	primary.outgoing, primary.endpoint = true, netip.MustParseAddrPort("192.0.2.1:443")
+	standby.outgoing, standby.endpoint = true, netip.MustParseAddrPort("192.0.2.2:443")
+	entry := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.3:443")}
+	n.staticEndpoints = map[Endpoint]bool{{"tcp", standby.endpoint}: true, entry: true}
+	n.peerPathOverrides[peer] = PreferStatic
+	next := &session{n: n, peer: peer, kind: entry.Network, outgoing: true, endpoint: entry.Address}
+
+	require.False(t, n.EndpointDialNeeded(peer, entry))
+	_, _, err := p.matchSessionLocked(next)
+	require.ErrorIs(t, err, ErrQueueFull)
+	standby.degradeIPLocked(p, time.Now(), "delivery")
+	require.True(t, n.EndpointDialNeeded(peer, entry))
+	_, replaced, err := p.matchSessionLocked(next)
+	require.NoError(t, err)
+	require.Same(t, standby, replaced)
+}
+
+func TestStaticEntryReconnect(t *testing.T) {
+	f := newFixture(t, "", "tcp")
+	entry := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.10:443")}
+	first := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.11:443")}
+	second := Endpoint{"tcp", netip.MustParseAddrPort("192.0.2.12:443")}
+	f.opts[0].Auth.TrustedEndpoints = []Endpoint{entry}
+	f.opts[0].PathPolicy.Peers = map[netip.Addr]PathMode{f.ips[1]: PreferStatic}
+	var offline atomic.Bool
+	offline.Store(true)
+	f.opts[0].Transport.DialTCP = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == entry.Address.String() && offline.Load() {
+			return nil, errors.New("entry offline")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, f.cfg.Members[1].Endpoints[0].Address.String())
+	}
+	for i := range f.opts {
+		f.opts[i].MaintenanceInterval = time.Hour
+		f.opts[i].Probe.Interval = 50 * time.Millisecond
+	}
+	f.start()
+	a, b := f.nodes[0], f.nodes[1]
+	ctx := t.Context()
+	require.NoError(t, a.ConnectPeerEndpoint(ctx, b.id, first))
+	primary := a.preferredSession(b.id, false)
+	waitForSession(t, b, a.id)
+	require.NoError(t, a.ConnectPeerEndpoint(ctx, b.id, second))
+	require.Eventually(t, func() bool { return len(b.Paths()) == 2 }, time.Second, time.Millisecond)
+	require.True(t, a.EndpointDialNeeded(b.id, entry))
+	_, err := a.ConnectEndpoint(ctx, entry)
+	require.Error(t, err)
+	require.Len(t, a.Paths(), 2)
+	require.Same(t, primary, a.preferredSession(b.id, false))
+
+	offline.Store(false)
+	id, err := a.ConnectEndpoint(ctx, entry)
+	require.NoError(t, err)
+	require.Equal(t, b.id, id)
+	require.Len(t, a.Paths(), 2)
+	require.True(t, a.usable(primary))
+	require.False(t, a.EndpointDialNeeded(b.id, entry))
+	require.Eventually(t, func() bool {
+		path, ok := a.PreferredPath(b.id)
+		return ok && path.Preference == "static" && path.Endpoint == f.cfg.Members[1].Endpoints[0].Address
+	}, 2*time.Second, 5*time.Millisecond)
+	require.NoError(t, a.SetPeerPathPolicy(b.id, StaticOnly))
+	require.Len(t, a.Paths(), 1)
+	require.Equal(t, "static", a.Paths()[0].Preference)
+	require.ErrorIs(t, a.ConnectPeerEndpoint(ctx, b.id, first), ErrPathPolicy)
+	_, err = a.ConnectEndpoint(ctx, f.cfg.Members[1].Endpoints[0])
+	require.ErrorIs(t, err, ErrPathPolicy)
+}
+
 func TestRelayStartsWhileDirectCandidatesRemain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFixture(t, "", "", "")

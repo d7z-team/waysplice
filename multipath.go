@@ -18,16 +18,16 @@ const (
 // Probe samples and packet placement share Node.mu. QUIC counters cover
 // the whole connection, whereas Pong counts only the inner IP traffic.
 type pathTraffic struct {
-	received, remote             protocol.Pong
-	sentPackets, sentBytes       uint64
-	sampledPackets, sampledBytes uint64
-	sampledAt, writeStarted      time.Time
-	retryAfter                   time.Time
-	baseRTT                      time.Duration
-	striped                      uint64
-	sendRate, deliveryRate       uint64
-	impaired, writeFailed        bool
-	degradation                  string
+	received, remote                              protocol.Pong
+	sentPackets, sentBytes                        uint64
+	sampledPackets, sampledBytes, sampledReceived uint64
+	sampledAt, writeStarted                       time.Time
+	retryAfter                                    time.Time
+	baseRTT                                       time.Duration
+	striped                                       uint64
+	sendRate, receiveRate, deliveryRate           uint64
+	impaired, writeFailed                         bool
+	degradation                                   string
 }
 
 func (s *session) ipDegraded() bool { return !s.traffic.retryAfter.IsZero() }
@@ -49,6 +49,8 @@ func (s *session) recordDeliveryLocked(paths *peerPaths, now time.Time, pong pro
 	// Policy drops still reached the remote node.
 	arrivals := (pong.Packets - d.remote.Packets) + (pong.Dropped - d.remote.Dropped)
 	d.sendRate = uint64(float64(d.sentBytes-d.sampledBytes) / elapsed.Seconds())
+	d.receiveRate = uint64(float64(d.received.BytesReceived-d.sampledReceived) / elapsed.Seconds())
+	d.sampledReceived = d.received.BytesReceived
 	d.deliveryRate = uint64(float64(pong.BytesReceived-d.remote.BytesReceived) / elapsed.Seconds())
 	d.sampledAt, d.sampledPackets, d.sampledBytes = now, d.sentPackets, d.sentBytes
 	if split := paths.split; split != nil && split.stripingStarted && !split.flowOnly && (s == paths.active || s == split.secondary) {
@@ -176,7 +178,7 @@ func (paths *peerPaths) wantsCapacity(now time.Time) bool {
 		return false
 	}
 	for _, s := range paths.sessions {
-		if s != paths.active && s.comparison.wins > 0 && s.measuredRecently(now) {
+		if s != paths.active && s.comparison.wins > 0 && s.healthy() && s.measuredRecently(now) {
 			return false
 		}
 	}
@@ -211,13 +213,17 @@ func (n *Node) canSplitLocked(primary, secondary *session) bool {
 		secondary.closed.Load() || !n.sessionAllowedLocked(secondary) {
 		return false
 	}
+	mode := primary.pathModeLocked()
+	if primary.preference(mode) != secondary.preference(mode) {
+		return false
+	}
 	switch {
 	case primary.lease == nil && secondary.lease == nil:
 		return primary.remoteEndpoint().Addr() != secondary.remoteEndpoint().Addr()
 	case primary.lease != nil && secondary.lease != nil:
 		return !shareRelay(primary.path, secondary.path)
 	default:
-		return n.peerPathModeLocked(primary.peer) == Auto
+		return true
 	}
 }
 

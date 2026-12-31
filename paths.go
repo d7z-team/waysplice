@@ -60,12 +60,22 @@ func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) 
 	}
 }
 
+func (paths *peerPaths) canReplaceDirect(s *session, mode PathMode) bool {
+	if !s.healthy() {
+		return true
+	}
+	// PreferDirect ranks every direct path equally. Only a specific entry
+	// or a peer's request on this connection protects a healthy standby.
+	return s != paths.active && (mode == PreferDirect || s.preference(mode) == "")
+}
+
 // Match only sessions of the same transport and direction. An admitted
 // connection may reuse a live path or replace one when its family is full.
-func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session) {
+func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session, err error) {
 	var standby *session
 	sameFamily := 0
-	remote := s.contactEndpoint()
+	remote, static := s.contactEndpoint(), s.usesStaticEntry()
+	mode := s.pathModeLocked()
 	for _, old := range paths.sessions {
 		if old.kind != s.kind || old.outgoing != s.outgoing || !slices.Equal(old.path, s.path) || old.closed.Load() || !s.n.sessionAllowedLocked(old) {
 			continue
@@ -74,35 +84,37 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session)
 			if old == paths.active && s.lease.trial {
 				continue
 			}
-			return old, nil
+			return old, nil, nil
+		}
+		if s.outgoing && old.matchesContact(remote, s.webSocket, static) {
+			if old.failures > 0 && paths.cancelRecovery != nil {
+				return nil, old, nil
+			}
+			return old, nil, nil
 		}
 		previous := old.contactEndpoint()
-		sameContact := previous == remote
-		if s.webSocket != nil {
-			sameContact = s.webSocket == old.webSocket
-		}
-		if s.outgoing && sameContact {
-			if old.failures > 0 && paths.cancelRecovery != nil {
-				return nil, old
-			}
-			return old, nil
-		}
 		if previous.Addr().BitLen() != remote.Addr().BitLen() {
 			continue
 		}
 		// Distinct source ports on one listener can represent different NAT paths.
 		if !s.outgoing && previous == remote && old.localEndpoint == s.localEndpoint {
-			return nil, old
+			return nil, old, nil
 		}
 		sameFamily++
-		if standby == nil || standby == paths.active {
+		if !paths.canReplaceDirect(old, mode) {
+			continue
+		}
+		if standby == nil || standby.healthy() && !old.healthy() {
 			standby = old
 		}
 	}
-	if sameFamily >= maxDirectPerFamily {
-		return nil, standby
+	if sameFamily < maxDirectPerFamily {
+		return nil, nil, nil
 	}
-	return nil, nil
+	if standby == nil {
+		return nil, nil, ErrQueueFull
+	}
+	return nil, standby, nil
 }
 
 // Publish the new session before removing the old one so the peer keeps its
@@ -208,7 +220,7 @@ func (n *Node) idleSessionLocked(now time.Time) *session {
 			if candidate.lease != nil || candidate.closed.Load() || !last.Before(before) {
 				continue
 			}
-			if candidate.outgoing && (candidate.webSocket != nil || slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{candidate.kind, candidate.contactEndpoint()})) {
+			if candidate.usesStaticEntry() {
 				continue
 			}
 			before, oldest = last, candidate
@@ -264,7 +276,7 @@ func (n *Node) ensureActiveLocked(paths *peerPaths, now time.Time, reason string
 // Only an unavailable path or a packet-specific grant bypasses quality hysteresis.
 func (n *Node) bestAvailableLocked(paths *peerPaths, directOnly bool, packet *innerPacket, now time.Time) *session {
 	const (
-		relayFallback = 1 << iota
+		fallback = 1 << iota
 		unmeasured
 		differentGrant
 		unhealthy
@@ -286,8 +298,8 @@ func (n *Node) bestAvailableLocked(paths *peerPaths, directOnly bool, packet *in
 		if !s.measuredRecently(now) {
 			rank |= unmeasured
 		}
-		if s.lease != nil && n.peerPathModeLocked(s.peer) == PreferDirect {
-			rank |= relayFallback
+		if s.preference(s.pathModeLocked()) == "" {
+			rank |= fallback
 		}
 		if best == nil || rank < bestRank || rank == bestRank && (s.failures < best.failures ||
 			s.failures == best.failures && s.smoothedCost() < best.smoothedCost()) {

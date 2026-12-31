@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -149,6 +148,26 @@ func (s *session) contactEndpoint() netip.AddrPort {
 	return s.remoteEndpoint()
 }
 
+func (s *session) usesStaticEntry() bool {
+	if !s.outgoing || s.lease != nil || len(s.path) != 0 {
+		return false
+	}
+	if s.webSocket != nil {
+		return true
+	}
+	ep := s.contactEndpoint()
+	return (s.q == nil || ep == s.endpoint) && s.n.staticEndpoints[Endpoint{s.kind, ep}]
+}
+
+// DNS changes preserve a WebSocket contact. A QUIC migration onto a
+// configured address does not establish a connection through that entry.
+func (s *session) matchesContact(addr netip.AddrPort, ws *netlisten.WebSocket, static bool) bool {
+	if ws != nil {
+		return ws == s.webSocket
+	}
+	return s.contactEndpoint() == addr && (!static || s.q == nil || s.endpoint == addr)
+}
+
 func (s *session) open(ctx context.Context) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -274,7 +293,7 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 			s.discloseToEndpoint = true
 		}
 	} else if dialAddress.IsValid() {
-		s.discloseToEndpoint = peer == (PeerID{}) && slices.Contains(n.o.Auth.TrustedEndpoints, Endpoint{"tcp", dialAddress})
+		s.discloseToEndpoint = peer == (PeerID{}) && n.staticEndpoints[Endpoint{"tcp", dialAddress}]
 		if dialAddress != s.endpoint {
 			s.forwardedContact = dialAddress
 		}
@@ -385,10 +404,10 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 	if firstPath {
 		paths = &peerPaths{lastAlternateProbe: s.registeredAt}
 	}
-	reuse, replaced := paths.matchSessionLocked(s)
-	if reuse != nil {
+	reuse, replaced, err := paths.matchSessionLocked(s)
+	if err != nil || reuse != nil {
 		n.mu.Unlock()
-		return reuse, nil
+		return reuse, err
 	}
 	if replaced == nil && n.sessionCount >= n.o.MaxSessions {
 		replaced = n.idleSessionLocked(s.registeredAt)
@@ -599,6 +618,7 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		if b, ok := read(maxPingFrame); ok {
 			n.mu.Lock()
 			pong := s.traffic.received
+			pong.Preferred = s.pathModeLocked() == PreferStatic && s.usesStaticEntry()
 			n.mu.Unlock()
 			pong.Nonce = b
 			_ = protocol.WriteFrame(c, 0, &pong)

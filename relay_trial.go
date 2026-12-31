@@ -48,7 +48,8 @@ func (l *circuitLease) reserveTrialLocked() bool {
 	active := paths.active
 	if outgoing {
 		now := time.Now()
-		if !paths.hasRecentIPTraffic(now) || active.lease == nil && n.peerPathModeLocked(target) != Auto {
+		mode := active.pathModeLocked()
+		if !paths.hasRecentIPTraffic(now) || active.lease == nil && (active.preference(mode) != "" || !mode.allowsRelay()) {
 			return false
 		}
 		if active.lease != nil {
@@ -154,7 +155,7 @@ func (n *Node) alternateRelayLocked(target PeerID, now time.Time) relayPlan {
 		if !automatic || active.outgoing && !capacity && !poor {
 			return fallback
 		}
-	} else if mode != Auto || relays != 0 || !capacity && !poor && comparePeer(n.id, target) >= 0 {
+	} else if active.preference(mode) != "" || relays != 0 || !capacity && !poor && comparePeer(n.id, target) >= 0 {
 		return fallback
 	}
 

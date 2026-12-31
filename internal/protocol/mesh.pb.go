@@ -148,6 +148,8 @@ type Pong struct {
 	BytesReceived   uint64 `protobuf:"varint,3,opt,name=bytes_received,json=bytesReceived,proto3" json:"bytesReceived,omitempty"`
 	Dropped         uint64 `protobuf:"varint,4,opt,name=dropped,proto3" json:"dropped,omitempty"`
 	ReorderTimeouts uint64 `protobuf:"varint,5,opt,name=reorder_timeouts,json=reorderTimeouts,proto3" json:"reorderTimeouts,omitempty"`
+	// The dialer requests return traffic on this session. Omission clears the request.
+	Preferred bool `protobuf:"varint,6,opt,name=preferred,proto3" json:"preferred,omitempty"`
 }
 
 func (x *Pong) Reset() {
@@ -189,6 +191,13 @@ func (x *Pong) GetReorderTimeouts() uint64 {
 		return x.ReorderTimeouts
 	}
 	return 0
+}
+
+func (x *Pong) GetPreferred() bool {
+	if x != nil {
+		return x.Preferred
+	}
+	return false
 }
 
 type SessionGrant struct {
@@ -624,6 +633,11 @@ func (m *Pong) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	_ = l
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
+	}
+	if m.Preferred {
+		i = protobuf_go_lite.EncodeBool(dAtA, i, m.Preferred)
+		i--
+		dAtA[i] = 0x30
 	}
 	if m.ReorderTimeouts != 0 {
 		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.ReorderTimeouts))
@@ -1195,6 +1209,7 @@ func (m *Pong) SizeVT() (n int) {
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.BytesReceived)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.Dropped)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.ReorderTimeouts)
+	n += protobuf_go_lite.SizeBoolNonZero(1, m.Preferred)
 	n += len(m.unknownFields)
 	return n
 }
@@ -1407,6 +1422,16 @@ func (m *Pong) UnmarshalVT(dAtA []byte) error {
 			if err != nil {
 				return err
 			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Preferred", wireType)
+			}
+			var v bool
+			v, iNdEx, err = protobuf_go_lite.DecodeVarintBool(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+			m.Preferred = bool(v)
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
@@ -2285,6 +2310,16 @@ func (m *Pong) UnmarshalVTUnsafe(dAtA []byte) error {
 			if err != nil {
 				return err
 			}
+		case 6:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Preferred", wireType)
+			}
+			var v bool
+			v, iNdEx, err = protobuf_go_lite.DecodeVarintBool(dAtA, iNdEx)
+			if err != nil {
+				return err
+			}
+			m.Preferred = bool(v)
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])

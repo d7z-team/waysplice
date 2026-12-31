@@ -92,7 +92,7 @@ func (c *client) destinationView(d *localapi.Destination) fyne.CanvasObject {
 		case row.Candidate:
 			use = "lookup.candidate"
 		}
-		line := c.pathTitle(p, false) + "  ·  " + c.T(use)
+		line := c.pathTitle(p, false) + "  ·  " + c.T(use) + c.pathTraffic(p)
 		if route, hops := c.pathRoute(p, d.IP, nil); route != "" {
 			line += "\n" + route
 			ids = append(ids, relayIDs(p, hops)...)

@@ -2,15 +2,17 @@
 
 ## TLS 与成员身份
 
-节点用普通根 CA 验证 TLS 1.3 对端身份，双方只发送叶证书和必要的中间 CA。[ALPN](../serve-config.md#外层传输与探活) 用于分流，WSS 的网站证书只认证代理。
+TLS 1.3 双向验证节点身份，证书链只发送叶证书和必要的中间 CA。[ALPN](../serve-config.md#外层传输与探活) 用于分流，WSS 的网站证书只认证代理。
 
-[握手](../../handshake.go)通过 [TLS exporter 标签](../../internal/protocol/mesh.go)和集群 CA 指纹确认集群。身份与授权须同钥。发起端满足[披露条件](../integration.md#跨机器连接)后先发授权，响应端验证后回送。
+[握手](../../handshake.go)通过 TLS exporter 和集群 CA 指纹确认集群。身份与授权须同钥。发起端满足[披露条件](../integration.md#跨机器连接)后先发授权，响应端验证后回送。
 
 ## 传输与帧格式
 
-QUIC v1 要求双方支持 DATAGRAM。TCP、[WebSocket 二进制流](../../websocket.go)和中继电路通过 TLS 和 yamux 承载相同的 Mesh 消息。[中继](../../circuit.go)逐跳校验，电路两端独立认证。
+QUIC v1 要求双方支持 DATAGRAM。TCP、WebSocket 二进制流和中继电路使用 TLS 和 yamux。中继逐跳校验，电路两端独立认证。
 
-[消息定义](../../internal/protocol/mesh.proto) · [帧边界](../../internal/protocol/frame.go) · [代码生成](testing.md#协议代码生成)。扩展消息时保留字段语义，废弃编号用 `reserved` 占位。
+扩展[消息](../../internal/protocol/mesh.proto)时保留字段语义和[帧边界](../../internal/protocol/frame.go)，废弃编号用 `reserved` 占位。[重新生成协议代码](testing.md#协议代码生成)
+
+`Pong.preferred` 仅影响该直连会话的回程选路。接收端在 [`auto`](../serve-config.md#路径策略) 下采纳，偏好不转发。
 
 ## 签名介绍与查询
 

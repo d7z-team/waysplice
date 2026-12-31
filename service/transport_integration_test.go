@@ -242,7 +242,11 @@ func TestChaosWebSocketResolutionAndRecovery(t *testing.T) {
 		}
 	}))
 	defer stalled.Close()
-	p := profileWithCredentials(t, options[0].Auth, "transport: {listen: {}}\ndial_timeout: 1500ms\nstatic_peers: ['ws://entry.test/mesh']\nupstream_peer: "+b.ID.String())
+	p := profileWithCredentials(t, options[0].Auth, `transport: {listen: {}}
+dial_timeout: 1500ms
+static_peers: ['ws://entry.test/mesh']
+path_policy: {peers: {10.13.0.2: static-only}}
+upstream_peer: `+b.ID.String())
 	leaf, err := Start(ctx, "", Options{
 		Profile: func() *Profile { return p },
 		LookupIP: func(_ context.Context, _ *net.Dialer, _ string) ([]netip.Addr, error) {
@@ -273,6 +277,12 @@ func TestChaosWebSocketResolutionAndRecovery(t *testing.T) {
 	next := second.config.listeners[0].Address
 	current.Store(&destination{netip.MustParseAddr("192.0.2.2"), next})
 	require.Eventually(t, func() bool { return online(second) }, 8*time.Second, 10*time.Millisecond)
+	view, err := leaf.Lookup(ctx, b.IPv6)
+	require.NoError(t, err)
+	require.Equal(t, "static-only", view.PathPolicy.Effective)
+	require.Len(t, view.Paths, 1)
+	require.True(t, view.Paths[0].Outgoing)
+	require.Equal(t, "static", view.Paths[0].Preference)
 	require.GreaterOrEqual(t, lookups.Load(), int32(2))
 	require.GreaterOrEqual(t, ipv6.Load(), int32(2))
 }

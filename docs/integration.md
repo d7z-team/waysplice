@@ -213,10 +213,13 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 [`Options.PathPolicy`](../path_policy.go) 控制到目标成员的[连接方式](serve-config.md#路径策略)，默认由 `Auto` [选择主线](serve.md#主线选择)。对目标设置 `RelayOnly` 时，仍须允许直连相邻的中继节点。
 
+在 `PathPolicy.Peers` 设置 `PreferStatic` 可优先使用本机主动建立的静态直连，对端保持 `Auto` 即可双向复用。`StaticOnly` 限定本机只走静态入口。TCP 按原拨号目标匹配 `Auth.TrustedEndpoints`，QUIC 还须保持该远端地址，WS/WSS 按 `Auth.TrustedWebSockets` 中的 URL 匹配。
+
 [固定上游](serve.md#固定上游)时，用 `Options.UpstreamPeer` 指定身份，用 `Auth.TrustedEndpoints` 或 `Auth.TrustedWebSockets` 指定入口。出站仅连接这些入口。入站 UDP 匹配配置的地址和端口，入站 TCP 匹配配置的 TCP 入口 IP。双向均校验上游身份。[网关发现示例](../examples/discovery/main.go)
 
 中继节点须在自己的拓扑中设置 `Member.Transit`。`Topology.Automatic` 启用时通过已认证的直连邻居寻找中继。显式拓扑需在路径各方的视图中声明中继的 `Transit` 和逐跳双向 `Links`。仅在需要限定直连邻居时设置 `Restricted`。[隐藏中继端点的示例](../examples/relay/main.go)
 
+- 编辑策略时，用 `defaults, peers := waysplice.PathPolicyModes()` 分别获取默认策略和成员例外可选值。
 - `ApplyPathPolicy` 在线替换地址策略。发现前即可用 `SetPeerPathPolicy(peerID, mode)` 按公钥附加限制。`Blocked` 同时阻止建链和接收该成员的签名介绍，`Auto` 仅清除公钥限制。
 - 离线预览用 `policy.ModeFor(ipv4, ipv6).WithUpstream(peer, upstream)` 合并双栈规则与上游限制，`Blocked` 表示冲突。
 - 运行时用 `node.PeerPathPolicy(peer)` 对比配置策略和叠加上游、拓扑限制后的生效策略。`PeerPathPolicyByIP` 返回零 ID 时只能确定配置策略。
@@ -227,7 +230,9 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 `Options.MaintenanceInterval` 控制邻居重连、过期清理和活跃路径的自动探活间隔。单独[固定探活间隔](../examples/relay/main.go)用 `Probe.Interval`。
 
-建链返回 `ErrQueueFull` 时，对照 `len(node.Paths())` 和 `MaxSessions` 检查[会话容量](serve-config.md#连接与带宽上限)。入站握手受 `MaxInboundHandshakes` 限制，超限次数见 `ControlStatus().RejectedInboundHandshakes`。
+建链返回 `ErrQueueFull` 时，先对照 `len(node.Paths())` 和 [`Options.MaxSessions`](serve-config.md#连接与带宽上限)，再检查单个成员的直连数。同一成员在相同协议、建链方向和地址族下最多保留两条直连，满额且无可替换路径时会拒绝新连接。
+
+入站握手受 `MaxInboundHandshakes` 限制，超限次数见 `ControlStatus().RejectedInboundHandshakes`。
 
 ### 中继额度、权重与排空
 
@@ -288,5 +293,5 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 1. 先查 [`ControlStatus()`](../status.go)。`Started` 表示收发已启动，`Ready` 表示本机授权有效，启动前也可能为真。实际授权期限看 `AuthorizedUntil`。
 2. 建链失败时，入站检查 `ListenerErrors` 和 `RejectedInboundHandshakes`，出站结合拨号错误、`LastError` 和 `DialFailures` 排查。
 3. 用 `InspectDestination(ip)` 在同一份本机快照中核对地址归属、网关和[各成员已有路径的授权](serve.md#核对路由与路径)。默认网关另查 `DefaultRoutes()`。
-4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 比较各路径的 `QualityCost`，在首选路径查看[分流状态](serve.md#排查卡顿与空闲断线)。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
+4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 比较各路径的 [`Preference`、`QualityCost` 和收发速率](serve.md#核对路由与路径)。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
 5. 对比两次 `PortStats()` 定位排队与丢包。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。

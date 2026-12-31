@@ -71,7 +71,7 @@ func (s *session) recordIPTrafficLocked(now time.Time) {
 	resume := n.probes.automatic && now.Sub(s.lastIPTraffic) >= pathIdleAfter && n.peers[s.peer].idle(now)
 	if s.lease != nil && !s.outgoing && s.lastIPTraffic.IsZero() && !n.o.Transport.HideEndpoints && len(n.transports) != 0 {
 		paths := n.peers[s.peer]
-		if paths.active == s && !paths.lastAlternateProbe.After(s.registeredAt) && n.peerPathModeLocked(s.peer).allowsDirect() {
+		if paths.active == s && !paths.lastAlternateProbe.After(s.registeredAt) && s.pathModeLocked().allowsDynamicDirect() {
 			n.scheduleAlternateLocked(s, now, reverseUDP)
 		}
 	}
@@ -338,7 +338,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		_, conflict := n.conflicts[s.peer]
 		if !conflict && paths != nil && paths.active == s && s.healthy() && s.rtt > 0 && s.rtt+s.jitter <= timeout/8 {
 			recheck = slices.ContainsFunc(paths.sessions, func(b *session) bool {
-				return b.eligibleBackupLocked(s, now)
+				return !b.ipDegraded() && b.comparableBackupLocked(s, now)
 			})
 		}
 		n.mu.Unlock()
@@ -369,6 +369,9 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 	}
 	paths := n.peers[s.peer]
 	if success && rtt > 0 {
+		if s.traffic.remote.Preferred != pong.Preferred && !s.outgoing && s.lease == nil && s.pathModeLocked() == Auto {
+			paths.resetPreferenceHistory()
+		}
 		s.recordDeliveryLocked(paths, now, pong)
 	}
 	n.reviewPathQualityLocked(paths, s, now)
@@ -405,7 +408,7 @@ func (n *Node) startRecoveryLocked(paths *peerPaths, now time.Time) {
 		return
 	}
 	peer := failed.peer
-	mode := n.peerPathModeLocked(peer)
+	mode := failed.pathModeLocked()
 	// The accepting endpoint can open the same route in reverse without
 	// colliding with the original circuit. It gets the first attempt.
 	direct := mode.allowsDirect()

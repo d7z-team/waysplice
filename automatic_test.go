@@ -28,6 +28,7 @@ func TestPrimaryPathPolicy(t *testing.T) {
 	}
 	aMember, hub, bMember := f.cfg.Members[0], f.cfg.Members[1], f.cfg.Members[2]
 	f.opts[0].PathPolicy = PathPolicy{Default: DirectOnly, Peers: map[netip.Addr]PathMode{bMember.IPv4: RelayOnly, bMember.IPv6: PreferDirect}}
+	f.opts[0].Probe.Interval = 50 * time.Millisecond
 	f.opts[0].Auth.TrustedEndpoints = []Endpoint{hub.Endpoints[0], bMember.Endpoints[0]}
 	f.opts[2].Auth.TrustedEndpoints = []Endpoint{hub.Endpoints[0], aMember.Endpoints[0]}
 	f.opts[2].Transport.HideEndpoints = true
@@ -62,13 +63,37 @@ func TestPrimaryPathPolicy(t *testing.T) {
 	require.Equal(t, RelayOnly, configured)
 	require.Equal(t, RelayOnly, effective)
 
-	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Peers: map[netip.Addr]PathMode{
-		bMember.IPv4: RelayOnly,
-		bMember.IPv6: DirectOnly,
-	}}))
-	_, found = a.PreferredPath(b.ID())
-	require.False(t, found)
-	require.ErrorIs(t, a.ConnectPeer(ctx, bMember.IPv6), ErrPathPolicy)
+	setModes := func(v4, v6 PathMode) {
+		t.Helper()
+		require.NoError(t, a.ApplyPathPolicy(PathPolicy{Peers: map[netip.Addr]PathMode{
+			bMember.IPv4: v4, bMember.IPv6: v6,
+		}}))
+	}
+	setModes(PreferStatic, PreferDirect)
+	current, ok := a.PreferredPath(b.id)
+	require.True(t, ok)
+	require.Equal(t, path.Circuit, current.Circuit)
+	_, err = a.ConnectEndpoint(ctx, bMember.Endpoints[0])
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		p, ok := a.PreferredPath(b.id)
+		return ok && p.Preference == "static"
+	}, 2*time.Second, time.Millisecond)
+
+	setModes(StaticOnly, DirectOnly)
+	configured, effective = a.PeerPathPolicy(b.ID())
+	require.Equal(t, StaticOnly, configured)
+	require.Equal(t, StaticOnly, effective)
+	require.NotNil(t, a.preferredSession(b.ID(), true))
+	require.Zero(t, a.ControlStatus().Circuits)
+	require.ErrorIs(t, a.startCircuit(ctx, path.Circuit, false), ErrPathPolicy)
+
+	for _, direct := range []PathMode{StaticOnly, DirectOnly} {
+		setModes(RelayOnly, direct)
+		_, found = a.PreferredPath(b.ID())
+		require.False(t, found)
+		require.ErrorIs(t, a.ConnectPeer(ctx, bMember.IPv6), ErrPathPolicy)
+	}
 
 	require.NoError(t, a.ApplyPathPolicy(PathPolicy{Default: DirectOnly}))
 	require.ErrorIs(t, a.ConnectPeer(ctx, bMember.IPv6), ErrPeerUnavailable)

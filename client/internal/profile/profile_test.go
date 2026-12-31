@@ -494,7 +494,11 @@ routes: {accept: [{prefix: 192.0.2.0/24}]}
 	rec.DNS = DNS{Servers: []string{"10.13.0.9"}, Search: []string{"dev.example"}}
 	rec.Profile.Entrypoints = &[]string{}
 	rec.Profile.Imports = &waysplice.ImportedRoutes{}
-	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly, Peers: map[netip.Addr]waysplice.PathMode{netip.MustParseAddr("fd13::3"): waysplice.Auto}}
+	rec.Profile.PathPolicy = &waysplice.PathPolicy{Default: waysplice.DirectOnly, Peers: map[netip.Addr]waysplice.PathMode{
+		netip.MustParseAddr("fd13::3"):   waysplice.Auto,
+		netip.MustParseAddr("fd13::4"):   waysplice.PreferStatic,
+		netip.MustParseAddr("10.13.0.5"): waysplice.StaticOnly,
+	}}
 	rec.Profile.Forwards = []service.ForwardRule{{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0", Target: "[fd13::3]:80"}}
 	rec.Profile.Firewall = &firewall.Config{
 		Inbound:  []firewall.Rule{{Proto: "tcp", Port: "80", Groups: []string{"007", "Dev"}, LocalCIDR: "any"}},
@@ -617,7 +621,10 @@ func TestEncryptedNetwork(t *testing.T) {
 	rec.Profile.Forwards = nil
 	rec.Name = "Renamed"
 	rec.DNS = DNS{Servers: []string{"10.13.0.3"}}
-	rec.Profile.PathPolicy = &waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{netip.MustParseAddr("10.13.0.1"): waysplice.RelayOnly}}
+	rec.Profile.PathPolicy = &waysplice.PathPolicy{Peers: map[netip.Addr]waysplice.PathMode{
+		netip.MustParseAddr("10.13.0.1"): waysplice.RelayOnly,
+		netip.MustParseAddr("fd13::4"):   waysplice.PreferStatic,
+	}}
 	require.NoError(t, rec.Inspect(ctx))
 	require.NoError(t, store.Save(&rec))
 	after, err := os.Stat(keyPath)

@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。[端到端测试](../../e2e)可加 `-extended`（扩展场景）或 `-portshare`（共享端口）。重放 `make chaos` 时将 `7` 换成日志中的种子。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 `make chaos` 的[端到端故障](../../e2e)时，将 `7` 换成日志中的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
@@ -30,24 +30,24 @@ GOWORK="$work/go.work" make race
 
 ## CLI 构建与打包
 
-`make build` 生成 `build/waysplice`，`make package` 生成 `build/packages/` 下的 Linux 包和校验和。用 `make cli-assets` 生成补全和手册。[离线源码包](../../.github/workflows/packages.yml)用 `go build -mod=vendor ./cmd/waysplice` 构建。
+`make build` 生成 `build/waysplice`，`make cli-assets` 生成补全和手册，`make package` 将 Linux 包和校验和写入 `build/packages/`。[离线源码包](../../.github/workflows/packages.yml)用 `go build -mod=vendor ./cmd/waysplice` 构建。
 
 ## 网络客户端
 
-[构建产物](../../Makefile)位于 `build/client/`（桌面）或 `client/android/build/outputs/apk/debug/`（Android）。[安装与权限](../client.md#安装与权限)
+桌面包位于 `build/client/`，Android 调试包位于 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
 
-| 目标 | 构建环境 |
+| 目标 | 主要依赖 |
 | --- | --- |
-| `make client-linux` | C 编译器、`pkg-config` 和 [CI 中的图形开发库](../../.github/workflows/test.yml)。 |
-| [`make client-macos`](../../client/macos.sh) | Go ≥ 1.27.5、`zip`。macOS 需 Xcode 命令行工具，Linux 交叉构建另备 Python 3、`rsvg-convert`、Zig 和 `zig-macos-cross-toolchain`。 |
-| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器、`zip`、`unzip`、`curl` 和 `sha256sum`。 |
-| [`make client-android`](../../client/android/build.sh) | Linux x86_64、与[构建插件](../../client/android/build.gradle.kts)匹配的 JDK 和 Gradle。设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME`。 |
+| [`make client-linux`](../../Makefile) | C 编译器、`pkg-config` 和 [CI 所用图形库](../../.github/workflows/test.yml) |
+| [`make client-macos`](../../client/macos.sh) | 打包工具需 Go ≥ 1.27.5。macOS 使用 Xcode 命令行工具，Linux 交叉构建使用 Zig 和 `zig-macos-cross-toolchain` |
+| [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器 |
+| [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 和 Gradle，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` |
 
 Android Lint 用 `bash client/android/build.sh lintDebug lintRelease`。修改 [SVG](../../logos/waysplice.svg) 后执行 `make logos`（依赖 `rsvg-convert`）。
 
 ## Linux 原生 TUN
 
-需 sudo、`/dev/net/tun`、iproute2、util-linux 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)另需 `CAP_NET_RAW`、ping、OpenSSL、Python 3 和支持 UDP、ICMP、TCP 的 traceroute。[客户端脚本](../../client/test-linux.sh)按环境启用 DNS 测试。
+需 sudo、`/dev/net/tun` 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)还需 `CAP_NET_RAW` 和支持 UDP、ICMP、TCP 的 traceroute。[客户端测试](../../client/test-linux.sh)按环境启用 DNS 检查。
 
 ```sh
 make build

@@ -543,13 +543,16 @@ func TestGatewayLookup(t *testing.T) {
 	addrs := d.Observations[0].Addresses
 	d.Paths = []waysplice.DestinationPath{
 		{PathStatus: waysplice.PathStatus{Active: true, Transport: "udp", Addresses: addrs, Endpoint: netip.MustParseAddrPort("192.0.2.2:4242")}},
-		{PathStatus: waysplice.PathStatus{Transport: "tcp", Addresses: addrs, Endpoint: netip.MustParseAddrPort("[2001:db8::2]:4242")}, Eligible: true, Selected: true},
+		{PathStatus: waysplice.PathStatus{Transport: "tcp", Addresses: addrs, Endpoint: netip.MustParseAddrPort("[2001:db8::2]:4242"), Preference: "peer", ReceiveBytesPerSecond: 4096}, Eligible: true, Selected: true},
 	}
 	d.Path = &d.Paths[0].PathStatus
 	text := result()
 	require.Contains(t, text, c.T("paths.endpoint", d.Path.Endpoint.String()))
 	require.Contains(t, text, "UDP IPv4")
 	require.Contains(t, text, "TCP IPv6")
+	require.Contains(t, text, c.T("paths.incoming"))
+	require.Contains(t, text, c.translateLabel("peer preference"))
+	require.Contains(t, text, formatBytes(4096))
 	require.Contains(t, text, c.T("lookup.ineligible"))
 	require.Equal(t, 1, strings.Count(text, c.T("lookup.target")))
 	d.Paths[1].Candidate, d.Paths[1].Selected = true, false
