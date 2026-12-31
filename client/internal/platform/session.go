@@ -97,33 +97,52 @@ func Run(ctx context.Context, rec profile.Record, commands <-chan Command, publi
 	return s.run(ctx)
 }
 
-// poll serializes user actions and status updates. Only transport errors end
-// the session immediately; a failed credential replacement keeps the old identity.
+// poll serializes exchanges with the host. A pending topology query leaves
+// status polls and live changes free to use the same channel.
 func (s session) poll(ctx context.Context, exchange func(Request) (Result, error)) error {
 	state := Update{State: Connecting}
 	s.publish(state)
 	cmd := Command{Request: s.initial}
+	var pending Command
+	var check <-chan time.Time
+	defer func() {
+		if pending.Reply != nil {
+			pending.Reply(Result{}, i18n.Problem{Code: "error.ended"})
+		}
+	}()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
-		result, err := exchange(cmd.Request)
+		var result Result
+		var err error
+		if check != nil && cmd.Topology == QueryTopology {
+			result.Error = &i18n.Problem{Code: "error.busy"}
+		} else {
+			result, err = exchange(cmd.Request)
+		}
 		fatal := err != nil
 		if err == nil && result.Error != nil {
 			err = *result.Error
 		}
-		if cmd.Reply != nil {
+		if err == nil && result.TopologyPending {
+			pending = cmd
+			pending.Topology = pollTopology
+			check = time.After(125 * time.Millisecond)
+		} else if cmd.Reply != nil {
 			cmd.Reply(result, err)
 		}
-		if fatal || err != nil && cmd.Reply == nil {
+		if fatal || err != nil && cmd.Reply == nil && cmd.Topology == "" {
 			return err
 		}
-		if err == nil {
+		if err == nil && cmd.Topology == "" {
 			state = state.next(result)
 			s.publish(state)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-check:
+			cmd, pending, check = pending, Command{}, nil
 		case next, ok := <-s.commands:
 			if !ok {
 				return nil

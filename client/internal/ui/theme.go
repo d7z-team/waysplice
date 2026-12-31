@@ -255,6 +255,7 @@ func action(label string, res fyne.Resource, fn func()) *widget.Button {
 // Allow a vertical scroll view to shrink below the width of two adjacent controls.
 type actionLayout struct {
 	equal, stacked bool
+	minColumnWidth float32
 }
 
 func (l *actionLayout) MinSize(objects []fyne.CanvasObject) fyne.Size {
@@ -270,7 +271,7 @@ func (l *actionLayout) Layout(objects []fyne.CanvasObject, size fyne.Size) {
 	a, b := left.MinSize(), right.MinSize()
 	width := size.Width - dp(8)
 	if l.equal {
-		l.stacked = width < 2*max(a.Width, b.Width)
+		l.stacked = width < 2*max(a.Width, b.Width, l.minColumnWidth)
 	} else {
 		l.stacked = width < max(dp(168), a.Width)+b.Width
 	}

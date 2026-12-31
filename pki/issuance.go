@@ -197,6 +197,9 @@ func caTemplate(p CAProfile) (*x509.Certificate, error) {
 		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, SignatureAlgorithm: p.SignatureAlgorithm,
 	}
 	if p.Scope != nil {
+		if p.Scope.TopologyRead {
+			return nil, errors.New("topology read requires a member grant")
+		}
 		if len(p.Scope.AnycastIPs) > 0 {
 			return nil, errors.New("CA cannot hold service addresses")
 		}
@@ -400,6 +403,9 @@ func (ca Issuer) IssueGrant(csr *x509.CertificateRequest, e GrantProfile) (*x509
 		return nil, err
 	}
 	t.ExtraExtensions = []pkix.Extension{ext}
+	if e.TopologyRead {
+		t.ExtraExtensions = append(t.ExtraExtensions, pkix.Extension{Id: topologyReadOID, Value: asn1.NullBytes})
+	}
 	t.IPAddresses = []net.IP{e.IPv4.AsSlice(), e.IPv6.AsSlice()}
 	leaf, err := ca.signCertificate(t, parent, csr.PublicKey)
 	if err != nil {

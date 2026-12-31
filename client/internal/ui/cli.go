@@ -143,6 +143,9 @@ func (s *signing) memberCLI(req issuanceDraft) {
 		m := req.Member
 		command := issueCommand(s.CAs[req.GrantID], "grant", csr, req.Approved, req.Issued, req.Expires)
 		command += " --name " + cliArg(req.Name) + " --ipv4 " + m.IPv4.String() + " --ipv6 " + m.IPv6.String() + cliScopeFlags(m.Scope, "groups")
+		if m.TopologyRead {
+			command += " --topology-read"
+		}
 		if len(m.AnycastIPs) > 0 {
 			command += " --anycast-ips " + cliArg(strings.Join(addressStrings(m.AnycastIPs), ","))
 		}

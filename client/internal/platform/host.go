@@ -16,8 +16,14 @@ import (
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
+const (
+	QueryTopology = "query"
+	pollTopology  = "poll"
+)
+
 // Live updates carry one public policy or certificate pair, never a full profile.
 type Request struct {
+	Topology    string           `json:",omitempty"`
 	Profile     *service.Profile `json:",omitempty"`
 	DNS         *profile.DNS     `json:",omitempty"`
 	Node, Grant []byte           `json:",omitempty"`
@@ -41,25 +47,29 @@ func LiveUpdate(change profile.Change, r profile.Record) (Request, bool) {
 }
 
 type Result struct {
-	Snapshot    localapi.Snapshot
-	Destination *localapi.Destination
-	Paths       []waysplice.PathStatus
-	Error       *i18n.Problem
-	Recovering  bool
+	Topology        *waysplice.TopologySnapshot `json:",omitempty"`
+	TopologyPending bool                        `json:",omitempty"`
+	Snapshot        localapi.Snapshot
+	Destination     *localapi.Destination
+	Paths           []waysplice.PathStatus
+	Error           *i18n.Problem
+	Recovering      bool
 }
 
 // The host chooses the execution boundary before reading any client input.
 type host struct {
-	mode    string
-	options service.Options
-	changes <-chan struct{}
-	active  *service.Profile
-	svc     *service.Service
-	retry   <-chan time.Time
-	dns     profile.DNS
+	topology <-chan Result
+	mode     string
+	options  service.Options
+	changes  <-chan struct{}
+	active   *service.Profile
+	svc      *service.Service
+	retry    <-chan time.Time
+	dns      profile.DNS
 }
 
 func (h *host) stop() error {
+	h.topology = nil
 	if h.svc == nil {
 		return nil
 	}
@@ -133,6 +143,7 @@ func (h *host) apply(ctx context.Context, req Request) error {
 		return report, err
 	}
 	h.active = &next
+	h.topology = nil
 	report, err := reload()
 	if err == nil {
 		return nil
@@ -177,6 +188,7 @@ func (h *host) serve(ctx context.Context, requests <-chan Request, reply func(Re
 		case <-done:
 			failure = h.svc.Wait()
 			h.svc = nil
+			h.topology = nil
 			if errors.Is(failure, service.ErrInterfaceUnavailable) && !errors.Is(failure, service.ErrDeviceCleanup) {
 				failure = h.retryUplink()
 			}
@@ -210,6 +222,11 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 	var err error
 	mutating := req.Firewall != nil || req.Paths != nil || req.Node != nil || req.Grant != nil
 	switch {
+	case req.Topology != "":
+		if req.IP.IsValid() || req.Profile != nil || req.DNS != nil || mutating {
+			return Result{}, i18n.Problem{Code: "error.modeMismatch"}
+		}
+		return h.queryTopology(ctx, req.Topology)
 	case h.active == nil:
 		if req.Profile == nil || req.Profile.Mode != h.mode || req.IP.IsValid() || mutating ||
 			h.mode == service.ModeVPN && len(req.Profile.Forwards) > 0 ||
@@ -245,4 +262,52 @@ func (h *host) handleRequest(ctx context.Context, req Request) (Result, error) {
 		err = errors.Join(err, h.stop())
 	}
 	return out, err
+}
+
+// The session polls the result separately so collecting a slow branch cannot
+// delay an uplink change, policy update or normal status poll.
+func (h *host) queryTopology(ctx context.Context, action string) (Result, error) {
+	svc := h.svc
+	if svc == nil {
+		return Result{}, i18n.Problem{Code: "error.ended"}
+	}
+	switch action {
+	case QueryTopology:
+		if h.topology != nil {
+			return Result{}, i18n.Problem{Code: "error.busy"}
+		}
+		done := make(chan Result, 1)
+		h.topology = done
+		go func() {
+			view, err := svc.QueryTopology(ctx)
+			if err != nil {
+				problem := i18n.Describe(err)
+				done <- Result{Error: &problem}
+				return
+			}
+			done <- Result{Topology: &view}
+		}()
+	case pollTopology:
+		if h.topology == nil {
+			return Result{}, i18n.Problem{Code: "error.ended"}
+		}
+	default:
+		return Result{}, i18n.Problem{Code: "error.modeMismatch"}
+	}
+	select {
+	case r := <-h.topology:
+		h.topology = nil
+		if r.Topology != nil {
+			status, err := svc.Status(ctx)
+			if err != nil {
+				return Result{}, err
+			}
+			if !status.Node.Ready || !status.Node.TopologyRead || status.Node.Peer != r.Topology.Observer {
+				return Result{}, waysplice.ErrTopologyDenied
+			}
+		}
+		return r, nil
+	default:
+		return Result{TopologyPending: true}, nil
+	}
 }

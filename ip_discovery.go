@@ -124,7 +124,7 @@ func (n *Node) resolveIP(ctx context.Context, ip netip.Addr, refresh bool) ([]IP
 }
 
 func (n *Node) ipMatches(ip netip.Addr, peers lookupVersions) []IPMatch {
-	answers := n.cachedAnswers(query{IP: ip}, peers)
+	answers := n.cachedAnswers(lookupQuery{IP: ip}, peers)
 	out := make([]IPMatch, len(answers))
 	for i, answer := range answers {
 		out[i] = answer.match
@@ -151,7 +151,7 @@ func (n *Node) awaitResolution(ctx context.Context, ip netip.Addr, until time.Ti
 		call = &ipResolution{done: make(chan struct{}), cancel: cancel, deadline: until}
 		n.resolutions[ip] = call
 		n.wg.Go(func() {
-			call.answered, _ = n.runLookup(search, query{IP: ip}, nil, nil)
+			call.answered, _ = n.runLookup(search, lookupQuery{IP: ip}, nil, nil)
 			n.mu.Lock()
 			call.err = search.Err()
 			// Socket deadlines can wake the last branch before the context timer runs.

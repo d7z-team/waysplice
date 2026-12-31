@@ -459,7 +459,7 @@ func (n *Node) probeAlternatePaths(ctx context.Context, peer PeerID) {
 	plan := n.alternateRelayLocked(peer, time.Now())
 	n.mu.Unlock()
 	if plan.via != (PeerID{}) {
-		reply, _ := n.lookupTarget(ctx, query{Target: &peer, Route: true, via: plan.via})
+		reply, _ := n.lookupTarget(ctx, lookupQuery{Target: &peer, Route: true, via: plan.via})
 		plan.path = reply.path
 	}
 	if plan.path != nil {

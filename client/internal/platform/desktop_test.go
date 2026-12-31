@@ -129,10 +129,21 @@ func TestChaosNetworkSwitchAndReload(t *testing.T) {
 	require.NotZero(t, status.Snapshot.Listeners[0].Address.Port())
 	require.NotEmpty(t, exchange(Request{Node: original.Node, Grant: []byte("incomplete")}).Error)
 	require.Equal(t, []string{"Dev"}, exchange(Request{}).Snapshot.Node.Groups)
+	host.TopologyRead = true
 	ops := issue("Ops")
 	status = exchange(Request{Node: ops.Node, Grant: ops.Grant})
 	require.Empty(t, status.Error)
 	require.Equal(t, []string{"Ops"}, status.Snapshot.Node.Groups)
+	require.True(t, status.Snapshot.Node.TopologyRead)
+	view := exchange(Request{Topology: QueryTopology})
+	for view.TopologyPending {
+		time.Sleep(10 * time.Millisecond)
+		view = exchange(Request{Topology: pollTopology})
+	}
+	require.Nil(t, view.Error)
+	require.NotNil(t, view.Topology)
+	require.Equal(t, host.ID, view.Topology.Observer)
+	require.Len(t, view.Topology.Reports, 1)
 	require.EqualValues(t, 1, opened.Load())
 	filter := &firewall.Config{Outbound: []firewall.Rule{{Proto: "udp", Port: "53", Peer: "any"}}}
 	status = exchange(Request{Firewall: filter})

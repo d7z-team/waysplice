@@ -62,6 +62,14 @@ func (s *Service) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
 	return s.node.Paths(), nil
 }
 
+// QueryTopology collects the running node's authorized cluster view.
+func (s *Service) QueryTopology(ctx context.Context) (waysplice.TopologySnapshot, error) {
+	if err := s.checkManagementContext(ctx); err != nil {
+		return waysplice.TopologySnapshot{}, err
+	}
+	return s.node.QueryTopology(ctx)
+}
+
 // SetRelayDraining controls admission of new transit circuits.
 func (s *Service) SetRelayDraining(ctx context.Context, enabled bool) (waysplice.RelayStatus, error) {
 	if err := s.checkManagementContext(ctx); err != nil {
@@ -189,6 +197,19 @@ func (s *Service) serveHTTP(l net.Listener) error {
 	mux.HandleFunc("GET /status", managementHandler(s.Status))
 	mux.HandleFunc("GET /paths", managementHandler(s.Paths))
 	mux.HandleFunc("GET /routes", managementHandler(s.Routes))
+	mux.HandleFunc("POST /topology", func(w http.ResponseWriter, r *http.Request) {
+		// Collection can use the entire 30s default write timeout.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		snapshot, err := s.QueryTopology(r.Context())
+		if errors.Is(err, waysplice.ErrTopologyDenied) {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		writeManagementJSON(w, snapshot, err)
+	})
 	mux.HandleFunc("GET /lookup", func(w http.ResponseWriter, r *http.Request) {
 		ip, _ := netip.ParseAddr(r.URL.Query().Get("ip"))
 		v, err := s.Lookup(r.Context(), ip)

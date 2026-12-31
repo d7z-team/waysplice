@@ -562,12 +562,12 @@ func TestOutboundEndpointPolicyWithRelay(t *testing.T) {
 
 	// In one canary round, skip the denied UDP endpoint and dial the newly allowed TCP endpoint.
 	b.mu.Lock()
-	before := len(b.queries)
+	before := len(b.recentLookups)
 	b.mu.Unlock()
 	allowTCP.Store(true)
 	a.probeAlternatePaths(t.Context(), b.ID())
 	b.mu.Lock()
-	after := len(b.queries)
+	after := len(b.recentLookups)
 	b.mu.Unlock()
 	require.Equal(t, before, after)
 	require.True(t, slices.ContainsFunc(a.Paths(), func(p PathStatus) bool { return p.Peer == b.ID() && p.Transport == "tcp" }))

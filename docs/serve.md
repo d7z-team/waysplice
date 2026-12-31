@@ -137,6 +137,14 @@ waysplice paths 10.13.0.3
 | 双向是否走同一入口 | `Outgoing` 表示本机发起建链。`Preference` 为 `static` 表示本机静态入口优先，`peer` 表示采纳对端偏好，`direct` 表示直连优先。对照两端的 `SendBytesPerSecond` 和 `ReceiveBytesPerSecond` 确认实际流量。 |
 | 外层走 IPv4 还是 IPv6 | 直连看 `Endpoint`，中继看 `FirstHop` 的实际端点。`Circuit` 列出本机、各中继和对端的成员 ID，后续各段须在相应中继上检查。 |
 
+### 网络拓扑
+
+在[获授权的节点](pki.md#拓扑查询权限)上用 `waysplice status --json` 确认 `node.Ready` 和 `node.TopologyRead` 均为真，再运行 [`waysplice topology`](cli.md#节点诊断)。查询沿已有直连收集报告，只有未排空的中继继续转发。
+
+- 对比两端的首选、分担和备用路径。直连显示传输和地址族，中继显示顺序和首跳。业务可达性需用实际请求验证。
+- `Evidence` 表示双方确认同一连接关系（`both`）、仅单方观测（`single`）或报告冲突（`conflict`）。双方确认时，往返选路仍可能不同。
+- `Partial` 表示结果不完整，包括超时、报告截断或冲突。`Missing` 列出本轮未应答的已知成员，不能据此判定离线。自动发现无法枚举所有成员。
+
 ### Unix HTTP API
 
 | 方法和路径 | 含义 |
@@ -145,6 +153,7 @@ waysplice paths 10.13.0.3
 | `GET /paths` | 全部已建路径，包括备用路径。含[每条路径的速率与排队情况](#排查卡顿与空闲断线)。 |
 | `GET /routes` | 成员网段、已启用的 VIP、本机通告、导入规则和默认出口计数。 |
 | `GET /lookup?ip=10.13.0.8` | [地址归属与候选网关](#核对路由与路径)，含路径策略、已建路径 `paths` 和本机观测 `observations`。 |
+| `POST /topology` | 收集[网络拓扑](#网络拓扑)，返回本轮报告和覆盖情况。缺少查询权限返回 403。 |
 | `POST /traceroute?ip=10.13.0.8` | [跟踪远端成员](#跟踪物理路径与集群中继)。首行 `path`，随后每跳一行 `hop`。流中出错时末行为 `error`。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
 | `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |

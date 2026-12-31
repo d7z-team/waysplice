@@ -264,6 +264,7 @@ func (n *Node) PortStats() PortStats {
 
 // ControlStatus describes local node readiness and cumulative transport activity.
 type ControlStatus struct {
+	TopologyRead bool     `json:",omitempty"`
 	Groups       []string `json:",omitempty"`
 	Firewall     firewall.Status
 	Peer         PeerID
@@ -312,6 +313,7 @@ func (n *Node) ControlStatus() ControlStatus {
 		filter.DroppedForward = n.port.deniedForward.Load()
 	}
 	return ControlStatus{
+		TopologyRead:              credentials.identity.TopologyRead,
 		Groups:                    slices.Clone(credentials.identity.Groups),
 		Firewall:                  filter,
 		Peer:                      n.id,

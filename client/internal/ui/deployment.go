@@ -119,7 +119,15 @@ func (c *client) appendChange(box *fyne.Container, key, before, after string) {
 	}
 }
 
+func (c *client) onOff(enabled bool) string {
+	if enabled {
+		return c.T("label.on")
+	}
+	return c.T("label.off")
+}
+
 func (c *client) appendGrantChanges(box *fyne.Container, old, next pki.Identity) {
+	c.appendChange(box, "topology.title", c.onOff(old.TopologyRead), c.onOff(next.TopologyRead))
 	c.appendChange(box, "identity.groups", strings.Join(old.Groups, " · "), strings.Join(next.Groups, " · "))
 	c.appendChange(box, "identity.allowedVIP", addressLines(old.AnycastIPs), addressLines(next.AnycastIPs))
 	c.appendChange(box, "identity.prefixes", addressLines(old.RoutedPrefixes), addressLines(next.RoutedPrefixes))

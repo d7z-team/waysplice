@@ -9,6 +9,7 @@ waysplice status [flags]
 waysplice paths [成员主地址] [flags]
 waysplice routes [flags]
 waysplice lookup IP [flags]
+waysplice topology [flags]
 waysplice traceroute 成员主地址 [flags]
 waysplice version
 waysplice completion <shell>
@@ -87,15 +88,16 @@ waysplice config export -c node.yml --include-key --out portable.yml
 
 ## 节点诊断
 
-在 Linux 和 macOS 上以服务用户执行。以下命令默认连接[本机管理套接字](serve.md#查询正在运行的节点)，自定义路径时传入 `--socket PATH`。只有 `traceroute` 会主动建链或探测。
+在 Linux 和 macOS 上以服务用户执行，默认连接[本机管理套接字](serve.md#查询正在运行的节点)，自定义路径时传入 `--socket PATH`。
 
 | 命令 | 用途 |
 | --- | --- |
 | `status` | 查看[本机状态](serve.md#读取状态)、固定上游和监听端点。`--verbose` 显示完整 PeerID、通告端点、证书、吊销、端口映射和计数。 |
 | `paths [成员主地址]` | 默认列出[参与发送调度或最近收到业务的路径](serve.md#核对路由与路径)，`--all` 包含空闲备线。指定 IPv4 或 IPv6 主地址可对比全部路径的成本，查看[换路、分流和排队情况](serve.md#排查卡顿与空闲断线)。 |
 | `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
-| `lookup IP` | 核对[候选网关、各成员的已建路径和目标授权](serve.md#核对路由与路径)，查看外层地址族、成本和生效策略。`--verbose` 显示[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
-| `traceroute 成员主地址` | 跟踪首选路径的[物理跃点](serve.md#跟踪物理路径与集群中继)，直连时到对端，经中继时到第一中继。 |
+| `lookup IP` | 从本机记录核对[候选网关、已建路径和目标授权](serve.md#核对路由与路径)，查看外层地址族、成本和生效策略。`--verbose` 显示[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
+| `topology` | 用[获授权的节点](pki.md#拓扑查询权限)沿现有连接收集[网络拓扑](serve.md#网络拓扑)。默认按成员列出路径。`waysplice topology --dot > mesh.dot` 导出 Graphviz 有向图，`--dot` 与 `--json` 互斥。 |
+| `traceroute 成员主地址` | 按需建链并主动探测首选路径的[物理跃点](serve.md#跟踪物理路径与集群中继)，直连时到对端，经中继时到第一中继。 |
 
 `--json` 输出所选范围的完整数据，`--verbose` 只影响文本。`traceroute --json` 每行输出一个路径或跃点事件，错误写入标准错误。[核对路由与路径](serve.md#核对路由与路径) · [本机 HTTP 接口](serve.md#unix-http-api)
 
@@ -176,7 +178,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 | 子命令 | 直属签发者 | 额外必填 | 角色选项 |
 | --- | --- | --- | --- |
 | `issue node` | 普通根或身份 CA | 无 | 无，主题固定 |
-| `issue grant` | 集群或站点 CA | `--ipv4 IP --ipv6 IP` | `--name`、`--routes CIDRS`、`--anycast-ips IPS`、`--groups Ops,Web` |
+| `issue grant` | 集群或站点 CA | `--ipv4 IP --ipv6 IP` | `--name`、`--routes CIDRS`、`--anycast-ips IPS`、`--groups Ops,Web`、[`--topology-read`](pki.md#拓扑查询权限)（仅集群 CA 直签） |
 | `issue ca` 身份 CA | 普通根或身份 CA | `--name TEXT` | 无 |
 | `issue ca` 集群 CA | 普通根 | `--name TEXT --cluster --network NAME --permit-ips V4,V6` | `--routes`、`--anycast-pools` |
 | `issue ca` 站点 CA | 集群或站点 CA | `--name TEXT --permit-ips V4,V6` | `--permit-groups Ops,Web`、`--routes`、`--anycast-pools` |
@@ -193,7 +195,7 @@ waysplice pki issue node --ca root.pem --ca-key root.key --in node.csr \
 
 `--in` 接受 PEM 或 DER 编码的证书、CSR、未加密 PKCS#8 私钥或 PKIX 公钥。每次只检查一份 CSR 或一把密钥，CSR 会自动核验签名。输入 PEM 证书链时，解析整条链并显示首张证书的字段和指纹。用 `verify` 核验信任链。
 
-结果可用 `--out` 保存。`--format text|json` 默认 text，`--fingerprint spki|certificate` 仅输出摘要。JSON 的 `groups` 和 `permitted_groups` 数组分别显示成员分组和站点 CA 委派范围，无组时省略。`crl_distribution_points` 和 `ocsp_servers` 给出证书声明的地址。
+结果可用 `--out` 保存。`--format text|json` 默认 text，`--fingerprint spki|certificate` 仅输出摘要。JSON 中 `groups` 和 `permitted_groups` 分别显示成员分组和站点 CA 委派范围，`topology_read` 为真表示获准查询网络拓扑。`crl_distribution_points` 和 `ocsp_servers` 给出证书声明的地址。
 
 ## pki verify
 

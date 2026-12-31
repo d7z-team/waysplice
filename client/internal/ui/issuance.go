@@ -186,6 +186,7 @@ func (s *signing) chooseRequest(a issuer.Authority, kind issuanceKind, template 
 }
 
 type memberGrantFields struct {
+	topologyRead  *widget.Check
 	v4, v6        *formEntry
 	routes, vips  *valueList
 	groups        func() []string
@@ -197,10 +198,21 @@ func (s *signing) addGrantFields(body *fyne.Container, req *issuer.Record) *memb
 	v4, v6 := newFormEntry(), newFormEntry()
 	routes := s.valueField("CIDR", addressStrings(req.Member.RoutedPrefixes), normalizePrefix)
 	vips := s.valueField("IPv4 / IPv6", addressStrings(req.Member.AnycastIPs), normalizeIP)
-	f := &memberGrantFields{v4: v4, v6: v6, routes: routes, vips: vips, controls: []fyne.CanvasObject{v4, v6, routes, vips}}
+	topologyRead := widget.NewCheck(s.T("topology.allow"), nil)
+	topologyRead.SetChecked(req.Member.TopologyRead)
+	f := &memberGrantFields{
+		v4: v4, v6: v6, routes: routes, vips: vips, topologyRead: topologyRead,
+		controls: []fyne.CanvasObject{v4, v6, routes, vips, topologyRead},
+	}
 	groupFields := container.NewVBox()
 	loadGrant := func(id string) {
 		a := s.CAs[id]
+		if a.Role == issuer.Cluster {
+			topologyRead.Show()
+		} else {
+			topologyRead.SetChecked(false)
+			topologyRead.Hide()
+		}
 		req.GrantID = id
 		pair := req.Member.Addresses
 		if req.Previous == "" {
@@ -243,6 +255,7 @@ func (s *signing) addGrantFields(body *fyne.Container, req *issuer.Record) *memb
 	}
 	body.Add(container.New(&actionLayout{equal: true}, container.NewVBox(bodyText("IPv4"), v4), container.NewVBox(bodyText("IPv6"), v6)))
 	body.Add(groupFields)
+	body.Add(topologyRead)
 	permissions := container.NewVBox(bodyText(s.T("identity.prefixes")), routes.Container, bodyText(s.T("identity.allowedVIP")), vips.Container, bodyText(s.T("ca.permissionHint")))
 	body.Add(widget.NewAccordion(widget.NewAccordionItem(s.T("ca.permissions"), permissions)))
 	return f
@@ -258,6 +271,7 @@ func (f *memberGrantFields) apply(member *pki.Identity) error {
 	}
 	member.AnycastIPs, err = parseValues(f.vips, netip.ParseAddr)
 	member.Groups = f.groups()
+	member.TopologyRead = f.topologyRead.Checked
 	return err
 }
 
@@ -391,6 +405,9 @@ func (s *signing) memberSummary(r issuer.Record) *fyne.Container {
 		body.Add(kvRow(s.T("ca.grant"), bodyText(s.caLabel(s.CAs[r.GrantID], true))))
 		body.Add(kvRow("IPv4", monoText(r.Member.IPv4.String())))
 		body.Add(kvRow("IPv6", monoText(r.Member.IPv6.String())))
+		if r.Member.TopologyRead {
+			body.Add(bodyText(s.T("topology.allow")))
+		}
 		if len(r.Member.Groups) > 0 {
 			body.Add(kvRow(s.T("identity.groups"), bodyText(strings.Join(r.Member.Groups, ", "))))
 		}

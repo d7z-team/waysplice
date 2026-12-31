@@ -16,11 +16,12 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-// Host holds the topology member and the route authority granted by the demo CA.
+// Host holds the topology member and its permissions granted by the demo CA.
 type Host struct {
 	waysplice.Member
 	key               ed25519.PrivateKey
 	Groups            []string
+	TopologyRead      bool
 	CertificateRoutes []netip.Prefix
 }
 
@@ -62,6 +63,7 @@ func NodeOptionsWithIssuers(root, issuer pki.Issuer, hosts ...Host) ([]waysplice
 		}
 		enrollment.AnycastIPs = host.AnycastIPs
 		enrollment.Groups = host.Groups
+		enrollment.TopologyRead = host.TopologyRead
 		csr, err := pki.CreateCSR(key, pkix.Name{})
 		if err != nil {
 			return nil, err

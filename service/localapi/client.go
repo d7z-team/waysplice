@@ -24,6 +24,8 @@ import (
 // Package builds can set defaultSocketPath with a linker flag.
 var defaultSocketPath string
 
+const topologyPath = "/topology"
+
 // DefaultSocket returns the build's configured socket or the current user's management socket.
 func DefaultSocket() string {
 	if defaultSocketPath != "" {
@@ -49,6 +51,9 @@ func (c Client) request(ctx context.Context, method, resource, body string, read
 		return (&net.Dialer{}).DialContext(ctx, "unix", path)
 	}}
 	client := http.Client{Transport: tr, Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if resource == topologyPath {
+		client.Timeout = time.Minute
+	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+resource, strings.NewReader(body))
 	if err != nil {
 		return err
@@ -62,6 +67,9 @@ func (c Client) request(ctx context.Context, method, resource, body string, read
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resource == topologyPath && resp.StatusCode == http.StatusForbidden {
+			return fmt.Errorf("management %s: %s: %w", path, resp.Status, waysplice.ErrTopologyDenied)
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("management %s: %s: %s", path, resp.Status, strings.TrimSpace(string(msg)))
 	}
@@ -82,6 +90,11 @@ func (c Client) Status(ctx context.Context) (Snapshot, error) {
 // Paths lists established paths.
 func (c Client) Paths(ctx context.Context) ([]waysplice.PathStatus, error) {
 	return requestJSON[[]waysplice.PathStatus](ctx, c, http.MethodGet, "/paths", "")
+}
+
+// QueryTopology starts one authorized collection over existing mesh connections.
+func (c Client) QueryTopology(ctx context.Context) (waysplice.TopologySnapshot, error) {
+	return requestJSON[waysplice.TopologySnapshot](ctx, c, http.MethodPost, topologyPath, "")
 }
 
 // Routes returns local announcements, imports and default gateway availability.

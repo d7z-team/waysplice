@@ -188,7 +188,7 @@ func (n *Node) dialRelay(ctx context.Context, target PeerID, attempts int) error
 		var skip PeerID
 		var last error
 		for range 2 {
-			reply, _ := n.lookupTarget(ctx, query{Target: &target, Route: true, skip: skip})
+			reply, _ := n.lookupTarget(ctx, lookupQuery{Target: &target, Route: true, skip: skip})
 			path := reply.path
 			if len(path) < 3 {
 				break

@@ -116,6 +116,9 @@ func (s *signing) appendChains(body *fyne.Container, item issuer.Inspection) {
 				lines.Add(bodyText(s.Explain(err)))
 			} else if scoped {
 				lines.Add(kvRow(s.T("network.title"), bodyText(scope.Network)))
+				if scope.TopologyRead {
+					lines.Add(bodyText(s.T("topology.allow")))
+				}
 				routeLabel := "identity.prefixes"
 				if scope.Cluster {
 					routeLabel = "ca.routeScope"

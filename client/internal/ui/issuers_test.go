@@ -556,6 +556,11 @@ func TestMemberIssuerSelection(t *testing.T) {
 		choice := controls[*widget.Select](c.page.content)[0]
 		require.Equal(t, -1, choice.SelectedIndex())
 		choice.SetSelected(s.caLabel(selected, true))
+		for _, option := range controls[*widget.Check](c.page.content) {
+			if option.Text == c.T("topology.allow") {
+				test.Tap(option)
+			}
+		}
 		controls[*formEntry](c.page.content)[0].SetText(request.Name)
 		submitPage(t, c)
 		test.Tap(controls[*widget.Check](c.page.content)[0])
@@ -565,6 +570,7 @@ func TestMemberIssuerSelection(t *testing.T) {
 		require.Len(t, saved.History, 1)
 		record := saved.History[0]
 		require.Equal(t, selected.ID(), record.IdentityID)
+		require.True(t, record.Member.TopologyRead)
 		require.NoError(t, record.Node.CheckSignatureFrom(selected.Chain[0]))
 		require.NoError(t, record.Grant.CheckSignatureFrom(cluster.Chain[0]))
 		c.popPages(s.root)
@@ -576,6 +582,7 @@ func TestMemberIssuerSelection(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, saved.History, 2)
 		require.Equal(t, selected.ID(), saved.History[1].IdentityID)
+		require.True(t, saved.History[1].Member.TopologyRead)
 
 		v, err = store.Update(func(v *issuer.Vault) error {
 			selected.Key = nil

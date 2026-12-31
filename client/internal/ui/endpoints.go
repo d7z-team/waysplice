@@ -52,10 +52,6 @@ func (c *client) pathActions(rec profile.Record) *fyne.Container {
 	if upstream := peerIDText(settings.UpstreamPeer); upstream != "" {
 		entries = c.T("paths.upstream") + " · " + upstream[:12] + "\n" + entries
 	}
-	relay := c.T("label.off")
-	if settings.Relay {
-		relay = c.T("label.on")
-	}
 	list := container.NewVBox()
 	newRowButton(c.T("identity.peers"), theme.LoginIcon(), func() { c.editEntrypoints(rec) }).addSummaryTo(list, entries)
 	newRowButton(c.T("paths.keepalive"), theme.HistoryIcon(), func() { c.editKeepalive(rec) }).addSummaryTo(list, cmp.Or(addressLines(settings.KeepalivePeers), c.T("label.none")))
@@ -68,7 +64,7 @@ func (c *client) pathActions(rec profile.Record) *fyne.Container {
 		newRowButton(c.T("publish.title"), theme.UploadIcon(), func() { c.editEndpoints(rec, profile.Publication) }).addSummaryTo(list, published)
 	}
 	newRowButton(c.T("lookup.pathPolicy"), theme.GridIcon(), func() { c.pathPolicy(rec) }).addSummaryTo(list, c.translateLabel(rec.Paths().Default.String()))
-	newRowButton(c.T("relay.title"), theme.MailForwardIcon(), func() { c.editRelay(rec) }).addSummaryTo(list, relay)
+	newRowButton(c.T("relay.title"), theme.MailForwardIcon(), func() { c.editRelay(rec) }).addSummaryTo(list, c.onOff(settings.Relay))
 	return list
 }
 

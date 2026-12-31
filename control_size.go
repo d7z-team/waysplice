@@ -39,7 +39,7 @@ var maxLookupRecordAndSignature = func() int {
 	}
 	m := protocol.Lookup{
 		Query:       make([]byte, target.SizeVT()),
-		BudgetNanos: int64(lookupLifetime),
+		BudgetNanos: int64(queryLifetime),
 		Visited:     make([]byte, (maxCircuitNodes-1)*len(PeerID{})),
 	}
 	return maxDERField - m.SizeVT()

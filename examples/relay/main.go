@@ -22,6 +22,7 @@ func main() {
 
 func run() error {
 	a, r, b := demo.NewHost(1), demo.NewHost(2), demo.NewHost(3)
+	a.TopologyRead = true
 	circuit := []waysplice.PeerID{a.ID, r.ID, b.ID}
 	r.Restricted = true
 	r.Transit = true
@@ -89,6 +90,11 @@ func run() error {
 	mode := options[0].PathPolicy.ModeFor(b.IPv4, b.IPv6)
 	fmt.Printf("active circuit (%s): A -> R -> B, first hop %s at %s://%s advertises no endpoints\n", mode, next, path.FirstHop.Transport, path.FirstHop.Endpoint)
 
+	view, err := nodes[0].QueryTopology(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("topology: %d reports, %d missing, partial=%t\n", len(view.Reports), len(view.Missing), view.Partial)
 	if err := nodes[1].SetTransitDraining(true); err != nil {
 		return err
 	}

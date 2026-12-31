@@ -628,10 +628,10 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 		require.NoError(t, a.ConnectPeerID(t.Context(), b.id))
 		require.NoError(t, a.SetPeerPathPolicy(b.id, Auto))
 		synctest.Wait()
-		before := len(h.queries)
-		targetQueries := len(b.queries)
+		before := len(h.recentLookups)
+		targetQueries := len(b.recentLookups)
 		a.probeAlternatePaths(t.Context(), b.id)
-		require.Len(t, b.queries, targetQueries)
+		require.Len(t, b.recentLookups, targetQueries)
 		gate = make(chan struct{})
 		answers := make(chan rendezvousResult, 2)
 		for range cap(answers) {
@@ -643,8 +643,8 @@ func TestRelayRendezvousAndDirectRetry(t *testing.T) {
 			require.True(t, (<-answers).answered)
 		}
 		synctest.Wait()
-		require.Len(t, b.queries, targetQueries+1)
-		require.Len(t, h.queries, before)
+		require.Len(t, b.recentLookups, targetQueries+1)
+		require.Len(t, h.recentLookups, before)
 
 		value := b.localIntroduction(b.policy.Load()).introduction
 		publish := func(address string) {

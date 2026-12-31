@@ -317,20 +317,6 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = VerifyGrant(chain, roots, cluster, id, now)
 	require.NoError(t, err)
-	enrollment.Groups = []string{"Ops"}
-	_, err = delegated.IssueGrant(req, enrollment)
-	require.ErrorContains(t, err, "delegate group")
-	ext, err = enrollment.extension()
-	require.NoError(t, err)
-	template.ExtraExtensions = []pkix.Extension{ext}
-	der, err = x509.CreateCertificate(rand.Reader, &template, inter, leafKey.Public(), key)
-	require.NoError(t, err)
-	chain[0], err = x509.ParseCertificate(der)
-	require.NoError(t, err)
-	_, err = VerifyGrant(chain, roots, cluster, id, now)
-	require.Error(t, err)
-	chain[0] = cert
-	enrollment.Groups = nil
 	for name, ips := range map[string][]net.IP{
 		"missing-v6": {enrollment.IPv4.AsSlice()}, "missing-v4": {enrollment.IPv6.AsSlice()},
 		"third-address": {enrollment.IPv4.AsSlice(), enrollment.IPv6.AsSlice(), net.ParseIP("fd42::8")},
@@ -346,6 +332,8 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 	}
 	for name, modify := range map[string]func(*GrantProfile){
 		"network":     func(e *GrantProfile) { e.Network = "other" },
+		"group":       func(e *GrantProfile) { e.Groups = []string{"Ops"} },
+		"topology":    func(e *GrantProfile) { e.TopologyRead = true },
 		"route":       func(e *GrantProfile) { e.RoutedPrefixes = scope.RoutedPrefixes },
 		"san":         func(e *GrantProfile) { e.IPv6 = addr("fd43::7") },
 		"issuer-vip":  func(e *GrantProfile) { e.AnycastIPs = []netip.Addr{addr("192.0.2.10")} },
@@ -361,14 +349,15 @@ func TestDualStackScopeAndDelegation(t *testing.T) {
 			require.NoError(t, err)
 			out := *cert
 			out.ExtraExtensions = []pkix.Extension{ext}
+			if e.TopologyRead {
+				out.ExtraExtensions = append(out.ExtraExtensions, pkix.Extension{Id: topologyReadOID, Value: asn1.NullBytes})
+			}
 			out.IPAddresses = []net.IP{e.IPv4.AsSlice(), e.IPv6.AsSlice()}
 			der, err := x509.CreateCertificate(rand.Reader, &out, inter, leafKey.Public(), key)
 			require.NoError(t, err)
 			external, err := x509.ParseCertificate(der)
 			require.NoError(t, err)
-			peer, err := NewPeerID(req.PublicKey)
-			require.NoError(t, err)
-			_, err = VerifyGrant([]*x509.Certificate{external, inter, region, root}, roots, cluster, peer, now)
+			_, err = VerifyGrant([]*x509.Certificate{external, inter, region, root}, roots, cluster, id, now)
 			require.Error(t, err)
 		})
 	}

@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/netip"
 	"slices"
-	"sync"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
@@ -17,14 +16,9 @@ import (
 	"gopkg.d7z.net/waysplice/pki"
 )
 
-const (
-	queryIDSize      = 16
-	lookupLifetime   = 30 * time.Second
-	maxLookupAnswers = 64
-	maxRecentQueries = 1024
-)
+const maxLookupAnswers = 64
 
-type query struct {
+type lookupQuery struct {
 	ID          [queryIDSize]byte
 	IP          netip.Addr
 	Target      *PeerID          // Peer sought by a rendezvous or a relay path query.
@@ -39,7 +33,7 @@ type query struct {
 }
 
 // A provider's current record can withdraw the route that prompted the query.
-func (q *query) rechecks(primary netip.Addr) bool {
+func (q *lookupQuery) rechecks(primary netip.Addr) bool {
 	return len(q.recheckIPv4) > 0 && slices.Contains(q.recheckIPv4, binary.BigEndian.Uint32(primary.AsSlice()))
 }
 
@@ -50,7 +44,7 @@ func (p *topologyView) discoveryAddress(ip netip.Addr) bool {
 	return ip != p.directedBroadcast
 }
 
-func (i *introduction) match(q *query, id PeerID, meshAddress bool) netip.Prefix {
+func (i *introduction) match(q *lookupQuery, id PeerID, meshAddress bool) netip.Prefix {
 	if q.Target != nil {
 		if *q.Target != id {
 			return netip.Prefix{}
@@ -87,7 +81,7 @@ type lookupVersions map[PeerID]introductionVersion
 
 // A nil remote set includes all cached peers. A refresh includes the local
 // advertisement and current records from peers that answered its round.
-func (n *Node) cachedAnswers(q query, remote lookupVersions) []cachedAnswer {
+func (n *Node) cachedAnswers(q lookupQuery, remote lookupVersions) []cachedAnswer {
 	// Live rendezvous requires a reply from the target itself.
 	if q.Target != nil && *q.Target != n.id {
 		return nil
@@ -148,7 +142,7 @@ func (n *Node) cachedAnswers(q query, remote lookupVersions) []cachedAnswer {
 
 // Relays can change the budget, path suffix and certificate transport. The
 // signature binds the first hop and the exact Query, including unknown fields.
-func (q *query) digest(cluster [sha256.Size]byte, record []byte) [sha256.Size]byte {
+func (q *lookupQuery) digest(cluster [sha256.Size]byte, record []byte) [sha256.Size]byte {
 	origin := sha256.Sum256(record)
 	h := sha256.New()
 	h.Write(cluster[:])
@@ -158,10 +152,10 @@ func (q *query) digest(cluster [sha256.Size]byte, record []byte) [sha256.Size]by
 	return [sha256.Size]byte(h.Sum(nil))
 }
 
-func (n *Node) newQuery(intro *cachedIntroduction, q query) (query, error) {
+func (n *Node) newLookupQuery(intro *cachedIntroduction, q lookupQuery) (lookupQuery, error) {
 	cred := n.cred.Load()
 	if !intro.signedBy(cred) {
-		return query{}, ErrPathPolicy
+		return lookupQuery{}, ErrPathPolicy
 	}
 	cluster := n.Cluster()
 	if q.Target == nil && !cluster.ValidPrimary(q.IP) {
@@ -178,7 +172,7 @@ func (n *Node) newQuery(intro *cachedIntroduction, q query) (query, error) {
 		n.mu.Unlock()
 	}
 	rand.Read(q.ID[:])
-	q.Expires = min(intro.Expires.UnixNano(), time.Now().Add(lookupLifetime).UnixNano())
+	q.Expires = min(intro.Expires.UnixNano(), time.Now().Add(queryLifetime).UnixNano())
 	target := protocol.Query{Id: q.ID[:], Expires: q.Expires, RecheckIpv4: q.recheckIPv4}
 	switch {
 	case q.Target != nil:
@@ -196,7 +190,7 @@ func (n *Node) newQuery(intro *cachedIntroduction, q query) (query, error) {
 	}
 	body, err := target.MarshalVT()
 	if err != nil {
-		return query{}, err
+		return lookupQuery{}, err
 	}
 	q.local = intro.wire
 	q.Visited = []PeerID{n.id}
@@ -205,48 +199,48 @@ func (n *Node) newQuery(intro *cachedIntroduction, q query) (query, error) {
 	return q, err
 }
 
-func parseQuery(body []byte) (query, bool) {
+func parseLookupQuery(body []byte) (lookupQuery, bool) {
 	var wire protocol.Lookup
 	if len(body) > protocol.MaxControlFrame || wire.UnmarshalVTUnsafe(body) != nil {
-		return query{}, false
+		return lookupQuery{}, false
 	}
 	if wire.BudgetNanos <= 0 || len(wire.Signature) == 0 || len(wire.Origin) == 0 {
-		return query{}, false
+		return lookupQuery{}, false
 	}
 	var target protocol.Query
 	if target.UnmarshalVTUnsafe(wire.Query) != nil || len(target.Id) != queryIDSize || target.Expires <= 0 {
-		return query{}, false
+		return lookupQuery{}, false
 	}
-	q := query{ID: [queryIDSize]byte(target.Id), Expires: target.Expires, wire: &wire, Visited: parsePath(wire.Visited)}
+	q := lookupQuery{ID: [queryIDSize]byte(target.Id), Expires: target.Expires, wire: &wire, Visited: parsePath(wire.Visited)}
 	if len(q.Visited) == 0 || len(q.Visited) >= maxCircuitNodes {
-		return query{}, false
+		return lookupQuery{}, false
 	}
 	switch target.Kind {
 	case protocol.Query_IPV4, protocol.Query_IPV6:
 		ip, ok := netip.AddrFromSlice(target.Target)
 		if !ok || ip.Is4In6() || ip.Is4() != (target.Kind == protocol.Query_IPV4) || len(target.RecheckIpv4) > maxLookupAnswers {
-			return query{}, false
+			return lookupQuery{}, false
 		}
 		q.IP = ip
 		q.recheckIPv4 = target.RecheckIpv4
 	case protocol.Query_PEER, protocol.Query_ROUTE:
 		if len(target.Target) != len(PeerID{}) || len(target.RecheckIpv4) != 0 {
-			return query{}, false
+			return lookupQuery{}, false
 		}
 		id := PeerID(target.Target)
 		if id == (PeerID{}) || slices.Contains(q.Visited, id) {
-			return query{}, false
+			return lookupQuery{}, false
 		}
 		q.Target = &id
 		q.Route = target.Kind == protocol.Query_ROUTE
 	default:
-		return query{}, false
+		return lookupQuery{}, false
 	}
 	return q, true
 }
 
 // Rendezvous and circuit discovery both stop at the first verified target reply.
-func (n *Node) lookupTarget(ctx context.Context, q query) (lookupReply, []Endpoint) {
+func (n *Node) lookupTarget(ctx context.Context, q lookupQuery) (lookupReply, []Endpoint) {
 	ctx, cancel := context.WithTimeout(ctx, n.o.DialTimeout)
 	defer cancel()
 	var answer lookupReply
@@ -266,7 +260,7 @@ type lookupReply struct {
 	endpoints []Endpoint
 }
 
-func (n *Node) runLookup(ctx context.Context, q query, record *cms.Object, yield func(lookupReply) bool) (lookupVersions, []Endpoint) {
+func (n *Node) runLookup(ctx context.Context, q lookupQuery, record *cms.Object, yield func(lookupReply) bool) (lookupVersions, []Endpoint) {
 	seen := make(lookupVersions)
 	if ctx.Err() != nil {
 		return seen, nil
@@ -308,7 +302,7 @@ func (n *Node) runLookup(ctx context.Context, q query, record *cms.Object, yield
 		// Sign only when there is a neighbor to ask.
 		intro := n.localIntroduction(n.policy.Load())
 		var err error
-		q, err = n.newQuery(&intro, q)
+		q, err = n.newLookupQuery(&intro, q)
 		if err != nil {
 			return seen, nil
 		}
@@ -322,34 +316,9 @@ func (n *Node) runLookup(ctx context.Context, q query, record *cms.Object, yield
 		// The received path may be immediately followed by the signature in the frame.
 		q.wire.Visited = appendPath(nil, q.Visited)
 	}
-	n.queryNeighbors(ctx, q, neighbors, send)
-	return seen, advertised
-}
-
-// Each branch streams bounded, individual CMS records so one large chain
-// cannot crowd other gateways out of the same control frame.
-func (n *Node) queryNeighbors(ctx context.Context, q query, neighbors []*session, send func(PeerID, lookupReply) bool) {
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(0, q.Expires))
 	defer cancel()
-	jobs := make(chan *session, len(neighbors))
-	for _, s := range neighbors {
-		jobs <- s
-	}
-	close(jobs)
-	results := make(chan lookupReply)
-	var workers sync.WaitGroup
-	for range min(4, len(neighbors)) {
-		workers.Go(func() {
-			for s := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				n.queryNeighbor(ctx, s, q, results)
-			}
-		})
-	}
-	go func() { workers.Wait(); close(results) }()
-	for reply := range results {
+	for reply := range branchReplies(ctx, neighbors, q.sendBranch) {
 		if ctx.Err() != nil {
 			continue
 		}
@@ -357,9 +326,10 @@ func (n *Node) queryNeighbors(ctx context.Context, q query, neighbors []*session
 			cancel()
 		}
 	}
+	return seen, advertised
 }
 
-func (n *Node) learnLookupReply(ctx context.Context, q *query, reply *lookupReply) (PeerID, bool) {
+func (n *Node) learnLookupReply(ctx context.Context, q *lookupQuery, reply *lookupReply) (PeerID, bool) {
 	p := n.policy.Load()
 	identity, intro, err := n.verifyIntroduction(ctx, p, reply.object, nil)
 	if err != nil {
@@ -384,7 +354,7 @@ func (n *Node) learnLookupReply(ctx context.Context, q *query, reply *lookupRepl
 	return identity.ID, true
 }
 
-func (n *Node) lookupNeighbors(q query) []*session {
+func (n *Node) lookupNeighbors(q lookupQuery) []*session {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -415,30 +385,23 @@ func (n *Node) lookupNeighbors(q query) []*session {
 	return neighbors
 }
 
-func (n *Node) queryNeighbor(ctx context.Context, s *session, q query, results chan<- lookupReply) {
-	if !n.usable(s) {
+func (q *lookupQuery) sendBranch(ctx context.Context, s *session, results chan<- lookupReply) {
+	if !s.n.usable(s) {
 		return
 	}
 	deadline, _ := ctx.Deadline()
 	// Only branch-local fields may change while the other workers send.
 	wire := *q.wire
-	wire.BudgetNanos = int64(min(time.Until(deadline), lookupLifetime))
+	wire.BudgetNanos = int64(min(time.Until(deadline), queryLifetime))
 	if wire.BudgetNanos <= 0 {
 		return
 	}
 	if q.local != nil {
 		wire.Origin = q.local.forSession(s)
 	}
-	c, err := s.openRequest(ctx, protocol.Op_LOOKUP, &wire)
-	if err != nil {
-		return
-	}
-	defer c.Close()
-	stop := context.AfterFunc(ctx, func() { _ = c.SetDeadline(time.Now()) })
-	defer stop()
-	for range maxLookupAnswers {
-		body, err := protocol.ReadFrame(c, protocol.MaxControlFrame)
-		if err != nil || len(body) == 0 {
+	remaining := maxLookupAnswers
+	for body, err := range s.queryFrames(ctx, protocol.Op_LOOKUP, &wire) {
+		if err != nil {
 			return
 		}
 		var reply lookupReply
@@ -459,18 +422,17 @@ func (n *Node) queryNeighbor(ctx context.Context, s *session, q query, results c
 		}
 		select {
 		case results <- reply:
+			remaining--
+			if remaining == 0 {
+				return
+			}
 		case <-ctx.Done():
 			return
 		}
 	}
 }
 
-type queryKey struct {
-	origin PeerID
-	id     [queryIDSize]byte
-}
-
-type seenQuery struct {
+type seenLookup struct {
 	neighbor PeerID
 	until    time.Time
 }
@@ -481,28 +443,28 @@ func (n *Node) admitLookup(neighbor PeerID, id queryKey, now time.Time) bool {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	used := 0
-	for key, q := range n.queries {
+	for key, q := range n.recentLookups {
 		if !now.Before(q.until) {
-			delete(n.queries, key)
+			delete(n.recentLookups, key)
 		} else if q.neighbor == neighbor {
 			used++
 		}
 	}
-	if _, duplicate := n.queries[id]; duplicate || len(n.queries) >= maxRecentQueries || used >= maxRecentQueries/2 {
+	if _, duplicate := n.recentLookups[id]; duplicate || len(n.recentLookups) >= maxRecentQueries || used >= maxRecentQueries/2 {
 		return false
 	}
-	n.queries[id] = seenQuery{neighbor: neighbor, until: now.Add(time.Minute)}
+	n.recentLookups[id] = seenLookup{neighbor: neighbor, until: now.Add(queryRetention)}
 	return true
 }
 
 func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
-	q, ok := parseQuery(b)
+	q, ok := parseLookupQuery(b)
 	if !ok {
 		return
 	}
 	now := time.Now()
 	expires := time.Unix(0, q.Expires)
-	if !now.Before(expires) || expires.After(now.Add(lookupLifetime+introductionClockSkew)) {
+	if !now.Before(expires) || expires.After(now.Add(queryLifetime+introductionClockSkew)) {
 		return
 	}
 	if q.Visited[len(q.Visited)-1] != s.peer || slices.Contains(q.Visited, n.id) {

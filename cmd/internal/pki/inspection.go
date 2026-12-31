@@ -141,6 +141,7 @@ func inspect(input []byte, fingerprint, format string) ([]byte, error) {
 	}
 	var spki, certificate []byte
 	var detail string
+	var topologyRead bool
 	var crlURLs, ocspURLs, groups, permitted []string
 	if cert != nil {
 		spki = cert.RawSubjectPublicKeyInfo
@@ -180,6 +181,7 @@ func inspect(input []byte, fingerprint, format string) ([]byte, error) {
 				return nil, err
 			}
 			groups = identity.Groups
+			topologyRead = identity.TopologyRead
 			detail += fmt.Sprintf(" network=%s peer=%s ipv4=%s ipv6=%s routes=%v anycastIPs=%v", identity.Network, identity.ID, identity.IPv4, identity.IPv6, identity.RoutedPrefixes, identity.AnycastIPs)
 		}
 	} else if csr, err := pki.ParseCSR(input); err == nil {
@@ -213,16 +215,20 @@ func inspect(input []byte, fingerprint, format string) ([]byte, error) {
 	if len(permitted) != 0 {
 		detail += " permittedGroups=" + strings.Join(permitted, ",")
 	}
+	if topologyRead {
+		detail += " topologyRead=true"
+	}
 	if format == "json" {
 		return json.Marshal(struct {
-			Groups      []string `json:"groups,omitempty"`
-			Permitted   []string `json:"permitted_groups,omitempty"`
-			Details     string   `json:"details"`
-			SPKI        string   `json:"spki_sha256"`
-			Certificate string   `json:"certificate_sha256,omitempty"`
-			CRL         []string `json:"crl_distribution_points,omitempty"`
-			OCSP        []string `json:"ocsp_servers,omitempty"`
-		}{Groups: groups, Permitted: permitted, Details: detail, SPKI: spkiHash, Certificate: certHash, CRL: crlURLs, OCSP: ocspURLs})
+			TopologyRead bool     `json:"topology_read,omitempty"`
+			Groups       []string `json:"groups,omitempty"`
+			Permitted    []string `json:"permitted_groups,omitempty"`
+			Details      string   `json:"details"`
+			SPKI         string   `json:"spki_sha256"`
+			Certificate  string   `json:"certificate_sha256,omitempty"`
+			CRL          []string `json:"crl_distribution_points,omitempty"`
+			OCSP         []string `json:"ocsp_servers,omitempty"`
+		}{TopologyRead: topologyRead, Groups: groups, Permitted: permitted, Details: detail, SPKI: spkiHash, Certificate: certHash, CRL: crlURLs, OCSP: ocspURLs})
 	}
 	return fmt.Appendf(nil, "%s SPKI-SHA256=%s certificate-SHA256=%s\n", detail, spkiHash, certHash), nil
 }

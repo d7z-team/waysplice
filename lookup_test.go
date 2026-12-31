@@ -81,7 +81,7 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	s := forwarder.preferredSession(requester, false)
 	require.NotNil(t, s)
 	intro := x.localIntroduction(x.policy.Load())
-	q, err := x.newQuery(&intro, query{Target: &owner.id})
+	q, err := x.newLookupQuery(&intro, lookupQuery{Target: &owner.id})
 	require.NoError(t, err)
 	q.wire.BudgetNanos = int64(forwarder.o.DialTimeout)
 	q.wire.Origin = q.local.direct
@@ -624,7 +624,7 @@ func TestDownstreamDiscoveryAcrossBranches(t *testing.T) {
 	require.Len(t, got, 6)
 	for _, leaf := range f.nodes[2:] {
 		leaf.mu.Lock()
-		queries := len(leaf.queries)
+		queries := len(leaf.recentLookups)
 		leaf.mu.Unlock()
 		require.Positive(t, queries, "search skipped branch %v", leaf.id)
 	}
@@ -767,7 +767,7 @@ func TestLookupReplyUsesObjectCertificate(t *testing.T) {
 	intro.RoutedPrefixes = []netip.Prefix{wide}
 	validSignature, err := intro.encodeCMS(g.Cluster().Network(), g.cred.Load().cmsSigner, true)
 	require.NoError(t, err)
-	_, accepted := a.learnLookupReply(t.Context(), &query{IP: netip.MustParseAddr("172.30.8.1")}, &lookupReply{object: validSignature})
+	_, accepted := a.learnLookupReply(t.Context(), &lookupQuery{IP: netip.MustParseAddr("172.30.8.1")}, &lookupReply{object: validSignature})
 	require.False(t, accepted)
 	require.NoError(t, a.ConnectPeer(t.Context(), f.ips[1]))
 	got, err := a.ResolveIP(t.Context(), netip.MustParseAddr("172.30.9.1"))
@@ -791,9 +791,9 @@ func TestLookupReplyAfterRouteWithdrawal(t *testing.T) {
 
 	// A delayed answer cannot satisfy a query for a withdrawn route.
 	reply := lookupReply{object: cms.Object{DER: older.record}}
-	_, ok := visitor.learnLookupReply(t.Context(), &query{IP: route.Addr().Next()}, &reply)
+	_, ok := visitor.learnLookupReply(t.Context(), &lookupQuery{IP: route.Addr().Next()}, &reply)
 	require.False(t, ok)
-	_, ok = visitor.learnLookupReply(t.Context(), &query{IP: member.IPv4}, &reply)
+	_, ok = visitor.learnLookupReply(t.Context(), &lookupQuery{IP: member.IPv4}, &reply)
 	require.True(t, ok)
 	require.Equal(t, current.record, reply.object.DER)
 }
@@ -1030,7 +1030,7 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 	leg := owner.preferredSession(hop.ID(), true)
 	require.NotNil(t, leg)
 	intro := origin.localIntroduction(origin.policy.Load())
-	q, err := origin.newQuery(&intro, query{IP: owner.Addresses().IPv4})
+	q, err := origin.newLookupQuery(&intro, lookupQuery{IP: owner.Addresses().IPv4})
 	require.NoError(t, err)
 	q.Visited = append(q.Visited, hop.ID())
 	q.wire.Visited = appendPath(nil, q.Visited)
@@ -1075,7 +1075,7 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 		change(&w)
 		require.Empty(t, ask(w))
 	}
-	for _, duration := range []time.Duration{-time.Second, 2*lookupLifetime - introductionRefreshLead} {
+	for _, duration := range []time.Duration{-time.Second, 2*queryLifetime - introductionRefreshLead} {
 		var target protocol.Query
 		require.NoError(t, target.UnmarshalVT(q.wire.Query))
 		target.Expires = time.Now().Add(duration).UnixNano()
@@ -1115,7 +1115,7 @@ func TestForwardedLookupPreservesSignedFields(t *testing.T) {
 	require.NoError(t, err)
 	intro.wire, err = origin.introductionEncodings(cms.Object{DER: intro.record}, cred)
 	require.NoError(t, err)
-	q, err := origin.newQuery(&intro, query{Target: &target.id})
+	q, err := origin.newLookupQuery(&intro, lookupQuery{Target: &target.id})
 	require.NoError(t, err)
 	q.wire.Query = append(bytes.Clone(unknown), q.wire.Query...)
 	q.wire.Signature, err = pki.SignLookup(cred.cmsSigner.PrivateKey.(crypto.Signer), q.digest(origin.clusterFingerprint, intro.record))

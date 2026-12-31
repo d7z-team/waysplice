@@ -57,7 +57,9 @@ func (a Addresses) ForIP(ip netip.Addr) netip.Addr {
 // OID generated from GUID 6823cd53-e1ed-409b-96d5-90ce56aa0c3b using Microsoft's GUID OID arc.
 var meshOID = asn1.ObjectIdentifier{1, 2, 840, 113556, 1, 8000, 2554, 0x6823, 0xcd53, 0xe1ed, 0x409b, 0x96d5, 0x90ce56, 0xaa0c3b}
 
-// Scope is a leaf's routed authority or a CA's delegation ceiling.
+var topologyReadOID = append(slices.Clone(meshOID), 2)
+
+// Scope is a leaf's authority or a CA's delegation ceiling.
 // A site CA without the extension inherits address limits but delegates no groups.
 type Scope struct {
 	Network string
@@ -70,6 +72,8 @@ type Scope struct {
 	AnycastIPs   []netip.Addr
 	// Groups lists member groups or a site CA's delegation ceiling.
 	Groups []string
+	// TopologyRead permits a direct grantee of the cluster CA to query live topology.
+	TopologyRead bool
 }
 
 // CanonicalGroups validates and sorts a private copy of the group names.
@@ -147,35 +151,51 @@ func CertificateScope(c *x509.Certificate) (Scope, bool, error) {
 	if c == nil {
 		return Scope{}, false, errors.New("missing certificate")
 	}
-	for _, e := range c.Extensions {
-		if !e.Id.Equal(meshOID) {
-			continue
+	// The separate non-critical marker keeps the original mesh DER canonical
+	// for peers that predate topology queries.
+	var mesh *pkix.Extension
+	var topologyRead bool
+	for i := range c.Extensions {
+		e := &c.Extensions[i]
+		switch {
+		case e.Id.Equal(meshOID):
+			if mesh != nil {
+				return Scope{}, true, errors.New("duplicate mesh extension")
+			}
+			mesh = e
+		case e.Id.Equal(topologyReadOID):
+			if topologyRead || c.IsCA || e.Critical || !bytes.Equal(e.Value, asn1.NullBytes) {
+				return Scope{}, true, errors.New("invalid topology read extension")
+			}
+			topologyRead = true
 		}
-		var d scopeDER
-		rest, err := asn1.Unmarshal(e.Value, &d)
-		if err != nil || len(rest) != 0 || !ValidName(d.Network) {
-			return Scope{}, true, errors.New("invalid mesh extension")
-		}
-		s := Scope{Network: d.Network, Cluster: d.Cluster}
-		if c.IsCA && len(d.VIPs) > 0 || !c.IsCA && (d.Cluster || len(d.Pools) > 0) {
-			return Scope{}, true, errors.New("mesh extension has invalid certificate role")
-		}
-		if d.Groups != "" {
-			s.Groups = strings.Split(d.Groups, ",")
-		}
-		s.RoutedPrefixes = decodePrefixes(d.Prefixes)
-		s.AnycastPools = decodePrefixes(d.Pools)
-		for _, v := range d.VIPs {
-			a, _ := netip.AddrFromSlice(v)
-			s.AnycastIPs = append(s.AnycastIPs, a)
-		}
-		canonical, err := s.extension()
-		if err != nil || !bytes.Equal(e.Value, canonical.Value) {
-			return Scope{}, true, errors.New("invalid mesh extension encoding")
-		}
-		return s, true, nil
 	}
-	return Scope{}, false, nil
+	if mesh == nil {
+		return Scope{}, false, nil
+	}
+	var d scopeDER
+	rest, err := asn1.Unmarshal(mesh.Value, &d)
+	if err != nil || len(rest) != 0 || !ValidName(d.Network) {
+		return Scope{}, true, errors.New("invalid mesh extension")
+	}
+	s := Scope{Network: d.Network, Cluster: d.Cluster, TopologyRead: topologyRead}
+	if c.IsCA && len(d.VIPs) > 0 || !c.IsCA && (d.Cluster || len(d.Pools) > 0) {
+		return Scope{}, true, errors.New("mesh extension has invalid certificate role")
+	}
+	if d.Groups != "" {
+		s.Groups = strings.Split(d.Groups, ",")
+	}
+	s.RoutedPrefixes = decodePrefixes(d.Prefixes)
+	s.AnycastPools = decodePrefixes(d.Pools)
+	for _, v := range d.VIPs {
+		a, _ := netip.AddrFromSlice(v)
+		s.AnycastIPs = append(s.AnycastIPs, a)
+	}
+	canonical, err := s.extension()
+	if err != nil || !bytes.Equal(mesh.Value, canonical.Value) {
+		return Scope{}, true, errors.New("invalid mesh extension encoding")
+	}
+	return s, true, nil
 }
 
 func decodePrefixes(encoded []prefixDER) []netip.Prefix {
@@ -199,7 +219,7 @@ type Identity struct {
 // Equal compares the member key, addresses and signed scope in certificate order.
 func (id Identity) Equal(other Identity) bool {
 	return id.ID == other.ID && id.Addresses == other.Addresses && id.Network == other.Network &&
-		id.Cluster == other.Cluster && slices.Equal(id.Groups, other.Groups) &&
+		id.Cluster == other.Cluster && id.TopologyRead == other.TopologyRead && slices.Equal(id.Groups, other.Groups) &&
 		slices.Equal(id.RoutedPrefixes, other.RoutedPrefixes) && slices.Equal(id.AnycastPools, other.AnycastPools) &&
 		slices.Equal(id.AnycastIPs, other.AnycastIPs)
 }
@@ -240,9 +260,11 @@ func checkDelegation(child *Scope, ancestors []*x509.Certificate) (*x509.Certifi
 		if err != nil {
 			return nil, err
 		}
-		// Only the cluster authority can originate a group. Even an issuer
-		// without a mesh extension must not widen its own group ceiling.
+		// An issuer without mesh scope cannot delegate groups or topology access.
 		if child != nil && !s.Cluster {
+			if child.TopologyRead {
+				return nil, errors.New("topology read requires a direct cluster CA grant")
+			}
 			for _, group := range child.Groups {
 				if !slices.Contains(s.Groups, group) {
 					return nil, fmt.Errorf("issuer does not delegate group %q", group)

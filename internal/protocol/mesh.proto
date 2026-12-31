@@ -13,6 +13,7 @@ enum Op {
   IP = 5;
   CIRCUIT_PROBE = 6;
   STRIPED_IP = 7;
+  TOPOLOGY = 8;
 }
 
 message Pong {
@@ -106,4 +107,45 @@ message CircuitProbe {
   fixed64 stream_id = 1;
   uint32 hop = 2;
   bytes nonce = 3;
+}
+
+message TopologyQuery {
+  bytes signed_request = 1;
+  bytes visited = 2;
+}
+
+message TopologyRequest {
+  bytes cluster = 1;
+  bytes origin = 2;
+  bytes instance = 3;
+  bytes id = 4;
+  sfixed64 issued = 5;
+  sfixed64 expires = 6;
+  bytes reply_key = 7;
+}
+
+message TopologyReport {
+  bytes request_digest = 1;
+  bytes instance = 2;
+  sfixed64 sampled_at = 3;
+  bool truncated = 4;
+  repeated TopologyPath paths = 5;
+}
+
+message TopologyPath {
+  bytes peer = 1;
+  bytes instance = 2;
+  bytes ipv4 = 3;
+  bytes ipv6 = 4;
+  string transport = 5;
+  bool underlay_ipv6 = 6;
+  bytes circuit = 7;
+  bool outgoing = 8;
+  bool active = 9;
+  bool sending = 10;
+  int64 rtt = 11;
+  int64 jitter = 12;
+  uint32 failures = 13;
+  bool degraded = 14;
+  bool measured = 15;
 }

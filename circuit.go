@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/protocol"
+	"gopkg.d7z.net/waysplice/pki"
 )
 
 const (
@@ -201,8 +202,12 @@ func (l *circuitLease) allowedLocked() bool {
 	return true
 }
 
-// Called under n.mu. Each relay checks the route against its local topology and its adjacent peers.
 func (n *Node) circuitAllowedLocked(path []PeerID) bool {
+	return n.relayPathAllowedLocked(path, pki.Addresses{})
+}
+
+// A signed query can identify its origin before discovery has learned its addresses.
+func (n *Node) relayPathAllowedLocked(path []PeerID, remote pki.Addresses) bool {
 	p := n.policy.Load()
 	if !n.memberOf(p) || len(path) < 3 || len(path) > maxCircuitNodes {
 		return false
@@ -213,7 +218,7 @@ func (n *Node) circuitAllowedLocked(path []PeerID) bool {
 	}
 	last := len(path) - 1
 	if pos == 0 || pos == last {
-		if !n.peerPathModeLocked(path[last-pos]).allowsRelay() {
+		if _, mode := n.peerPathModesLocked(path[last-pos], remote); !mode.allowsRelay() {
 			return false
 		}
 	} else if !p.members[n.id].Transit {

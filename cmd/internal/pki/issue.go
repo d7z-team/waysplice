@@ -27,7 +27,7 @@ type issueOptions struct {
 	role, keyFile, caFile, src, dst      string
 	name, signature, network, groups     string
 	days, depth                          int
-	cluster                              bool
+	cluster, topologyRead                bool
 	password                             command.PasswordInput
 	approved                             pki.PeerID
 	v4, v6                               netip.Addr
@@ -64,6 +64,7 @@ func newIssueCommand(role, short string) *cobra.Command {
 	}
 	switch role {
 	case "grant":
+		flags.BoolVar(&o.topologyRead, "topology-read", false, "allow cluster topology queries (direct cluster CA grants only)")
 		flags.StringVar(&o.groups, "groups", "", "member groups, comma-separated")
 		flags.StringSliceVar(&o.anycastIPs, "anycast-ips", nil, "exact service addresses; comma-separated or repeated")
 		flags.TextVar(&o.v4, "ipv4", netip.Addr{}, "overlay IPv4 address")
@@ -105,7 +106,7 @@ func (o *issueOptions) run(cmd *cobra.Command, _ []string) error {
 	if profile.MaxPathLen < -1 {
 		return errors.New("--path-len must be at least -1")
 	}
-	scope := pki.Scope{Cluster: o.cluster, Network: o.network}
+	scope := pki.Scope{Cluster: o.cluster, Network: o.network, TopologyRead: o.topologyRead}
 	if cmd.Flags().Changed("groups") || cmd.Flags().Changed("permit-groups") {
 		scope.Groups = strings.Split(o.groups, ",")
 	}

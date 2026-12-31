@@ -181,7 +181,7 @@ func (n *Node) rendezvous(ctx context.Context, target PeerID) rendezvousResult {
 	n.rendezvousCalls[target] = call
 	n.mu.Unlock()
 
-	reply, advertised := n.lookupTarget(ctx, query{Target: &target})
+	reply, advertised := n.lookupTarget(ctx, lookupQuery{Target: &target})
 	if reply.object.DER != nil && ctx.Err() == nil {
 		eps := n.punch(target, reply.endpoints)
 		call.result = rendezvousResult{answered: true, advertised: advertised, endpoints: eps}

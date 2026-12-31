@@ -24,7 +24,9 @@ import (
 func TestForwardSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	opts, err := demo.NodeOptions(demo.NewHost(1), demo.NewHost(2))
+	observer := demo.NewHost(1)
+	observer.TopologyRead = true
+	opts, err := demo.NodeOptions(observer, demo.NewHost(2))
 	require.NoError(t, err)
 	transport, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -105,6 +107,22 @@ routes: {accept: [{prefix: 0.0.0.0/0}]}
 		t.Fatal(ctx.Err())
 	}
 	require.Len(t, update.Result.Snapshot.Forwards, 4)
+	type reply struct {
+		result Result
+		err    error
+	}
+	query := make(chan reply, 1)
+	commands <- Command{Request: Request{Topology: QueryTopology}, Reply: func(r Result, err error) {
+		query <- reply{r, err}
+	}}
+	select {
+	case got := <-query:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.result.Topology)
+		require.Len(t, got.result.Topology.Reports, 2)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 	for _, f := range update.Result.Snapshot.Forwards {
 		require.NotZero(t, f.Listen.Port())
 		dial := (&net.Dialer{}).DialContext

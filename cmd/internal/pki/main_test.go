@@ -73,7 +73,7 @@ func TestOfflinePKICommands(t *testing.T) {
 	peer := strings.TrimSpace(command("inspect", "--in", "node.csr", "--fingerprint", "spki"))
 	command("issue", "grant", "--ca", "cluster.pem", "--ca-key", "cluster.key",
 		"--password-file", "password.txt", "--in", "node.csr", "--approved-key", peer,
-		"--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--out", "grant.pem", "--groups", "Ops,Admin,007",
+		"--ipv4", "10.13.0.1", "--ipv6", "fd13::1", "--out", "grant.pem", "--groups", "Ops,Admin,007", "--topology-read",
 		"--crl-url", "https://127.0.0.1:1/cluster.crl", "--ocsp-url", "http://ocsp.example.test/cluster")
 	node := []string{
 		"issue", "node", "--ca", "root.pem", "--ca-key", "root.key",
@@ -95,6 +95,7 @@ func TestOfflinePKICommands(t *testing.T) {
 	var inspection map[string]any
 	require.NoError(t, json.Unmarshal([]byte(command("inspect", "--in", "grant.pem", "--format", "json")), &inspection))
 	require.Equal(t, []any{"007", "Admin", "Ops"}, inspection["groups"])
+	require.Equal(t, true, inspection["topology_read"])
 	require.NoError(t, json.Unmarshal([]byte(command("inspect", "--in", "node.pem", "--format", "json")), &inspection))
 	require.Equal(t, peer, inspection["spki_sha256"])
 	require.Equal(t, []any{"http://ocsp.example.test/root"}, inspection["ocsp_servers"])

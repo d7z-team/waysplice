@@ -28,11 +28,6 @@ func (intro *learnedIntroduction) active(mode PathMode, now time.Time) bool {
 	return mode != Blocked && now.Before(intro.authorizedUntil)
 }
 
-type introductionSource struct {
-	peer     PeerID
-	instance InstanceID
-}
-
 type retiredIntroduction struct {
 	revision uint64
 	digest   [sha256.Size]byte
@@ -45,7 +40,7 @@ type introductionIndex struct {
 	byPeer     map[PeerID]learnedIntroduction
 	byAddress  map[netip.Addr]PeerID
 	byEndpoint map[Endpoint]map[PeerID]time.Time
-	retired    map[introductionSource]retiredIntroduction
+	retired    map[peerInstance]retiredIntroduction
 }
 
 // Return the newest revision of the requested instance through intro.
@@ -85,7 +80,7 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *
 		if !idx.permitsRevision(peer, intro, now) {
 			return false
 		}
-		delete(idx.retired, introductionSource{peer, intro.Instance})
+		delete(idx.retired, peerInstance{peer, intro.Instance})
 	case old.Instance != intro.Instance:
 		n.recordObservationLocked(intro.observation(peer, "different signed instance"))
 		return live && idx.permitsRevision(peer, intro, now)
@@ -141,7 +136,7 @@ func (n *Node) cacheIntroduction(p *topologyView, identity pki.Identity, intro *
 }
 
 func (idx *introductionIndex) permitsRevision(peer PeerID, intro *learnedIntroduction, now time.Time) bool {
-	v, ok := idx.retired[introductionSource{peer, intro.Instance}]
+	v, ok := idx.retired[peerInstance{peer, intro.Instance}]
 	return !ok || !now.Before(v.until) || intro.Revision > v.revision ||
 		intro.Revision == v.revision && sha256.Sum256(intro.record) == v.digest
 }
@@ -183,7 +178,7 @@ func (idx *introductionIndex) applyReview(deadlines map[PeerID]time.Time, before
 }
 
 func (idx *introductionIndex) prune(now time.Time) {
-	maps.DeleteFunc(idx.retired, func(_ introductionSource, entry retiredIntroduction) bool {
+	maps.DeleteFunc(idx.retired, func(_ peerInstance, entry retiredIntroduction) bool {
 		return !now.Before(entry.until)
 	})
 	for peer, intro := range idx.byPeer {
@@ -198,9 +193,9 @@ func (idx *introductionIndex) remove(peer PeerID, old learnedIntroduction) {
 	until := old.lastSeen.Add(introductionLifetime + introductionClockSkew)
 	if time.Now().Before(until) {
 		if idx.retired == nil {
-			idx.retired = make(map[introductionSource]retiredIntroduction)
+			idx.retired = make(map[peerInstance]retiredIntroduction)
 		}
-		idx.retired[introductionSource{peer, old.Instance}] = retiredIntroduction{old.Revision, sha256.Sum256(old.record), until}
+		idx.retired[peerInstance{peer, old.Instance}] = retiredIntroduction{old.Revision, sha256.Sum256(old.record), until}
 	}
 	delete(idx.byPeer, peer)
 	idx.unindex(peer, old)

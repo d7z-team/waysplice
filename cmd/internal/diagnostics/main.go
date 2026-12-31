@@ -107,7 +107,17 @@ func Commands() []*cobra.Command {
 sends ICMP Echo probes to the peer or the first relay. The service needs
 raw ICMP socket permissions (CAP_NET_RAW on Linux).`
 	trace.Flags().Lookup("json").Usage = "print one JSON event per line"
-	return []*cobra.Command{status, paths, routes, lookup, trace}
+	var dot bool
+	topology := newCommand("topology", "Collect the cluster graph using an authorized grant", func(ctx context.Context, q query) error {
+		snapshot, err := q.client.QueryTopology(ctx)
+		if err != nil {
+			return err
+		}
+		return q.print(snapshot, func() string { return formatTopology(snapshot, dot) })
+	})
+	topology.Flags().BoolVar(&dot, "dot", false, "print a Graphviz directed graph")
+	topology.MarkFlagsMutuallyExclusive("dot", "json")
+	return []*cobra.Command{status, paths, routes, lookup, trace, topology}
 }
 
 func timestamp(t time.Time) string {

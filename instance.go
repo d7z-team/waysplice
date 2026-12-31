@@ -28,6 +28,11 @@ func (id *InstanceID) UnmarshalText(text []byte) error {
 	return nil
 }
 
+type peerInstance struct {
+	peer     PeerID
+	instance InstanceID
+}
+
 type instanceClaim struct {
 	instance InstanceID
 	chain    []*x509.Certificate

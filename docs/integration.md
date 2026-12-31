@@ -295,3 +295,9 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 3. 用 `InspectDestination(ip)` 在同一份本机快照中核对地址归属、网关和[各成员已有路径的授权](serve.md#核对路由与路径)。默认网关另查 `DefaultRoutes()`。
 4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 比较各路径的 [`Preference`、`QualityCost` 和收发速率](serve.md#核对路由与路径)。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
 5. 对比两次 `PortStats()` 定位排队与丢包。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
+
+### 查询网络拓扑
+
+集群 CA [直签授权](pki.md#拓扑查询权限)时设置 `pki.Scope.TopologyRead`。节点启动后调用 [`node.QueryTopology(ctx)`](../examples/relay/main.go)，检查 [`Partial` 和 `Missing`](serve.md#网络拓扑) 判断覆盖范围。
+
+`service.Service` 和 `localapi.Client` 提供同名方法。并发调用共享本轮采样，可独立取消。用 `errors.Is(err, waysplice.ErrTopologyDenied)` 判断授权拒绝。

@@ -150,6 +150,10 @@ func (n *Node) reviewAndCommitPolicy(ctx context.Context, next *topologyView, re
 	updated.until = end
 	n.cred.Store(&updated)
 	n.policy.Store(p)
+	if call := n.topologyQueries.active; call != nil {
+		call.cancel()
+		n.topologyQueries.active = nil
+	}
 	n.introductions.applyReview(introDeadlines, old, p)
 	if next != nil {
 		clear(n.routeCursors)

@@ -39,6 +39,9 @@ func formatStatus(s localapi.Snapshot, verbose bool) string {
 	if len(n.Groups) > 0 {
 		fmt.Fprintf(&b, "Groups: %s\n", strings.Join(n.Groups, ","))
 	}
+	if n.TopologyRead {
+		b.WriteString("Topology read: allowed\n")
+	}
 	fmt.Fprintf(&b, "Credentials ready: %t  Authorized until: %s\n", n.Ready, timestamp(n.AuthorizedUntil))
 	for _, listener := range s.Listeners {
 		fmt.Fprintf(&b, "Listen: %s://%s\n", listener.Network, listener.Address)

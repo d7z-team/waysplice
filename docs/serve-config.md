@@ -19,7 +19,7 @@
 | `upstream_peer` | 未设置 | [固定上游](serve.md#固定上游)的完整 PeerID（64 个十六进制字符，非全零）。须指定另一成员，`static_peers` 至少填一个入口且全部属于该成员。本机自动隐藏端点。 |
 | `keepalive_peers` | 空列表 | 填写其他成员的主地址，如 `[10.13.0.7, 'fd13::8']`。按[路径策略](#路径策略)建链，空闲时继续探活，断线后自动重试。同一成员填一个主地址即可。 |
 | `management` | Linux、macOS 的 CLI 为 `true`，[Go 宿主](integration.md#通过-service-运行节点)默认 `false` | 仅 Linux 和 macOS 支持[同用户 Unix 管理接口](serve.md#查询正在运行的节点)。显式 [`--socket`](cli.md#run) 优先。 |
-| `relay` | `false` | 允许本机为已认证的邻居[中转加密电路](serve.md#自动发现与中继)。本机访问其他成员时使用的路径由 [`path_policy`](#路径策略) 控制。 |
+| `relay` | `false` | 允许本机为已认证的邻居[中转加密电路](serve.md#自动发现与中继)和转发[拓扑查询](serve.md#网络拓扑)。本机访问其他成员时的选路由 [`path_policy`](#路径策略) 控制。 |
 | `firewall` | `{}` | [IP 防火墙](#防火墙)始终生效。默认允许本机出站，拒绝新入站和下游转发。 |
 | `forwards` | 空列表 | 在宿主和 Mesh 之间建立 [TCP、UDP 端口映射](#端口转发)，仅限 `netstack`。 |
 

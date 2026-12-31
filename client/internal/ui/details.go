@@ -47,6 +47,9 @@ func (c *client) identityFields(rec profile.Record) *fyne.Container {
 		kvRow(c.T("identity.nodeExpiry"), expiry(info.NodeExpires)),
 		kvRow(c.T("identity.grantExpiry"), expiry(info.GrantExpires)),
 	)
+	if info.Member.TopologyRead {
+		view.Add(bodyText(c.T("topology.allow")))
+	}
 	if len(info.Member.AnycastIPs) > 0 {
 		view.Add(kvRow(c.T("identity.allowedVIP"), monoText(addressLines(info.Member.AnycastIPs))))
 	}
@@ -98,11 +101,7 @@ func (c *client) pathTitle(p *waysplice.PathStatus, showAddress bool) string {
 	} else {
 		kind = c.T("paths.direct", strings.TrimSpace(strings.ToUpper(p.Transport)+" "+p.UnderlayFamily()))
 	}
-	if p.Outgoing {
-		kind += "  ·  " + c.T("paths.outgoing")
-	} else {
-		kind += "  ·  " + c.T("paths.incoming")
-	}
+	kind += "  ·  " + c.pathDirection(p.Outgoing)
 	if p.Preference != "" {
 		kind += "  ·  " + c.translateLabel(p.Preference+" preference")
 	}
@@ -119,10 +118,21 @@ func (c *client) pathTitle(p *waysplice.PathStatus, showAddress bool) string {
 	if p.Degraded {
 		title += "  ·  " + c.T("paths.degraded")
 	}
+	return c.pathRole(title, p.Active, p.Sending)
+}
+
+func (c *client) pathDirection(outgoing bool) string {
+	if outgoing {
+		return c.T("paths.outgoing")
+	}
+	return c.T("paths.incoming")
+}
+
+func (c *client) pathRole(title string, active, sending bool) string {
 	switch {
-	case p.Active:
+	case active:
 		return c.T("paths.preferred", title)
-	case p.Sending:
+	case sending:
 		return c.T("paths.sending", title)
 	default:
 		return c.T("paths.standby", title)
@@ -270,11 +280,13 @@ func (c *client) pathRows(id string, paths []waysplice.PathStatus, previous []*p
 func (c *client) paths(id string) {
 	rec, _, _ := c.recordByID(id)
 	actions := c.pathActions(rec)
+	topology := widget.NewButtonWithIcon(c.T("topology.title"), theme.GridIcon(), func() { c.topology(id) })
+	topology.Hide()
 	status := bodyText("")
 	status.Hide()
 	guidance := bodyText("")
 	view := container.NewVBox()
-	e := c.openPage(c.T("network.paths"), container.NewVBox(card(panel, actions), status, guidance, view), false)
+	e := c.openPage(c.T("network.paths"), container.NewVBox(card(panel, actions), topology, status, guidance, view), false)
 	e.onSaved = func(next profile.Record) {
 		rec = next
 		actions.Objects = c.pathActions(rec).Objects
@@ -285,6 +297,11 @@ func (c *client) paths(id string) {
 	c.subscribe(func() {
 		paths := c.update.Result.Paths
 		snapshot := c.update.Result.Snapshot
+		if c.canQueryTopology(id) {
+			topology.Show()
+		} else {
+			topology.Hide()
+		}
 		var state string
 		if id == c.activeID && snapshot.Node.Started {
 			listeners := endpointLines(snapshot.Listeners)

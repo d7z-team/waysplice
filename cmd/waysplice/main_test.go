@@ -106,6 +106,7 @@ func TestMain(m *testing.M) {
 func TestRunProcesses(t *testing.T) {
 	management := runtime.GOOS == "linux" || runtime.GOOS == "darwin"
 	a, b, h := demo.NewHost(1), demo.NewHost(2), demo.NewHost(3)
+	a.TopologyRead = true
 	b.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 	opts, err := demo.NodeOptions(a, b, h)
 	require.NoError(t, err)
@@ -185,18 +186,41 @@ firewall:
 			require.NoError(t, err)
 			require.Empty(t, report.Failed)
 			require.Contains(t, report.Unchanged, "credentials")
-			queryJSON := func(result any, args ...string) {
+			diagnose := func(args ...string) []byte {
 				t.Helper()
-				args = append(args, "--json")
 				query := exec.CommandContext(ctx, exe, append(args, socketArgs...)...)
 				query.Env = env
 				out, err := query.Output()
 				require.NoError(t, err)
-				require.NoError(t, json.Unmarshal(out, result))
+				return out
+			}
+			queryJSON := func(result any, args ...string) {
+				t.Helper()
+				require.NoError(t, json.Unmarshal(diagnose(append(args, "--json")...), result))
 			}
 			var view localapi.Snapshot
 			queryJSON(&view, "status")
 			require.Equal(t, opts[i].Topology.Members[i].ID, view.Node.Peer)
+			require.Equal(t, i == 0, view.Node.TopologyRead)
+			if i == 0 {
+				var snapshot waysplice.TopologySnapshot
+				queryJSON(&snapshot, "topology")
+				require.Equal(t, a.ID, snapshot.Observer)
+				require.Len(t, snapshot.Reports, 2)
+				require.False(t, snapshot.Partial)
+				text := string(diagnose("topology"))
+				require.Contains(t, text, "Observer "+a.ID.String())
+				require.Contains(t, text, h.IPv4.String())
+				require.Contains(t, text, "primary")
+				dot := string(diagnose("topology", "--dot"))
+				require.Contains(t, dot, "digraph topology {")
+				require.Contains(t, dot, fmt.Sprintf(`"%s" -> "%s"`, a.ID, h.ID))
+				require.Contains(t, dot, fmt.Sprintf(`"%s" -> "%s"`, h.ID, a.ID))
+			} else {
+				_, err := client.QueryTopology(ctx)
+				require.ErrorIs(t, err, waysplice.ErrTopologyDenied)
+				require.ErrorContains(t, err, "403 Forbidden")
+			}
 
 			var dest localapi.Destination
 			queryJSON(&dest, "lookup", h.IPv4.String())

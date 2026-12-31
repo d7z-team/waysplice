@@ -319,7 +319,7 @@ func TestLookupFrameCapacity(t *testing.T) {
 	}
 	m := protocol.Lookup{
 		Query:       body,
-		BudgetNanos: int64(lookupLifetime),
+		BudgetNanos: int64(queryLifetime),
 		Visited:     appendPath(nil, visited),
 		Origin:      make([]byte, introductionLimit(leaf)),
 		Signature:   make([]byte, mldsa.MLDSA87().SignatureSize()),
@@ -330,7 +330,7 @@ func TestLookupFrameCapacity(t *testing.T) {
 	wire, err := protocol.ReadFrame(&frame, protocol.MaxControlFrame)
 	require.NoError(t, err)
 	require.Len(t, wire, protocol.MaxControlFrame)
-	got, ok := parseQuery(wire)
+	got, ok := parseLookupQuery(wire)
 	require.True(t, ok)
 	require.Equal(t, visited, got.Visited)
 	require.Equal(t, target, got.IP)
@@ -344,7 +344,7 @@ func TestLookupFrameCapacity(t *testing.T) {
 	m.Origin = []byte{1}
 	oversized, err := m.MarshalVT()
 	require.NoError(t, err)
-	_, ok = parseQuery(oversized)
+	_, ok = parseLookupQuery(oversized)
 	require.False(t, ok)
 }
 
@@ -370,7 +370,7 @@ func FuzzControlFrames(f *testing.F) {
 			require.Equal(t, a.Sequence, decoded.Sequence)
 			require.True(t, bytes.Equal(a.Record, decoded.Record))
 		}
-		if q, ok := parseQuery(b); ok {
+		if q, ok := parseLookupQuery(b); ok {
 			encoded, err := q.wire.MarshalVT()
 			require.NoError(t, err)
 			var decoded protocol.Lookup

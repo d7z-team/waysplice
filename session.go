@@ -641,6 +641,13 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		if b, ok := read(protocol.MaxControlFrame); ok {
 			n.handleLookup(s, c, b)
 		}
+	case protocol.Op_TOPOLOGY:
+		if len(s.path) > 0 {
+			return
+		}
+		if b, ok := read(protocol.MaxControlFrame); ok {
+			n.handleTopology(s, c, b)
+		}
 	case protocol.Op_CIRCUIT:
 		if len(s.path) > 0 {
 			return

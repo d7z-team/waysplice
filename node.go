@@ -88,7 +88,8 @@ type Node struct {
 	keepaliveWake          chan struct{}
 	deniedUDP              map[netip.AddrPort]deniedEndpoint
 	resolutions            map[netip.Addr]*ipResolution
-	queries                map[queryKey]seenQuery
+	recentLookups          map[queryKey]seenLookup
+	topologyQueries        topologyQueries
 	alternateProbeSlots    chan struct{}
 	neighborDialSlots      chan struct{}
 	sharedAddressDialSlots chan struct{}
@@ -208,10 +209,16 @@ func New(parent context.Context, o Options) (*Node, error) {
 			byAddress:  make(map[netip.Addr]PeerID),
 			byEndpoint: make(map[Endpoint]map[PeerID]time.Time),
 		},
-		observations:           make(map[observer]observation),
-		uplinkChanged:          make(chan struct{}, 1),
-		resolutions:            make(map[netip.Addr]*ipResolution),
-		queries:                make(map[queryKey]seenQuery),
+		observations:  make(map[observer]observation),
+		uplinkChanged: make(chan struct{}, 1),
+		resolutions:   make(map[netip.Addr]*ipResolution),
+		recentLookups: make(map[queryKey]seenLookup),
+		topologyQueries: topologyQueries{
+			seen:    make(map[queryKey]time.Time),
+			slots:   make(chan struct{}, 8),
+			verify:  rate.NewLimiter(64, 64),
+			collect: rate.NewLimiter(4, 8),
+		},
 		handshakeSlots:         make(chan struct{}, o.MaxInboundHandshakes),
 		policyWriter:           make(chan struct{}, 1),
 		grantWrites:            make(map[chan struct{}]struct{}),

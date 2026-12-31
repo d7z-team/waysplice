@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -687,6 +688,111 @@ func TestLookupFollowsCurrentQuery(t *testing.T) {
 	c.popPages(nil)
 	cmd.Reply(platform.Result{}, context.Canceled)
 	require.Empty(t, c.subscribers)
+}
+
+func TestTopologyParallelObservations(t *testing.T) {
+	a, b, h, j := waysplice.PeerID{1}, waysplice.PeerID{2}, waysplice.PeerID{3}, waysplice.PeerID{4}
+	snap := waysplice.TopologySnapshot{Reports: []waysplice.TopologyReport{
+		{Peer: a, Paths: []waysplice.TopologyPath{
+			{Peer: b, Evidence: "both"},
+			{Peer: b, Circuit: []waysplice.PeerID{a, h, b}, Evidence: "both"},
+		}},
+		{Peer: b, Paths: []waysplice.TopologyPath{
+			{Peer: a, Circuit: []waysplice.PeerID{b, j, a}, Evidence: "conflict"},
+		}},
+	}}
+	for range 2 {
+		m := indexTopology(&snap)
+		require.Equal(t, map[topologyLink]bool{{a, b, false}: false, {a, b, true}: true}, m.partial)
+		slices.Reverse(snap.Reports)
+	}
+}
+
+func TestTopologySelectionAndGrantChange(t *testing.T) {
+	app := testApp(t)
+	c := &client{Language: "zh-Hans", app: app, window: app.NewWindow("Waysplice"), activeID: "one", cancel: func() {}, commands: make(chan platform.Command, 2)}
+	update := platform.Update{State: platform.Waiting}
+	node := &update.Result.Snapshot.Node
+	node.Started, node.Ready, node.TopologyRead = true, true, true
+	node.Instance, node.GrantSerial = waysplice.InstanceID{1}, "1"
+	c.showState(update)
+	c.paths("one")
+	test.Tap(button(t, c.page.content, c.T("topology.title")))
+	page := c.page.content
+	refresh := button(t, page, c.T("topology.refresh"))
+	require.True(t, refresh.Disabled())
+	require.Len(t, c.commands, 1)
+	request := <-c.commands
+	require.Equal(t, platform.QueryTopology, request.Topology)
+	a, h, b, d := waysplice.PeerID{1}, waysplice.PeerID{2}, waysplice.PeerID{3}, waysplice.PeerID{4}
+	snap := &waysplice.TopologySnapshot{Observer: a, Missing: []waysplice.PeerID{d}, Partial: true}
+	for i, peer := range []waysplice.PeerID{a, h, b} {
+		r := waysplice.TopologyReport{Peer: peer, Instance: waysplice.InstanceID{byte(i + 1)}, SampledAt: time.Now()}
+		r.Addresses.IPv4 = netip.AddrFrom4([4]byte{10, 13, 0, byte(i + 1)})
+		r.Addresses.IPv6 = netip.AddrFrom16([16]byte{0xfd, 0x13, 15: byte(i + 1)})
+		snap.Reports = append(snap.Reports, r)
+	}
+	snap.Reports[0].Paths = []waysplice.TopologyPath{
+		{Peer: b, Circuit: []waysplice.PeerID{a, h, b}, Active: true, Outgoing: true, Transport: "tcp", Measured: true, RTT: 28 * time.Millisecond, Evidence: "both"},
+		{Peer: b, Transport: "udp", UnderlayIPv6: true, Evidence: "both"},
+		{Peer: d, Transport: "tcp", Evidence: "single"},
+	}
+	snap.Reports[0].Paths[2].Addresses.IPv4 = netip.MustParseAddr("10.13.0.4")
+	snap.Reports[2].Paths = []waysplice.TopologyPath{
+		{Peer: a, Active: true, Transport: "udp", UnderlayIPv6: true, Measured: true, RTT: 19 * time.Millisecond, Evidence: "both"},
+		{Peer: a, Circuit: []waysplice.PeerID{b, h, a}, Transport: "tcp", Evidence: "both"},
+	}
+	snap.Reports[1].Paths = []waysplice.TopologyPath{{Peer: b, Transport: "tcp", Evidence: "both"}}
+	snap.Reports[2].Paths = append(snap.Reports[2].Paths, waysplice.TopologyPath{Peer: h, Transport: "tcp", Evidence: "both"})
+	request.Reply(platform.Result{Topology: snap}, nil)
+	require.False(t, refresh.Disabled())
+	require.Contains(t, labelText(page), "10.13.0.1 → 10.13.0.2 → 10.13.0.3")
+	require.Contains(t, labelText(page), "19ms")
+	require.Contains(t, labelText(page), "28ms")
+	graph := controls[*topologyGraph](page)[0]
+	for _, edge := range graph.edges {
+		if edge.a == h && edge.b == b {
+			graph.Tapped(&fyne.PointEvent{Position: fyne.NewPos((edge.line.Position1.X+edge.line.Position2.X)/2, (edge.line.Position1.Y+edge.line.Position2.Y)/2)})
+		}
+	}
+	require.Equal(t, "10.13.0.2", controls[*widget.Select](page)[0].Selected)
+	test.Tap(button(t, page, "10.13.0.1"))
+	test.Tap(button(t, page, "10.13.0.4"))
+	require.Contains(t, labelText(page), c.T("topology.single"))
+	require.Contains(t, labelText(page), c.T("topology.missing"))
+	selects := controls[*widget.Select](page)
+	require.Len(t, selects, 2)
+	selects[0].SetSelected("10.13.0.2")
+	require.Contains(t, labelText(page), c.T("topology.unlinked"))
+	test.Tap(refresh)
+	require.Len(t, c.commands, 1)
+	snap.Reports[1].Addresses.IPv4 = netip.MustParseAddr("10.13.0.10")
+	snap.Reports[1].Conflict = true
+	(<-c.commands).Reply(platform.Result{Topology: snap}, nil)
+	selects = controls[*widget.Select](page)
+	require.Equal(t, "10.13.0.10", selects[0].Selected)
+	require.Equal(t, "10.13.0.1", selects[1].Selected)
+	require.Contains(t, labelText(page), c.T("topology.conflict"))
+	require.Contains(t, labelText(page), c.T("label.unknown"))
+	test.Tap(refresh)
+	require.Len(t, c.commands, 1)
+	late := <-c.commands
+	node.TopologyRead = false
+	c.showState(update)
+	require.True(t, refresh.Disabled())
+	require.Empty(t, controls[*topologyGraph](page))
+	require.Contains(t, labelText(page), c.T("error.ended"))
+	node.TopologyRead = true
+	node.GrantSerial = "2"
+	c.showState(update)
+	test.Tap(refresh)
+	require.Len(t, c.commands, 1)
+	late.Reply(platform.Result{Topology: snap}, nil)
+	require.True(t, refresh.Disabled())
+	require.Empty(t, controls[*topologyGraph](page))
+	(<-c.commands).Reply(platform.Result{Topology: snap}, nil)
+	require.False(t, refresh.Disabled())
+	require.Len(t, controls[*topologyGraph](page), 1)
 }
 
 func TestPathDetailsSurviveUpdates(t *testing.T) {

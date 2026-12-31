@@ -448,7 +448,7 @@ func parseIntroduction(body []byte, p *topologyView, identity pki.Identity) (int
 	return i, nil
 }
 
-func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, object cms.Object, request *query) (pki.Identity, learnedIntroduction, error) {
+func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, object cms.Object, request *lookupQuery) (pki.Identity, learnedIntroduction, error) {
 	record := object.DER
 	body, chain, err := object.Verify(p.cluster.Network(), "introduction")
 	if err != nil {
