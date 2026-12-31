@@ -137,7 +137,7 @@ func (c Client) Reload(ctx context.Context) (Report, error) {
 	return requestJSON[Report](ctx, c, http.MethodPost, "/reload", "")
 }
 
-// SetRelayDraining controls admission of new transit circuits.
+// SetRelayDraining requests [waysplice.Node.SetTransitDraining] on the running node.
 func (c Client) SetRelayDraining(ctx context.Context, enabled bool) (waysplice.RelayStatus, error) {
 	return requestJSON[waysplice.RelayStatus](ctx, c, http.MethodPut, "/relay/drain", `{"enabled":`+strconv.FormatBool(enabled)+"}")
 }

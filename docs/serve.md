@@ -127,14 +127,15 @@ waysplice paths 10.13.0.3
 
 1. 用 `routes` 确认 `Accept` 覆盖目的地址。默认出口的 `advertised` 统计有效通告，`established` 统计已有获准路径的网关。
 2. 用 `lookup` 核对匹配规则、网关和各成员的已建路径。未导入的网段只显示本机观测。缺少候选时，核对 [`via`](addressing.md#自动选路) 和[路径策略](serve-config.md#路径策略)，再用 `lookup --verbose` 对照握手授权（`session`）与签名通告（`introduction`）。
-3. 用网关主地址查 `paths`。尚未建链时，发起一次业务请求再查。
+3. 用网关主地址查全部路径。单独运行 [`waysplice paths`](cli.md#节点诊断) 只列出参与发送或近期收到流量的路径，加 `--all` 可查看空闲备线。尚未建链时，发起一次业务请求再查。
 
 | 要确认的内容 | 如何判断 |
 | --- | --- |
 | 新流可能走哪个成员 | `lookup` 的 VIP 和自动网关候选中，`preferred` 表示[新流首选](addressing.md#自动选路)，`cost` 越低越好。已有流可能仍绑定其他成员。 |
 | 哪条路径能访问目标 | [`lookup --json`](../service/localapi/api.go) 的 `paths[].Eligible` 表示会话允许同族本机主地址访问目标。`Selected` 表示预计路径，任播或多网关时只标 `Candidate`。实际交付还受防火墙和流量调度影响。 |
-| 到同一成员的首选和备线 | `preferred` 对应 `Active`。`lookup --json` 的 `preferred_path` 只列出目标成员或网关的首选路径，全部已建路径看 `paths`。`sending` 是[分担流量](#双路径发送)的另一条路径，`standby` 是备线。 |
-| 双向是否走同一入口 | `Outgoing` 表示本机发起建链。`Preference` 为 `static` 表示本机静态入口优先，`peer` 表示采纳对端偏好，`direct` 表示直连优先。对照两端的 `SendBytesPerSecond` 和 `ReceiveBytesPerSecond` 确认实际流量。 |
+| 到同一成员的首选和备线 | `lookup --json` 的 `paths[]` 列出已建路径，`preferred_path` 只给出首选。`preferred` 对应 `Active`，`sending` 是[分担流量](#双路径发送)的另一条路径，`standby` 是备线。 |
+| 双向是否走同一入口 | `outbound`（`Outgoing=true`）由本机发起建链，`inbound` 由对端发起。每条连接都可双向收发，实际流量看两端的 `SendBytesPerSecond` 和 `ReceiveBytesPerSecond`。 |
+| 哪一端指定了偏好 | `Preference` 为 `static` 表示本机静态入口优先，`peer` 表示采纳对端偏好，`direct` 表示直连优先。 |
 | 外层走 IPv4 还是 IPv6 | 直连看 `Endpoint`，中继看 `FirstHop` 的实际端点。`Circuit` 列出本机、各中继和对端的成员 ID，后续各段须在相应中继上检查。 |
 
 ### 网络拓扑
@@ -156,7 +157,7 @@ waysplice paths 10.13.0.3
 | `POST /topology` | 收集[网络拓扑](#网络拓扑)，返回本轮报告和覆盖情况。缺少查询权限返回 403。 |
 | `POST /traceroute?ip=10.13.0.8` | [跟踪远端成员](#跟踪物理路径与集群中继)。首行 `path`，随后每跳一行 `hop`。流中出错时末行为 `error`。 |
 | `POST /reload` | 等待本次[在线重载](#在线重载)结束，返回各项结果和吊销状态。 |
-| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路，已有电路继续使用。传 `{"enabled":false}` 恢复，重启也会复位。返回更新后的中继状态。 |
+| `PUT /relay/drain` | `{"enabled":true}` 暂停接纳新中转电路和转发拓扑查询，已有电路继续使用。传 `{"enabled":false}` 或重启恢复。返回更新后的中继状态。 |
 
 成功返回 HTTP 200。跟踪使用 `application/x-ndjson`，其余使用 `application/json`。[路径](../status.go)的 `RTT`、`Jitter`、`QualityCost` 和[跃点](../service/localapi/api.go)的 `rtt` 均以纳秒计。尚未测得往返时间时，这三项路径指标均为零。
 
@@ -244,7 +245,8 @@ H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥�
 
 多个成员可共用一个公网 IP。按成员身份核对映射端口，每个成员需要独立的凭据和集群主地址。
 
-- 缺少公网端点时，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。节点生成新通告时会忽略一分钟未更新的观测。实际 NAT 映射的有效期由网关决定。
+- 缺少公网端点时，检查 UDP 邻接、[端点通告设置](serve-config.md#外层传输与探活)和固定端点是否已占满名额。
+- 通告优先列出由在线会话报告的映射，同类按最近变化排序。重复报告同一地址和端口只续期。观测一分钟后过期，实际映射的有效期由 NAT 网关决定。
 - 同一局域网内无法通过公网地址互访时，可监听具体的局域网地址，或在 `transport.advertise.udp` 中通告可达的内网地址和端口。
 - 若 NAT 按目的地址分配不同映射，H 看到的端点可能无法用于 A、B 直连。保留可用的中继路径。
 
@@ -263,7 +265,7 @@ H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥�
 
 ## 用户态端口映射
 
-`netstack` 模式可用普通用户运行，需有权使用监听端口和[管理套接字](#查询正在运行的节点)。所有映射共用一个用户态栈，目标服务看到转发端的源地址。TCP 保留半关闭，UDP 按客户端地址和端口维护独立会话。
+`netstack` 模式可用普通用户运行，需有权使用监听端口和[管理套接字](#查询正在运行的节点)。所有映射共用一个用户态栈，目标服务看到转发端的源地址。TCP 保留半关闭。UDP 按客户端地址和端口维护独立会话，逐个转发数据报。
 
 按[端口转发配置](serve-config.md#端口转发)设置监听和目标。从启动日志的 `forward` 行或 [JSON 状态](#读取状态)的 `forwards[].listen` 查看实际绑定地址。双栈简写会产生两项，端口 0 会显示系统分配的端口。[双节点 HTTP 验证](quickstart.md)
 

@@ -1,16 +1,18 @@
 # 架构与维护边界
 
-[Go 宿主](../integration.md)提供凭据、拓扑与准入策略。CLI 和网络客户端共用 [service](../../service)，由它加载部署、管理监听与系统网络、维护静态入口和控制节点生命周期。
+[Go 宿主](../integration.md)提供凭据、拓扑和准入策略。CLI 和网络客户端共用服务层。
 
 | 组件 | 职责 |
 | --- | --- |
-| [Node](../../node.go) | 认证与发现成员，校验授权，建立直连与中继电路，选择成员、网关和[发送路径](../../paths.go)。 |
-| [IPPort](../../ip_port.go) | 在宿主与节点间收发 IP 包，管理排队与重排。 |
+| [service](../../service) | 加载配置，管理节点、监听端口、静态入口和系统网络。 |
+| [service/localapi](../../service/localapi) | 定义[本机管理接口](../serve.md#unix-http-api)的数据结构和 Unix 套接字客户端。 |
+| [Node](../../node.go) | 发现并认证成员，校验授权，建立直连与中继电路，选择网关和[发送路径](../../paths.go)。 |
+| [IPPort](../../ip_port.go) | 在宿主与节点之间收发、排队和重排 IP 包。 |
 | [firewall](../../firewall) | 过滤本机与转发流量，跟踪连接。 |
 | [pki](../../pki) | 签发与验证节点身份和集群授权。 |
 | [internal/protocol](../../internal/protocol) | 定义 [Mesh 协议](mesh.md)的消息和帧格式。 |
-| [portshare](../../portshare) | 在共享监听上区分 Mesh 与网站流量。 |
-| [portmap](../../portmap) | 为端口映射和共享端口后端转发 TCP 与 UDP 流量。 |
+| [portshare](../../portshare) | 将共享端口上的流量分给 Mesh 和后端。 |
+| [portmap](../../portmap) | 向固定目标转发 TCP 连接和 UDP 数据报。 |
 
 ## 网络客户端
 

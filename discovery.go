@@ -46,9 +46,10 @@ type observer struct {
 }
 
 type observation struct {
-	endpoint         netip.AddrPort
-	changed, expires time.Time
-	registered       time.Time
+	endpoint  netip.AddrPort
+	expires   time.Time
+	sessionID uint64 // Zero after the reporting session closes.
+	changeSeq uint64
 }
 
 func (n *Node) newHello(s *session) hello {
@@ -127,7 +128,7 @@ func (n *Node) receiveHello(s *session, a hello) {
 			}
 		}
 	}
-	if !newer || n.o.Transport.HideEndpoints || s.q == nil {
+	if !newer || n.o.Transport.HideEndpoints || s.udpSessionID == 0 {
 		return
 	}
 	candidate := EndpointCandidate{Endpoint{"udp", a.Observed}, EndpointFromObservation, s.peer}
@@ -142,13 +143,15 @@ func (n *Node) receiveHello(s *session, a hello) {
 	key := observer{s.peer, a.Observed.Addr().Is6()}
 	mapping := n.observations[key]
 	now := time.Now()
-	if now.Before(n.withdrawnIPv6[a.Observed.Addr()]) || now.Before(mapping.expires) && s.registeredAt.Before(mapping.registered) {
+	unexpired := now.Before(mapping.expires)
+	if now.Before(n.withdrawnIPv6[a.Observed.Addr()]) || unexpired && s.udpSessionID < mapping.sessionID {
 		return
 	}
-	if mapping.endpoint != a.Observed || !now.Before(mapping.expires) {
-		mapping.endpoint, mapping.changed = a.Observed, now
+	if mapping.endpoint != a.Observed || !unexpired {
+		n.natSequence++
+		mapping.endpoint, mapping.changeSeq = a.Observed, n.natSequence
 	}
-	mapping.registered, mapping.expires = s.registeredAt, now.Add(introductionLifetime)
+	mapping.sessionID, mapping.expires = s.udpSessionID, now.Add(introductionLifetime)
 	n.observations[key] = mapping
 }
 

@@ -549,6 +549,27 @@ func TestHelloRetainsUsableNATMapping(t *testing.T) {
 	require.Equal(t, []Endpoint{configured}, matches[0].Endpoints)
 }
 
+func TestNATObservationsInOneClockTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		paths := newTestPaths(t, "udp", "udp")
+		older, newer := paths.sessions[0], paths.sessions[1]
+		n := older.n
+		p := n.policy.Load()
+		v4 := Endpoint{"udp", netip.MustParseAddrPort("192.0.2.1:45001")}
+		v6 := Endpoint{"udp", netip.MustParseAddrPort("[2001:db8::2]:45002")}
+		n.receiveHello(older, hello{Sequence: 1, Observed: v4.Address})
+		n.receiveHello(older, hello{Sequence: 2, Observed: v6.Address})
+		require.Equal(t, []Endpoint{v6, v4}, n.localIntroduction(p).Endpoints)
+
+		// Taking over an unchanged mapping must not promote it.
+		n.receiveHello(newer, hello{Sequence: 1, Observed: v4.Address})
+		n.receiveHello(older, hello{Sequence: 3, Observed: netip.MustParseAddrPort("192.0.2.1:45003")})
+		require.Equal(t, []Endpoint{v6, v4}, n.localIntroduction(p).Endpoints)
+		n.removeSessionLocked(older)
+		require.Equal(t, []Endpoint{v4, v6}, n.localIntroduction(p).Endpoints)
+	})
+}
+
 func TestChaosNATObservationOrder(t *testing.T) {
 	f := newFixture(t, "udp", "udp", "udp")
 	for i := range f.opts {

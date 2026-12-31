@@ -50,7 +50,8 @@ done
 wait_log() {
   local i
   for ((i=0;i<300;i++)); do
-    if grep -q "$2" "$1.log"; then return; fi
+    if [[ -s "$1.log" ]] && grep -q "$2" "$1.log"; then return; fi
+    if [[ -n ${3:-} ]]; then kill -0 "$3" || return 1; fi
     sleep .05
   done
   return 1
@@ -84,15 +85,6 @@ CONF
 }
 publish root
 publish cluster
-wait_crl() {
-  for attempt in {1..100}; do
-    ip netns exec a "$binary" status --verbose > status.log
-    if grep -Eq "$1" status.log; then return; fi
-    sleep .1
-  done
-  cat status.log >&2
-  return 1
-}
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=service -addext 'subjectAltName=IP:192.0.2.2' -keyout https.key -out https.pem
 export SSL_CERT_FILE="$lab/https.pem"
 # Content validators distinguish CRLs published within the same second.
@@ -225,37 +217,47 @@ done
 ip -n a -4 rule add pref 90 to 192.0.2.0/24 lookup main
 for fam in -4 -6; do ip -n a "$fam" rule add pref 100 not fwmark 42 lookup 200; done
 start() {
-  local i
-  ip netns exec "$1" "$binary" run -c "$lab/$1/node.yml" > "$1.log" 2>&1 &
+  : > "$1.log"
+  ip netns exec "$1" "$binary" run -c "$lab/$1/node.yml" >> "$1.log" 2>&1 &
   nodepid=$!
-  for ((i=0;i<300;i++)); do
-    if grep -q "^ready " "$1.log"; then return; fi
-    kill -0 "$nodepid"
-    sleep .05
-  done
-  return 1
+  wait_log "$1" '^ready ' "$nodepid"
 }
 ping_from() { ip netns exec "$1" ping -n -c 1 -W 3 "$2" >/dev/null; }
-# Each service logs readiness before its contact goroutine completes.
 
 # Bring the contact online after the client has observed a failed attempt.
 start a
 apid=$nodepid
 wait_log a '^connect tcp://'
-ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
-grep -Fxq 'Route: 172.30.0.0/24 via 10.13.0.3' lookup.log
-grep -Fxq 'Candidate gateway: none available' lookup.log
+ip netns exec a "$binary" lookup 172.30.0.2 --json > lookup-before.log
 for ns in site exit b; do start "$ns"; done
 wait_log a '^connected .* at tcp://192[.]0[.]2[.]3:4242$'
 wait_log b '^connected '
 ping_from a 172.30.0.2
-ip netns exec a "$binary" lookup 172.30.0.2 > lookup.log
-grep -q '^Peer groups: site$' lookup.log
-grep -Eq '^Member: 10[.]13[.]0[.]3  Established paths: [1-9]' lookup.log
-grep -Eq '^  preferred  selected  (tcp|udp) IPv4  192[.]0[.]2[.]3:4242 ' lookup.log
-ip netns exec a "$binary" status > status.log
-grep -q '^Groups: a$' status.log
-grep -q '^Firewall: inbound=1 outbound=allow (default) forward=0' status.log
+ip netns exec a "$binary" lookup 172.30.0.2 --json > lookup.log
+ip netns exec a "$binary" status --json > status.log
+python3 - <<'PYLOOKUP'
+import json
+from pathlib import Path
+
+before = json.loads(Path("lookup-before.log").read_text())
+after = json.loads(Path("lookup.log").read_text())
+node = json.loads(Path("status.log").read_text())["node"]
+assert node["Ready"] and node["Groups"] == ["a"], node
+firewall = node["Firewall"]
+assert firewall["inbound_rules"] == 1 and firewall["default_outbound"] and firewall["forward_rules"] == 0, firewall
+
+site = Path("site.id").read_text().strip()
+for lookup in (before, after):
+    assert lookup["route"]["prefix"] == "172.30.0.0/24" and lookup["route"]["via"] == "10.13.0.3", lookup
+assert not before.get("gateway"), before
+assert after["gateway"] == site, after
+selected = [p for p in after["paths"] if p["Selected"]]
+assert len(selected) == 1, after
+path = selected[0]
+assert path["Active"] and path["Eligible"] and not path["Degraded"], path
+assert path["Peer"] == site and path["Groups"] == ["site"] and path["Addresses"]["ipv4"] == "10.13.0.3", path
+assert path["Transport"] in ("tcp", "udp") and path["Endpoint"] == "192.0.2.3:4242", path
+PYLOOKUP
 ping_from b 10.13.0.3
 ping_from a 10.13.0.3
 ping_from a 10.13.0.200
@@ -332,17 +334,32 @@ start a
 wait_log a '^connected .* at tcp://192[.]0[.]2[.]3:4242$'
 ping_from a 198.51.100.2
 ping_from a 10.13.0.2
-publish cluster
-kill -HUP "$nodepid"
-wait_log a "^reload "
-wait_crl "^CRL http://192[.]0[.]2[.]2:8082/cluster[.]crl .*state=valid .*number=2 "
+reload_crl() {
+  local attempt
+  publish cluster
+  kill -HUP "$nodepid"
+  for attempt in {1..100}; do
+    ip netns exec a "$binary" status --json > status.log
+    if python3 - "$1" "$2" <<'PYCRL'; then
+import json, sys
+
+with open("status.log") as f:
+    evidence = json.load(f).get("evidence", [])
+url, number = sys.argv[1:]
+sys.exit(not any(e["protocol"] == "CRL" and e["state"] == "valid" and
+                 e.get("url") == url and e.get("number") == number for e in evidence))
+PYCRL
+      return
+    fi
+    sleep .1
+  done
+  return 1
+}
+reload_crl http://192.0.2.2:8082/cluster.crl 2
 grep -q '192[.]0[.]2[.]1 ' crl-primary.log
 kill "$primary_pid"
 wait "$primary_pid" || true
-publish cluster
-kill -HUP "$nodepid"
-wait_log a "^reload "
-wait_crl "^CRL https://192[.]0[.]2[.]2:8081/cluster[.]crl .*state=valid .*number=3 "
+reload_crl https://192.0.2.2:8081/cluster.crl 3
 grep -q '192[.]0[.]2[.]1 ' crl-http.log
 # Recreate the same device name with a new index. The original process
 # must reopen UDP and re-establish its static TCP contact without a signal.

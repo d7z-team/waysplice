@@ -533,7 +533,16 @@ func TestChaosLastPathClosesDuringRecovery(t *testing.T) {
 		synctest.Wait()
 		old := a.preferredSession(b.id, false)
 		old.lastIPTraffic = time.Now()
+		// The initial dial has published its path but has not returned yet.
+		key := endpointDialKey{peer: b.id, endpoint: f.cfg.Members[1].Endpoints[0]}
+		old.forwardedContact = key.endpoint.Address
+		initial := &endpointAttempt{session: old, done: make(chan struct{})}
+		a.directDials[key] = initial
 		require.False(t, a.pingSession(old, 0))
+		synctest.Wait()
+		require.Zero(t, calls)
+		delete(a.directDials, key)
+		close(initial.done)
 		synctest.Wait()
 		require.Equal(t, 1, calls)
 		old.close()

@@ -193,7 +193,7 @@ func TestCrossedPeerDials(t *testing.T) {
 		f := newFixture(t, "", "")
 		var started sync.WaitGroup
 		started.Add(2)
-		ready := make(chan struct{})
+		ready := []chan struct{}{make(chan struct{}), make(chan struct{})}
 		accepted := make(chan error, 2)
 		for i := range f.opts {
 			f.cfg.Members[i].Endpoints = []Endpoint{{"tcp", netip.MustParseAddrPort("192.0.2.1:4242")}}
@@ -206,7 +206,7 @@ func TestCrossedPeerDials(t *testing.T) {
 					_, err := remote.attachTLS(remote.ctx, b, f.nodes[i].id, nil, false, nil, netip.AddrPort{})
 					accepted <- err
 				}()
-				return delayedAdmissionConn{a, ready}, nil
+				return delayedAdmissionConn{a, ready[i]}, nil
 			}
 		}
 		f.start()
@@ -216,15 +216,18 @@ func TestCrossedPeerDials(t *testing.T) {
 		}
 		// Hold both outgoing handshakes past the staggered dial timer.
 		advanceProbes(f.opts[0].DialTimeout / 4)
-		for range 2 {
-			require.NoError(t, <-accepted)
+		acceptErr := errors.Join(<-accepted, <-accepted)
+		// Let one peer send its first stream before the other finishes admission.
+		for _, ch := range ready {
+			close(ch)
+			synctest.Wait()
 		}
-		close(ready)
-		synctest.Wait()
+		require.NoError(t, acceptErr)
 		for range 2 {
 			require.NoError(t, <-done)
 		}
 		for i, n := range f.nodes {
+			require.Len(t, n.Paths(), 2)
 			s := n.preferredSession(f.nodes[1-i].id, false)
 			require.NotNil(t, s)
 			require.True(t, n.pingSession(s, time.Second))

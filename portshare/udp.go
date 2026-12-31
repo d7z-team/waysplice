@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.d7z.net/waysplice/internal/netlisten"
 	"gopkg.d7z.net/waysplice/meshwire"
 
 	"github.com/quic-go/quic-go"
@@ -72,6 +73,7 @@ func NewUDP(socket net.PacketConn, alpn []string) (*UDP, error) {
 	if err != nil {
 		return nil, err
 	}
+	netlisten.GrowUDPWriteBuffer(socket)
 	p := &UDP{
 		alpn: alpn, raw: socket, writeSlot: make(chan struct{}, 1), stopped: make(chan struct{}),
 		pending: make(map[initialFlow]*flight), routes: make(map[initialFlow]initialRoute),

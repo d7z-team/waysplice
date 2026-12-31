@@ -87,22 +87,48 @@ func TestPathSelection(t *testing.T) {
 	require.Contains(t, formatPaths(paths, member[1:], target.Addresses.IPv6), "No preferred path.")
 }
 
-func TestDestinationPathsAndAdvertisement(t *testing.T) {
+func TestStatusDetails(t *testing.T) {
 	ep := waysplice.Endpoint{Network: "udp", Address: netip.MustParseAddrPort("[2001:db8::3]:12345")}
-	st := localapi.Snapshot{Advertised: []waysplice.Endpoint{ep}, Node: waysplice.ControlStatus{UpstreamPeer: waysplice.PeerID{3}}}
-	require.NotContains(t, formatStatus(st, false), "Advertised:")
-	require.Contains(t, formatStatus(st, true), "Advertised: udp://[2001:db8::3]:12345")
-	require.Contains(t, formatStatus(st, false), "Upstream: "+st.Node.UpstreamPeer.String()[:12]+"\n")
-	require.Contains(t, formatStatus(st, true), "Upstream: "+st.Node.UpstreamPeer.String())
+	st := localapi.Snapshot{
+		Advertised: []waysplice.Endpoint{ep},
+		Node:       waysplice.ControlStatus{UpstreamPeer: waysplice.PeerID{3}, Groups: []string{"site"}},
+	}
+	st.Node.Firewall.DefaultOutbound = true
+	brief, verbose := formatStatus(st, false), formatStatus(st, true)
+	require.Contains(t, brief, "Groups: site")
+	require.Contains(t, brief, "outbound=allow (default)")
+	require.NotContains(t, brief, "Advertised:")
+	require.Contains(t, brief, "Upstream: "+st.Node.UpstreamPeer.String()[:12]+"\n")
+	require.Contains(t, verbose, "Advertised: udp://[2001:db8::3]:12345")
+	require.Contains(t, verbose, "Upstream: "+st.Node.UpstreamPeer.String())
+}
+
+func TestLookupDestinationPaths(t *testing.T) {
 	d := localapi.Destination{IP: netip.MustParseAddr("10.13.0.2"), Kind: "primary"}
-	a := pki.Addresses{IPv4: d.IP}
+	peer := waysplice.PeerID{2}
+	target := pki.Addresses{IPv4: d.IP}
+	hop := waysplice.RelayHop{
+		Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.3")},
+		Transport: "tcp", Endpoint: netip.MustParseAddrPort("192.0.2.3:4242"),
+	}
 	d.Paths = []waysplice.DestinationPath{
-		{PathStatus: waysplice.PathStatus{Addresses: a, Transport: "relay", Active: true, Circuit: []waysplice.PeerID{{1}, {3}, {2}}, FirstHop: &waysplice.RelayHop{Addresses: a, Transport: "tcp", Endpoint: netip.MustParseAddrPort("192.0.2.3:4242")}}},
-		{PathStatus: waysplice.PathStatus{Addresses: a, Transport: ep.Network, Endpoint: ep.Address}, Eligible: true, Selected: true},
+		{PathStatus: waysplice.PathStatus{
+			Peer: peer, Addresses: target, Groups: []string{"site"}, Transport: "relay", Active: true,
+			Circuit: []waysplice.PeerID{{1}, {3}, peer}, FirstHop: &hop,
+		}},
+		{
+			PathStatus: waysplice.PathStatus{
+				Peer: peer, Addresses: target, Transport: "udp", Outgoing: true,
+				Endpoint: netip.MustParseAddrPort("[2001:db8::2]:12345"),
+			},
+			Eligible: true, Selected: true,
+		},
 	}
 	d.Path = &d.Paths[0].PathStatus
-	result := formatLookup(&d, false)
-	for _, want := range []string{"Established paths: 2", "preferred  not authorized  relay via tcp IPv4", "First hop: tcp://192.0.2.3:4242", "standby  selected  udp IPv6"} {
-		require.Contains(t, result, want)
-	}
+	result := strings.Join(strings.Fields(formatLookup(&d, false)), " ")
+	require.Contains(t, result, "Peer groups: site")
+	require.Contains(t, result, "Member: 10.13.0.2 Established paths: 2")
+	require.Contains(t, result, "preferred not authorized relay via tcp IPv4 inbound local -> 10.13.0.3 -> 10.13.0.2")
+	require.Contains(t, result, "First hop: tcp://192.0.2.3:4242")
+	require.Contains(t, result, "standby selected udp IPv6 outbound [2001:db8::2]:12345")
 }

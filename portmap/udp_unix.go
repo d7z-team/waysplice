@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var replyBuffers = sync.Pool{New: func() any { return new([65535]byte) }}
+var replyBuffers = sync.Pool{New: func() any { return new([udpBufferSize]byte) }}
 
 // An idle association should wait in the network poller without retaining
 // a maximum-size UDP buffer. Borrow one only for the nonblocking syscall.
@@ -24,11 +24,11 @@ func forwardReplies(c net.Conn, send func([]byte) error) {
 		return
 	}
 	for {
-		var buf *[65535]byte
+		var buf *[udpBufferSize]byte
 		var n int
 		var readErr error
 		err = raw.Read(func(fd uintptr) bool {
-			buf = replyBuffers.Get().(*[65535]byte)
+			buf = replyBuffers.Get().(*[udpBufferSize]byte)
 			for {
 				n, _, readErr = unix.Recvfrom(int(fd), buf[:], 0)
 				if readErr != unix.EINTR {

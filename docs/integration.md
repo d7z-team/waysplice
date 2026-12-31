@@ -249,7 +249,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 本机 IP 发送和中继共享 `Member.BytesPerSecond`。`RelayWeights` 按入站邻居分配份额，默认权重为 1。同一骨干后的成员共享其份额。`RelayStatus()` 按邻居统计当前入站电路数，按原因统计本机累计拒绝数。
 
-维护前调用 `SetTransitDraining(true)`，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和以本机为终点的连接仍可用。传入 `false` 恢复接纳，撤销 `Transit` 则拆除中转电路。
+维护前调用 `SetTransitDraining(true)`，暂停接纳新中转电路和转发拓扑查询，等待 `RelayStatus().TransitCircuits` 降到零。已有电路和本机连接仍可用。传入 `false` 恢复转发，撤销 `Transit` 则拆除中转电路。
 
 ## IP 收发与网关
 

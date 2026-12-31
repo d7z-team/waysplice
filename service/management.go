@@ -70,7 +70,7 @@ func (s *Service) QueryTopology(ctx context.Context) (waysplice.TopologySnapshot
 	return s.node.QueryTopology(ctx)
 }
 
-// SetRelayDraining controls admission of new transit circuits.
+// SetRelayDraining applies [waysplice.Node.SetTransitDraining] and returns the relay status.
 func (s *Service) SetRelayDraining(ctx context.Context, enabled bool) (waysplice.RelayStatus, error) {
 	if err := s.checkManagementContext(ctx); err != nil {
 		return waysplice.RelayStatus{}, err

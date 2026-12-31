@@ -81,6 +81,7 @@ type Node struct {
 	directDials            map[endpointDialKey]*endpointAttempt
 	rendezvousCalls        map[PeerID]*rendezvousCall
 	observations           map[observer]observation
+	natSequence            uint64 // Orders UDP sessions and mapping changes even within one clock tick.
 	uplinkIPv6             netip.Addr
 	withdrawnIPv6          map[netip.Addr]time.Time
 	uplinkChanged          chan struct{}

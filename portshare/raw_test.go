@@ -252,7 +252,14 @@ func TestUDPByteReplay(t *testing.T) {
 		require.Equal(t, src.LocalAddr().String(), from.String())
 		require.Equal(t, raw.LocalAddr(), p.Other().LocalAddr())
 	}
-	_, e := src.WriteTo([]byte{0}, raw.LocalAddr())
+	reply := bytes.Repeat([]byte{0x42}, 32<<10)
+	_, e := p.Other().WriteTo(reply, src.LocalAddr())
+	require.NoError(t, e)
+	got, from := readDatagram(t, src)
+	require.Equal(t, reply, got)
+	require.Equal(t, raw.LocalAddr().String(), from.String())
+
+	_, e = src.WriteTo([]byte{0}, raw.LocalAddr())
 	require.NoError(t, e)
 	require.NoError(t, p.Other().SetReadDeadline(time.Now().Add(50*time.Millisecond)))
 	_, _, e = p.Other().ReadFrom(make([]byte, 100))

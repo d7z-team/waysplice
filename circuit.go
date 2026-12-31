@@ -79,8 +79,8 @@ func (n *Node) RelayStatus() RelayStatus {
 	return status
 }
 
-// SetTransitDraining controls admission of new forwarding circuits at this node.
-// Existing reservations continue until closed or their authorization is withdrawn.
+// SetTransitDraining pauses new transit circuits and topology query forwarding.
+// Existing circuits continue until closed or their authorization is withdrawn.
 func (n *Node) SetTransitDraining(draining bool) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()

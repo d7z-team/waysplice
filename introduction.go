@@ -1,6 +1,7 @@
 package waysplice
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -112,6 +113,38 @@ func (n *Node) mayAdvertise(p *topologyView, c EndpointCandidate) bool {
 	return p.physicalEndpoint(c.Endpoint) && (allow == nil || allow(c))
 }
 
+type observedEndpoint struct {
+	peer PeerID
+	observation
+}
+
+// A withdrawn uplink and the observations it invalidates must disappear together.
+func (n *Node) dynamicEndpointSnapshot() (netip.Addr, []observedEndpoint) {
+	var observed []observedEndpoint
+	n.mu.Lock()
+	uplink := n.uplinkIPv6
+	now := time.Now()
+	for source, entry := range n.observations {
+		if now.Before(entry.expires) {
+			observed = append(observed, observedEndpoint{source.peer, entry})
+		}
+	}
+	n.mu.Unlock()
+
+	slices.SortFunc(observed, func(a, b observedEndpoint) int {
+		switch {
+		case a.sessionID != 0 && b.sessionID == 0:
+			return -1
+		case a.sessionID == 0 && b.sessionID != 0:
+			return 1
+		case a.changeSeq != b.changeSeq:
+			return cmp.Compare(b.changeSeq, a.changeSeq)
+		}
+		return a.endpoint.Compare(b.endpoint)
+	})
+	return uplink, observed
+}
+
 // Keep configured endpoints ahead of listener addresses and optional observations.
 func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]Endpoint, int, error) {
 	if n.o.Transport.HideEndpoints {
@@ -162,25 +195,7 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 	if len(endpoints) == maxIntroductionEndpoints {
 		return endpoints, fixed, nil
 	}
-	type mapping struct {
-		EndpointCandidate
-		current bool
-		changed time.Time
-	}
-	var observed []mapping
-	n.mu.Lock()
-	uplink := n.uplinkIPv6
-	now := time.Now()
-	for source, entry := range n.observations {
-		if now.Before(entry.expires) {
-			observed = append(observed, mapping{
-				EndpointCandidate: EndpointCandidate{Endpoint{"udp", entry.endpoint}, EndpointFromObservation, source.peer},
-				current:           !entry.registered.IsZero(),
-				changed:           entry.changed,
-			})
-		}
-	}
-	n.mu.Unlock()
+	uplink, observed := n.dynamicEndpointSnapshot()
 	for _, ep := range wildcard {
 		if !uplink.IsValid() || len(endpoints) == maxIntroductionEndpoints {
 			break
@@ -188,23 +203,11 @@ func (n *Node) introductionEndpoints(p *topologyView, includeDynamic bool) ([]En
 		ep.Address = netip.AddrPortFrom(uplink, ep.Address.Port())
 		add(EndpointCandidate{Endpoint: ep, Source: EndpointFromUplink})
 	}
-	slices.SortFunc(observed, func(a, b mapping) int {
-		if a.current != b.current {
-			if a.current {
-				return -1
-			}
-			return 1
-		}
-		if order := b.changed.Compare(a.changed); order != 0 {
-			return order
-		}
-		return a.Endpoint.Address.Compare(b.Endpoint.Address)
-	})
 	for _, c := range observed {
 		if len(endpoints) == maxIntroductionEndpoints {
 			break
 		}
-		add(c.EndpointCandidate)
+		add(EndpointCandidate{Endpoint{"udp", c.endpoint}, EndpointFromObservation, c.peer})
 	}
 	return endpoints, fixed, nil
 }

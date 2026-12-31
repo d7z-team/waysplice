@@ -88,6 +88,7 @@ type session struct {
 	peer                          PeerID
 	instance                      InstanceID
 	registeredAt                  time.Time
+	udpSessionID                  uint64
 	localIdentity, remoteIdentity pki.Identity
 	firewallPeer                  firewall.Peer
 	remoteIPLimit                 int
@@ -225,8 +226,12 @@ func (n *Node) attachQUIC(parent context.Context, q *quic.Conn, peer PeerID, out
 		q.CloseWithError(1, "datagrams required")
 		return nil, ErrPathPolicy
 	}
-	s := &session{n: n, discloseToEndpoint: discloseToEndpoint, q: q, kind: "udp", endpoint: addrPort(q.RemoteAddr()), state: st.TLS, outgoing: outgoing, peer: peer}
-	ctx, cancel := context.WithTimeout(parent, n.o.DialTimeout)
+	s := &session{
+		n: n, q: q, kind: "udp", state: st.TLS, peer: peer, outgoing: outgoing,
+		endpoint: addrPort(q.RemoteAddr()), discloseToEndpoint: discloseToEndpoint,
+	}
+	deadline := n.exchangeDeadline(parent)
+	ctx, cancel := s.grantContext(parent, deadline)
 	defer cancel()
 	var stream *quic.Stream
 	var err error
@@ -237,7 +242,6 @@ func (n *Node) attachQUIC(parent context.Context, q *quic.Conn, peer PeerID, out
 	}
 	if err == nil {
 		c := &qStream{Stream: stream, q: q}
-		deadline, _ := ctx.Deadline()
 		stop := context.AfterFunc(ctx, func() { c.Close() })
 		if err = c.SetDeadline(deadline); err == nil {
 			err = s.exchangeGrants(ctx, c, snapshot)
@@ -265,13 +269,29 @@ func (n *Node) exchangeDeadline(ctx context.Context) time.Time {
 	return deadline
 }
 
-func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []PeerID, out bool, lease *circuitLease, dialAddress netip.AddrPort) (*session, error) {
-	if err := raw.SetDeadline(n.exchangeDeadline(ctx)); err != nil {
-		raw.Close()
+// A peer can use our grant before we register the session. A competing dial
+// must not interrupt that exchange, but its original deadline still applies.
+func (s *session) grantContext(parent context.Context, deadline time.Time) (context.Context, context.CancelFunc) {
+	if s.outgoing && parent.Err() == nil {
+		parent = s.n.ctx
+		if s.lease != nil {
+			parent = s.lease.ctx
+		}
+	}
+	return context.WithDeadline(parent, deadline)
+}
+
+func (n *Node) attachTLS(parent context.Context, raw net.Conn, peer PeerID, path []PeerID, out bool, lease *circuitLease, dialAddress netip.AddrPort) (*session, error) {
+	s := &session{n: n, kind: "tcp", peer: peer, outgoing: out, path: path, lease: lease}
+	defer func() {
+		if s.mux == nil {
+			raw.Close()
+		}
+	}()
+	deadline := n.exchangeDeadline(parent)
+	if err := raw.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { raw.Close() })
-	defer stop()
 	snapshot := n.cred.Load()
 	cfg := n.tlsConfig(peer, out, snapshot)
 	var t *tls.Conn
@@ -280,11 +300,11 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 	} else {
 		t = tls.Server(raw, cfg)
 	}
-	if err := t.HandshakeContext(ctx); err != nil {
-		raw.Close()
+	if err := t.HandshakeContext(parent); err != nil {
 		return nil, err
 	}
-	s := &session{n: n, kind: "tcp", state: t.ConnectionState(), endpoint: addrPort(raw.RemoteAddr()), path: path, peer: peer, outgoing: out, lease: lease}
+	s.state = t.ConnectionState()
+	s.endpoint, s.localEndpoint = addrPort(raw.RemoteAddr()), addrPort(raw.LocalAddr())
 	if ws, ok := raw.(*webSocketConn); ok {
 		s.kind = "ws"
 		if out {
@@ -298,15 +318,21 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 			s.forwardedContact = dialAddress
 		}
 	}
-	s.localEndpoint = addrPort(raw.LocalAddr())
+	ctx, cancel := s.grantContext(parent, deadline)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	err := s.exchangeGrants(ctx, t, snapshot)
 	if err == nil {
 		err = raw.SetDeadline(time.Time{})
 	}
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
-		raw.Close()
 		return nil, err
 	}
+
 	cfgMux := yamux.DefaultConfig()
 	cfgMux.LogOutput = io.Discard
 	cfgMux.EnableKeepAlive = false
@@ -325,17 +351,11 @@ func (n *Node) attachTLS(ctx context.Context, raw net.Conn, peer PeerID, path []
 		s.mux, err = yamux.Server(t, cfgMux)
 	}
 	if err != nil {
-		raw.Close()
 		return nil, err
 	}
 	if len(path) > 0 {
 		s.kind = "relay"
 		s.endpoint = netip.AddrPort{}
-	}
-	// The registered session owns the connection once dialing ends.
-	if !stop() {
-		s.close()
-		return nil, ctx.Err()
 	}
 	return n.registerSession(s)
 }
@@ -433,8 +453,8 @@ func (n *Node) registerSession(s *session) (registered *session, err error) {
 		if s.outgoing {
 			a.cancel()
 		} else {
-			// In crossed dials both sides can accept before either finishes
-			// dialing. Wait for the peer's first stream before canceling ours.
+			// Wait for the peer to confirm the inbound path before
+			// canceling any remaining transport dials.
 			cancelDial = a.cancel
 		}
 		close(a.changed)

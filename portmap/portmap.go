@@ -134,6 +134,8 @@ type UDPOptions struct {
 	IdleTimeout time.Duration
 }
 
+const udpBufferSize = 65535
+
 // ServeUDP owns a UDP listener and preserves datagram boundaries and reply addresses.
 // Each client gets one connected target socket. Cancellation releases all associations.
 func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPOptions) error {
@@ -164,7 +166,8 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 		closeSockets()
 		wg.Wait()
 	}()
-	buf := make([]byte, 65535)
+	netlisten.GrowUDPWriteBuffer(listener)
+	buf := make([]byte, udpBufferSize)
 	for {
 		n, from, err := listener.ReadFrom(buf)
 		if err != nil {
@@ -190,6 +193,7 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 			if err != nil {
 				continue
 			}
+			netlisten.GrowUDPWriteBuffer(c)
 			mu.Lock()
 			if err := ctx.Err(); err != nil {
 				mu.Unlock()
@@ -225,7 +229,7 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 }
 
 func copyReplies(c net.Conn, send func([]byte) error) {
-	var reply [65535]byte
+	var reply [udpBufferSize]byte
 	for {
 		n, err := c.Read(reply[:])
 		if err != nil || send(reply[:n]) != nil {

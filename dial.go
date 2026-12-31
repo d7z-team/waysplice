@@ -399,10 +399,10 @@ func (n *Node) dialContact(ctx context.Context, key endpointDialKey, nodeOwned b
 				return nil, ErrPathPolicy
 			}
 		}
-		s, _ := n.directContactLocked(key, mode, outgoingOnly)
-		if s != nil && (nodeOwned || s.failures == 0 || n.peers[peer].cancelRecovery == nil) {
+		existing, _ := n.directContactLocked(key, mode, outgoingOnly)
+		if existing != nil && (nodeOwned || existing.failures == 0 || n.peers[existing.peer].cancelRecovery == nil) {
 			n.mu.Unlock()
-			return s, nil
+			return existing, nil
 		}
 		a := n.directDials[key]
 		if a == nil {
@@ -426,9 +426,11 @@ func (n *Node) dialContact(ctx context.Context, key endpointDialKey, nodeOwned b
 			if n.ctx.Err() != nil {
 				return nil, ErrNodeClosed
 			}
-			if !a.retry || ctx.Err() != nil {
-				return a.session, a.err
+			// Recovery may have joined the dial that published the failed path.
+			if a.retry || existing != nil && a.session == existing {
+				continue
 			}
+			return a.session, a.err
 		}
 	}
 }

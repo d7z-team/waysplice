@@ -121,6 +121,10 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session,
 // selection history and instance binding while a full family rotates.
 func (n *Node) addSessionLocked(paths *peerPaths, s, replaced *session) (failover bool) {
 	previous := paths.active
+	if s.kind == "udp" {
+		n.natSequence++
+		s.udpSessionID = n.natSequence
+	}
 	paths.sessions = append(paths.sessions, s)
 	n.sessionCount++
 	if replaced != nil {
@@ -158,12 +162,12 @@ func (n *Node) removeSessionLocked(s *session) {
 		if s.lease == nil && s.closed.Load() {
 			paths.endpointsChanged(time.Now())
 		}
-		if s.q != nil {
+		if s.udpSessionID != 0 {
 			for _, ipv6 := range []bool{false, true} {
 				key := observer{s.peer, ipv6}
-				if old, ok := n.observations[key]; ok && old.registered.Equal(s.registeredAt) {
-					old.registered = time.Time{}
-					n.observations[key] = old
+				if mapping := n.observations[key]; mapping.sessionID == s.udpSessionID {
+					mapping.sessionID = 0
+					n.observations[key] = mapping
 				}
 			}
 		}

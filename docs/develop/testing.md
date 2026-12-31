@@ -1,6 +1,6 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 `make chaos` 的[端到端故障](../../e2e)时，将 `7` 换成日志中的种子。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 [端到端故障](../../e2e) 时，将 `7` 换成 `make chaos` 输出的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
@@ -13,10 +13,6 @@ go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -
 | 中继规模 | `go test -count=1 -run '^TestRelayScale$' . -args -relay-scale` |
 | IP 收发性能 | `go test -run '^$' -bench '^BenchmarkMeshIP$' -benchmem -count=3 .` |
 
-## 协议代码生成
-
-修改 [mesh.proto](../../internal/protocol/mesh.proto) 后执行 `make proto`（需 `protoc`），一并提交 `mesh.pb.go`。
-
 ## 联调与发布 yamux
 
 ```sh
@@ -26,7 +22,7 @@ work=$(mktemp -d)
 GOWORK="$work/go.work" make race
 ```
 
-发布 `yamux/vX.Y.Z` 后，在根目录用 `GOWORK=off go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 更新依赖，再用 `GOWORK=off make tidy race` 复测。
+发布 `yamux/vX.Y.Z` 后用 `GOWORK=off go get gopkg.d7z.net/waysplice/yamux@vX.Y.Z` 更新依赖，再用 `GOWORK=off make tidy race` 复测。
 
 ## CLI 构建与打包
 
@@ -34,12 +30,12 @@ GOWORK="$work/go.work" make race
 
 ## 网络客户端
 
-桌面包位于 `build/client/`，Android 调试包位于 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
+桌面包在 `build/client/`，Android 调试包在 `client/android/build/outputs/apk/debug/`。[安装与权限](../client.md#安装与权限)
 
 | 目标 | 主要依赖 |
 | --- | --- |
 | [`make client-linux`](../../Makefile) | C 编译器、`pkg-config` 和 [CI 所用图形库](../../.github/workflows/test.yml) |
-| [`make client-macos`](../../client/macos.sh) | 打包工具需 Go ≥ 1.27.5。macOS 使用 Xcode 命令行工具，Linux 交叉构建使用 Zig 和 `zig-macos-cross-toolchain` |
+| [`make client-macos`](../../client/macos.sh) | Go ≥ 1.27.5。macOS 需 Xcode 命令行工具，Linux 需 Zig、`zig-macos-cross-toolchain`、Python 3 和 `rsvg-convert` |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 和 Gradle，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` |
 
@@ -47,7 +43,7 @@ Android Lint 用 `bash client/android/build.sh lintDebug lintRelease`。修改 [
 
 ## Linux 原生 TUN
 
-需 sudo、`/dev/net/tun` 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)还需 `CAP_NET_RAW` 和支持 UDP、ICMP、TCP 的 traceroute。[客户端测试](../../client/test-linux.sh)按环境启用 DNS 检查。
+需 sudo、`/dev/net/tun`、`CAP_NET_RAW` 和网络、挂载命名空间权限。[网关测试](../../e2e/linux/tun.sh)依赖 iproute2、OpenSSL、Python 3、ping 和支持 UDP、ICMP、TCP 的 traceroute。[客户端测试](../../client/test-linux.sh)按环境检查 DNS。
 
 ```sh
 make build
