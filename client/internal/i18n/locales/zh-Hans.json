@@ -353,6 +353,7 @@
   "forward.localTarget": "本机或局域网目标",
   "forward.meshListen": "Mesh 监听",
   "forward.meshTarget": "Mesh 目标",
+  "forward.proxyHint": "目标服务须支持所选版本。",
   "forward.public": "其他设备可能访问此监听端口",
   "forward.tcpIdle": "TCP 空闲超时",
   "forward.timeouts": "空闲超时",

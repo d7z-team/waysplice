@@ -98,6 +98,10 @@ func TestStatusDetails(t *testing.T) {
 	st := localapi.Snapshot{
 		Advertised: []waysplice.Endpoint{ep},
 		Node:       waysplice.ControlStatus{UpstreamPeer: waysplice.PeerID{3}, Groups: []string{"site"}},
+		Forwards: []localapi.ForwardStatus{{
+			Direction: "mesh_to_host", Protocol: "udp", Listen: netip.MustParseAddrPort("[fd13::1]:53"),
+			Target: netip.MustParseAddrPort("127.0.0.1:5353"), ProxyProtocol: "v2",
+		}},
 	}
 	st.Node.Firewall.DefaultOutbound = true
 	st.Node.LookupTimeouts = 2
@@ -109,6 +113,7 @@ func TestStatusDetails(t *testing.T) {
 	require.Contains(t, verbose, "Advertised: udp://[2001:db8::3]:12345")
 	require.Contains(t, verbose, "Upstream: "+st.Node.UpstreamPeer.String())
 	require.Contains(t, verbose, "lookup_timeouts=2")
+	require.Contains(t, verbose, "Forward mesh_to_host udp: [fd13::1]:53 -> 127.0.0.1:5353  proxy_protocol=v2")
 }
 
 func TestLookupDestinationPaths(t *testing.T) {

@@ -189,6 +189,9 @@ func (p *Profile) effectiveSettings() (*settings, error) {
 }
 
 func (c *settings) marshalConfig(p *Profile, set *deploymentCredentials) ([]byte, error) {
+	if err := validateForwardProtocols(c.Forwards); err != nil {
+		return nil, err
+	}
 	var credentials credentialSources
 	var cluster pki.Cluster
 	var local waysplice.PeerID

@@ -359,6 +359,7 @@
   "forward.localTarget": "Local or LAN target",
   "forward.meshListen": "Mesh listener",
   "forward.meshTarget": "Mesh target",
+  "forward.proxyHint": "The target service must support this version.",
   "forward.public": "Other devices may access this port",
   "forward.tcpIdle": "TCP idle timeout",
   "forward.timeouts": "Idle timeouts",

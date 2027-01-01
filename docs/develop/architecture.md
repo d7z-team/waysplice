@@ -4,15 +4,16 @@
 
 | 组件 | 职责 |
 | --- | --- |
-| [service](../../service) | 加载配置，管理节点、监听端口、静态入口和系统网络，监测物理出口变化。 |
+| [service](../../service) | 加载配置，管理节点、静态入口和系统网络，按[转发规则](../../service/forward.go)绑定监听。 |
 | [service/localapi](../../service/localapi) | 定义[本机管理接口](../serve.md#unix-http-api)的数据结构和 Unix 套接字客户端。 |
 | [Node](../../node.go) | 发现成员，验证身份与授权，维护直连和中继电路，选择网关和[发送路径](../../paths.go)。 |
 | [IPPort](../../ip_port.go) | 在宿主与节点之间收发、排队和重排 IP 包。 |
+| [waysplicegvisor](../../waysplicegvisor) 与 [waysplicetun](../../waysplicetun) | 分别将 IP 端口接入用户态协议栈和系统 TUN 设备。 |
 | [firewall](../../firewall) | 过滤本机与转发流量，跟踪连接。 |
 | [pki](../../pki) | 签发与验证节点身份和集群授权。 |
 | [internal/protocol](../../internal/protocol) | 定义 [Mesh 协议](mesh.md)的消息和帧格式。 |
-| [portshare](../../portshare) | 将共享端口上的流量分给 Mesh 和后端。 |
-| [portmap](../../portmap) | 向固定目标转发 TCP 连接和 UDP 数据报。 |
+| [portshare](../../portshare) | 在物理监听端口分流 Mesh 和网站流量。 |
+| [portmap](../../portmap) | 在监听端和固定目标间转发 TCP、UDP，按需写入 [PROXY Protocol](../../portmap/proxy.go) 头。 |
 
 ## 网络客户端
 

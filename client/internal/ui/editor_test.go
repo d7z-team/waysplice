@@ -231,6 +231,40 @@ func TestForwardDualStackAndConflict(t *testing.T) {
 	require.Equal(t, "[::1]:8000", got.Target)
 }
 
+func TestForwardProxyProtocolSelection(t *testing.T) {
+	c := editingClient(t)
+	rec := c.records[0]
+	rec.Profile.Forwards = []service.ForwardRule{{
+		Direction: service.ForwardMeshToHost, Listen: "10.13.0.2:443", Target: "127.0.0.1:8443", Protocol: "tcp", ProxyProtocol: "v1",
+	}}
+	var got service.ForwardRule
+	c.editForward(rec, 0, func(r service.ForwardRule) { got = r })
+	page := c.page
+	selects := controls[*widget.Select](page.content)
+	direction, proxy := selects[0], selects[2]
+	proto := controls[*widget.RadioGroup](page.content)[0]
+	require.Equal(t, "v1", proxy.Selected)
+	require.Contains(t, labelText(page.content), c.T("forward.proxyHint"))
+	proxy.SetSelected("v2")
+	require.True(t, page.dirty())
+	proto.SetSelected("UDP")
+	require.Equal(t, "v2", proxy.Selected)
+	require.Equal(t, []string{c.T("label.off"), "v2"}, proxy.Options)
+	proto.SetSelected("TCP")
+	proxy.SetSelected("v1")
+	proto.SetSelected("UDP")
+	require.Equal(t, c.T("label.off"), proxy.Selected)
+	proxy.SetSelected("v2")
+	direction.SetSelectedIndex(0)
+	direction.SetSelectedIndex(1)
+	require.Equal(t, c.T("label.off"), proxy.Selected)
+	proxy.SetSelected("v2")
+	test.Tap(page.submit)
+	require.Equal(t, "udp", got.Protocol)
+	require.Equal(t, "v2", string(got.ProxyProtocol))
+	require.Contains(t, labelText(c.forwardLabel(got)), "PROXY v2")
+}
+
 func TestRoutingEditsAndNavigation(t *testing.T) {
 	c := editingClient(t)
 	rec := c.records[0]

@@ -267,6 +267,7 @@ forwards:
     protocol: tcp
     listen: '127.0.0.1:0'
     target: '[fd13::2]:80'
+  - {direction: in, protocol: tcp, listen: '10.13.0.1:0', target: '127.0.0.1:8080', proxy_protocol: v1}
 `, physical.Addr()) + allow
 	require.NoError(t, os.WriteFile(path, []byte(original), 0o600))
 	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "run"))
@@ -277,7 +278,8 @@ forwards:
 	require.ErrorIs(t, err, os.ErrNotExist)
 	before, err := svc.Status(t.Context())
 	require.NoError(t, err)
-	require.Len(t, before.Forwards, 1)
+	require.Len(t, before.Forwards, 2)
+	require.Equal(t, "v1", string(before.Forwards[1].ProxyProtocol))
 	require.NotZero(t, before.Forwards[0].Listen.Port())
 	conn, err := net.DialTimeout("tcp", before.Forwards[0].Listen.String(), time.Second)
 	require.NoError(t, err)
@@ -294,10 +296,15 @@ forwards:
 		content string
 		restart []string
 		applied []string
-		failed  bool
+		failed  []string
 	}{
-		{content: "forwards: [", failed: true},
+		{content: "forwards: [", failed: []string{"config:"}},
 		{content: strings.Replace(original, "[fd13::2]:80", "[fd13::2]:81", 1), restart: []string{"forwards"}},
+		{content: strings.Replace(original, "proxy_protocol: v1", "proxy_protocol: v2", 1), restart: []string{"forwards"}},
+		{
+			content: strings.NewReplacer("proxy_protocol: v1", "proxy_protocol: v3", "tcp://", "invalid://").Replace(original),
+			failed:  []string{"forwards[1].proxy_protocol", "static_peers[0]"},
+		},
 		{content: strings.Replace(original, "direction: host_to_mesh", "direction: out", 1)},
 		{
 			content: original + "path_policy: {default: prefer-direct}\nforwarding: {tcp_idle_timeout: 45m, udp_idle_timeout: 30s}\n",
@@ -310,7 +317,10 @@ forwards:
 		{content: original},
 	} {
 		report := reload(tc.content)
-		require.Equal(t, tc.failed, len(report.Failed) > 0, "reload: %+v", report)
+		require.Len(t, report.Failed, len(tc.failed), "reload: %+v", report)
+		for i, field := range tc.failed {
+			require.Contains(t, report.Failed[i], field)
+		}
 		require.Equal(t, tc.restart, report.Restart)
 		require.Equal(t, tc.applied, report.Applied)
 		after, err := svc.Status(t.Context())

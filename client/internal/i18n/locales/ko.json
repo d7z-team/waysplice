@@ -353,6 +353,7 @@
   "forward.localTarget": "로컬 또는 LAN 대상",
   "forward.meshListen": "Mesh 수신",
   "forward.meshTarget": "Mesh 대상",
+  "forward.proxyHint": "대상 서비스가 이 버전을 지원해야 합니다.",
   "forward.public": "다른 기기에서 이 포트에 접근할 수 있습니다",
   "forward.tcpIdle": "TCP 유휴 시간 제한",
   "forward.timeouts": "유휴 시간 제한",

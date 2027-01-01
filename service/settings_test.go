@@ -14,23 +14,24 @@ import (
 func TestForwardBindings(t *testing.T) {
 	anycast := []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 	rules := []ForwardRule{
-		{"mesh_to_host", "tcp", ":8080", "127.0.0.1:18080"},
-		{"host_to_mesh", "tcp", "0.0.0.0:8080", "[fd13::2]:80"},
-		{"mesh_to_host", "udp", "10.13.0.200:0", "[::1]:53"},
-		{"host_to_mesh", "udp", "[::1]:0", "10.13.0.2:53"},
-		{"host_to_mesh", "tcp", "10.13.0.1:8081", "[fd13::2]:80"},
+		{Direction: "mesh_to_host", Protocol: "tcp", Listen: ":8080", Target: "127.0.0.1:18080", ProxyProtocol: "v1"},
+		{Direction: "host_to_mesh", Protocol: "tcp", Listen: "0.0.0.0:8080", Target: "[fd13::2]:80"},
+		{Direction: "mesh_to_host", Protocol: "udp", Listen: "10.13.0.200:0", Target: "[::1]:53", ProxyProtocol: "v2"},
+		{Direction: "host_to_mesh", Protocol: "udp", Listen: "[::1]:0", Target: "10.13.0.2:53"},
+		{Direction: "host_to_mesh", Protocol: "tcp", Listen: "10.13.0.1:8081", Target: "[fd13::2]:80"},
 	}
 	local := pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.1"), IPv6: netip.MustParseAddr("fd13::1")}
 	bindings, err := parseForwardBindings(rules, local, anycast)
 	require.NoError(t, err)
-	require.Equal(t, []forwardBinding{
-		{true, "tcp", netip.MustParseAddrPort("10.13.0.1:8080"), netip.MustParseAddrPort("127.0.0.1:18080")},
-		{true, "tcp", netip.MustParseAddrPort("[fd13::1]:8080"), netip.MustParseAddrPort("127.0.0.1:18080")},
-		{false, "tcp", netip.MustParseAddrPort("0.0.0.0:8080"), netip.MustParseAddrPort("[fd13::2]:80")},
-		{true, "udp", netip.MustParseAddrPort("10.13.0.200:0"), netip.MustParseAddrPort("[::1]:53")},
-		{false, "udp", netip.MustParseAddrPort("[::1]:0"), netip.MustParseAddrPort("10.13.0.2:53")},
-		{false, "tcp", netip.MustParseAddrPort("10.13.0.1:8081"), netip.MustParseAddrPort("[fd13::2]:80")},
-	}, bindings)
+	want := slices.Concat(rules[:1], rules)
+	want[0].Listen, want[1].Listen = "10.13.0.1:8080", "[fd13::1]:8080"
+	require.Len(t, bindings, len(want))
+	for i, b := range bindings {
+		got := ForwardRule{
+			Direction: b.Direction, Protocol: b.Protocol, Listen: b.Listen.String(), Target: b.Target.String(), ProxyProtocol: b.ProxyProtocol,
+		}
+		require.Equal(t, want[i], got)
+	}
 
 	for _, tc := range []struct {
 		name, direction, protocol, listen, target, want string
@@ -48,7 +49,7 @@ func TestForwardBindings(t *testing.T) {
 		{"target port zero", "host_to_mesh", "udp", "127.0.0.1:0", "[fd13::2]:0", "forwards[5].target"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			next := append(slices.Clip(rules), ForwardRule{tc.direction, tc.protocol, tc.listen, tc.target})
+			next := append(slices.Clip(rules), ForwardRule{Direction: tc.direction, Protocol: tc.protocol, Listen: tc.listen, Target: tc.target})
 			_, err := parseForwardBindings(next, local, anycast)
 			require.ErrorContains(t, err, tc.want)
 		})
@@ -58,9 +59,9 @@ func TestForwardBindings(t *testing.T) {
 func TestForwardListenerScopes(t *testing.T) {
 	var rules []ForwardRule
 	for _, listen := range []string{"127.0.0.1:80", "127.0.0.2:80", "[::]:80", "127.0.0.1:0", "127.0.0.1:0"} {
-		rules = append(rules, ForwardRule{"host_to_mesh", "tcp", listen, "10.13.0.2:80"})
+		rules = append(rules, ForwardRule{Direction: "host_to_mesh", Protocol: "tcp", Listen: listen, Target: "10.13.0.2:80"})
 	}
-	rules = append(rules, ForwardRule{"host_to_mesh", "udp", "0.0.0.0:80", "10.13.0.2:80"})
+	rules = append(rules, ForwardRule{Direction: "host_to_mesh", Protocol: "udp", Listen: "0.0.0.0:80", Target: "10.13.0.2:80"})
 	got, err := parseForwardBindings(rules, pki.Addresses{}, nil)
 	require.NoError(t, err)
 	require.Len(t, got, len(rules))
@@ -75,7 +76,7 @@ func BenchmarkForwardBindings(b *testing.B) {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
 			var rules []ForwardRule
 			for i := range size {
-				rules = append(rules, ForwardRule{"host_to_mesh", "tcp", "127.0.0.1:" + strconv.Itoa(10000+i), "10.13.0.2:80"})
+				rules = append(rules, ForwardRule{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:" + strconv.Itoa(10000+i), Target: "10.13.0.2:80"})
 			}
 			for b.Loop() {
 				got, err := parseForwardBindings(rules, pki.Addresses{}, nil)

@@ -116,7 +116,7 @@ func (c *config) prepareListeners(forwards []forwardBinding) error {
 		})
 	}
 	for _, b := range forwards {
-		if !b.ListenOnMesh && !occupied.Reserve(b.Protocol, b.Listen) {
+		if b.Direction == ForwardHostToMesh && !occupied.Reserve(b.Protocol, b.Listen) {
 			return fmt.Errorf("forwards: %s %s overlaps transport.listen", b.Protocol, b.Listen)
 		}
 	}

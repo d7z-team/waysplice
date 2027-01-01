@@ -353,6 +353,7 @@
   "forward.localTarget": "ローカルまたは LAN の宛先",
   "forward.meshListen": "Mesh 待ち受け",
   "forward.meshTarget": "Mesh の宛先",
+  "forward.proxyHint": "転送先のサービスがこのバージョンに対応している必要があります。",
   "forward.public": "他のデバイスからこのポートにアクセスできる場合があります",
   "forward.tcpIdle": "TCP アイドルタイムアウト",
   "forward.timeouts": "アイドルタイムアウト",

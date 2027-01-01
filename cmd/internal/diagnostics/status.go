@@ -99,7 +99,11 @@ func formatStatus(s localapi.Snapshot, verbose bool) string {
 		b.WriteByte('\n')
 	}
 	for _, f := range s.Forwards {
-		fmt.Fprintf(&b, "Forward %s %s: %s -> %s\n", f.Direction, f.Protocol, f.Listen, f.Target)
+		fmt.Fprintf(&b, "Forward %s %s: %s -> %s", f.Direction, f.Protocol, f.Listen, f.Target)
+		if f.ProxyProtocol != "" {
+			fmt.Fprintf(&b, "  proxy_protocol=%s", f.ProxyProtocol)
+		}
+		b.WriteByte('\n')
 	}
 	fmt.Fprintf(&b, "\nPackets: sent=%d received=%d rejected_in=%d rejected_out=%d\n", t.SentPackets, t.ReceivedPackets, t.RejectedInbound, t.RejectedOutbound)
 	fmt.Fprintf(&b, "Transport: scheduled=%s dial_failures=%d rejected_handshakes=%d\n", byteSize(n.BytesScheduled), n.DialFailures, n.RejectedInboundHandshakes)

@@ -353,6 +353,7 @@
   "forward.localTarget": "本機或區域網路目標",
   "forward.meshListen": "Mesh 監聽",
   "forward.meshTarget": "Mesh 目標",
+  "forward.proxyHint": "目標服務須支援所選版本。",
   "forward.public": "其他裝置可能存取此連接埠",
   "forward.tcpIdle": "TCP 閒置逾時",
   "forward.timeouts": "閒置逾時",

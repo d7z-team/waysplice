@@ -60,6 +60,7 @@ return service.Check(ctx, "", opts)
 - [`Profile.Overrides`](../service/overrides.go) 按组替换，`nil` 继承。`UpstreamPeer` 指向零值时清空继承的上游。`DenyList` 与部署名单合并，证书逐张提供 PEM。
 - `info.Settings(overrides)` 保留自动值，共享切片和指针只读。实际 MTU 和启用的 VIP 见 `info.MTU` 和 `info.AnycastIPs`。
 - `Mode` 留空且 `Forwards == nil` 时沿用 YAML。`service.ModeVPN` 要求映射列表为空，`service.ModeForward` 替换[端口映射](../service/forward.go)。用 `info.ValidateForwards(rules)` 预检。
+- `service.ForwardMeshToHost` 规则可将 `ForwardRule.ProxyProtocol` 设为 `portmap.ProxyV1`（TCP）或 `portmap.ProxyV2`（TCP、UDP），向后端传递[原始客户端地址](serve.md#用户态端口映射)。
 
 | 导出方法 | 内容 |
 | --- | --- |
@@ -285,6 +286,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 | Android 或 iOS 系统 VPN | `service.Options.OpenInterface`。[宿主接口](#接入宿主-vpn-接口) |
 | Linux、macOS 与 Windows 系统路由 | 用 `waysplicetun.Open` 挂接设备，启动节点后调用 `device.Run(ctx)`，退出时检查 `device.Close()` 返回的清理错误。[TUN 示例](../examples/tun/main.go) |
 | 用户态 TCP、UDP | `waysplicegvisor.NewNetwork`，提供监听与拨号。[用户态示例](../examples/netstack/main.go) |
+| 固定目标转发 | [`portmap.ServeTCP`、`portmap.ServeUDP`](../portmap/portmap.go) 接管监听器。`TCPOptions` 和 `UDPOptions` 可设置 `ProxyProtocol`，启用时 UDP 须监听具体 IP。 |
 | 自建 gVisor 栈 | `waysplicegvisor.NewEndpoint` 接入 NIC。[网关设置与回程](addressing.md#gvisor-接入) |
 
 直接调用 `waysplicetun.Open` 时，宿主负责保留[物理出口](serve.md#物理出口与断线恢复)。[Linux](serve.md#linux-主机与站点网关) 的 `PolicyMark` 非零时须指定独立的 `RouteTable`，给外层套接字设置相同的 mark。[macOS](serve.md#macos-原生-tun) 留空 `Name`。[Windows](serve.md#windows-原生-tun) 需提供 `wintun.dll`。

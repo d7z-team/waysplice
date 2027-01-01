@@ -1,8 +1,10 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。修改 [mesh.proto](../../internal/protocol/mesh.proto) 后运行 `make proto`（需 `protoc`），一并提交生成的 `mesh.pb.go`。
+在仓库根目录运行 `make fmt lint check`。并发和网络改动加跑 `make race`，故障场景用 `make chaos`。[专项验收要求](../../AGENTS.md#验证)
 
-重放[端到端故障](../../e2e)时，将 `7` 换成 `make chaos` 输出的种子。
+修改 [mesh.proto](../../internal/protocol/mesh.proto) 后运行 `make proto`（需 `protoc`），一并提交生成的 `mesh.pb.go`。
+
+重放[端到端故障](../../e2e)时，将 `7` 换成失败的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7

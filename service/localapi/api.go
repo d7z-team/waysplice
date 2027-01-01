@@ -7,6 +7,7 @@ import (
 
 	"gopkg.d7z.net/waysplice"
 	"gopkg.d7z.net/waysplice/pki"
+	"gopkg.d7z.net/waysplice/portmap"
 )
 
 // Snapshot contains local node diagnostics.
@@ -37,10 +38,11 @@ type Routes struct {
 // ForwardStatus describes one bound listener, including its assigned port.
 // Direction is "host_to_mesh" or "mesh_to_host".
 type ForwardStatus struct {
-	Direction string         `json:"direction"`
-	Protocol  string         `json:"protocol"`
-	Listen    netip.AddrPort `json:"listen"`
-	Target    netip.AddrPort `json:"target"`
+	Direction     string                `json:"direction"`
+	Protocol      string                `json:"protocol"`
+	Listen        netip.AddrPort        `json:"listen"`
+	Target        netip.AddrPort        `json:"target"`
+	ProxyProtocol portmap.ProxyProtocol `json:"proxy_protocol,omitempty"`
 }
 
 // Destination describes local observations for one address.

@@ -130,22 +130,39 @@ func TestProfileInterfaceSelection(t *testing.T) {
 
 func TestForwardDirectionAliases(t *testing.T) {
 	p := testProfile(t, `forwards:
-  - {direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353'}
+  - {direction: in, protocol: udp, listen: ':53', target: '127.0.0.1:5353', proxy_protocol: v2}
   - {direction: out, protocol: tcp, listen: '127.0.0.1:0', target: '10.13.0.1:80'}
 `)
 	info, err := InspectProfile(t.Context(), p)
 	require.NoError(t, err)
 	require.Len(t, info.Forwards, 2)
 	require.Equal(t, ForwardMeshToHost, info.Forwards[0].Direction)
+	require.Equal(t, "v2", string(info.Forwards[0].ProxyProtocol))
 	require.Equal(t, ForwardHostToMesh, info.Forwards[1].Direction)
 	config, err := p.ExportYAML()
 	require.NoError(t, err)
 	require.Contains(t, string(config), "direction: mesh_to_host")
 	require.Contains(t, string(config), "direction: host_to_mesh")
+	require.Equal(t, 1, bytes.Count(config, []byte("proxy_protocol: v2")))
 
 	p.Config = append(p.Config, []byte("  - {direction: mesh_to_host, protocol: udp, listen: '10.13.0.2:53', target: '127.0.0.1:5353'}\n")...)
 	_, err = InspectProfile(t.Context(), p)
 	require.ErrorContains(t, err, "forwards[2].listen: duplicate")
+}
+
+func TestForwardProxyProtocolValidation(t *testing.T) {
+	p := testProfile(t, "{}")
+	for _, rule := range []string{
+		"direction: in, protocol: udp, proxy_protocol: v1",
+		"direction: mesh_to_host, protocol: tcp, proxy_protocol: v3",
+		"direction: out, protocol: tcp, proxy_protocol: v1",
+	} {
+		p.Config = []byte("forwards: [{" + rule + ", listen: '10.13.0.2:80', target: '127.0.0.1:8080'}]")
+		_, err := InspectProfile(t.Context(), p)
+		require.ErrorContains(t, err, "forwards[0].proxy_protocol", rule)
+		_, err = p.ExportTemplate(nil)
+		require.ErrorContains(t, err, "forwards[0].proxy_protocol", rule)
+	}
 }
 
 func TestProfileReloadKeepsLastValidSnapshot(t *testing.T) {
@@ -418,7 +435,7 @@ func TestRestrictMemberTemplate(t *testing.T) {
 routes: {advertise: [192.0.2.0/25, 192.0.2.128/25]}
 anycast_ips: [10.13.0.200, 10.13.0.201]
 forwards:
-  - {direction: in, protocol: tcp, listen: "10.13.0.200:80", target: "127.0.0.1:8080"}
+  - {direction: in, protocol: tcp, listen: "10.13.0.200:80", target: "127.0.0.1:8080", proxy_protocol: v1}
   - {direction: in, protocol: udp, listen: "10.13.0.201:53", target: "127.0.0.1:5353"}
 `)
 	_, ca, err := demo.NewIssuers()
@@ -445,6 +462,7 @@ forwards:
 	require.Equal(t, member.AnycastIPs, info.AnycastIPs)
 	require.Len(t, info.Forwards, 1)
 	require.Equal(t, "10.13.0.200:80", info.Forwards[0].Listen)
+	require.Equal(t, "v1", string(info.Forwards[0].ProxyProtocol))
 	require.Len(t, settings.Listen.TCP, 1)
 }
 

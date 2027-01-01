@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"gopkg.d7z.net/waysplice/client/internal/profile"
 	"gopkg.d7z.net/waysplice/examples/demo"
 	"gopkg.d7z.net/waysplice/firewall"
+	"gopkg.d7z.net/waysplice/portmap"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/waysplicegvisor"
 
@@ -26,11 +28,13 @@ func TestForwardSession(t *testing.T) {
 	defer cancel()
 	observer := demo.NewHost(1)
 	observer.TopologyRead = true
+	observer.AnycastIPs = []netip.Addr{netip.MustParseAddr("10.13.0.200")}
 	opts, err := demo.NodeOptions(observer, demo.NewHost(2))
 	require.NoError(t, err)
 	transport, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	opts[1].Transport.TCP4 = transport
+	opts[1].Topology.Automatic = true
 	opts[1].Firewall.Inbound = []firewall.Rule{{Proto: "tcp", Port: "80", Peer: "any"}, {Proto: "udp", Port: "53", Peer: "any"}}
 	peer, err := waysplice.New(ctx, opts[1])
 	require.NoError(t, err)
@@ -45,6 +49,7 @@ func TestForwardSession(t *testing.T) {
     - {proto: udp, port: any, peer: any}
 transport: {listen: {}}
 static_peers: ['tcp://%s']
+anycast_ips: [10.13.0.200]
 routes: {accept: [{prefix: 0.0.0.0/0}]}
 `, transport.Addr())
 	rec := profile.Record{Profile: *deploymentFixture(t, opts[0].Auth, service.ModeForward, config), DNS: profile.DNS{Servers: []string{"10.13.0.200"}, Search: []string{"corp.example"}}}
@@ -72,9 +77,12 @@ routes: {accept: [{prefix: 0.0.0.0/0}]}
 	}
 	for _, pc := range []net.PacketConn{hostUDP, meshUDP} {
 		go func() {
-			var buf [64]byte
-			n, from, e := pc.ReadFrom(buf[:])
-			if e == nil {
+			var buf [128]byte
+			for {
+				n, from, e := pc.ReadFrom(buf[:])
+				if e != nil {
+					return
+				}
 				_, _ = pc.WriteTo(buf[:n], from)
 			}
 		}()
@@ -82,8 +90,8 @@ routes: {accept: [{prefix: 0.0.0.0/0}]}
 	rec.Profile.Forwards = []service.ForwardRule{
 		{Direction: "host_to_mesh", Protocol: "tcp", Listen: "127.0.0.1:0", Target: "[fd13::2]:80"},
 		{Direction: "host_to_mesh", Protocol: "udp", Listen: "127.0.0.1:0", Target: "10.13.0.2:53"},
-		{Direction: "mesh_to_host", Protocol: "tcp", Listen: "10.13.0.1:0", Target: hostTCP.Addr().String()},
-		{Direction: "mesh_to_host", Protocol: "udp", Listen: "[fd13::1]:0", Target: hostUDP.LocalAddr().String()},
+		{Direction: "mesh_to_host", Protocol: "tcp", Listen: "10.13.0.200:0", Target: hostTCP.Addr().String(), ProxyProtocol: "v1"},
+		{Direction: "mesh_to_host", Protocol: "udp", Listen: ":5353", Target: hostUDP.LocalAddr().String(), ProxyProtocol: "v2"},
 	}
 	events := make(chan Update, 1)
 	done := make(chan error, 1)
@@ -106,7 +114,7 @@ routes: {accept: [{prefix: 0.0.0.0/0}]}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	require.Len(t, update.Result.Snapshot.Forwards, 4)
+	require.Len(t, update.Result.Snapshot.Forwards, 5)
 	type reply struct {
 		result Result
 		err    error
@@ -126,20 +134,47 @@ routes: {accept: [{prefix: 0.0.0.0/0}]}
 	for _, f := range update.Result.Snapshot.Forwards {
 		require.NotZero(t, f.Listen.Port())
 		dial := (&net.Dialer{}).DialContext
-		if f.Direction == "mesh_to_host" {
+		if f.Direction == service.ForwardMeshToHost {
 			dial = remote.DialContext
 		}
 		conn, err := dial(ctx, f.Protocol, f.Listen.String())
 		require.NoError(t, err)
 		defer conn.Close()
 		require.NoError(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
-		want := []byte(f.Direction + f.Protocol)
-		_, err = conn.Write(want)
+		payload := []byte(f.Direction + f.Protocol)
+		_, err = conn.Write(payload)
 		require.NoError(t, err)
-		buf := make([]byte, len(want))
-		_, err = io.ReadFull(conn, buf)
+
+		if f.Protocol == "tcp" {
+			want := payload
+			if f.Direction == service.ForwardMeshToHost {
+				require.Equal(t, portmap.ProxyV1, f.ProxyProtocol)
+				src := conn.LocalAddr().(*net.TCPAddr)
+				want = fmt.Appendf(nil, "PROXY TCP4 10.13.0.2 10.13.0.200 %d %d\r\n%s", src.Port, f.Listen.Port(), payload)
+			}
+			reply := make([]byte, len(want))
+			_, err = io.ReadFull(conn, reply)
+			require.NoError(t, err, "%v", f)
+			require.Equal(t, want, reply)
+			continue
+		}
+
+		var buf [128]byte
+		n, err := conn.Read(buf[:])
 		require.NoError(t, err, "%v", f)
-		require.Equal(t, want, buf)
+		reply := buf[:n]
+		if f.Direction == service.ForwardMeshToHost {
+			require.Equal(t, portmap.ProxyV2, f.ProxyProtocol)
+			src := conn.LocalAddr().(*net.UDPAddr).AddrPort()
+			ips := append(src.Addr().Unmap().AsSlice(), f.Listen.Addr().AsSlice()...)
+			require.Len(t, reply, 16+len(ips)+4+len(payload))
+			require.Equal(t, ips, reply[16:16+len(ips)])
+			ports := reply[16+len(ips):]
+			require.Equal(t, src.Port(), binary.BigEndian.Uint16(ports))
+			require.Equal(t, f.Listen.Port(), binary.BigEndian.Uint16(ports[2:]))
+			reply = ports[4:]
+		}
+		require.Equal(t, payload, reply)
 	}
 	close(commands)
 	select {

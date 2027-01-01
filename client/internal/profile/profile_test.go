@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -216,7 +217,7 @@ func TestVPNRetainsForwardSettings(t *testing.T) {
 	original := r
 	r.Profile.Overrides.Forwarding = &service.Forwarding{TCPIdleTimeout: time.Hour}
 	r.Profile.Forwards = []service.ForwardRule{{
-		Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:9000", Target: "[fd13::3]:80",
+		Direction: service.ForwardMeshToHost, Protocol: "tcp", Listen: ":443", Target: "127.0.0.1:8443", ProxyProtocol: "v1",
 	}}
 	require.NoError(t, r.Inspect(t.Context()))
 	require.Equal(t, SaveOnly, original.ChangeTo(r))
@@ -239,6 +240,10 @@ func TestVPNRetainsForwardSettings(t *testing.T) {
 	require.Equal(t, r.Profile.Forwards, got.Info.Forwards)
 	require.Equal(t, time.Hour, got.Info.Settings(service.NodeOverrides{}).Forwarding.TCPIdleTimeout)
 	next := got
+	next.Profile.Forwards = slices.Clone(got.Profile.Forwards)
+	next.Profile.Forwards[0].ProxyProtocol = "v2"
+	require.Equal(t, Reconnect, got.ChangeTo(next))
+	next = got
 	next.Restore(Forwarding)
 	require.Equal(t, Reconnect, got.ChangeTo(next))
 	require.Equal(t, 30*time.Minute, next.Settings().Forwarding.TCPIdleTimeout)

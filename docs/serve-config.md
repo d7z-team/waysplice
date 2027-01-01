@@ -21,7 +21,8 @@
 | `management` | Linux、macOS 的 CLI 为 `true`，[Go 宿主](integration.md#通过-service-运行节点)默认 `false` | 仅 Linux 和 macOS 支持[同用户 Unix 管理接口](serve.md#查询正在运行的节点)。显式 [`--socket`](cli.md#run) 优先。 |
 | `relay` | `false` | 允许本机为已认证的邻居[中转加密电路](serve.md#自动发现与中继)和转发[拓扑查询](serve.md#网络拓扑)。本机访问其他成员时的选路由 [`path_policy`](#路径策略) 控制。 |
 | `firewall` | `{}` | [IP 防火墙](#防火墙)始终生效。默认允许本机出站，拒绝新入站和下游转发。 |
-| `forwards` | 空列表 | 在宿主和 Mesh 之间建立 [TCP、UDP 端口映射](#端口转发)，仅限 `netstack`。 |
+| `forwards` | 空列表 | 按列表顺序建立 [TCP、UDP 端口映射](#端口转发)，仅限 `netstack`。 |
+| `forwarding` | [协议默认值](#端口转发) | 所有端口映射共用的空闲超时。 |
 
 ### 外层传输与探活
 
@@ -161,7 +162,7 @@ transport: {listen: {automatic: true}}
 | --- | --- |
 | 替换身份链和授权链、更改凭据路径或切换为内联 PEM | 公钥、双栈主地址、普通根和集群 CA 均不变时可在线重载。 |
 | 更新 `trust`、`path_policy` 或 `firewall` | 各项独立重载。[防火墙](#防火墙)三个方向整体替换。 |
-| 更换身份或信任锚，修改固定上游、常连成员、监听、ALPN、后备地址或其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
+| 更换身份或信任锚，修改固定上游、常连成员、监听、端口映射、ALPN、后备地址或其他启动设置 | 重启。仅调整 `static_peers`、`keepalive_peers` 或 `routes.accept` 的顺序不影响运行。 |
 
 ## 端口转发
 
@@ -182,7 +183,7 @@ forwards:
     target: '[fd13::2]:53'
 ```
 
-仅 `interface.mode: netstack` 支持端口映射。四个字段均必填，按声明顺序启动。方向以本机为参照，导出与状态查询统一使用长名。
+仅 `interface.mode: netstack` 支持端口映射。每条规则须填写方向、协议、监听地址和目标地址。方向以本机为参照，导出与状态查询使用长名。
 
 | 字段 | 约束 |
 | --- | --- |
@@ -190,6 +191,7 @@ forwards:
 | `protocol` | `tcp` 或 `udp`。 |
 | `listen` | 明确 IP:端口。集群监听须为本机主地址或已启用的 VIP，也可用 `:端口` 同时监听两个主地址，端口为 1–65535。显式 IP 可用端口 0 自动分配。 |
 | `target` | 明确单播 IP 和非零端口。IPv6 形如 `[fd13::2]:53`，集群目标使用无区域标识的地址。 |
+| `proxy_protocol` | 可选，省略即关闭。仅 `in`（`mesh_to_host`）可传递[原始客户端地址](serve.md#用户态端口映射)。TCP 支持 `v1`、`v2`，UDP 仅支持 `v2`。目标服务须启用相同版本。 |
 
 固定端口按网络侧、协议、地址族独立检查。不同的具体 IP 可共用端口，通配地址占用该地址族的全部 IP。`out` 监听还须避开[物理监听](#外层传输与探活)，WS 占用 TCP 端口。[查看实际监听端口](serve.md#用户态端口映射)
 

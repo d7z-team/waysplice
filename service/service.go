@@ -269,7 +269,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		}
 	}()
 	for _, b := range c.forwardBindings {
-		forward, err := c.Forwarding.open(ctx, b, network)
+		forward, err := b.open(ctx, network, c.Forwarding)
 		if err != nil {
 			return fmt.Errorf("bind %s %s: %w", b.Protocol, b.Listen, err)
 		}

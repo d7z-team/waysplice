@@ -41,7 +41,7 @@ race:
 chaos:
 	cd yamux && go test -race -count=1 -run '^TestChaos' ./...
 	cd client && go test -tags ci -race -count=1 -run '^TestChaos' ./internal/platform ./internal/issuer ./internal/ui
-	go test -race -count=1 -timeout=5m -run '^TestChaos' . ./internal/revocation ./service
+	go test -race -count=1 -timeout=5m -run '^TestChaos' . ./internal/revocation ./portmap ./service
 	go test -race -count=1 -timeout=5m -run '^TestChaos' ./e2e -args -extended
 	go test -race -count=1 -timeout=5m ./e2e -args -extended -portshare
 	@set -eu; \

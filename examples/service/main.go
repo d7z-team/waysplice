@@ -42,6 +42,9 @@ max_circuits: 1024
 circuits_per_neighbor: 256
 path_policy: {default: prefer-direct}
 forwarding: {tcp_idle_timeout: 10m}
+firewall:
+  inbound:
+    - {proto: tcp, port: 443, groups: [Clients]}
 transport:
   listen:
     udp:
@@ -53,6 +56,11 @@ forwards:
     protocol: tcp
     listen: 127.0.0.1:0
     target: 10.13.0.2:8080
+  - direction: mesh_to_host
+    protocol: tcp
+    listen: ':443'
+    target: 127.0.0.1:8443
+    proxy_protocol: v2
 `
 		if err := os.WriteFile(path, []byte(deployment), 0o600); err != nil {
 			return err
@@ -72,7 +80,11 @@ forwards:
 		fmt.Printf("physical listener %s://%s\n", ep.Network, ep.Address)
 	}
 	for _, f := range status.Forwards {
-		fmt.Printf("%s %s %s -> %s\n", f.Direction, f.Protocol, f.Listen, f.Target)
+		fmt.Printf("%s %s %s -> %s", f.Direction, f.Protocol, f.Listen, f.Target)
+		if f.ProxyProtocol != "" {
+			fmt.Printf("  proxy_protocol=%s", f.ProxyProtocol)
+		}
+		fmt.Println()
 	}
 	return nil
 }

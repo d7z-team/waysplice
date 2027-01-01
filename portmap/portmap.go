@@ -29,17 +29,24 @@ func (dial Dial) connect(ctx context.Context) (net.Conn, error) {
 	return dial(ctx)
 }
 
-// TCPOptions bounds the connections owned by one TCP listener.
+// TCPOptions configures a TCP listener.
 type TCPOptions struct {
 	// MaxConnections includes pending target dials. Zero selects 128.
 	MaxConnections int
 	// IdleTimeout is refreshed by forwarded bytes in either direction. Zero uses DefaultTCPIdleTimeout.
 	IdleTimeout time.Duration
+	// ProxyProtocol sends a single header before payload. The accepted
+	// connection must expose both endpoints as *net.TCPAddr.
+	ProxyProtocol ProxyProtocol
 }
 
 // ServeTCP owns listener, rejects excess connections and waits for admitted
-// connections on shutdown. Target dials have a 15-second deadline.
+// connections on shutdown.
 func ServeTCP(ctx context.Context, listener net.Listener, dial Dial, opts TCPOptions) error {
+	if err := opts.ProxyProtocol.Validate("tcp"); err != nil {
+		listener.Close()
+		return err
+	}
 	if opts.MaxConnections < 0 || opts.IdleTimeout < 0 {
 		listener.Close()
 		return errors.New("negative TCP connection limit or timeout")
@@ -77,7 +84,7 @@ func ServeTCP(ctx context.Context, listener net.Listener, dial Dial, opts TCPOpt
 					client.Close()
 					return
 				}
-				forwardTCP(ctx, client, target, opts.IdleTimeout)
+				forwardTCP(ctx, client, target, opts)
 			})
 		default:
 			client.Close()
@@ -99,7 +106,7 @@ func (w idleTimeoutWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func forwardTCP(ctx context.Context, client, target net.Conn, idle time.Duration) {
+func forwardTCP(ctx context.Context, client, target net.Conn, opts TCPOptions) {
 	closeBoth := sync.OnceFunc(func() {
 		client.Close()
 		target.Close()
@@ -107,10 +114,21 @@ func forwardTCP(ctx context.Context, client, target net.Conn, idle time.Duration
 	defer closeBoth()
 	stop := context.AfterFunc(ctx, closeBoth)
 	defer stop()
-	timer := time.AfterFunc(idle, closeBoth)
+	timer := time.AfterFunc(opts.IdleTimeout, closeBoth)
 	defer timer.Stop()
+	if opts.ProxyProtocol != "" {
+		src, _ := client.RemoteAddr().(*net.TCPAddr)
+		dst, _ := client.LocalAddr().(*net.TCPAddr)
+		header := opts.ProxyProtocol.appendHeader(make([]byte, 0, proxyV1MaxHeader), proxyStream, src.AddrPort(), dst.AddrPort())
+		if header == nil {
+			return
+		}
+		if n, err := target.Write(header); err != nil || n != len(header) {
+			return
+		}
+	}
 	copyTo := func(dst, src net.Conn) {
-		if _, err := io.Copy(idleTimeoutWriter{dst, timer, idle}, src); err == nil {
+		if _, err := io.Copy(idleTimeoutWriter{dst, timer, opts.IdleTimeout}, src); err == nil {
 			if half, ok := dst.(interface{ CloseWrite() error }); ok && half.CloseWrite() == nil {
 				return
 			}
@@ -126,19 +144,41 @@ func forwardTCP(ctx context.Context, client, target net.Conn, idle time.Duration
 	<-repliesDone
 }
 
-// UDPOptions bounds live client associations on one listening socket.
+// UDPOptions configures a UDP listener.
 type UDPOptions struct {
 	// MaxSessions defaults to 1024.
 	MaxSessions int
 	// IdleTimeout is refreshed by traffic in either direction. Zero uses DefaultUDPIdleTimeout.
 	IdleTimeout time.Duration
+	// ProxyProtocol sends a v2 header in each datagram. It requires a specific local IP.
+	ProxyProtocol ProxyProtocol
 }
 
-const udpBufferSize = 65535
+const (
+	udpBufferSize    = 65535
+	udp4PayloadLimit = 65535 - 20 - 8
+	udp6PayloadLimit = 65535 - 8
+)
 
 // ServeUDP owns a UDP listener and preserves datagram boundaries and reply addresses.
 // Each client gets one connected target socket. Cancellation releases all associations.
 func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPOptions) error {
+	if err := opts.ProxyProtocol.Validate("udp"); err != nil {
+		listener.Close()
+		return err
+	}
+	var listenAddr netip.AddrPort
+	var headerLen int
+	if opts.ProxyProtocol != "" {
+		local, _ := listener.LocalAddr().(*net.UDPAddr)
+		listenAddr = local.AddrPort()
+		if !listenAddr.IsValid() || listenAddr.Addr().Unmap().IsUnspecified() {
+			listener.Close()
+			return errors.New("UDP PROXY protocol requires a specific listener IP")
+		}
+		_, size := proxyV2AddressBlock(listenAddr.Addr())
+		headerLen = proxyV2FixedLen + size
+	}
 	if opts.MaxSessions < 0 || opts.IdleTimeout < 0 {
 		listener.Close()
 		return errors.New("negative UDP association limit or timeout")
@@ -150,12 +190,12 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 		opts.IdleTimeout = DefaultUDPIdleTimeout
 	}
 	var mu sync.Mutex
-	clients := make(map[netip.AddrPort]net.Conn)
+	targets := make(map[netip.AddrPort]net.Conn)
 	closeSockets := sync.OnceFunc(func() {
 		listener.Close()
 		mu.Lock()
 		defer mu.Unlock()
-		for _, c := range clients {
+		for _, c := range targets {
 			c.Close()
 		}
 	})
@@ -166,64 +206,94 @@ func ServeUDP(ctx context.Context, listener net.PacketConn, dial Dial, opts UDPO
 		closeSockets()
 		wg.Wait()
 	}()
+
+	startSession := func(client *net.UDPAddr, target net.Conn) error {
+		netlisten.GrowUDPWriteBuffer(target)
+		key := client.AddrPort()
+		mu.Lock()
+		if err := ctx.Err(); err != nil {
+			mu.Unlock()
+			target.Close()
+			return err
+		}
+		targets[key] = target
+		mu.Unlock()
+		wg.Go(func() {
+			defer func() {
+				mu.Lock()
+				delete(targets, key)
+				mu.Unlock()
+				target.Close()
+			}()
+			forwardReplies(target, func(reply []byte) error {
+				if err := target.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
+					return err
+				}
+				_, err := listener.WriteTo(reply, client)
+				return err
+			})
+		})
+		return nil
+	}
+
 	netlisten.GrowUDPWriteBuffer(listener)
-	buf := make([]byte, udpBufferSize)
+	buf := make([]byte, headerLen+udpBufferSize)
+	prefix, payload := buf[:0:headerLen], buf[headerLen:]
 	for {
-		n, from, err := listener.ReadFrom(buf)
+		n, from, err := listener.ReadFrom(payload)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			return err
 		}
-		udp, ok := from.(*net.UDPAddr)
+		client, ok := from.(*net.UDPAddr)
 		if !ok {
 			return errors.New("listener must supply UDP addresses")
 		}
-		client := udp.AddrPort()
+		clientAddr := client.AddrPort()
+		packet := buf[:headerLen+n]
+		if headerLen != 0 {
+			header := opts.ProxyProtocol.appendHeader(prefix, proxyDatagram, clientAddr, listenAddr)
+			if len(header) != headerLen || len(packet) > udp6PayloadLimit {
+				continue
+			}
+		}
 		mu.Lock()
-		c := clients[client]
-		full := len(clients) >= opts.MaxSessions
+		target := targets[clientAddr]
+		full := len(targets) >= opts.MaxSessions
 		mu.Unlock()
-		if c == nil {
+		opening := target == nil
+		if opening {
 			if full {
 				continue
 			}
-			c, err = dial.connect(ctx)
+			target, err = dial.connect(ctx)
 			if err != nil {
 				continue
 			}
-			netlisten.GrowUDPWriteBuffer(c)
-			mu.Lock()
-			if err := ctx.Err(); err != nil {
-				mu.Unlock()
-				c.Close()
-				return err
-			}
-			clients[client] = c
-			mu.Unlock()
-			wg.Go(func() {
-				defer func() {
-					mu.Lock()
-					delete(clients, client)
-					mu.Unlock()
-					c.Close()
-				}()
-				forwardReplies(c, func(packet []byte) error {
-					if err := c.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
-						return err
-					}
-					_, err := listener.WriteTo(packet, udp)
-					return err
-				})
-			})
 		}
-		if err := c.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
-			c.Close()
+		// Oversized datagrams must not claim or refresh a session.
+		if headerLen != 0 && len(packet) > udp4PayloadLimit {
+			remote, _ := target.RemoteAddr().(*net.UDPAddr)
+			if !remote.AddrPort().Addr().Unmap().Is6() {
+				if opening {
+					target.Close()
+				}
+				continue
+			}
+		}
+		if err := target.SetDeadline(time.Now().Add(opts.IdleTimeout)); err != nil {
+			target.Close()
 			continue
 		}
-		if _, err := c.Write(buf[:n]); err != nil {
-			c.Close()
+		if opening {
+			if err := startSession(client, target); err != nil {
+				return err
+			}
+		}
+		if written, err := target.Write(packet); err != nil || written != len(packet) {
+			target.Close()
 		}
 	}
 }

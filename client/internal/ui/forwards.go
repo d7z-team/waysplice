@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"gopkg.d7z.net/waysplice/client/internal/profile"
+	"gopkg.d7z.net/waysplice/portmap"
 	"gopkg.d7z.net/waysplice/service"
 	"gopkg.d7z.net/waysplice/service/localapi"
 
@@ -32,10 +33,14 @@ func (c *client) forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
 	if toHost {
 		direction = c.T("forward.toHost")
 	}
-	addr, _ := netip.ParseAddrPort(rule.Listen)
-	line := bodyText(strings.ToUpper(rule.Protocol) + "  ·  " + direction + "\n" + rule.Listen + " → " + rule.Target)
+	title := strings.ToUpper(rule.Protocol) + "  ·  " + direction
+	if rule.ProxyProtocol != "" {
+		title += "  ·  PROXY " + string(rule.ProxyProtocol)
+	}
+	line := bodyText(title + "\n" + rule.Listen + " → " + rule.Target)
 	line.Selectable = true
 	lines := container.NewVBox(line)
+	addr, _ := netip.ParseAddrPort(rule.Listen)
 	if warning := c.forwardWarning(toHost, addr.Addr()); warning != "" {
 		risk := bodyText(warning)
 		risk.Importance = widget.WarningImportance
@@ -46,11 +51,13 @@ func (c *client) forwardLabel(rule service.ForwardRule) fyne.CanvasObject {
 
 func (c *client) editForward(rec profile.Record, index int, apply func(service.ForwardRule)) {
 	title := c.T("forward.add")
-	rule := service.ForwardRule{Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0"}
+	initial := service.ForwardRule{Direction: service.ForwardHostToMesh, Protocol: "tcp", Listen: "127.0.0.1:0"}
 	if index >= 0 {
 		title = c.T("forward.edit")
-		rule = rec.Profile.Forwards[index]
+		initial = rec.Profile.Forwards[index]
 	}
+	toHost := c.T("forward.toHost")
+	direction := widget.NewSelect([]string{c.T("forward.toMesh"), toHost}, nil)
 	listen, target := newAddressInput(), newAddressInput()
 	automatic := widget.NewCheck(c.T("forward.auto"), func(on bool) {
 		if on {
@@ -61,10 +68,9 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 	})
 	risk := bodyText("")
 	risk.Importance = widget.WarningImportance
-	direction := widget.NewSelect([]string{c.T("forward.toMesh"), c.T("forward.toHost")}, nil)
 	refreshWarning := func() {
 		addr, _ := netip.ParseAddr(strings.TrimSpace(listen.ip.Text))
-		if warning := c.forwardWarning(direction.SelectedIndex() == 1, addr); warning != "" {
+		if warning := c.forwardWarning(direction.Selected == toHost, addr); warning != "" {
 			setLabelText(risk, warning)
 			risk.Show()
 		} else {
@@ -80,79 +86,99 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 	}
 	target.ip.OnChanged = func(s string) { target.splitAddress(s) }
 
-	proto := widget.NewRadioGroup([]string{"TCP", "UDP"}, nil)
+	off := c.T("label.off")
+	hint := bodyText(c.T("forward.proxyHint"))
+	proxy := widget.NewSelect(nil, func(value string) {
+		if value == off {
+			hint.Hide()
+		} else {
+			hint.Show()
+		}
+	})
+	proxyField := container.NewVBox(container.NewBorder(nil, nil, widget.NewLabel("PROXY Protocol"), nil, proxy), hint)
+	proto := widget.NewRadioGroup([]string{"TCP", "UDP"}, func(protocol string) {
+		if protocol == "TCP" {
+			proxy.SetOptions([]string{off, string(portmap.ProxyV1), string(portmap.ProxyV2)})
+		} else {
+			proxy.SetOptions([]string{off, string(portmap.ProxyV2)})
+		}
+		if proxy.SelectedIndex() < 0 {
+			proxy.SetSelected(off)
+		}
+	})
 	proto.Required, proto.Horizontal = true, true
-	proto.SetSelected(strings.ToUpper(rule.Protocol))
-	source, dest := bodyText(""), bodyText("")
-	var meshIPs []string
-	if rec.Info.Member.IPv4.IsValid() {
-		meshIPs = []string{rec.Info.Member.IPv4.String(), rec.Info.Member.IPv6.String()}
-	} else if ap, err := netip.ParseAddrPort(rule.Listen); err == nil && rule.Direction == service.ForwardMeshToHost && !slices.Contains(rec.Info.AnycastIPs, ap.Addr()) {
-		meshIPs = append(meshIPs, ap.Addr().String())
-	}
-	for _, vip := range rec.Info.AnycastIPs {
-		meshIPs = append(meshIPs, vip.String())
-	}
+	proto.SetSelected(strings.ToUpper(initial.Protocol))
+	proxy.SetSelected(string(initial.ProxyProtocol))
+
 	dual := c.T("forward.dual")
-	if rec.Info.Member.IPv4.IsValid() {
-		meshIPs = append(meshIPs, dual)
-	} else {
-		meshIPs = append([]string{dual}, meshIPs...)
+	bind, _ := netip.ParseAddrPort(initial.Listen)
+	member := rec.Info.Member
+	vips := addressStrings(rec.Info.AnycastIPs)
+	var meshIPs []string
+	switch {
+	case member.IPv4.IsValid():
+		meshIPs = slices.Concat([]string{member.IPv4.String(), member.IPv6.String()}, vips, []string{dual})
+	case initial.Direction == service.ForwardMeshToHost && bind.IsValid() && !slices.Contains(rec.Info.AnycastIPs, bind.Addr()):
+		meshIPs = append([]string{dual, bind.Addr().String()}, vips...)
+	default:
+		meshIPs = append([]string{dual}, vips...)
 	}
-	mesh := widget.NewSelect(meshIPs, nil)
-	mesh.OnChanged = func(value string) {
-		if direction.SelectedIndex() == 1 && value == dual {
+	updateAutomatic := func(ip string) {
+		if direction.Selected == toHost && ip == dual {
 			automatic.SetChecked(false)
 			automatic.Disable()
 		} else {
 			automatic.Enable()
 		}
 	}
-	direction.OnChanged = func(string) {
-		if direction.SelectedIndex() == 0 {
+	mesh := widget.NewSelect(meshIPs, updateAutomatic)
+	mesh.SetSelectedIndex(0)
+	source, dest := bodyText(""), bodyText("")
+	direction.OnChanged = func(value string) {
+		if value == toHost {
+			source.SetText(c.T("forward.meshListen"))
+			dest.SetText(c.T("forward.localTarget"))
+			mesh.Show()
+			listen.ip.Hide()
+			proxyField.Show()
+		} else {
 			source.SetText(c.T("forward.localListen"))
 			dest.SetText(c.T("forward.meshTarget"))
 			mesh.Hide()
 			listen.ip.Show()
-		} else {
-			mesh.Show()
-			listen.ip.Hide()
-			source.SetText(c.T("forward.meshListen"))
-			dest.SetText(c.T("forward.localTarget"))
+			proxy.SetSelected(off)
+			proxyField.Hide()
 		}
+		updateAutomatic(mesh.Selected)
 		refreshWarning()
-		mesh.OnChanged(mesh.Selected)
 	}
-	mesh.SetSelectedIndex(0)
-	if rule.Direction == service.ForwardMeshToHost {
+	if initial.Direction == service.ForwardMeshToHost {
 		listen.ip.SetText("127.0.0.1")
-		direction.SetSelectedIndex(1)
-		if ap, err := netip.ParseAddrPort(rule.Listen); err == nil {
-			mesh.SetSelected(ap.Addr().String())
-			automatic.SetChecked(ap.Port() == 0)
-			if ap.Port() != 0 {
-				listen.port.SetText(strconv.Itoa(int(ap.Port())))
+		direction.SetSelected(toHost)
+		if bind.IsValid() {
+			mesh.SetSelected(bind.Addr().String())
+			automatic.SetChecked(bind.Port() == 0)
+			if bind.Port() != 0 {
+				listen.port.SetText(strconv.Itoa(int(bind.Port())))
 			}
 		} else {
 			mesh.SetSelected(dual)
-			listen.port.SetText(strings.TrimPrefix(rule.Listen, ":"))
+			listen.port.SetText(strings.TrimPrefix(initial.Listen, ":"))
 		}
 	} else {
 		direction.SetSelectedIndex(0)
-		listen.ip.SetText(rule.Listen)
+		listen.ip.SetText(initial.Listen)
 	}
-	target.ip.SetText(rule.Target)
-	form := container.NewVBox(direction, proto, source, listen.ip, mesh, risk, automatic, listen.port, dest, target.ip, target.port)
+	target.ip.SetText(initial.Target)
+	form := container.NewVBox(direction, proto, source, listen.ip, mesh, risk, automatic, listen.port, dest, target.ip, target.port, proxyField)
 	e := c.edit(title, form)
-	e.watch(direction, proto, listen.ip, mesh, automatic, listen.port, target.ip, target.port)
+	e.watch(direction, proto, listen.ip, mesh, automatic, listen.port, target.ip, target.port, proxy)
 	e.submit.OnTapped = func() {
 		dst, ok := target.address()
 		if !ok {
 			e.fail(c.T("forward.invalid"))
 			return
 		}
-		rule.Protocol = strings.ToLower(proto.Selected)
-		rule.Target = dst.String()
 		port, ok := portNumber(listen.port.Text)
 		if automatic.Checked {
 			port = 0
@@ -160,11 +186,16 @@ func (c *client) editForward(rec profile.Record, index int, apply func(service.F
 			e.fail(c.T("forward.check"))
 			return
 		}
-		rule.Direction = service.ForwardHostToMesh
+		rule := service.ForwardRule{
+			Direction: service.ForwardHostToMesh, Protocol: strings.ToLower(proto.Selected), Target: dst.String(),
+		}
 		address := strings.TrimSpace(listen.ip.Text)
-		if direction.SelectedIndex() == 1 {
+		if direction.Selected == toHost {
 			rule.Direction = service.ForwardMeshToHost
 			address = mesh.Selected
+			if proxy.Selected != off {
+				rule.ProxyProtocol = portmap.ProxyProtocol(proxy.Selected)
+			}
 		}
 		if rule.Direction == service.ForwardMeshToHost && address == dual {
 			rule.Listen = ":" + strconv.Itoa(int(port))
@@ -191,7 +222,9 @@ func (c *client) forwardListeners(bindings []localapi.ForwardStatus) fyne.Canvas
 		if i > 0 {
 			view.Add(widget.NewSeparator())
 		}
-		rule := service.ForwardRule{Direction: f.Direction, Protocol: f.Protocol, Listen: f.Listen.String(), Target: f.Target.String()}
+		rule := service.ForwardRule{
+			Direction: f.Direction, Protocol: f.Protocol, Listen: f.Listen.String(), Target: f.Target.String(), ProxyProtocol: f.ProxyProtocol,
+		}
 		copyAddress := c.newCopyButton("", func() string { return rule.Listen })
 		view.Add(container.NewBorder(nil, nil, nil, container.NewCenter(copyAddress), centerY(c.forwardLabel(rule))))
 	}

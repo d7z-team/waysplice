@@ -189,6 +189,13 @@ func TestDashboardForwardListeners(t *testing.T) {
 	c.showState(update)
 	require.Contains(t, copyValues(t, c.app, view), "127.0.0.1:44110")
 	require.Contains(t, labelText(view), c.T("forward.waiting"))
+	update.Result.Snapshot.Forwards = []localapi.ForwardStatus{{
+		Direction: service.ForwardMeshToHost, Protocol: "tcp", ProxyProtocol: "v1",
+		Listen: netip.MustParseAddrPort("10.13.0.2:443"), Target: netip.MustParseAddrPort("127.0.0.1:8443"),
+	}}
+	c.showState(update)
+	require.Contains(t, labelText(view), "PROXY v1")
+	require.Contains(t, copyValues(t, c.app, view), "10.13.0.2:443")
 	update.Result.Snapshot.Forwards = nil
 	c.showState(update)
 	require.Contains(t, labelText(view), c.T("paths.check"))

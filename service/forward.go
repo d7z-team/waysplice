@@ -27,7 +27,11 @@ const (
 
 // ForwardRule maps a TCP or UDP listener to a service across the mesh boundary.
 // Use ForwardMeshToHost or ForwardHostToMesh for Direction in Go.
-type ForwardRule struct{ Direction, Protocol, Listen, Target string }
+type ForwardRule struct {
+	Direction, Protocol, Listen, Target string
+	// ProxyProtocol is only valid for ForwardMeshToHost. UDP requires v2.
+	ProxyProtocol portmap.ProxyProtocol `yaml:"proxy_protocol,omitempty"`
+}
 
 // Forwarding sets the idle timeouts shared by all port mappings.
 // Zero selects the corresponding portmap default.
@@ -67,10 +71,25 @@ func (r *ForwardRule) UnmarshalYAML(decode func(any) error) error {
 	return nil
 }
 
-type forwardBinding struct {
-	ListenOnMesh   bool
-	Protocol       string
-	Listen, Target netip.AddrPort
+func validateForwardProtocols(rules []ForwardRule) error {
+	for i, r := range rules {
+		if r.Direction != ForwardMeshToHost && r.Direction != ForwardHostToMesh {
+			return fmt.Errorf("forwards[%d].direction: expected %s or %s", i, ForwardMeshToHost, ForwardHostToMesh)
+		}
+		if r.Protocol != "udp" && r.Protocol != "tcp" {
+			return fmt.Errorf("forwards[%d].protocol: expected tcp or udp", i)
+		}
+		if r.ProxyProtocol == "" {
+			continue
+		}
+		if r.Direction != ForwardMeshToHost {
+			return fmt.Errorf("forwards[%d].proxy_protocol: requires %s", i, ForwardMeshToHost)
+		}
+		if err := r.ProxyProtocol.Validate(r.Protocol); err != nil {
+			return fmt.Errorf("forwards[%d].proxy_protocol: %w", i, err)
+		}
+	}
+	return nil
 }
 
 // ValidateForwards checks bind addresses against a member or a cluster template.
@@ -83,20 +102,20 @@ func (info *ProfileInfo) ValidateForwards(rules []ForwardRule) error {
 	return err
 }
 
+// A binding has concrete IPs but may still request an ephemeral port.
+type forwardBinding localapi.ForwardStatus
+
 func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []netip.Addr) ([]forwardBinding, error) {
 	if len(rules) == 0 {
 		return nil, nil
+	}
+	if err := validateForwardProtocols(rules); err != nil {
+		return nil, err
 	}
 	bindings := make([]forwardBinding, 0, len(rules))
 	hostListeners, meshListeners := netlisten.Bindings{}, netlisten.Bindings{}
 	for i, r := range rules {
 		mesh := r.Direction == ForwardMeshToHost
-		if !mesh && r.Direction != ForwardHostToMesh {
-			return nil, fmt.Errorf("forwards[%d].direction: expected %s or %s", i, ForwardMeshToHost, ForwardHostToMesh)
-		}
-		if r.Protocol != "udp" && r.Protocol != "tcp" {
-			return nil, fmt.Errorf("forwards[%d].protocol: expected tcp or udp", i)
-		}
 		var pair [2]netip.AddrPort
 		addrs := pair[:0]
 		if port, short := strings.CutPrefix(r.Listen, ":"); mesh && short {
@@ -128,7 +147,9 @@ func parseForwardBindings(rules []ForwardRule, local pki.Addresses, anycast []ne
 			if !listeners.Reserve(r.Protocol, ap) {
 				return nil, fmt.Errorf("forwards[%d].listen: duplicate %s", i, ap)
 			}
-			bindings = append(bindings, forwardBinding{mesh, r.Protocol, ap, target})
+			bindings = append(bindings, forwardBinding{
+				Direction: r.Direction, Protocol: r.Protocol, Listen: ap, Target: target, ProxyProtocol: r.ProxyProtocol,
+			})
 		}
 	}
 	return bindings, nil
@@ -140,12 +161,11 @@ type boundForward struct {
 	run      func() error
 }
 
-func (o Forwarding) open(ctx context.Context, b forwardBinding, n *waysplicegvisor.Network) (boundForward, error) {
-	dialContext := n.DialContext
-	direction := ForwardHostToMesh
-	if b.ListenOnMesh {
+func (b forwardBinding) open(ctx context.Context, network *waysplicegvisor.Network, timeouts Forwarding) (boundForward, error) {
+	mesh := b.Direction == ForwardMeshToHost
+	dialContext := network.DialContext
+	if mesh {
 		dialContext = (&net.Dialer{}).DialContext
-		direction = ForwardMeshToHost
 	}
 	target := b.Target.String()
 	dial := func(ctx context.Context) (net.Conn, error) {
@@ -153,13 +173,13 @@ func (o Forwarding) open(ctx context.Context, b forwardBinding, n *waysplicegvis
 	}
 	lc := net.ListenConfig{}
 	family := socketNetwork(b.Protocol, b.Listen.Addr())
-	var f boundForward
+	f := boundForward{status: localapi.ForwardStatus(b)}
 	var addr netip.AddrPort
 	var err error
 	if b.Protocol == "tcp" {
 		var l net.Listener
-		if b.ListenOnMesh {
-			l, err = n.ListenTCP(b.Listen)
+		if mesh {
+			l, err = network.ListenTCP(b.Listen)
 		} else {
 			l, err = lc.Listen(ctx, family, b.Listen.String())
 		}
@@ -167,12 +187,13 @@ func (o Forwarding) open(ctx context.Context, b forwardBinding, n *waysplicegvis
 			return f, err
 		}
 		f.listener = l
-		f.run = func() error { return portmap.ServeTCP(ctx, l, dial, portmap.TCPOptions{IdleTimeout: o.TCPIdleTimeout}) }
+		opts := portmap.TCPOptions{IdleTimeout: timeouts.TCPIdleTimeout, ProxyProtocol: b.ProxyProtocol}
+		f.run = func() error { return portmap.ServeTCP(ctx, l, dial, opts) }
 		addr = l.Addr().(*net.TCPAddr).AddrPort()
 	} else {
 		var pc net.PacketConn
-		if b.ListenOnMesh {
-			pc, err = n.ListenUDP(b.Listen)
+		if mesh {
+			pc, err = network.ListenUDP(b.Listen)
 		} else {
 			pc, err = lc.ListenPacket(ctx, family, b.Listen.String())
 		}
@@ -180,13 +201,10 @@ func (o Forwarding) open(ctx context.Context, b forwardBinding, n *waysplicegvis
 			return f, err
 		}
 		f.listener = pc
-		f.run = func() error {
-			return portmap.ServeUDP(ctx, pc, dial, portmap.UDPOptions{IdleTimeout: o.UDPIdleTimeout})
-		}
+		opts := portmap.UDPOptions{IdleTimeout: timeouts.UDPIdleTimeout, ProxyProtocol: b.ProxyProtocol}
+		f.run = func() error { return portmap.ServeUDP(ctx, pc, dial, opts) }
 		addr = pc.LocalAddr().(*net.UDPAddr).AddrPort()
 	}
-	f.status = localapi.ForwardStatus{
-		Direction: direction, Protocol: b.Protocol, Listen: netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port()), Target: b.Target,
-	}
+	f.status.Listen = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	return f, nil
 }

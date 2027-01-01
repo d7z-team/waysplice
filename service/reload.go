@@ -11,11 +11,10 @@ import (
 	"gopkg.d7z.net/waysplice/service/localapi"
 )
 
-func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]string, error) {
-	var fields []string
+func (c *config) reportRestartFields(next *settings, set *deploymentCredentials, report *localapi.Report) {
 	changed := func(name string, diff bool) {
 		if diff {
-			fields = append(fields, name)
+			report.Restart = append(report.Restart, name)
 		}
 	}
 	changed("management", c.socketPath != next.socketPath)
@@ -44,7 +43,11 @@ func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]st
 	changed("interface.mtu", c.Interface.MTU != next.Interface.MTU)
 	changed("interface.route_table", c.Interface.RouteTable != next.Interface.RouteTable)
 	changed("routes", !slices.Equal(c.Routes.Advertise, next.Routes.Advertise) || len(c.Routes.Accept) != len(next.Routes.Accept) || !sets.Equal(c.Routes.Accept, next.Routes.Accept))
-	changed("forwards", !slices.Equal(c.Forwards, next.Forwards))
+	if err := validateForwardProtocols(next.Forwards); err != nil {
+		report.Failed = append(report.Failed, err.Error())
+	} else {
+		changed("forwards", !slices.Equal(c.Forwards, next.Forwards))
+	}
 	changed("forwarding", c.Forwarding != next.Forwarding)
 	changed("keepalive_peers", !sets.Equal(c.KeepalivePeers, next.KeepalivePeers))
 	changed("probe.interval", c.Probe.Interval != next.Probe.Interval)
@@ -57,11 +60,11 @@ func (c *config) restartFields(next *settings, set *deploymentCredentials) ([]st
 	}
 	contacts, err := next.parseStaticPeers(cluster, local)
 	if err != nil {
-		return fields, err
+		report.Failed = append(report.Failed, err.Error())
+		return
 	}
 	changed("static_peers", !sets.Equal(c.StaticPeers, contacts.ordered))
 	changed("upstream_peer", c.UpstreamPeer != next.UpstreamPeer)
-	return fields, nil
 }
 
 func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolicy) localapi.Report {
@@ -117,11 +120,7 @@ func (c *config) reload(ctx context.Context, node *waysplice.Node, r *trustPolic
 		err = c.checkAdvertisements(set.identity)
 	}
 	if readErr == nil {
-		var restartErr error
-		report.Restart, restartErr = c.restartFields(next, &set)
-		if restartErr != nil {
-			report.Failed = append(report.Failed, restartErr.Error())
-		}
+		c.reportRestartFields(next, &set, &report)
 	}
 	auth := &c.opts.Auth
 	active := &auth.Certificates
