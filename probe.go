@@ -88,6 +88,31 @@ func (s *session) recordIPTrafficLocked(now time.Time) {
 	}
 }
 
+// RecheckUDPPaths refreshes observations and checks existing UDP paths after
+// a host route change. Set ipv6 for IPv6 paths, or clear it for IPv4.
+func (n *Node) RecheckUDPPaths(ipv6 bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.state != running {
+		return
+	}
+	now := time.Now()
+	for _, paths := range n.peers {
+		for _, s := range paths.sessions {
+			if s.q == nil || s.remoteEndpoint().Addr().Is6() != ipv6 {
+				continue
+			}
+			// Failures on different uplinks do not form a streak.
+			c := &s.streamCheck
+			if !c.repairing && !now.Before(c.retryAfter) {
+				c.failures, c.pending = 0, verifyStream
+			}
+			s.lastHello = time.Time{}
+			n.requestProbeLocked(s, true)
+		}
+	}
+}
+
 func (n *Node) scanProbes() {
 	// Listener and advertisement callbacks run outside the node lock.
 	intro := n.localIntroduction(n.policy.Load())
@@ -216,9 +241,15 @@ func (n *Node) runProbe(work scheduledProbe) {
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if healthy && work.ping && s.streamCheck.pending != noStreamCheck && n.usableLocked(s) {
+		n.checkStreamLocked(s, work.timeout)
+	}
 	n.probes.active--
 	s.probing = false
-	n.probes.rescan = n.probes.rescan || s.confirmProbe || s.lastProbe.IsZero()
+	if s.streamCheck.pending != noStreamCheck && healthy {
+		s.lastProbe = time.Time{}
+	}
+	n.probes.rescan = n.probes.rescan || s.confirmProbe || s.lastProbe.IsZero() || s.lastHello.IsZero()
 	n.dispatchProbesLocked()
 
 	if !healthy || !work.ping || !n.usableLocked(s) {
@@ -285,14 +316,18 @@ func (n *Node) scheduleAlternateLocked(s *session, now time.Time, probe alternat
 }
 
 func (s *session) ping(ctx context.Context) (protocol.Pong, error) {
-	var nonce [8]byte
-	rand.Read(nonce[:])
+	return s.echo(ctx, 8)
+}
+
+func (s *session) echo(ctx context.Context, size int) (protocol.Pong, error) {
+	nonce := make(protocol.Raw, size)
+	rand.Read(nonce)
 	var pong protocol.Pong
-	body, err := s.request(ctx, protocol.Op_PING, protocol.Raw(nonce[:]), maxPongFrame)
+	body, err := s.request(ctx, protocol.Op_PING, nonce, max(size, maxPingFrame)+pongOverhead)
 	if err != nil {
 		return pong, err
 	}
-	if pong.UnmarshalVTUnsafe(body) != nil || !slices.Equal(pong.Nonce, nonce[:]) {
+	if pong.UnmarshalVTUnsafe(body) != nil || !slices.Equal(pong.Nonce, nonce) {
 		return pong, errors.New("invalid ping response")
 	}
 	pong.Nonce = nil
@@ -362,6 +397,7 @@ func (n *Node) pingSession(s *session, timeout time.Duration) bool {
 		s.lastProbe = now
 		success = false
 	}
+	s.updateStreamCheckLocked(now, success, pong.StreamProbe, lost)
 	s.updateProbeStatsLocked(now, rtt, sent, lost, success)
 	if c, ok := n.conflicts[s.peer]; ok && success && c.confirmedAt.IsZero() && !at.Before(c.since) && now.Before(c.confirmBy) && c.keep == s.instance {
 		c.confirmedAt = now
@@ -458,12 +494,13 @@ func (n *Node) probeAlternatePaths(ctx context.Context, peer PeerID) {
 	n.mu.Lock()
 	plan := n.alternateRelayLocked(peer, time.Now())
 	n.mu.Unlock()
+	var first *session
 	if plan.via != (PeerID{}) {
 		reply, _ := n.lookupTarget(ctx, lookupQuery{Target: &peer, Route: true, via: plan.via})
-		plan.path = reply.path
+		plan.path, first = reply.path, reply.via
 	}
 	if plan.path != nil {
-		_ = n.startCircuit(ctx, plan.path, true)
+		_ = n.startCircuit(ctx, plan.path, true, first)
 	} else if plan.backup {
 		_ = n.dialRelay(ctx, peer, 1)
 	}

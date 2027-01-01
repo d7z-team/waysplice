@@ -83,7 +83,7 @@ func pathTarget(p *waysplice.PathStatus, ip netip.Addr, names map[waysplice.Peer
 	return strings.Join(hops, " -> ")
 }
 
-func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus, ip netip.Addr) string {
+func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus, ip netip.Addr, verbose bool) string {
 	if len(selected) == 0 {
 		if ip.IsValid() {
 			return fmt.Sprintf("No established path to %s. Try waysplice lookup %s.\n", ip, ip)
@@ -96,13 +96,20 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 		names[p.Peer] = p.Addresses.ForIP(ip)
 	}
 	var b strings.Builder
+	streamStatus := func(p *waysplice.PathStatus) string {
+		return fmt.Sprintf("stream_failures=%d recovered_at=%s", p.StreamCheckFailures, timestamp(p.StreamRecoveredAt))
+	}
 	if !ip.IsValid() {
 		table := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(table, "MEMBER\tSTATE\tTRANSPORT\tRTT\tCOST\tJITTER\tFAILURES\tQUEUE\tSENT/s\tRECEIVED/s\tDELIVERED/s\tENDPOINT / CIRCUIT")
 		for _, p := range selected {
+			target := pathTarget(p, ip, names)
+			if verbose && p.Transport == "udp" {
+				target += "  " + streamStatus(p)
+			}
 			_, _ = fmt.Fprintf(table, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\t%s\t%s\n",
 				p.Addresses.IPv4, pathState(p), pathTransport(p), latency(p.RTT), latency(p.QualityCost), latency(p.Jitter), p.Failures, p.PathQueued,
-				byteSize(p.SendBytesPerSecond), byteSize(p.ReceiveBytesPerSecond), byteSize(p.DeliveryBytesPerSecond), pathTarget(p, ip, names))
+				byteSize(p.SendBytesPerSecond), byteSize(p.ReceiveBytesPerSecond), byteSize(p.DeliveryBytesPerSecond), target)
 		}
 		_ = table.Flush()
 		return b.String()
@@ -136,6 +143,9 @@ func formatPaths(paths []waysplice.PathStatus, selected []*waysplice.PathStatus,
 		if p.Transport == "udp" {
 			fmt.Fprintf(&b, "QUIC: sent=%s received=%s lost=%d/%d cwnd=%d B datagram=%d B stream_fallbacks=%d\n",
 				byteSize(p.QUICBytesSent), byteSize(p.QUICBytesReceived), p.QUICPacketsLost, p.QUICPacketsSent, p.CongestionWindow, p.DatagramSize, p.StreamFallbacks)
+			if verbose {
+				fmt.Fprintf(&b, "QUIC checks: %s\n", streamStatus(p))
+			}
 		}
 	}
 	return b.String()

@@ -93,9 +93,9 @@ waysplice config export -c node.yml --include-key --out portable.yml
 | 命令 | 用途 |
 | --- | --- |
 | `status` | 查看[本机状态](serve.md#读取状态)、固定上游和监听端点。`--verbose` 显示完整 PeerID、通告端点、证书、吊销、端口映射和计数。 |
-| `paths [成员主地址]` | 默认列出[参与发送调度或最近收到业务的路径](serve.md#核对路由与路径)，`--all` 包含空闲备线。指定 IPv4 或 IPv6 主地址可对比全部路径的成本，查看[换路、分流和排队情况](serve.md#排查卡顿与空闲断线)。 |
+| `paths [成员主地址]` | 默认列出[参与发送或近期收到业务的路径](serve.md#核对路由与路径)。`--all` 包含空闲备线，指定主地址查看该成员的全部路径。`--verbose` 显示 [QUIC 流检查与重建时间](serve.md#排查卡顿与空闲断线)。 |
 | `routes` | 查看成员网段、本机 VIP、通告、导入规则和默认出口计数。 |
-| `lookup IP` | 从本机记录核对[候选网关、已建路径和目标授权](serve.md#核对路由与路径)，查看外层地址族、成本和生效策略。`--verbose` 显示[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
+| `lookup IP` | 从本机记录核对[候选网关、已建路径和目标授权](serve.md#核对路由与路径)。`--verbose` 显示近期发现失败原因、[本机观测](serve.md#排查-nat-直连)、通告端点和证书指纹。 |
 | `topology` | 用[获授权的节点](pki.md#拓扑查询权限)沿现有连接收集[网络拓扑](serve.md#网络拓扑)。默认按成员列出路径。`waysplice topology --dot > mesh.dot` 导出 Graphviz 有向图，`--dot` 与 `--json` 互斥。 |
 | `traceroute 成员主地址` | 按需建链并主动探测首选路径的[物理跃点](serve.md#跟踪物理路径与集群中继)，直连时到对端，经中继时到第一中继。 |
 

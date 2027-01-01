@@ -16,7 +16,8 @@ import (
 
 const (
 	maxPingFrame         = 32
-	maxPongFrame         = 96
+	streamProbeSize      = 2048
+	pongOverhead         = 64
 	maxCircuitFrame      = 1024
 	maxCircuitProbeFrame = 64
 )

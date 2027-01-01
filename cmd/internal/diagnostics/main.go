@@ -55,7 +55,7 @@ func newCommand(use, short string, run func(context.Context, query) error) *cobr
 }
 
 func Commands() []*cobra.Command {
-	var verboseStatus, allPaths, verboseLookup bool
+	var verboseStatus, allPaths, verbosePaths, verboseLookup bool
 	status := newCommand("status", "Show local node health and activity", func(ctx context.Context, q query) error {
 		s, err := q.client.Status(ctx)
 		if err != nil {
@@ -71,10 +71,11 @@ func Commands() []*cobra.Command {
 			return err
 		}
 		selected := selectPaths(established, q.ip, allPaths)
-		return q.print(selected, func() string { return formatPaths(established, selected, q.ip) })
+		return q.print(selected, func() string { return formatPaths(established, selected, q.ip, verbosePaths) })
 	})
 	paths.Args = cobra.MaximumNArgs(1)
 	paths.Flags().BoolVar(&allPaths, "all", false, "include idle standby paths in the member list")
+	paths.Flags().BoolVar(&verbosePaths, "verbose", false, "include QUIC stream checks and recovery times")
 	paths.Example = "  waysplice paths --all\n  waysplice paths fd13::2"
 
 	routes := newCommand("routes", "Show local routes and default gateway availability", func(ctx context.Context, q query) error {
@@ -93,7 +94,7 @@ func Commands() []*cobra.Command {
 		return q.print(d, func() string { return formatLookup(d, verboseLookup) })
 	})
 	lookup.Args = cobra.ExactArgs(1)
-	lookup.Flags().BoolVar(&verboseLookup, "verbose", false, "include observations, endpoints and certificate fingerprints")
+	lookup.Flags().BoolVar(&verboseLookup, "verbose", false, "include recent lookup failures, observations, endpoints and certificate fingerprints")
 	lookup.Example = "  waysplice lookup 172.30.0.2 --verbose"
 
 	trace := newCommand("traceroute member-IP", "Trace physical hops to a member or the first relay on its path", func(ctx context.Context, q query) error {

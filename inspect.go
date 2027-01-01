@@ -112,6 +112,8 @@ type DestinationStatus struct {
 	Gateway      PeerID
 	Observations []IPObservation
 	Paths        []DestinationPath
+	// LastLookupFailure describes a recent unsuccessful local discovery round.
+	LastLookupFailure string
 }
 
 // DestinationPath reports grant eligibility using the local primary of the
@@ -171,6 +173,13 @@ func (n *Node) inspectIP(ip netip.Addr, includePaths bool) DestinationStatus {
 			for _, claim := range current {
 				_, candidate := ranked[claim.Peer]
 				peers[claim.Peer] = candidate
+			}
+		}
+		target := cmp.Or(d.Route.Via, ip)
+		if miss, ok := n.lookupMisses[target]; ok && now.Sub(miss.at) < queryRetention && len(current) == 0 {
+			d.LastLookupFailure = "no verified answer"
+			if miss.emptyRounds == 0 {
+				d.LastLookupFailure = "query timed out"
 			}
 		}
 		d.Paths, sessions = n.destinationPathsLocked(ip, peers, anycast || len(ranked) > 1)

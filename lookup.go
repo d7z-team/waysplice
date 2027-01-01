@@ -6,9 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"gopkg.d7z.net/waysplice/internal/cms"
@@ -153,10 +156,6 @@ func (q *lookupQuery) digest(cluster [sha256.Size]byte, record []byte) [sha256.S
 }
 
 func (n *Node) newLookupQuery(intro *cachedIntroduction, q lookupQuery) (lookupQuery, error) {
-	cred := n.cred.Load()
-	if !intro.signedBy(cred) {
-		return lookupQuery{}, ErrPathPolicy
-	}
 	cluster := n.Cluster()
 	if q.Target == nil && !cluster.ValidPrimary(q.IP) {
 		n.mu.Lock()
@@ -171,8 +170,18 @@ func (n *Node) newLookupQuery(intro *cachedIntroduction, q lookupQuery) (lookupQ
 		}
 		n.mu.Unlock()
 	}
-	rand.Read(q.ID[:])
 	q.Expires = min(intro.Expires.UnixNano(), time.Now().Add(queryLifetime).UnixNano())
+	return n.signLookupQuery(intro, q)
+}
+
+// A retry changes the ID and signature, retaining the original expiry and
+// the list of providers whose newer records can withdraw a cached answer.
+func (n *Node) signLookupQuery(intro *cachedIntroduction, q lookupQuery) (lookupQuery, error) {
+	cred := n.cred.Load()
+	if !intro.signedBy(cred) {
+		return lookupQuery{}, ErrPathPolicy
+	}
+	rand.Read(q.ID[:])
 	target := protocol.Query{Id: q.ID[:], Expires: q.Expires, RecheckIpv4: q.recheckIPv4}
 	switch {
 	case q.Target != nil:
@@ -252,6 +261,7 @@ func (n *Node) lookupTarget(ctx context.Context, q lookupQuery) (lookupReply, []
 }
 
 type lookupReply struct {
+	via       *session
 	object    cms.Object
 	wire      protocol.LookupReply
 	version   introductionVersion
@@ -298,6 +308,7 @@ func (n *Node) runLookup(ctx context.Context, q lookupQuery, record *cms.Object,
 		return seen, nil
 	}
 	var advertised []Endpoint
+	var retryQuery func() (lookupQuery, error)
 	if origin {
 		// Sign only when there is a neighbor to ask.
 		intro := n.localIntroduction(n.policy.Load())
@@ -307,6 +318,10 @@ func (n *Node) runLookup(ctx context.Context, q lookupQuery, record *cms.Object,
 			return seen, nil
 		}
 		advertised = intro.Endpoints
+		// All fallback branches share one fresh ID for replay protection.
+		retryQuery = sync.OnceValues(func() (lookupQuery, error) {
+			return n.signLookupQuery(&intro, q)
+		})
 	} else {
 		wire, err := record.Forward(n.o.Auth.ClusterCA)
 		if err != nil {
@@ -318,12 +333,34 @@ func (n *Node) runLookup(ctx context.Context, q lookupQuery, record *cms.Object,
 	}
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(0, q.Expires))
 	defer cancel()
-	for reply := range branchReplies(ctx, neighbors, q.sendBranch) {
+	query := func(ctx context.Context, s *session, results chan<- lookupReply) {
+		branch := ctx
+		// Reserve time only if a backup is already available.
+		if origin && s.controlBackup() != nil {
+			until, _ := ctx.Deadline()
+			var stop context.CancelFunc
+			branch, stop = context.WithTimeout(ctx, time.Until(until)*2/3)
+			defer stop()
+		}
+		if !q.sendBranch(branch, s, results) || !origin || ctx.Err() != nil {
+			return
+		}
+		// A replacement may have registered while the first stream was open.
+		if backup := s.controlBackup(); backup != nil {
+			if next, err := retryQuery(); err == nil {
+				next.sendBranch(ctx, backup, results)
+			}
+		}
+	}
+	for reply := range branchReplies(ctx, neighbors, query) {
 		if ctx.Err() != nil {
 			continue
 		}
-		if id, ok := n.learnLookupReply(ctx, &q, &reply); ok && !send(id, reply) {
-			cancel()
+		if id, ok := n.learnLookupReply(ctx, &q, &reply); ok {
+			reply.via.recordControlResult(ctx, nil)
+			if !send(id, reply) {
+				cancel()
+			}
 		}
 	}
 	return seen, advertised
@@ -362,12 +399,12 @@ func (n *Node) lookupNeighbors(q lookupQuery) []*session {
 	// need direct legs and at least one hop before the destination.
 	origin := len(q.Visited) == 0 && q.Target != nil
 	if origin && !q.Route {
-		if s := n.preferredSessionLocked(n.peers[*q.Target], false, nil); s != nil && s.failures == 0 {
+		if s := n.controlSessionLocked(*q.Target, false); s != nil && s.failures == 0 {
 			return []*session{s}
 		}
 	}
 	var neighbors []*session
-	for id, paths := range n.peers {
+	for id := range n.peers {
 		if id == q.skip || q.via != (PeerID{}) && id != q.via || slices.Contains(q.Visited, id) {
 			continue
 		}
@@ -375,7 +412,7 @@ func (n *Node) lookupNeighbors(q lookupQuery) []*session {
 		if origin && target {
 			continue
 		}
-		if s := n.preferredSessionLocked(paths, true, nil); s != nil {
+		if s := n.controlSessionLocked(id, true); s != nil {
 			neighbors = append(neighbors, s)
 			if target {
 				neighbors[0], neighbors[len(neighbors)-1] = s, neighbors[0]
@@ -385,51 +422,65 @@ func (n *Node) lookupNeighbors(q lookupQuery) []*session {
 	return neighbors
 }
 
-func (q *lookupQuery) sendBranch(ctx context.Context, s *session, results chan<- lookupReply) {
-	if !s.n.usable(s) {
-		return
+// sendBranch reports only transport failures eligible for a fresh origin query.
+func (q *lookupQuery) sendBranch(ctx context.Context, s *session, results chan<- lookupReply) bool {
+	if err := s.n.checkSession(s); err != nil {
+		return err == net.ErrClosed
 	}
 	deadline, _ := ctx.Deadline()
 	// Only branch-local fields may change while the other workers send.
 	wire := *q.wire
 	wire.BudgetNanos = int64(min(time.Until(deadline), queryLifetime))
 	if wire.BudgetNanos <= 0 {
-		return
+		return false
 	}
 	if q.local != nil {
 		wire.Origin = q.local.forSession(s)
 	}
+	short := time.Duration(wire.BudgetNanos) < min(time.Second, s.n.o.DialTimeout/2)
 	remaining := maxLookupAnswers
 	for body, err := range s.queryFrames(ctx, protocol.Op_LOOKUP, &wire) {
 		if err != nil {
-			return
+			e, ok := errors.AsType[net.Error](err)
+			timeout := ok && e.Timeout()
+			// A short deadline or a wait for more downstream replies may
+			// warrant a retry, but neither establishes a first-hop failure.
+			if timeout && (short || remaining < maxLookupAnswers) {
+				return ctx.Err() != context.Canceled
+			}
+			failed := s.recordControlResult(ctx, err)
+			if failed && timeout {
+				s.n.lookupTimeouts.Add(1)
+			}
+			return failed
 		}
-		var reply lookupReply
+		reply := lookupReply{via: s}
 		if reply.wire.UnmarshalVTUnsafe(body) != nil || len(reply.wire.Record) == 0 || q.Route != (len(reply.wire.Path) > 0) {
-			return
+			return false
 		}
 		if q.Route {
 			reply.path = parsePath(reply.wire.Path)
 			count := len(reply.path)
 			next := len(q.Visited)
 			if count <= next || reply.path[next] != s.peer || reply.path[count-1] != *q.Target || !slices.Equal(reply.path[:next], q.Visited) {
-				return
+				return false
 			}
 		}
 		reply.object, err = s.restoreIntroduction(reply.wire.Record)
 		if err != nil {
-			return
+			return false
 		}
 		select {
 		case results <- reply:
 			remaining--
 			if remaining == 0 {
-				return
+				return false
 			}
 		case <-ctx.Done():
-			return
+			return false
 		}
 	}
+	return false
 }
 
 type seenLookup struct {
@@ -450,7 +501,11 @@ func (n *Node) admitLookup(neighbor PeerID, id queryKey, now time.Time) bool {
 			used++
 		}
 	}
-	if _, duplicate := n.recentLookups[id]; duplicate || len(n.recentLookups) >= maxRecentQueries || used >= maxRecentQueries/2 {
+	if _, duplicate := n.recentLookups[id]; duplicate {
+		return false
+	}
+	if len(n.recentLookups) >= maxRecentQueries || used >= maxRecentQueries/2 {
+		n.lookupLimitDrops++
 		return false
 	}
 	n.recentLookups[id] = seenLookup{neighbor: neighbor, until: now.Add(queryRetention)}
@@ -465,6 +520,7 @@ func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 	now := time.Now()
 	expires := time.Unix(0, q.Expires)
 	if !now.Before(expires) || expires.After(now.Add(queryLifetime+introductionClockSkew)) {
+		n.discoveryTimeDrops.Add(1)
 		return
 	}
 	if q.Visited[len(q.Visited)-1] != s.peer || slices.Contains(q.Visited, n.id) {
@@ -506,7 +562,7 @@ func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 		return
 	}
 	identity, intro, err := n.verifyIntroduction(ctx, p, record, &q)
-	if err != nil || ctx.Err() != nil || !n.usable(s) {
+	if err != nil || ctx.Err() != nil || n.checkSession(s) != nil {
 		return
 	}
 	origin := identity.ID
@@ -532,6 +588,13 @@ func (n *Node) handleLookup(s *session, reply io.Writer, b []byte) {
 		if q.Route && len(answer.wire.Path) == 0 {
 			answer.wire.Path = appendPath(nil, answer.path)
 		}
-		return n.usable(s) && protocol.WriteFrame(reply, 0, &answer.wire) == nil
+		if n.checkSession(s) != nil {
+			return false
+		}
+		if err := protocol.WriteFrame(reply, 0, &answer.wire); err != nil {
+			s.recordControlResult(ctx, err)
+			return false
+		}
+		return true
 	})
 }

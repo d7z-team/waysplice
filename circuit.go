@@ -246,22 +246,32 @@ func (n *Node) relayPathAllowedLocked(path []PeerID, remote pki.Addresses) bool 
 	return true
 }
 
-func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID, request *protocol.Circuit) (net.Conn, error) {
+func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID, request *protocol.Circuit, s *session) (net.Conn, error) {
 	n := l.n
-	s := n.preferredSession(next, true)
-	if s == nil {
-		if n.policy.Load().automatic {
-			return nil, ErrPeerUnavailable
-		}
-		var err error
-		s, err = n.dialDirect(ctx, next)
-		if err != nil {
-			return nil, err
-		}
+	if s != nil && (s.n != n || s.peer != next || s.lease != nil) {
+		return nil, ErrPathPolicy
 	}
 	n.mu.Lock()
+	if s == nil {
+		s = n.controlSessionLocked(next, true)
+		if s == nil && !n.policy.Load().automatic {
+			n.mu.Unlock()
+			var err error
+			s, err = n.dialDirect(ctx, next)
+			if err != nil {
+				return nil, err
+			}
+			n.mu.Lock()
+		}
+	} else if !n.usableLocked(s) {
+		s = s.controlBackupLocked(time.Now())
+	}
+	if s == nil {
+		n.mu.Unlock()
+		return nil, ErrPeerUnavailable
+	}
 	l.legs = append(l.legs, s)
-	allowed := l.allowedLocked()
+	allowed := n.usableLocked(s) && l.allowedLocked()
 	n.mu.Unlock()
 	if !allowed {
 		return nil, ErrPathPolicy
@@ -297,20 +307,50 @@ func (l *circuitLease) openNextLeg(ctx context.Context, next PeerID, request *pr
 	return c, nil
 }
 
-func (n *Node) startCircuit(parent context.Context, path []PeerID, trial bool) error {
+func (n *Node) startCircuit(parent context.Context, path []PeerID, trial bool, first *session) error {
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	l := &circuitLease{n: n, path: path, trial: trial}
-	if len(path) == 0 || path[0] != n.id || !l.reserve() {
+	if len(path) < 3 || path[0] != n.id {
 		return ErrPathPolicy
 	}
-	ctx, cancel := context.WithTimeout(l.ctx, n.o.DialTimeout*time.Duration(len(path)))
+	deadline := time.Now().Add(n.o.DialTimeout * time.Duration(len(path)))
+	if end, ok := parent.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
+	for attempt := 0; ; attempt++ {
+		l := &circuitLease{n: n, path: path, trial: trial}
+		if !l.reserve() {
+			return ErrPathPolicy
+		}
+		err := l.establish(parent, deadline, first)
+		if err == nil || len(l.legs) == 0 || parent.Err() != nil || !controlTransportError(parent, err) {
+			return err
+		}
+		// A stalled downstream handshake is only a reason to check this leg.
+		leg := l.legs[0]
+		n.mu.Lock()
+		leg.requestStreamCheckLocked(verifyStream)
+		first = nil
+		if now := time.Now(); !trial && attempt == 0 && now.Before(deadline) {
+			first = leg.controlBackupLocked(now)
+		}
+		n.mu.Unlock()
+		if first == nil {
+			return err
+		}
+	}
+}
+
+// A policy withdrawal cancels the lease independently of the caller. Only
+// the setup phase uses the caller's deadline, shared across both attempts.
+func (l *circuitLease) establish(parent context.Context, deadline time.Time, first *session) error {
+	ctx, cancel := context.WithDeadline(l.ctx, deadline)
 	defer cancel()
 	unlink := context.AfterFunc(parent, cancel)
 	defer unlink()
 	stop := context.AfterFunc(ctx, l.close)
-	c, err := l.openNextLeg(ctx, path[1], &protocol.Circuit{Path: appendPath(nil, path), Trial: trial})
+	c, err := l.openNextLeg(ctx, l.path[1], &protocol.Circuit{Path: appendPath(nil, l.path), Trial: l.trial}, first)
 	if !stop() && err == nil {
 		err = ctx.Err()
 	}
@@ -361,7 +401,12 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 		deadline, _ := ctx.Deadline()
 		err := c.SetDeadline(deadline)
 		if err == nil {
-			next, err = l.openNextLeg(ctx, path[pos+1], &request)
+			next, err = l.openNextLeg(ctx, path[pos+1], &request, nil)
+			if len(l.legs) == 2 && controlTransportError(ctx, err) {
+				n.mu.Lock()
+				l.legs[1].requestStreamCheckLocked(verifyStream)
+				n.mu.Unlock()
+			}
 		}
 		cancel()
 		if err != nil {
@@ -377,7 +422,11 @@ func (n *Node) forwardCircuit(s *session, c net.Conn, b []byte) bool {
 		return true
 	}
 	if !l.transit {
-		_ = l.attachEndpoint(l.ctx, c, false)
+		if err := l.attachEndpoint(l.ctx, c, false); controlTransportError(s.ctx, err) {
+			n.mu.Lock()
+			s.requestStreamCheckLocked(verifyStream)
+			n.mu.Unlock()
+		}
 		return true
 	}
 	if c.SetDeadline(time.Time{}) != nil || next.SetDeadline(time.Time{}) != nil {

@@ -146,7 +146,7 @@ func TestRelayCapacity(t *testing.T) {
 				}
 				return true
 			}, 5*time.Second, 10*time.Millisecond)
-			require.True(t, left.usable(s))
+			require.NoError(t, left.checkSession(s))
 		})
 	}
 }

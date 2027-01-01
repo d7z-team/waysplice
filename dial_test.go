@@ -360,7 +360,7 @@ func TestStaticEntryReconnect(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, b.id, id)
 	require.Len(t, a.Paths(), 2)
-	require.True(t, a.usable(primary))
+	require.NoError(t, a.checkSession(primary))
 	require.False(t, a.EndpointDialNeeded(b.id, entry))
 	require.Eventually(t, func() bool {
 		path, ok := a.PreferredPath(b.id)

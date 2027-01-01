@@ -122,11 +122,9 @@ opts.Firewall = cfg
 
 运行中用 `node.ApplyFirewall(cfg)` 原子替换三个方向，失败时保留原策略。所有入站包（含回包）还须通过 `Options.InboundPolicy`。用 `ControlStatus().Groups` 和 `PathStatus.Groups` 核对本机与对端分组。
 
-### 只通告指定物理端点
+### 筛选通告端点
 
-`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。其余名额可补充[自动发现的端点](serve-config.md#外层传输与探活)。
-
-宿主为 IPv6 通配监听调用 `node.UpdateUplinkIPv6(ip)`，传入当前可用的物理公网 IPv6，撤回时传 `netip.Addr{}`。`EndpointFromUplink` 同样受通告过滤和隐藏设置约束。用 `node.AdvertisedEndpoints()` 查看最近有效的签名通告。
+`Transport.AdvertiseEndpoints` 和拓扑中的本机端点经筛选、去重后合计最多 16 项。其余名额可补充[自动发现的端点](serve-config.md#外层传输与探活)。用 `node.AdvertisedEndpoints()` 查看最近有效的签名通告。
 
 若网关只需公开固定入口，可让签名介绍仅包含 `AdvertiseEndpoints` 中的地址。
 
@@ -186,6 +184,13 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 
 维护物理入口时，向 `EndpointDialNeeded(peer, ep)` 或 `WebSocketDialNeeded(peer, rawURL)` 传入该端点上次认证的 ID，判断何时重拨。服务模式的 [`static_peers`](serve-config.md#凭据与服务) 自动重拨。
 
+### 物理出口变化
+
+Linux 上使用 `service` 的默认套接字时，服务会[监测出口](serve.md#物理出口与断线恢复)。直接使用 `Node` 时，由宿主通知节点。
+
+- IPv6 通配监听取得公网地址后调用 `node.UpdateUplinkIPv6(ip)`，撤回时传 `netip.Addr{}`。来源 `EndpointFromUplink` 受[通告过滤](#筛选通告端点)和隐藏设置约束。
+- 出口恢复、换址或 MTU 改变后调用 `node.RecheckUDPPaths(ipv6)` 刷新 UDP 观测，对端支持时一并检查 QUIC 流。IPv6 传 `true`，IPv4 传 `false`。
+
 ### 按地址发现成员和下游网关
 
 | 目的 | 接口与结果 |
@@ -194,7 +199,7 @@ opts.Auth.CheckChain = func(ctx context.Context, check waysplice.ChainCheck) (ti
 | 查主地址、自动模式的 VIP 或下游网关 | `ResolveIP(ctx, dst)` 命中有效签名介绍即返回，否则查询已有邻居。即使只命中默认路由，也会直接返回。 |
 | 寻找新网关或 VIP 实例 | `RefreshIP(ctx, dst)` 主动查询下游地址或自动模式的 VIP。返回本机匹配的通告和本轮有效应答，邻居也可用缓存应答。 |
 
-结果按匹配前缀长度降序、成员 ID 排序。网络查询结果可能不全。`RefreshIP` 收到更新的签名介绍后，会清除该成员已撤回的路由或 VIP。未应答时，原缓存按有效期保留。
+结果按匹配前缀长度降序、成员 ID 排序。网络查询结果可能不全。短时间连续空答会暂缓同一目标的自动发现，显式查询仍可立即发起。`RefreshIP` 收到更新的签名介绍后，会清除该成员已撤回的路由或 VIP。未应答时，原缓存按有效期保留。
 
 显式拓扑下根据 `IPMatch.Addresses` 核准网关，再用 `ApplyTopology` 安装权限。自动拓扑按 [`Topology.AcceptRoutes`](addressing.md#自动选路) 导入前缀。
 
@@ -292,7 +297,7 @@ opts.RelayWeights = map[waysplice.PeerID]uint16{backboneID: 8}
 
 1. 先查 [`ControlStatus()`](../status.go)。`Started` 表示收发已启动，`Ready` 表示本机授权有效，启动前也可能为真。实际授权期限看 `AuthorizedUntil`。
 2. 建链失败时，入站检查 `ListenerErrors` 和 `RejectedInboundHandshakes`，出站结合拨号错误、`LastError` 和 `DialFailures` 排查。
-3. 用 `InspectDestination(ip)` 在同一份本机快照中核对地址归属、网关和[各成员已有路径的授权](serve.md#核对路由与路径)。默认网关另查 `DefaultRoutes()`。
+3. 用 `InspectDestination(ip)` 核对地址归属、网关和[各路径授权](serve.md#核对路由与路径)。发现失败时，对照快照的 `LastLookupFailure` 与 `ControlStatus()` 的[发现计数](serve.md#读取状态)。默认网关另查 `DefaultRoutes()`。
 4. 按成员查 `PreferredPath(peerID)`，用 `Paths()` 比较各路径的 [`Preference`、`QualityCost` 和收发速率](serve.md#核对路由与路径)。`PathStatus.UnderlayFamily()` 返回直连或[中继首跳](../examples/relay/main.go)的物理地址族。
 5. 对比两次 `PortStats()` 定位排队与丢包。单包实际使用的路径见 [`ObserveTransmit`](#ip-收发与网关)。
 

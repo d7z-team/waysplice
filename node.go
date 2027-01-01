@@ -90,6 +90,10 @@ type Node struct {
 	deniedUDP              map[netip.AddrPort]deniedEndpoint
 	resolutions            map[netip.Addr]*ipResolution
 	recentLookups          map[queryKey]seenLookup
+	lookupMisses           map[netip.Addr]lookupMiss
+	lookupTimeouts         atomic.Uint64
+	discoveryTimeDrops     atomic.Uint64
+	lookupLimitDrops       uint64
 	topologyQueries        topologyQueries
 	alternateProbeSlots    chan struct{}
 	neighborDialSlots      chan struct{}
@@ -214,6 +218,7 @@ func New(parent context.Context, o Options) (*Node, error) {
 		uplinkChanged: make(chan struct{}, 1),
 		resolutions:   make(map[netip.Addr]*ipResolution),
 		recentLookups: make(map[queryKey]seenLookup),
+		lookupMisses:  make(map[netip.Addr]lookupMiss),
 		topologyQueries: topologyQueries{
 			seen:    make(map[queryKey]time.Time),
 			slots:   make(chan struct{}, 8),
@@ -460,6 +465,8 @@ type udpTransport struct {
 	config *quic.Config
 }
 
+const initialQUICPacketSize = 1200
+
 func (n *Node) newUDPTransport(udp net.PacketConn) *udpTransport {
 	socket := &policySocket{PacketConn: udp, n: n}
 	var pc net.PacketConn = socket
@@ -480,7 +487,7 @@ func (n *Node) newUDPTransport(udp net.PacketConn) *udpTransport {
 		}{socket, raw}
 	}
 	t := &udpTransport{Transport: &quic.Transport{Conn: pc}, config: &quic.Config{
-		Versions: []quic.Version{quic.Version1}, EnableDatagrams: true, InitialPacketSize: 1200,
+		Versions: []quic.Version{quic.Version1}, EnableDatagrams: true, InitialPacketSize: initialQUICPacketSize,
 		HandshakeIdleTimeout: n.o.DialTimeout, MaxIncomingUniStreams: -1,
 		MaxIncomingStreams: min(int64(n.o.MaxCircuits), (1<<60)-maxSessionStreams) + maxSessionStreams,
 	}}

@@ -277,7 +277,7 @@ func TestChaosTopologyPathAndInstanceChanges(t *testing.T) {
 		connectPipe(t, b, a)
 		synctest.Wait()
 		route := []PeerID{a.id, h.id, b.id}
-		require.NoError(t, a.startCircuit(t.Context(), route, false))
+		require.NoError(t, a.startCircuit(t.Context(), route, false, nil))
 		synctest.Wait()
 		all, err := a.QueryTopology(t.Context())
 		require.NoError(t, err)

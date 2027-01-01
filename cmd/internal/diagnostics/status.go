@@ -103,6 +103,7 @@ func formatStatus(s localapi.Snapshot, verbose bool) string {
 	}
 	fmt.Fprintf(&b, "\nPackets: sent=%d received=%d rejected_in=%d rejected_out=%d\n", t.SentPackets, t.ReceivedPackets, t.RejectedInbound, t.RejectedOutbound)
 	fmt.Fprintf(&b, "Transport: scheduled=%s dial_failures=%d rejected_handshakes=%d\n", byteSize(n.BytesScheduled), n.DialFailures, n.RejectedInboundHandshakes)
+	fmt.Fprintf(&b, "Discovery: lookup_timeouts=%d lookup_limit_drops=%d time_window_drops=%d\n", n.LookupTimeouts, n.LookupLimitDrops, n.DiscoveryTimeDrops)
 	fmt.Fprintf(&b, "Circuits: reserved=%d rejected_capacity=%d rejected_peer_limit=%d rejected_draining=%d\n", n.Circuits, relay.RejectedCapacity, relay.RejectedPeerLimit, relay.RejectedDraining)
 	return b.String()
 }

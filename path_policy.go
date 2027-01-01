@@ -149,15 +149,26 @@ func (p PathPolicy) ModeFor(first, second netip.Addr) PathMode {
 	}
 }
 
-func (n *Node) usable(s *session) bool {
+func (n *Node) checkSession(s *session) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.usableLocked(s)
+	return n.checkSessionLocked(s)
 }
 
 func (n *Node) usableLocked(s *session) bool {
+	return n.checkSessionLocked(s) == nil
+}
+
+func (n *Node) checkSessionLocked(s *session) error {
+	// Registration can retire a path before its socket closes.
 	paths := n.peers[s.peer]
-	return paths != nil && slices.Contains(paths.sessions, s) && !s.closed.Load() && n.sessionAllowedLocked(s)
+	if s.closed.Load() || paths == nil || !slices.Contains(paths.sessions, s) {
+		return net.ErrClosed
+	}
+	if !n.sessionAllowedLocked(s) {
+		return ErrPathPolicy
+	}
+	return nil
 }
 
 func (n *Node) sessionAllowedLocked(s *session) bool {
@@ -334,6 +345,7 @@ func (n *Node) prunePaths() {
 	n.mu.Lock()
 	now := time.Now()
 	maps.DeleteFunc(n.withdrawnIPv6, func(_ netip.Addr, until time.Time) bool { return !now.Before(until) })
+	maps.DeleteFunc(n.lookupMisses, func(_ netip.Addr, miss lookupMiss) bool { return now.Sub(miss.at) >= queryRetention })
 	maps.DeleteFunc(n.observations, func(_ observer, entry observation) bool {
 		return !now.Before(entry.expires)
 	})

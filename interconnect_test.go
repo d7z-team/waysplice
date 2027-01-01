@@ -883,14 +883,14 @@ func TestSessionPressurePreservesBusyPaths(t *testing.T) {
 		t.Fatal("missing packet on the incumbent path")
 	}
 	require.ErrorIs(t, connect(3), ErrQueueFull)
-	require.True(t, n.usable(s))
+	require.NoError(t, n.checkSession(s))
 	n.mu.Lock()
 	s.lastIPTraffic = time.Now().Add(-2 * time.Minute)
 	n.mu.Unlock()
 	n.exchangeHello(s)
 	require.NoError(t, connect(3))
-	require.True(t, n.usable(r))
-	require.False(t, n.usable(s))
+	require.NoError(t, n.checkSession(r))
+	require.ErrorIs(t, n.checkSession(s), net.ErrClosed)
 	require.NotNil(t, n.preferredSession(other.ID(), true))
 	require.Len(t, n.Paths(), 2)
 }

@@ -31,20 +31,14 @@ func watchUplink(ctx context.Context) <-chan struct{} {
 		defer close(updates)
 		for addresses != nil || routes != nil || links != nil {
 			select {
-			case a, ok := <-addresses:
+			case _, ok := <-addresses:
 				if !ok {
 					addresses = nil
 					continue
 				}
-				if a.LinkAddress.IP.To4() != nil {
-					continue
-				}
-			case r, ok := <-routes:
+			case _, ok := <-routes:
 				if !ok {
 					routes = nil
-					continue
-				}
-				if r.Family != netlink.FAMILY_V6 {
 					continue
 				}
 			case _, ok := <-links:
@@ -62,33 +56,44 @@ func watchUplink(ctx context.Context) <-chan struct{} {
 	return updates
 }
 
-func (c *config) physicalIPv6() netip.Addr {
+func (c *config) physicalRoute(ipv6 bool) uplinkRoute {
 	// RTM_GETROUTE performs source selection without sending a packet.
-	routes, err := netlink.RouteGetWithOptions(net.ParseIP("2000::1"), &netlink.RouteGetOptions{Oif: c.Transport.Interface, Mark: c.Transport.SocketMark})
+	dst := "192.0.2.1"
+	if ipv6 {
+		dst = "2000::1"
+	}
+	routes, err := netlink.RouteGetWithOptions(net.ParseIP(dst), &netlink.RouteGetOptions{Oif: c.Transport.Interface, Mark: c.Transport.SocketMark})
 	if err != nil || len(routes) == 0 {
-		return netip.Addr{}
+		return uplinkRoute{}
 	}
 	r := routes[0]
 	link, err := netlink.LinkByIndex(r.LinkIndex)
-	if err != nil || !c.physicalLink(link) {
-		return netip.Addr{}
+	if err != nil || link.Attrs().Flags&net.FlagUp == 0 || link.Attrs().Name == c.Interface.Name {
+		return uplinkRoute{}
+	}
+	route := uplinkRoute{index: r.LinkIndex, mtu: link.Attrs().MTU}
+	if r.MTU > 0 {
+		route.mtu = min(route.mtu, r.MTU)
+	}
+	route.gateway, _ = netip.AddrFromSlice(r.Gw)
+	route.source, _ = netip.AddrFromSlice(r.Src)
+	if !ipv6 || !c.physicalLink(link) {
+		return route
 	}
 	addrs, err := netlink.AddrList(nil, netlink.FAMILY_V6)
 	if err != nil {
-		return netip.Addr{}
+		return route
 	}
 	ip, index := preferredIPv6Source(r.Src, addrs)
-	if !ip.IsValid() {
-		return ip
-	}
 	// PPP can use a delegated address assigned to another local interface.
-	if index != r.LinkIndex {
+	if ip.IsValid() && index != r.LinkIndex {
 		owner, err := netlink.LinkByIndex(index)
 		if err != nil || !c.physicalLink(owner) {
-			return netip.Addr{}
+			return route
 		}
 	}
-	return ip
+	route.advertised = ip
+	return route
 }
 
 func (c *config) physicalLink(link netlink.Link) bool {

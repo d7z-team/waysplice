@@ -1,6 +1,7 @@
 package waysplice
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
 	"slices"
@@ -29,6 +30,13 @@ type ipResolution struct {
 	deadline time.Time
 	answered lookupVersions
 	err      error
+}
+
+const lookupMissWindow = time.Second
+
+type lookupMiss struct {
+	at          time.Time
+	emptyRounds int // Zero denotes a timeout.
 }
 
 func (n *Node) resolvePrimary(ctx context.Context, ip netip.Addr) (PeerID, error) {
@@ -160,6 +168,7 @@ func (n *Node) awaitResolution(ctx context.Context, ip netip.Addr, until time.Ti
 			}
 			if n.resolutions[ip] == call {
 				delete(n.resolutions, ip)
+				n.recordLookupLocked(ip, call)
 			}
 			close(call.done)
 			n.mu.Unlock()
@@ -185,6 +194,26 @@ func (n *Node) awaitResolution(ctx context.Context, ip netip.Addr, until time.Ti
 	}
 }
 
+func (n *Node) recordLookupLocked(ip netip.Addr, call *ipResolution) {
+	if len(call.answered) > 0 {
+		delete(n.lookupMisses, ip)
+		return
+	}
+	miss, known := n.lookupMisses[ip]
+	if call.err == context.Canceled || len(n.peers) == 0 || !known && len(n.lookupMisses) >= maxRecentQueries {
+		return
+	}
+	now := time.Now()
+	if now.Sub(miss.at) >= lookupMissWindow || call.err != nil {
+		miss.emptyRounds = 0
+	}
+	if call.err == nil {
+		miss.emptyRounds++
+	}
+	miss.at = now
+	n.lookupMisses[ip] = miss
+}
+
 const (
 	maxPendingLookups = 8
 	maxDiscoveryQueue = 64
@@ -202,6 +231,16 @@ func (p *IPPort) queueForDiscoveryLocked(cfg *topologyView, packet *outboundPack
 		return ErrPathPolicy
 	}
 	q := p.pending[addr]
+	via := cfg.importRoute(addr).Via
+	// Repeated traffic to an offline destination must leave query capacity
+	// for other peers. Explicit lookups and newly learned routes still work.
+	if miss := n.lookupMisses[cmp.Or(via, addr)]; q == nil && miss.emptyRounds >= 3 && time.Since(miss.at) < lookupMissWindow {
+		if cfg.cluster.ValidPrimary(addr) {
+			return ErrPeerUnavailable
+		}
+		_, err := p.enqueueGatewayLocked(cfg, packet, true)
+		return err
+	}
 	if p.stats.Queued >= maxPortQueue || q == nil && len(p.pending) >= maxPendingLookups || q != nil && len(q.packets) >= maxDiscoveryQueue {
 		p.stats.DiscoveryQueueDrops++
 		p.rejectOutboundLocked(ErrQueueFull, 1)
@@ -214,7 +253,6 @@ func (p *IPPort) queueForDiscoveryLocked(cfg *topologyView, packet *outboundPack
 			p.pending = make(map[netip.Addr]*pendingLookup)
 		}
 		p.pending[addr] = q
-		via := cfg.importRoute(addr).Via
 		n.wg.Go(func() { p.discover(ctx, addr, via, q) })
 	}
 	q.packets = append(q.packets, packet)

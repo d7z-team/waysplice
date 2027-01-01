@@ -121,6 +121,7 @@ type session struct {
 	lastProbeSuccess            time.Time
 	reportedEndpoint            netip.AddrPort // Remote UDP address reported in the last successful Hello.
 	probing                     bool
+	streamCheck                 streamCheck
 	confirmProbe                bool // An instance collision requires a fresh ping.
 	rtt, jitter                 time.Duration
 	sample                      pathSample
@@ -566,9 +567,10 @@ func (s *session) openRequest(ctx context.Context, op protocol.Op, body protocol
 		return nil, err
 	}
 	// Opening a stream may block while a policy update withdraws the session.
-	if !s.n.usable(s) {
-		err = ErrPathPolicy
-	} else if err = c.SetDeadline(deadline); err == nil {
+	if err = s.n.checkSession(s); err == nil {
+		err = c.SetDeadline(deadline)
+	}
+	if err == nil {
 		err = protocol.WriteFrame(c, op, body)
 	}
 	if err != nil {
@@ -592,12 +594,12 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 	if _, err := io.ReadFull(c, op[:]); err != nil {
 		return
 	}
-	if !n.usable(s) {
+	if n.checkSession(s) != nil {
 		return
 	}
 	read := func(limit int) ([]byte, bool) {
 		b, err := protocol.ReadFrame(c, limit)
-		return b, err == nil && n.usable(s)
+		return b, err == nil && n.checkSession(s) == nil
 	}
 	switch protocol.Op(op[0]) {
 	case protocol.Op_IP, protocol.Op_STRIPED_IP:
@@ -635,14 +637,26 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 			}
 		}
 	case protocol.Op_PING:
-		if b, ok := read(maxPingFrame); ok {
-			n.mu.Lock()
-			pong := s.traffic.received
-			pong.Preferred = s.pathModeLocked() == PreferStatic && s.usesStaticEntry()
-			n.mu.Unlock()
-			pong.Nonce = b
-			_ = protocol.WriteFrame(c, 0, &pong)
+		limit := maxPingFrame
+		if s.q != nil {
+			limit = streamProbeSize
 		}
+		b, ok := read(limit)
+		if !ok || len(b) > maxPingFrame && len(b) != streamProbeSize {
+			return
+		}
+		n.mu.Lock()
+		pong := s.traffic.received
+		if s.q != nil {
+			pong.StreamProbe = protocol.Pong_SUPPORTED
+			if !s.outgoing && s.streamCheck.failures >= streamFailureThreshold && time.Now().Before(s.streamCheck.avoidUntil) {
+				pong.StreamProbe = protocol.Pong_REQUESTED
+			}
+		}
+		pong.Preferred = s.pathModeLocked() == PreferStatic && s.usesStaticEntry()
+		n.mu.Unlock()
+		pong.Nonce = b
+		_ = protocol.WriteFrame(c, 0, &pong)
 	case protocol.Op_HELLO:
 		b, ok := read(protocol.MaxControlFrame)
 		if !ok {
@@ -654,7 +668,7 @@ func (n *Node) handleStream(s *session, c net.Conn) {
 		}
 		n.receiveHello(s, a)
 		reply := n.newHello(s)
-		if n.usable(s) {
+		if n.checkSession(s) == nil {
 			_ = protocol.WriteFrame(c, 0, reply.message())
 		}
 	case protocol.Op_LOOKUP:

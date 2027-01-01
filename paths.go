@@ -60,6 +60,10 @@ func (paths *peerPaths) selectPath(next *session, now time.Time, reason string) 
 	}
 }
 
+func (s *session) recoveringLocked() bool {
+	return s.streamCheck.repairing || s.failures > 0 && s.n.peers[s.peer].cancelRecovery != nil
+}
+
 func (paths *peerPaths) canReplaceDirect(s *session, mode PathMode) bool {
 	if !s.healthy() {
 		return true
@@ -87,7 +91,7 @@ func (paths *peerPaths) matchSessionLocked(s *session) (reuse, replace *session,
 			return old, nil, nil
 		}
 		if s.outgoing && old.matchesContact(remote, s.webSocket, static) {
-			if old.failures > 0 && paths.cancelRecovery != nil {
+			if old.recoveringLocked() {
 				return nil, old, nil
 			}
 			return old, nil, nil
@@ -260,6 +264,55 @@ func (n *Node) preferredSessionLocked(paths *peerPaths, directOnly bool, packet 
 		return s
 	}
 	return n.bestAvailableLocked(paths, directOnly, packet, time.Now())
+}
+
+func (s *session) controlBackup() *session {
+	s.n.mu.Lock()
+	defer s.n.mu.Unlock()
+	return s.controlBackupLocked(time.Now())
+}
+
+// Control traffic can bypass a suspect path without moving IP traffic.
+func (s *session) controlBackupLocked(now time.Time) *session {
+	const (
+		fallback = 1 << iota
+		sameTransport
+	)
+	paths := s.n.peers[s.peer]
+	if paths == nil {
+		return nil
+	}
+	var best *session
+	var bestRank int
+	for _, b := range paths.sessions {
+		// Only an end-to-end rendezvous can start on a relay. Direct
+		// neighbor queries and circuit legs must stay on direct sessions.
+		if b == s || s.lease == nil && b.lease != nil || !b.healthy() || b.closed.Load() || !b.sharesBinding(s) ||
+			now.Before(b.streamCheck.avoidUntil) || !s.n.sessionAllowedLocked(b) {
+			continue
+		}
+		rank := 0
+		if b.kind == s.kind {
+			rank |= sameTransport
+		}
+		if b.preference(b.pathModeLocked()) == "" {
+			rank |= fallback
+		}
+		if best == nil || rank < bestRank || rank == bestRank && b.smoothedCost() < best.smoothedCost() {
+			best, bestRank = b, rank
+		}
+	}
+	return best
+}
+
+func (n *Node) controlSessionLocked(peer PeerID, directOnly bool) *session {
+	s := n.preferredSessionLocked(n.peers[peer], directOnly, nil)
+	if now := time.Now(); s != nil && now.Before(s.streamCheck.avoidUntil) {
+		if b := s.controlBackupLocked(now); b != nil {
+			return b
+		}
+	}
+	return s
 }
 
 func (n *Node) ensureActiveLocked(paths *peerPaths, now time.Time, reason string) {

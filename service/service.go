@@ -287,7 +287,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		logger.Printf("management socket %s", path)
 		tasks = append(tasks, func() error { return s.serveHTTP(l) })
 	}
-	c.initUplinkMonitor(ctx, node)
+	refreshUplinks := c.initUplinkMonitor(ctx, node)
 	if err := node.Start(); err != nil {
 		return err
 	}
@@ -317,7 +317,7 @@ func (s *Service) run(ready chan struct{}) (result error) {
 		return err
 	}
 	close(ready)
-	if err := c.monitorUplink(ctx, node); err != nil {
+	if err := c.monitorUplink(ctx, refreshUplinks); err != nil {
 		s.cancel(err)
 	}
 	if cause := context.Cause(ctx); cause != errClosed {

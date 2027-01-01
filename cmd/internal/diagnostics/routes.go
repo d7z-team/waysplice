@@ -122,6 +122,9 @@ func formatLookup(d *localapi.Destination, verbose bool) string {
 		b.WriteByte('\n')
 	}
 	if verbose {
+		if d.LastLookupFailure != "" {
+			fmt.Fprintf(&b, "Last lookup: %s\n", d.LastLookupFailure)
+		}
 		writeObservations(&b, d.Observations)
 	}
 	return b.String()

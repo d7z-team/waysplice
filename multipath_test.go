@@ -36,7 +36,7 @@ func TestMultipathRelay(t *testing.T) {
 		connectPipe(t, right, b)
 		require.NoError(t, a.SetPeerPathPolicy(b.id, RelayOnly))
 		require.NoError(t, b.SetPeerPathPolicy(a.id, RelayOnly))
-		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, left.id, shared.id, b.id}, false))
+		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, left.id, shared.id, b.id}, false, nil))
 		synctest.Wait()
 		first := a.preferredSession(b.id, false)
 		first.rtt = 4 * time.Millisecond
@@ -186,6 +186,15 @@ func TestUDPDeliveryFailover(t *testing.T) {
 	require.NotNil(t, udp.q)
 	now := time.Now()
 	var reply protocol.Pong
+	// A Ping can overtake multiple small packets even when their sum exceeds one datagram.
+	for range 3 {
+		udp.finishIPWrite(&outboundPacket{frame: make([]byte, packetHeadroom+512)}, nil)
+	}
+	a.mu.Lock()
+	udp.recordDeliveryLocked(a.peers[b.id], now, reply)
+	pending := udp.streamCheck.pending
+	a.mu.Unlock()
+	require.Equal(t, noStreamCheck, pending)
 	sample := func(received, dropped uint64) {
 		a.mu.Lock()
 		defer a.mu.Unlock()

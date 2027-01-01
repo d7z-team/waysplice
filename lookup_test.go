@@ -89,7 +89,7 @@ func TestLookupReplyAfterRequesterWithdrawal(t *testing.T) {
 	require.NoError(t, err)
 	var reply bytes.Buffer
 	forwarder.handleLookup(s, &reply, body)
-	require.False(t, forwarder.usable(s))
+	require.Error(t, forwarder.checkSession(s))
 	require.Zero(t, reply.Len())
 	// The owner's valid reply reached the forwarder under its new policy.
 	matches := forwarder.ipMatches(owner.Addresses().IPv4, nil)
@@ -152,21 +152,38 @@ func TestConnectEndpointAndIPDiscovery(t *testing.T) {
 	}
 }
 
-func TestRendezvousWithUnresponsiveNeighbor(t *testing.T) {
-	f := newFixture(t, "udp", "udp", "udp")
+func TestLookupWinnerCancelsSlowBranch(t *testing.T) {
+	f := newFixture(t, "both", "both", "tcp", "tcp")
+	f.opts[0].Auth.TrustedEntrypoints = []PeerID{f.cfg.Members[2].ID}
 	for i := range f.opts {
-		f.opts[i].MaintenanceInterval = time.Hour
+		f.opts[i].Probe.Interval = time.Hour
+		f.opts[i].DialTimeout = 2 * time.Second
 	}
-	f.opts[0].DialTimeout = 5 * time.Second
-	f.start()
-	a, target, slow := f.nodes[0], f.nodes[1], f.nodes[2]
-	for _, peer := range []*Node{target, slow} {
-		require.NoError(t, a.ConnectPeerID(t.Context(), peer.id))
+	f.startDiscovery(1, -1, -1, 2)
+	a, slow, fast, owner := f.nodes[0], f.nodes[1], f.nodes[2], f.nodes[3]
+	for _, ep := range []Endpoint{f.cfg.Members[1].Endpoints[1], f.cfg.Members[2].Endpoints[0]} {
+		_, err := a.ConnectEndpoint(t.Context(), ep)
+		require.NoError(t, err)
 	}
-	f.sockets[2].drop.Store(true)
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancel()
-	require.Contains(t, a.rendezvous(ctx, target.id).advertised, f.cfg.Members[0].Endpoints[0])
+	waitForSession(t, fast, a.id)
+	s := waitForSession(t, a, slow.id)
+	require.Eventually(t, func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return s.helloReceived > 0 && !s.probing
+	}, time.Second, time.Millisecond)
+	f.sockets[1].drop.Store(true)
+	defer f.sockets[1].drop.Store(false)
+	reply := a.rendezvous(t.Context(), owner.id)
+	require.True(t, reply.answered)
+	require.Contains(t, reply.advertised, f.cfg.Members[0].Endpoints[0])
+	require.Contains(t, reply.endpoints, f.cfg.Members[3].Endpoints[0])
+	require.Zero(t, a.ControlStatus().LookupTimeouts)
+	a.mu.Lock()
+	check := s.streamCheck
+	a.mu.Unlock()
+	require.Equal(t, noStreamCheck, check.pending)
+	require.Zero(t, check.avoidUntil)
 }
 
 func TestRendezvousEndpointOrder(t *testing.T) {
@@ -722,6 +739,13 @@ func TestChaosMultiHopRefresh(t *testing.T) {
 		vip := netip.MustParseAddr("fd42::c8")
 		f.cfg.Automatic = true
 		f.cfg.AcceptRoutes = ImportedRoutes{{Prefix: wide}}
+		var slowReplica atomic.Bool
+		f.opts[4].Auth.CheckChain = func(ctx context.Context, c ChainCheck) (time.Time, error) {
+			if c.Member == f.cfg.Members[0].ID && slowReplica.CompareAndSwap(true, false) {
+				<-ctx.Done()
+			}
+			return time.Time{}, ctx.Err()
+		}
 		gateway := &f.cfg.Members[3]
 		gateway.RoutedPrefixes = []netip.Prefix{wide}
 		for i := 3; i < len(f.opts); i++ {
@@ -736,9 +760,14 @@ func TestChaosMultiHopRefresh(t *testing.T) {
 		connectPipe(t, second, g)
 		connectPipe(t, second, replica)
 		synctest.Wait()
+		// Waiting for another branch after a valid answer doesn't implicate the first hop.
+		slowReplica.Store(true)
 		matches, err := a.ResolveIP(t.Context(), dst)
 		require.NoError(t, err)
 		require.Equal(t, wide, matches[0].Prefix)
+		synctest.Wait()
+		require.False(t, slowReplica.Load())
+		require.Zero(t, a.preferredSession(first.id, true).streamCheck.avoidUntil)
 		matches, err = a.RefreshIP(t.Context(), vip)
 		require.NoError(t, err)
 		require.Len(t, matches, 2)
@@ -957,6 +986,54 @@ func TestGatewayIntroductionBudget(t *testing.T) {
 	}
 }
 
+func TestLookupMissesYieldToNewRecords(t *testing.T) {
+	f := newFixture(t, "both", "both", "tcp")
+	f.startDiscovery(1, -1)
+	a, h, owner := f.nodes[0], f.nodes[1], f.nodes[2]
+	_, err := a.ConnectEndpoint(t.Context(), f.cfg.Members[1].Endpoints[1])
+	require.NoError(t, err)
+	dst := owner.Addresses().IPv4
+	port, err := a.OpenIPPort(IPPortOptions{Deliver: func(PeerID, []byte) {}})
+	require.NoError(t, err)
+	packet := testIPv4(a.Addresses().IPv4, dst, "offline")
+	for range 3 {
+		require.NoError(t, port.WriteIP(PeerID{}, packet))
+		require.Eventually(t, func() bool { return port.Stats().Queued == 0 }, time.Second, time.Millisecond)
+	}
+	require.ErrorIs(t, port.WriteIP(PeerID{}, packet), ErrPeerUnavailable)
+	require.Equal(t, "no verified answer", a.InspectDestination(dst).LastLookupFailure)
+	h.mu.Lock()
+	count := len(h.recentLookups)
+	h.mu.Unlock()
+	require.Equal(t, 3, count)
+	require.Zero(t, a.ControlStatus().LookupTimeouts)
+	publishIntroduction(t, owner, h, owner.localIntroduction(owner.policy.Load()).introduction)
+	hits, err := a.ResolveIP(t.Context(), dst)
+	require.NoError(t, err)
+	require.Equal(t, owner.id, hits[0].Peer)
+	require.Empty(t, a.InspectDestination(dst).LastLookupFailure)
+	require.NoError(t, port.WriteIP(PeerID{}, packet))
+}
+
+func TestIntroductionRefreshAfterClockCorrection(t *testing.T) {
+	f := newFixture(t, "")
+	f.start()
+	n := f.nodes[0]
+	p := n.policy.Load()
+	old := n.localIntroduction(p)
+	for _, offset := range []time.Duration{time.Hour, -time.Hour} {
+		n.introMu.Lock()
+		n.introCache.Expires = time.Now().Add(offset).UTC()
+		n.introMu.Unlock()
+		fresh := n.localIntroduction(p)
+		require.Greater(t, fresh.Revision, old.Revision)
+		_, record, err := n.verifyIntroduction(t.Context(), p, cms.Object{DER: fresh.record}, nil)
+		require.NoError(t, err)
+		require.Equal(t, fresh.Revision, record.Revision)
+		old = fresh
+	}
+}
+
 func TestColdPrimaryDiscovery(t *testing.T) {
 	f := newFixture(t, "tcp", "tcp", "tcp")
 	f.startDiscovery(1, -1, 1)
@@ -969,6 +1046,7 @@ func TestColdPrimaryDiscovery(t *testing.T) {
 	}
 	require.False(t, hub.admitLookup(server.ID(), queryKey{server.ID(), [queryIDSize]byte{0xff, 0xff}}, now))
 	require.False(t, hub.admitLookup(client.ID(), queryKey{server.ID(), [queryIDSize]byte{}}, now))
+	require.EqualValues(t, 1, hub.ControlStatus().LookupLimitDrops)
 	dst := server.Addresses().IPv4
 	_, known := client.LookupPeer(dst)
 	require.False(t, known)
@@ -1109,6 +1187,7 @@ func TestForwardedLookupAuthentication(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, ask(w))
 	}
+	require.EqualValues(t, 2, owner.ControlStatus().DiscoveryTimeDrops)
 	require.NotEmpty(t, ask(*q.wire))
 	q.wire.BudgetNanos /= 2
 	require.Empty(t, ask(*q.wire))

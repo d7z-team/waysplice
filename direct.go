@@ -111,6 +111,7 @@ func (n *Node) directContactLocked(key endpointDialKey, mode PathMode, outgoingO
 	preferred := static && (mode == PreferStatic || mode == StaticOnly)
 	match := func(paths *peerPaths) (*session, int) {
 		outgoing := 0
+		var inbound *session
 		for _, s := range paths.sessions {
 			if s.kind != kind || s.closed.Load() || !n.sessionAllowedLocked(s) {
 				continue
@@ -118,7 +119,7 @@ func (n *Node) directContactLocked(key endpointDialKey, mode PathMode, outgoingO
 			// Only inbound QUIC can serve a known endpoint dial.
 			if !s.outgoing {
 				if !outgoingOnly && !preferred && s.q != nil && s.remoteEndpoint() == ep.Address {
-					return s, 0
+					inbound = s
 				}
 				continue
 			}
@@ -132,7 +133,7 @@ func (n *Node) directContactLocked(key endpointDialKey, mode PathMode, outgoingO
 				outgoing++
 			}
 		}
-		return nil, outgoing
+		return inbound, outgoing
 	}
 	if peer != (PeerID{}) {
 		if paths := n.peers[peer]; paths != nil {

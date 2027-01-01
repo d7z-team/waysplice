@@ -1,6 +1,8 @@
 # 构建、测试与故障重放
 
-在仓库根目录执行[常规检查](../../AGENTS.md#验证)。重放 [端到端故障](../../e2e) 时，将 `7` 换成 `make chaos` 输出的种子。
+在仓库根目录执行[常规检查](../../AGENTS.md#验证)。修改 [mesh.proto](../../internal/protocol/mesh.proto) 后运行 `make proto`（需 `protoc`），一并提交生成的 `mesh.pb.go`。
+
+重放[端到端故障](../../e2e)时，将 `7` 换成 `make chaos` 输出的种子。
 
 ```sh
 go test -v -count=1 -timeout=3m -run '^TestSeededChaos$' ./e2e -args -extended -seed 7
@@ -35,7 +37,7 @@ GOWORK="$work/go.work" make race
 | 目标 | 主要依赖 |
 | --- | --- |
 | [`make client-linux`](../../Makefile) | C 编译器、`pkg-config` 和 [CI 所用图形库](../../.github/workflows/test.yml) |
-| [`make client-macos`](../../client/macos.sh) | Go ≥ 1.27.5。macOS 需 Xcode 命令行工具，Linux 需 Zig、`zig-macos-cross-toolchain`、Python 3 和 `rsvg-convert` |
+| [`make client-macos`](../../client/macos.sh) | 打包工具需 Go ≥ 1.27.5。macOS 需 Xcode 命令行工具，Linux 交叉构建需 Zig、`zig-macos-cross-toolchain`、Python 3 和 `rsvg-convert` |
 | [`make client-windows`](../../client/windows.sh) | amd64 和 arm64 的 MinGW 编译器 |
 | [`make client-android`](../../client/android/build.sh) | Linux x86_64、JDK 和 Gradle，设置 `ANDROID_HOME` 和 `ANDROID_NDK_HOME` |
 

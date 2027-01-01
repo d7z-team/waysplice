@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -78,7 +79,7 @@ func TestRelayTrialLifecycle(t *testing.T) {
 	relay := paths.sessions[1]
 	a.mu.Unlock()
 	require.NotNil(t, relay.lease)
-	require.ErrorIs(t, a.startCircuit(t.Context(), relay.path, true), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(t.Context(), relay.path, true, nil), ErrPathPolicy)
 	a.prunePaths()
 	require.Equal(t, 1, a.ControlStatus().Circuits)
 	a.mu.Lock()
@@ -201,6 +202,48 @@ func TestAutomaticRelayDuringSlowDirectDial(t *testing.T) {
 	})
 }
 
+func TestRetiredLookupPath(t *testing.T) {
+	f := newFixture(t, "both", "both", "tcp")
+	f.cfg.Automatic = true
+	f.cfg.Members[1].Transit = true
+	udp, tcp := f.cfg.Members[1].Endpoints[0], f.cfg.Members[1].Endpoints[1]
+	var replaced atomic.Bool
+	// Register the backup only after the target receives the query.
+	f.opts[2].Auth.CheckChain = func(ctx context.Context, c ChainCheck) (time.Time, error) {
+		if c.Member == f.cfg.Members[0].ID && replaced.CompareAndSwap(false, true) {
+			a, hub := f.nodes[0], f.nodes[1]
+			old := a.preferredSession(hub.id, true)
+			if err := a.ConnectPeerEndpoint(ctx, hub.id, tcp); err != nil {
+				return time.Time{}, err
+			}
+			old.close()
+		}
+		return time.Time{}, ctx.Err()
+	}
+	f.start()
+	a, hub, b := f.nodes[0], f.nodes[1], f.nodes[2]
+	ctx := t.Context()
+	require.NoError(t, a.ConnectPeerEndpoint(ctx, hub.id, udp))
+	require.NoError(t, b.ConnectPeerEndpoint(ctx, hub.id, tcp))
+	waitForSession(t, hub, a.id)
+	waitForSession(t, hub, b.id)
+	reply, _ := a.lookupTarget(ctx, lookupQuery{Target: &b.id, Route: true})
+	require.True(t, replaced.Load())
+	require.Equal(t, []PeerID{a.id, hub.id, b.id}, reply.path)
+	require.Equal(t, "tcp", reply.via.kind)
+	require.NoError(t, a.ConnectPeerEndpoint(ctx, hub.id, udp))
+	// Registration removes the old session before closing its socket.
+	defer reply.via.close()
+	a.mu.Lock()
+	a.removeSessionLocked(reply.via)
+	a.mu.Unlock()
+	require.ErrorIs(t, a.checkSession(reply.via), net.ErrClosed)
+	require.NoError(t, a.startCircuit(ctx, reply.path, false, reply.via))
+	path, ok := a.PreferredPath(b.id)
+	require.True(t, ok)
+	require.Equal(t, "udp", path.FirstHop.Transport)
+}
+
 func TestChaosRelayFirstHopChange(t *testing.T) {
 	for _, side := range []string{"initiator", "receiver"} {
 		t.Run(side, func(t *testing.T) {
@@ -287,7 +330,7 @@ func TestChaosRelayFirstHopChange(t *testing.T) {
 				defer b.mu.Unlock()
 				return len(b.peers[a.id].sessions) == 2
 			}, time.Second, time.Millisecond)
-			require.ErrorIs(t, a.startCircuit(ctx, original.path, true), ErrPathPolicy)
+			require.ErrorIs(t, a.startCircuit(ctx, original.path, true, nil), ErrPathPolicy)
 			require.True(t, a.pingSession(original, time.Second))
 			tcp.close()
 			require.Eventually(t, func() bool {
@@ -383,7 +426,7 @@ func TestExplicitRelayBackupAfterReplacement(t *testing.T) {
 		for _, relay := range []*Node{left, right} {
 			connectPipe(t, a, relay)
 			connectPipe(t, relay, b)
-			require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, relay.id, b.id}, false))
+			require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, relay.id, b.id}, false, nil))
 			synctest.Wait()
 		}
 
@@ -391,14 +434,14 @@ func TestExplicitRelayBackupAfterReplacement(t *testing.T) {
 		// permanent backup while the other route carries the traffic.
 		old := b.preferredSession(a.id, false)
 		old.lastIPTraffic = time.Now()
-		require.NoError(t, b.startCircuit(t.Context(), old.path, true))
+		require.NoError(t, b.startCircuit(t.Context(), old.path, true, nil))
 		synctest.Wait()
 		old.close()
 		synctest.Wait()
 		active := b.preferredSession(a.id, false)
 		require.Equal(t, right.id, active.path[1])
 		active.lastIPTraffic = time.Now()
-		require.NoError(t, b.startCircuit(t.Context(), active.path, true))
+		require.NoError(t, b.startCircuit(t.Context(), active.path, true, nil))
 		synctest.Wait()
 		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
 		require.Equal(t, 2, right.RelayStatus().TransitCircuits)
@@ -461,7 +504,7 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 
 		// Refusing admission on a draining hop must leave the working circuit intact.
 		require.NoError(t, right.SetTransitDraining(true))
-		require.Error(t, b.startCircuit(t.Context(), plan.path, true))
+		require.Error(t, b.startCircuit(t.Context(), plan.path, true, nil))
 		synctest.Wait()
 		require.Same(t, in, b.preferredSession(a.id, false))
 		require.True(t, b.pingSession(in, time.Second))
@@ -469,15 +512,15 @@ func TestRelayReviewAndRetirement(t *testing.T) {
 		in.lastIPTraffic = time.Now()
 		// A successful handshake under a new grant cannot replace the old circuit.
 		require.NoError(t, b.ReloadCertificates(t.Context(), f.issue(b.Addresses().IPv4, pki.Scope{})))
-		require.Error(t, b.startCircuit(t.Context(), plan.path, true))
+		require.Error(t, b.startCircuit(t.Context(), plan.path, true, nil))
 		synctest.Wait()
 		require.Equal(t, 1, left.RelayStatus().TransitCircuits)
 		require.Same(t, in, b.preferredSession(a.id, false))
 		require.NoError(t, b.ReloadCertificates(t.Context(), f.opts[3].Auth.Certificates))
-		require.NoError(t, b.startCircuit(t.Context(), plan.path, true))
+		require.NoError(t, b.startCircuit(t.Context(), plan.path, true, nil))
 		synctest.Wait()
 		require.Equal(t, 2, left.RelayStatus().TransitCircuits)
-		require.ErrorIs(t, b.startCircuit(t.Context(), plan.path, true), ErrPathPolicy)
+		require.ErrorIs(t, b.startCircuit(t.Context(), plan.path, true, nil), ErrPathPolicy)
 		advanceProbes(relayTrialInterval)
 		b.prunePaths()
 		synctest.Wait()

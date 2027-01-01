@@ -194,7 +194,7 @@ func (n *Node) dialRelay(ctx context.Context, target PeerID, attempts int) error
 				break
 			}
 			if n.canDialCircuit(path) {
-				last = n.startCircuit(ctx, path, false)
+				last = n.startCircuit(ctx, path, false, reply.via)
 				if last == nil {
 					return nil
 				}
@@ -243,7 +243,7 @@ func (n *Node) dialRelay(ctx context.Context, target PeerID, attempts int) error
 			continue
 		}
 		attempts--
-		last = n.startCircuit(ctx, path, false)
+		last = n.startCircuit(ctx, path, false, nil)
 		if last == nil {
 			n.mu.Lock()
 			if n.routeCursors[target] == cursor {

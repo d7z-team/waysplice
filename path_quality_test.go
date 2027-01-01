@@ -292,7 +292,7 @@ func TestRelayCompetesWithAllPaths(t *testing.T) {
 		connectPipe(t, a, b)
 		connectPipe(t, b, a)
 		synctest.Wait()
-		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, h.id, b.id}, false))
+		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, h.id, b.id}, false, nil))
 		synctest.Wait()
 		a.mu.Lock()
 		defer a.mu.Unlock()

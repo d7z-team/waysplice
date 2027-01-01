@@ -258,7 +258,7 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 	ping, err := s.openRequest(t.Context(), protocol.Op_PING, protocol.Raw(payload))
 	require.NoError(t, err)
 	defer ping.Close()
-	reply, err := protocol.ReadFrame(ping, maxPongFrame)
+	reply, err := protocol.ReadFrame(ping, maxPingFrame+pongOverhead)
 	require.NoError(t, err)
 	var pong protocol.Pong
 	require.NoError(t, pong.UnmarshalVT(reply))
@@ -271,10 +271,13 @@ func TestQUICStreamCloseDuringWrite(t *testing.T) {
 func TestPongFrameBudget(t *testing.T) {
 	const maxCounter = ^uint64(0)
 	pong := protocol.Pong{
-		Nonce: make([]byte, maxPingFrame), Packets: maxCounter, BytesReceived: maxCounter,
-		Dropped: maxCounter, ReorderTimeouts: maxCounter, Preferred: true,
+		Packets: maxCounter, BytesReceived: maxCounter,
+		Dropped: maxCounter, ReorderTimeouts: maxCounter, Preferred: true, StreamProbe: protocol.Pong_REQUESTED,
 	}
-	require.LessOrEqual(t, pong.SizeVT(), maxPongFrame)
+	for _, size := range []int{maxPingFrame, streamProbeSize} {
+		pong.Nonce = make([]byte, size)
+		require.LessOrEqual(t, pong.SizeVT(), size+pongOverhead)
+	}
 }
 
 func TestHelloWithExtension(t *testing.T) {

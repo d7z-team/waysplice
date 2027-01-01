@@ -145,6 +145,9 @@ func (paths *peerPaths) resetLoad() {
 // Only measurements from the new endpoint describe the current path.
 func (paths *peerPaths) pathMigrated(s *session, now time.Time) {
 	paths.endpointsChanged(now)
+	s.streamCheck = streamCheck{}
+	s.traffic.sentLarge = false
+	s.traffic.remote.StreamProbe = 0
 	if s == paths.active {
 		paths.resetComparisons()
 	}

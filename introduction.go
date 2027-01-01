@@ -470,6 +470,7 @@ func (n *Node) verifyIntroduction(ctx context.Context, p *topologyView, object c
 	}
 	now := time.Now()
 	if !now.Before(intro.Expires) || intro.Expires.After(now.Add(introductionLifetime+introductionClockSkew)) {
+		n.discoveryTimeDrops.Add(1)
 		return identity, learnedIntroduction{}, ErrPathPolicy
 	}
 	if request != nil {

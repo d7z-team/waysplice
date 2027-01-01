@@ -75,6 +75,10 @@ type PathStatus struct {
 	QUICPacketsLost, QUICPacketsSent uint64
 	CongestionWindow                 uint64
 	StreamFallbacks                  uint64
+	// StreamCheckFailures counts consecutive failures despite a successful small Ping.
+	StreamCheckFailures int `json:",omitempty"`
+	// StreamRecoveredAt records when this outbound connection replaced a stalled one.
+	StreamRecoveredAt time.Time `json:",omitzero"`
 }
 
 // RelayHop identifies the adjacent relay and its observed physical endpoint.
@@ -244,6 +248,7 @@ func (s *session) pathStatusLocked(active bool) PathStatus {
 		st.FirstHop = &RelayHop{Addresses: leg.remoteIdentity.Addresses, Transport: leg.kind, Endpoint: leg.remoteEndpoint()}
 	}
 	if s.q != nil {
+		st.StreamCheckFailures, st.StreamRecoveredAt = s.streamCheck.failures, s.streamCheck.recoveredAt
 		q := s.q.ConnectionStats()
 		st.QUICBytesSent, st.QUICBytesReceived = q.BytesSent, q.BytesReceived
 		st.QUICPacketsLost, st.QUICPacketsSent, st.CongestionWindow = q.PacketsLost, q.PacketsSent, q.CongestionWindow
@@ -291,6 +296,13 @@ type ControlStatus struct {
 	BytesScheduled uint64
 	// DialFailures counts failed physical endpoint dials.
 	DialFailures uint64
+	// LookupTimeouts counts first-response timeouts on normal query budgets,
+	// including requests recovered on a backup path.
+	LookupTimeouts uint64
+	// LookupLimitDrops excludes duplicates rejected by the replay window.
+	LookupLimitDrops uint64
+	// DiscoveryTimeDrops counts introductions and lookups outside the accepted time window.
+	DiscoveryTimeDrops uint64
 	// RejectedInboundHandshakes counts direct connections refused by this node
 	// because all inbound handshake slots were occupied.
 	RejectedInboundHandshakes uint64
@@ -330,6 +342,9 @@ func (n *Node) ControlStatus() ControlStatus {
 		Circuits:                  len(n.circuits),
 		BytesScheduled:            n.shaper.bytesScheduled.Load(),
 		DialFailures:              n.dialFailures.Load(),
+		LookupTimeouts:            n.lookupTimeouts.Load(),
+		LookupLimitDrops:          n.lookupLimitDrops,
+		DiscoveryTimeDrops:        n.discoveryTimeDrops.Load(),
 		RejectedInboundHandshakes: n.handshakeRejections,
 		LastError:                 n.lastConnectError,
 		ListenerErrors:            maps.Clone(n.listenerErrors),

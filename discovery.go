@@ -84,6 +84,7 @@ func (n *Node) exchangeHello(s *session) {
 	start := time.Now()
 	reply, err := s.request(s.ctx, protocol.Op_HELLO, a.message(), protocol.MaxControlFrame)
 	if err != nil {
+		s.recordControlResult(s.ctx, err)
 		return
 	}
 	elapsed := time.Since(start)

@@ -48,7 +48,7 @@ func TestAutomaticGatewayQuality(t *testing.T) {
 		connectPipe(t, a, c)
 		connectPipe(t, b, c)
 		connectPipe(t, c, d)
-		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, b.id, c.id, d.id}, false))
+		require.NoError(t, a.startCircuit(t.Context(), []PeerID{a.id, b.id, c.id, d.id}, false, nil))
 		synctest.Wait()
 		vip := f.cfg.Members[1].AnycastIPs[1]
 		require.ElementsMatch(t, []PeerID{b.id, c.id, d.id}, a.AnycastMembers(vip))

@@ -400,7 +400,7 @@ func (n *Node) dialContact(ctx context.Context, key endpointDialKey, nodeOwned b
 			}
 		}
 		existing, _ := n.directContactLocked(key, mode, outgoingOnly)
-		if existing != nil && (nodeOwned || existing.failures == 0 || n.peers[existing.peer].cancelRecovery == nil) {
+		if existing != nil && (nodeOwned || !existing.recoveringLocked()) {
 			n.mu.Unlock()
 			return existing, nil
 		}
@@ -469,6 +469,14 @@ func (n *Node) dialTransport(ctx context.Context, peer PeerID, e Endpoint) (*ses
 	defer cancel()
 	if e.Network == "udp" {
 		disclose := peer == (PeerID{}) && n.staticEndpoints[e]
+		if peer != (PeerID{}) && n.staticEndpoints[e] {
+			// A replacement retains the original static contact's disclosure
+			// permission even if the cached introduction expired while stalled.
+			n.mu.Lock()
+			old, _ := n.directContactLocked(endpointDialKey{peer: peer, endpoint: e}, n.peerPathModeLocked(peer), true)
+			disclose = old != nil && old.streamCheck.repairing && old.discloseToEndpoint
+			n.mu.Unlock()
+		}
 		transport := n.transports[e.Address.Addr().Is6()]
 		if transport == nil {
 			return nil, fmt.Errorf("%w: no UDP socket for address family of %s", ErrPeerUnavailable, e.Address.Addr())

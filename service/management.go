@@ -90,7 +90,8 @@ func (s *Service) Status(ctx context.Context) (localapi.Snapshot, error) {
 	snapshot := localapi.Snapshot{
 		Node: node.ControlStatus(), Addresses: node.Addresses(), Relay: node.RelayStatus(),
 		Exits: node.DefaultRoutes(), Traffic: node.PortStats(),
-		Advertised: node.AdvertisedEndpoints(), Listeners: slices.Clone(s.config.listeners), Revocations: s.revocations(), Forwards: slices.Clone(s.forwards),
+		Advertised: node.AdvertisedEndpoints(), Listeners: slices.Clone(s.config.listeners),
+		Revocations: s.revocations(), Forwards: slices.Clone(s.forwards),
 	}
 	snapshot.DirectNeighbors, snapshot.DirectPaths, snapshot.RelayPaths = node.PathCounts()
 	return snapshot, nil
@@ -121,7 +122,10 @@ func (s *Service) Lookup(ctx context.Context, ip netip.Addr) (*localapi.Destinat
 	}
 	node := s.node
 	snapshot := node.InspectDestination(ip)
-	d := &localapi.Destination{IP: ip, Observations: snapshot.Observations, Paths: snapshot.Paths}
+	d := &localapi.Destination{
+		IP: ip, Observations: snapshot.Observations, Paths: snapshot.Paths,
+		LastLookupFailure: snapshot.LastLookupFailure,
+	}
 	cluster := node.Cluster()
 	v4, _ := cluster.MemberPrefixes()
 	switch {

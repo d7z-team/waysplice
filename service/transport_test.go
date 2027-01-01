@@ -129,6 +129,46 @@ func TestChaosUpstreamRecovery(t *testing.T) {
 	require.Eventually(t, connected, 6*time.Second, 10*time.Millisecond)
 }
 
+func TestUplinkRecoveryRechecksUDP(t *testing.T) {
+	opts, err := demo.NodeOptions(demo.NewHost(1), demo.NewHost(2))
+	require.NoError(t, err)
+	opts[0].Probe.Interval = time.Hour
+	nodes, err := demo.Listen(t.Context(), "udp", opts)
+	require.NoError(t, err)
+	a, b := nodes[0], nodes[1]
+	defer a.Close()
+	defer b.Close()
+	route := uplinkRoute{index: 4, mtu: 1500}
+	c := config{
+		listeners: opts[0].Topology.Members[0].Endpoints,
+		host:      Options{UplinkChanges: make(chan struct{})},
+		sampleUplink: func(ipv6 bool) uplinkRoute {
+			require.False(t, ipv6)
+			return route
+		},
+	}
+	refresh := c.initUplinkMonitor(t.Context(), a)
+	require.NoError(t, b.Start())
+	require.NoError(t, a.Start())
+	require.NoError(t, a.ConnectPeerID(t.Context(), b.ID()))
+	require.Eventually(t, func() bool {
+		_, ok := b.PreferredPath(a.ID())
+		return ok
+	}, time.Second, time.Millisecond)
+	for _, next := range []uplinkRoute{{index: 4, mtu: 1280}, {}, {index: 4, mtu: 1280}} {
+		before := a.Paths()[0].LastProbeSuccess
+		route = next
+		refresh()
+		if route.index == 0 {
+			continue
+		}
+		require.Eventually(t, func() bool {
+			path, ok := a.PreferredPath(b.ID())
+			return ok && path.LastProbeSuccess.After(before) && path.StreamRecoveredAt.IsZero()
+		}, time.Second, time.Millisecond)
+	}
+}
+
 func TestUplinkChangesRefreshAdvertisement(t *testing.T) {
 	ctx := t.Context()
 	p := testProfile(t, "transport: {listen: {automatic: true}}")

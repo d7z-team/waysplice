@@ -103,7 +103,8 @@ func run() error {
 			break
 		}
 		if !errors.Is(err, waysplice.ErrPeerUnavailable) {
-			return err
+			status := nodes[1].ControlStatus()
+			return fmt.Errorf("discover %s (lookup timeouts: %d): %w", dst, status.LookupTimeouts, err)
 		}
 		// A newly connected member may still be registering at the neighbor.
 		select {

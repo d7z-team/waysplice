@@ -52,8 +52,9 @@ func (s *meteredSocket) WriteTo(b []byte, to net.Addr) (int, error) {
 	ep := addrPort(to)
 	s.mu.Lock()
 	s.sent[ep]++
+	limit := s.limit
 	s.mu.Unlock()
-	if s.drop.Load() || s.limit > 0 && len(b) > s.limit {
+	if s.drop.Load() || limit > 0 && len(b) > limit {
 		return len(b), nil
 	}
 	return s.UDPConn.WriteTo(b, to)
@@ -537,7 +538,7 @@ func TestParallelCircuitFailover(t *testing.T) {
 	s := a.preferredSession(b.id, false)
 	require.NotNil(t, s)
 	path := slices.Clone(s.path)
-	require.ErrorIs(t, a.startCircuit(t.Context(), path, false), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(t.Context(), path, false, nil), ErrPathPolicy)
 	require.NoError(t, a.SetPeerPathPolicy(path[1], Blocked))
 	require.NoError(t, a.ConnectPeer(t.Context(), b.Addresses().IPv4))
 	next := a.preferredSession(b.id, false)

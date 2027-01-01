@@ -80,10 +80,10 @@ sudo ./waysplice run -c node.yml
 
 | 平台 | 外层连接与恢复条件 |
 | --- | --- |
-| Linux | `vpn` 自动设置[策略路由](serve-config.md#ip-接口与路由)。手动部署可用 [`transport.interface`](serve-config.md#外层传输与探活) 绑定网卡，网卡停用、消失或索引变化后按名称重试。 |
+| Linux | `vpn` 自动设置[策略路由](serve-config.md#ip-接口与路由)。出口恢复、换址或 MTU 改变后复查对应地址族的 UDP 连接。若用 [`transport.interface`](serve-config.md#外层传输与探活) 绑定网卡，网卡停用、消失或索引变化后按名称重试。 |
 | macOS、Windows | `vpn` 和 `tun` 按地址族绑定物理默认接口。所选接口改变时重新绑定。 |
 
-使用 IPv6 通配监听时，服务每 15 秒复查物理出口，Linux 还监听网络变化。PPPoE 拨号后取得公网 IPv6、更换前缀或撤回地址时，节点会更新通告并保留可用的 IPv4 连接。[隐藏端点](serve-config.md#外层传输与探活)或[固定上游](#固定上游)时省略物理地址。
+Linux 服务为 UDP 和 IPv6 通配监听跟踪网络变化，每 15 秒复查出口。IPv6 通配监听会在 PPPoE 拨号取得公网 IPv6、更换前缀或撤回地址后更新通告，保留可用的 IPv4 连接。[隐藏端点](serve-config.md#外层传输与探活)或[固定上游](#固定上游)时省略物理地址。
 
 需要重新绑定，或自动监听启动时跳过的地址族恢复可用时，`run` 关闭节点并重新加载部署。若出口仍不可用，每秒重试一次。设备清理失败时进程报错退出，需检查残留路由和策略规则。
 
@@ -107,10 +107,12 @@ Linux 和 macOS 上的 [`waysplice run`](cli.md#run) 默认开启管理接口。
 | 凭据未就绪 | `node.Ready` 表示本机授权有效。`node.AuthorizedUntil` 受证书、吊销证据和本机策略共同限制。用 `status --verbose` 核对证书和吊销来源。 |
 | 没有直连邻居 | 对照实际监听 `listeners` 与最近有效签名中的 `advertised`，检查 `node.ListenerErrors` 和 `node.LastError`。[仅主动连接](serve-config.md#外层传输与探活) 时省略 `listeners`。 |
 | 路径数多于成员数 | `direct_neighbors` 按直连成员去重。`direct_paths` 和 `relay_paths` 包含备用路径和试用电路。 |
+| 能 ping 通入口，但找不到其他成员 | 访问目标后用 `lookup 目标主地址 --verbose` 区分查询超时和无有效应答。在本机和入口用 `status --verbose` 对比下方的发现计数。 |
 | 建立中继电路失败 | 在中继上检查 `relay.Draining`，对照[电路上限](serve-config.md#连接与带宽上限)核对总占用 `node.Circuits` 和各直连邻居占用 `relay.InboundCircuits`。自动选路可跳过已满的中继，此时拒绝计数不会增加。 |
 
-已有路径但业务不通时，对比一次请求前后各节点的计数。
+对比一次请求前后各节点的计数。
 
+- 成员发现看 `lookup_timeouts`（正常时限内未收到首个应答）和 `lookup_limit_drops`（超过限额）。[备线重试](#自动发现与中继)成功仍会记录首次超时。`time_window_drops` 增长时检查两端时钟与记录有效期。
 - 防火墙拒绝看 `node.Firewall`。发起端看 `dropped_outbound`，服务端看 `dropped_inbound`，网关看 `dropped_forward`。文本中的 `outbound=allow (default)` 表示默认允许出站，`outbound=0` 表示拒绝新出站。[核对规则](serve-config.md#防火墙)
 - `traffic.Queued` 汇总等待发送或地址发现的包。`traffic.PeerQueueDrops` 增长时检查[成员路径](#排查卡顿与空闲断线)和[限速](serve-config.md#连接与带宽上限)，`traffic.DiscoveryQueueDrops` 增长时检查入口和地址通告。两者计入 `traffic.RejectedOutbound`。
 - quic-go 的 [UDP 缓冲区提示](https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes)来自外层套接字，仅凭该提示无法判断是否丢包。
@@ -188,7 +190,7 @@ static_peers:
 
 入口通过 TLS 身份认证与集群标记核对后即可接收本机授权，双方授权校验通过后才成为邻居。使用 TCP 透传或 WebSocket 代理时，须核对实际出口。[双节点示例](quickstart.md)
 
-A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。两端用 UDP 连接 H 时，可交换 H 看到的源地址和端口，尝试同时打洞。
+A 和 B 都连接入口 H 后，A 访问 B 的主地址即可经 H 发现 B。查询超时时，A 可在原时限内换用到 H 的健康备线重试一次。两端用 UDP 连接 H 时，可交换 H 看到的源地址和端口，尝试同时打洞。
 
 H 设置 `relay: true` 并[重启](serve-config.md#配置生效范围)后可提供中继。多跳路径上每个中继都须开启中转并与相邻节点建立认证直连。默认先尝试直连，未及时连通时可先走中继。B 收到首个中继业务包后也可反向尝试 UDP 直连。
 
@@ -229,6 +231,7 @@ H 离线时 A 持续重拨，H 满载时新电路可能无法建立。H 换钥�
 | --- | --- |
 | 备线 RTT 更低但未切换 | 先核对 `Preference`，同级路径再比较 `QualityCost`，越低越好。查看保护截止时间 `QualityHoldUntil` 和[改选条件](#主线选择)。空闲备线还会参考近期带载成本。 |
 | 两条路径都显示 `Sending` | 这两条路径都参与调度，实际流量看发送和交付速率。主线的 `SplitState` 表示试用（`trial`）、分担（`active`）或收尾（`draining`）。`LastSplitReason` 记录最近一次退出原因。 |
+| 小包正常，大包或成员查询超时 | 用 `paths --all --verbose` 查 QUIC 流检查失败次数 `stream_failures` 和拨号端的重建时间 `recovered_at`。若 PPPoE 刚重拨，核对[物理出口](#物理出口与断线恢复)的 MTU。 |
 | 空闲后首包卡住 | 查连续失败次数 `Failures` 和最近探测成功时间 `LastProbeSuccess`，首次成功前省略时间。若 [NAT 映射](#排查-nat-直连)在两次探测间失效，可在 NAT 后的节点缩短[探测间隔](serve-config.md#外层传输与探活)。 |
 | 业务中途停顿 | 查主线的 `LastSwitch` 和 `SwitchReason`。`load rollback` 表示新路径带载表现变差，已退回原路。若 `Degraded` 为真，检查持续丢包和写入阻塞。需要 TCP 备线时，确认对端[监听并通告](serve-config.md#外层传输与探活)了可达的 TCP 地址，或将它配置为静态入口。 |
 | 发送快、交付慢 | 对比各路径的 `PathQueued`、`SendBytesPerSecond` 和 `DeliveryBytesPerSecond`。速率按相邻成功探活之间的内层 IP 字节计算。短时差值可能是在途数据。`RemoteDrops` 增长表示对端拒收，结合[两端的队满和防火墙计数](#读取状态)排查。 |

@@ -66,6 +66,42 @@ func (x Op) String() string {
 	return strconv.Itoa(int(x))
 }
 
+type Pong_StreamProbe int32
+
+const (
+	Pong_UNSPECIFIED Pong_StreamProbe = 0
+	Pong_SUPPORTED   Pong_StreamProbe = 1
+	Pong_REQUESTED   Pong_StreamProbe = 2 // Also asks the original dialer to verify this path.
+)
+
+// Enum value maps for Pong_StreamProbe.
+var (
+	Pong_StreamProbe_name = map[int32]string{
+		0: "UNSPECIFIED",
+		1: "SUPPORTED",
+		2: "REQUESTED",
+	}
+	Pong_StreamProbe_value = map[string]int32{
+		"UNSPECIFIED": 0,
+		"SUPPORTED":   1,
+		"REQUESTED":   2,
+	}
+)
+
+func (x Pong_StreamProbe) Enum() *Pong_StreamProbe {
+	p := new(Pong_StreamProbe)
+	*p = x
+	return p
+}
+
+func (x Pong_StreamProbe) String() string {
+	name, valid := Pong_StreamProbe_name[int32(x)]
+	if valid {
+		return name
+	}
+	return strconv.Itoa(int(x))
+}
+
 type Endpoint_Network int32
 
 const (
@@ -153,6 +189,8 @@ type Pong struct {
 	ReorderTimeouts uint64 `protobuf:"varint,5,opt,name=reorder_timeouts,json=reorderTimeouts,proto3" json:"reorderTimeouts,omitempty"`
 	// The dialer requests return traffic on this session. Omission clears the request.
 	Preferred bool `protobuf:"varint,6,opt,name=preferred,proto3" json:"preferred,omitempty"`
+	// Both nonzero values support a 2048-byte PING nonce on this QUIC session.
+	StreamProbe Pong_StreamProbe `protobuf:"varint,7,opt,name=stream_probe,json=streamProbe,proto3" json:"streamProbe,omitempty"`
 }
 
 func (x *Pong) Reset() {
@@ -201,6 +239,13 @@ func (x *Pong) GetPreferred() bool {
 		return x.Preferred
 	}
 	return false
+}
+
+func (x *Pong) GetStreamProbe() Pong_StreamProbe {
+	if x != nil {
+		return x.StreamProbe
+	}
+	return Pong_UNSPECIFIED
 }
 
 type SessionGrant struct {
@@ -908,6 +953,11 @@ func (m *Pong) MarshalToSizedBufferVT(dAtA []byte) (int, error) {
 	_ = l
 	if m.unknownFields != nil {
 		i = protobuf_go_lite.EncodeRawBytes(dAtA, i, m.unknownFields)
+	}
+	if m.StreamProbe != 0 {
+		i = protobuf_go_lite.EncodeVarint(dAtA, i, uint64(m.StreamProbe))
+		i--
+		dAtA[i] = 0x38
 	}
 	if m.Preferred {
 		i = protobuf_go_lite.EncodeBool(dAtA, i, m.Preferred)
@@ -1765,6 +1815,7 @@ func (m *Pong) SizeVT() (n int) {
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.Dropped)
 	n += protobuf_go_lite.SizeVarintNonZero(1, m.ReorderTimeouts)
 	n += protobuf_go_lite.SizeBoolNonZero(1, m.Preferred)
+	n += protobuf_go_lite.SizeVarintNonZero(1, m.StreamProbe)
 	n += len(m.unknownFields)
 	return n
 }
@@ -2059,6 +2110,17 @@ func (m *Pong) UnmarshalVT(dAtA []byte) error {
 				return err
 			}
 			m.Preferred = bool(v)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field StreamProbe", wireType)
+			}
+			m.StreamProbe = 0
+			var _v uint64
+			_v, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			m.StreamProbe = Pong_StreamProbe(_v)
+			if err != nil {
+				return err
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])
@@ -3380,6 +3442,17 @@ func (m *Pong) UnmarshalVTUnsafe(dAtA []byte) error {
 				return err
 			}
 			m.Preferred = bool(v)
+		case 7:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field StreamProbe", wireType)
+			}
+			m.StreamProbe = 0
+			var _v uint64
+			_v, iNdEx, err = protobuf_go_lite.DecodeVarint(dAtA, iNdEx)
+			m.StreamProbe = Pong_StreamProbe(_v)
+			if err != nil {
+				return err
+			}
 		default:
 			iNdEx = preIndex
 			skippy, err := protobuf_go_lite.Skip(dAtA[iNdEx:])

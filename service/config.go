@@ -23,6 +23,7 @@ type config struct {
 	*settings
 	host              Options
 	checkUplink       func() error
+	sampleUplink      func(bool) uplinkRoute
 	cluster           pki.Cluster
 	clusterTemplate   bool
 	identity          pki.Identity

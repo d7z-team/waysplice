@@ -17,6 +17,12 @@ enum Op {
 }
 
 message Pong {
+  enum StreamProbe {
+    UNSPECIFIED = 0;
+    SUPPORTED = 1;
+    REQUESTED = 2; // Also asks the original dialer to verify this path.
+  }
+
   bytes nonce = 1;
   uint64 packets = 2;
   uint64 bytes_received = 3;
@@ -24,6 +30,8 @@ message Pong {
   uint64 reorder_timeouts = 5;
   // The dialer requests return traffic on this session. Omission clears the request.
   bool preferred = 6;
+  // Both nonzero values support a 2048-byte PING nonce on this QUIC session.
+  StreamProbe stream_probe = 7;
 }
 
 message SessionGrant {

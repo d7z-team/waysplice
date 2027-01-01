@@ -40,7 +40,7 @@ func TestLookupCandidates(t *testing.T) {
 func TestPathSelection(t *testing.T) {
 	relay := waysplice.PathStatus{
 		Peer: waysplice.PeerID{1}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.1"), IPv6: netip.MustParseAddr("fd13::1")},
-		Transport: "udp", Active: true, Sending: true,
+		Transport: "udp", Active: true, Sending: true, StreamRecoveredAt: time.Unix(42, 0),
 	}
 	target := waysplice.PathStatus{
 		Peer: waysplice.PeerID{2}, Addresses: pki.Addresses{IPv4: netip.MustParseAddr("10.13.0.2"), IPv6: netip.MustParseAddr("fd13::2")},
@@ -61,7 +61,13 @@ func TestPathSelection(t *testing.T) {
 	require.Equal(t, []*waysplice.PathStatus{&target, &relay}, selectPaths(paths, netip.Addr{}, false))
 	all := selectPaths(paths, netip.Addr{}, true)
 	require.Equal(t, []*waysplice.PathStatus{&target, standby, &relay}, all)
-	require.Contains(t, formatPaths(paths, all, netip.Addr{}), "standby (degraded)")
+	require.Contains(t, formatPaths(paths, all, netip.Addr{}, false), "standby (degraded)")
+	const checks = "stream_failures=0 recovered_at=1970-01-01T00:00:42Z"
+	for _, ip := range []netip.Addr{{}, relay.Addresses.IPv4} {
+		selected := selectPaths(paths, ip, true)
+		require.NotContains(t, formatPaths(paths, selected, ip, false), "stream_failures=")
+		require.Contains(t, formatPaths(paths, selected, ip, true), checks)
+	}
 	standby.Degraded = false
 	standby.Sending = true
 	require.Equal(t, all, selectPaths(paths, netip.Addr{}, false))
@@ -71,7 +77,7 @@ func TestPathSelection(t *testing.T) {
 	standby.PathQueued, standby.DeliveryBytesPerSecond = 2, 2048
 	member := selectPaths(paths, target.Addresses.IPv6, false)
 	require.Equal(t, []*waysplice.PathStatus{&target, standby}, member)
-	details := formatPaths(paths, member, target.Addresses.IPv6)
+	details := formatPaths(paths, member, target.Addresses.IPv6, false)
 	require.Contains(t, details, "local -> fd13::4 -> fd13::1 -> fd13::2")
 	require.Contains(t, details, "tcp://192.0.2.4:4242")
 	require.Contains(t, details, "Queued packets: 3")
@@ -84,7 +90,7 @@ func TestPathSelection(t *testing.T) {
 	require.Contains(t, details, "queue=2 sent=0 B/s received=1.0 KiB/s delivered=2.0 KiB/s")
 	require.Contains(t, details, "Last path switch: 1970-01-01T00:00:01Z (failover)")
 	require.Contains(t, details, "Last successful probe: 1970-01-01T00:00:02Z")
-	require.Contains(t, formatPaths(paths, member[1:], target.Addresses.IPv6), "No preferred path.")
+	require.Contains(t, formatPaths(paths, member[1:], target.Addresses.IPv6, false), "No preferred path.")
 }
 
 func TestStatusDetails(t *testing.T) {
@@ -94,6 +100,7 @@ func TestStatusDetails(t *testing.T) {
 		Node:       waysplice.ControlStatus{UpstreamPeer: waysplice.PeerID{3}, Groups: []string{"site"}},
 	}
 	st.Node.Firewall.DefaultOutbound = true
+	st.Node.LookupTimeouts = 2
 	brief, verbose := formatStatus(st, false), formatStatus(st, true)
 	require.Contains(t, brief, "Groups: site")
 	require.Contains(t, brief, "outbound=allow (default)")
@@ -101,10 +108,14 @@ func TestStatusDetails(t *testing.T) {
 	require.Contains(t, brief, "Upstream: "+st.Node.UpstreamPeer.String()[:12]+"\n")
 	require.Contains(t, verbose, "Advertised: udp://[2001:db8::3]:12345")
 	require.Contains(t, verbose, "Upstream: "+st.Node.UpstreamPeer.String())
+	require.Contains(t, verbose, "lookup_timeouts=2")
 }
 
 func TestLookupDestinationPaths(t *testing.T) {
 	d := localapi.Destination{IP: netip.MustParseAddr("10.13.0.2"), Kind: "primary"}
+	d.LastLookupFailure = "query timed out"
+	require.Contains(t, formatLookup(&d, true), "Last lookup: query timed out")
+	d.LastLookupFailure = ""
 	peer := waysplice.PeerID{2}
 	target := pki.Addresses{IPv4: d.IP}
 	hop := waysplice.RelayHop{

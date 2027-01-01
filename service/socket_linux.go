@@ -11,8 +11,8 @@ import (
 )
 
 func (c *config) prepareUplink() error {
-	if c.host.SocketControl == nil && c.host.UplinkIPv6 == nil {
-		c.host.UplinkIPv6 = c.physicalIPv6
+	if c.host.SocketControl == nil {
+		c.sampleUplink = c.physicalRoute
 	}
 	name, mark := c.Transport.Interface, c.Transport.SocketMark
 	if name == "" && mark == 0 {

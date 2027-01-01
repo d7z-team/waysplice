@@ -86,7 +86,7 @@ func TestPrimaryPathPolicy(t *testing.T) {
 	require.Equal(t, StaticOnly, effective)
 	require.NotNil(t, a.preferredSession(b.ID(), true))
 	require.Zero(t, a.ControlStatus().Circuits)
-	require.ErrorIs(t, a.startCircuit(ctx, path.Circuit, false), ErrPathPolicy)
+	require.ErrorIs(t, a.startCircuit(ctx, path.Circuit, false, nil), ErrPathPolicy)
 
 	for _, direct := range []PathMode{StaticOnly, DirectOnly} {
 		setModes(RelayOnly, direct)

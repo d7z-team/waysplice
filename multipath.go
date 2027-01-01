@@ -26,7 +26,7 @@ type pathTraffic struct {
 	baseRTT                                       time.Duration
 	striped                                       uint64
 	sendRate, receiveRate, deliveryRate           uint64
-	impaired, writeFailed                         bool
+	sentLarge, impaired, writeFailed              bool
 	degradation                                   string
 }
 
@@ -76,6 +76,12 @@ func (s *session) recordDeliveryLocked(paths *peerPaths, now time.Time, pong pro
 	// A Ping can overtake data in flight. Require two poor samples.
 	udpLoss := s.q != nil && (behind || s.windowLoss >= 0.08)
 	impaired := sent >= 64 && (arrivals == 0 || udpLoss)
+	if impaired && d.impaired {
+		s.requestStreamCheckLocked(failedTransfer)
+	} else if d.sentLarge && arrivals == 0 {
+		s.requestStreamCheckLocked(verifyStream)
+	}
+	d.sentLarge = false
 	switch {
 	case s.writeStalled(now):
 		s.degradeIPLocked(paths, now, "write stalled")
@@ -98,7 +104,7 @@ func (s *session) degradeIPLocked(paths *peerPaths, now time.Time, reason string
 		return
 	}
 	n.ensureActiveLocked(paths, now, reason)
-	if first && paths.active == s {
+	if first && paths.active == s && !s.streamCheck.repairing {
 		if s.q != nil {
 			// A previous round may have put the advertised TCP listener on cooldown.
 			paths.resetDirectProbes()
@@ -481,7 +487,10 @@ func (s *session) finishIPWrite(pkt *outboundPacket, err error) {
 	}
 	s.traffic.writeFailed = false
 	s.traffic.sentPackets++
-	s.traffic.sentBytes += uint64(len(pkt.payload()))
+	size := len(pkt.payload())
+	s.traffic.sentBytes += uint64(size)
+	// A single IP packet this large can exceed the initial QUIC packet budget.
+	s.traffic.sentLarge = s.traffic.sentLarge || size >= initialQUICPacketSize
 	if pkt.run == 0 {
 		return
 	}
